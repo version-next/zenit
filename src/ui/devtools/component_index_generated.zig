@@ -98,7 +98,7 @@ pub const entries = [_]Entry{
     .{ .name = "Kbd", .file = "src/ui/components/kbd/mod.zig", .line = 62, .col = 9, .label = "zenit" },
     .{ .name = "Markdown", .file = "src/ui/components/markdown/mod.zig", .line = 188, .col = 18, .label = "zenit" },
     .{ .name = "MarkdownCodeBlock", .file = "src/ui/components/markdown/code_block.zig", .line = 236, .col = 10, .label = "zenit" },
-    .{ .name = "MarkdownTable", .file = "src/ui/components/markdown/mod.zig", .line = 466, .col = 9, .label = "zenit" },
+    .{ .name = "MarkdownTable", .file = "src/ui/components/markdown/mod.zig", .line = 470, .col = 9, .label = "zenit" },
     .{ .name = "Menu", .file = "src/ui/components/menu/mod.zig", .line = 805, .col = 27, .label = "zenit" },
     .{ .name = "MenuEntry", .file = "src/ui/components/menu/_menu.yix.zig", .line = 151, .col = 15, .label = "zenit" },
     .{ .name = "MenuEntry", .file = "src/ui/components/menu/menu.yix", .line = 21, .col = 8, .label = "zenit" },
