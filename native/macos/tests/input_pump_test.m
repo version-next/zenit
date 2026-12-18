@@ -7,6 +7,40 @@
 #include <assert.h>
 #import <objc/runtime.h>
 
+// The one thing this test takes from outside its process is application activation. Real
+// NSEvents are routed by it: AppKit swallows the first click on an inactive application and
+// no window of it is key. Activation belongs to the GUI session, so another application, a
+// system alert or a second GUI test can take it at any moment (the native tests therefore run
+// one at a time, see build.zig). It is a precondition, kept apart from the assertions about
+// the bridge: each section first makes sure the application is active, and an assertion that
+// fails while it is not says so.
+static NSString *frontmostApplicationName(void) {
+    return NSWorkspace.sharedWorkspace.frontmostApplication.localizedName ?: @"unknown";
+}
+static void failedAssertion(const char *expression, const char *function, int line) {
+    fprintf(stderr, "Assertion failed: (%s), function %s, file input_pump_test.m, line %d.\n", expression, function, line);
+    if (NSApp && !NSApp.active)
+        fprintf(stderr, "NOTE: this application was not active at that point (frontmost: %s). Real-event routing "
+                        "needs activation; this is the GUI session's state, not the bridge's.\n",
+                frontmostApplicationName().UTF8String);
+    abort();
+}
+#undef assert
+#define assert(e) ((e) ? (void)0 : failedAssertion(#e, __func__, __LINE__))
+
+static void requireActiveApplication(const char *section) {
+    if (NSApp.active) return;
+    [[NSRunningApplication currentApplication] activateWithOptions:
+        NSApplicationActivateIgnoringOtherApps | NSApplicationActivateAllWindows];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+    while (!NSApp.active && deadline.timeIntervalSinceNow > 0) pumpAppEventsWithTimeout(10);
+    if (NSApp.active) return;
+    fprintf(stderr, "FAIL: OS activation precondition before %s: the GUI session keeps %s frontmost\n",
+            section, frontmostApplicationName().UTF8String);
+    exit(2);
+}
+#define SECTION(call) do { requireActiveApplication(#call); call; } while (0)
+
 static NSMutableString *document;
 static BOOL liveFrameEnabled;
 static BOOL textOffsetsUnavailable;
@@ -261,6 +295,7 @@ static void verifyTitlebarDoubleClick(WindowWrapper *live) {
 
     // Real NSEvents through both pump entries: AppKit routes the armed press
     // to MetalView, which zooms and restores the exact frame.
+    requireActiveApplication("titlebar double click through the pump");
     setDoubleClickAction(@"Maximize");
     void *siblingPtr = macos_create_window(420, 260, "titlebar sibling isolation");
     WindowWrapper *sibling = (__bridge WindowWrapper *)siblingPtr;
@@ -298,6 +333,7 @@ static void verifyTitlebarDoubleClick(WindowWrapper *live) {
     // harness uses (macos_test_post_mouse): a press on a drag point is claimed
     // by the title-bar policy and never reaches Zig; a press on a control is
     // delivered; a double click on a drag point zooms, a second one restores.
+    requireActiveApplication("titlebar press through the test entry points");
     live.chromeHitCallback = titlebarRegion;
     void *livePtr = (__bridge void *)live;
     float frame[4];
@@ -432,6 +468,7 @@ static void verifyNonKeyPanelTitlebar(WindowWrapper *owner) {
     const CGFloat dragPoints[] = {10, 32};
     for (NSUInteger i = 0; i < sizeof(dragPoints) / sizeof(dragPoints[0]); i++) {
         const CGFloat y = dragPoints[i];
+        requireActiveApplication("non-key panel titlebar press");
         [owner.window makeKeyWindow];
         assert(owner.window.isKeyWindow && !panel.window.isKeyWindow);
         assert(panel.window.parentWindow == owner.window);
@@ -1366,15 +1403,15 @@ int main(int argc, const char **argv) {
             macos_destroy_window(ptr);
             return 0;
         }
-        verifyTitlebarDoubleClick(w);
-        verifyNonKeyPanelTitlebar(w);
-        verifyHideAndReopen(w);
-        verifyMinimumContentSize();
-        verifyUnmarkAndDiscard(w);
-        verifyExplicitReplacementCommit(w);
-        verifyCompositionStartsNewInsertIdentity(w);
-        verifyRejectedReplacement(w);
-        verifyAppliedMarkedOrigin(w);
+        SECTION(verifyTitlebarDoubleClick(w));
+        SECTION(verifyNonKeyPanelTitlebar(w));
+        SECTION(verifyHideAndReopen(w));
+        SECTION(verifyMinimumContentSize());
+        SECTION(verifyUnmarkAndDiscard(w));
+        SECTION(verifyExplicitReplacementCommit(w));
+        SECTION(verifyCompositionStartsNewInsertIdentity(w));
+        SECTION(verifyRejectedReplacement(w));
+        SECTION(verifyAppliedMarkedOrigin(w));
         // Consume startup AppKit notifications before placing a controlled
         // burst at the front of this process's queue.
         for (int i = 0; i < 16; i++) { pumpAppEventsWithTimeout(0); dispatchToClient(w); }
@@ -1382,14 +1419,14 @@ int main(int argc, const char **argv) {
         probe.selections = [NSMutableArray array];
         w.metalView.zenitInputContext = probe;
         w.lastKeyboardInputSource = probe.selectedKeyboardInputSource;
-        verifyKeyboardIsolation(w, probe);
-        verifyReservedChords(w, probe);
-        verifyCompositionCommandOwnership(w);
-        verifyNativeEventFilters(w);
-        verifySourceTransitionPreservesFirstLetter(w, YES);
-        verifySourceTransitionPreservesFirstLetter(w, NO);
-        verifyDragMotionBatch(w);
-        verifyQueuedTextBeforeFocusClick(w, probe);
+        SECTION(verifyKeyboardIsolation(w, probe));
+        SECTION(verifyReservedChords(w, probe));
+        SECTION(verifyCompositionCommandOwnership(w));
+        SECTION(verifyNativeEventFilters(w));
+        SECTION(verifySourceTransitionPreservesFirstLetter(w, YES));
+        SECTION(verifySourceTransitionPreservesFirstLetter(w, NO));
+        SECTION(verifyDragMotionBatch(w));
+        SECTION(verifyQueuedTextBeforeFocusClick(w, probe));
 
         // First click and first key queued together: the old pump consumed
         // both with textInputEnabled=NO and irretrievably lost the first key.

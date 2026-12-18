@@ -396,12 +396,13 @@ jobs:
       # strength: real failures still fail.
       #
       # This step is also the **GPU perf regression gate** (storybook.test.ts trailing
-      # 'perf gate: *' cases): table/virtuallist list scroll asserts gpu_p95_us < 8000us. Data comes
-      # from MTLCommandBuffer GPUEndTime-GPUStartTime, **excluding** CPU/RPC pauses, so a slow
-      # runner
-      # won't turn it red (CPU-side timing jitters up to 15x, hence no cpu_p95 gate).
+      # 'perf gate: *' cases): table/virtuallist list scroll asserts its GPU P95 against a
+      # reference scene measured in the same session, as a ratio of per-side minimums over
+      # alternating rounds. Data comes from MTLCommandBuffer GPUEndTime-GPUStartTime, which
+      # excludes CPU/RPC pauses, and a ratio does not depend on how fast the runner's GPU is
+      # (CPU-side timing jitters up to 15x, hence no cpu_p95 gate).
       # If the gate still fakes red, read `[perf:*]` lines in artifact test.log, then adjust the
-      # threshold; don't delete the gate.
+      # ratio; don't delete the gate.
       #
       # Two background instances share the suite (scripts/run_storybook_e2e_parallel.sh, see
       # docs/HARNESS.md): the same tests, assertions and timeouts, each instance with its own

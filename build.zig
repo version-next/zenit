@@ -3310,8 +3310,15 @@ pub fn build(b: *std.Build) void {
             "scripts/test_native_resize_phase.sh",
             "scripts/test_native_window_capabilities.sh",
         };
+        // Each of these is an application in the one GUI session. While it posts real events it
+        // has to be the active application with its own key window, and several activate
+        // themselves. Run side by side (independent steps are, by default) they take activation
+        // from each other: AppKit then swallows a click and no window is key, which failed
+        // input_pump on CI at a different assertion every run. They take a session-wide lock
+        // instead of depending on each other, so one failure does not skip the rest.
+        const gui_session_lock = b.fmt("{s}/zenit-native-gui-session.lock", .{b.graph.environ_map.get("TMPDIR") orelse "/tmp"});
         for (native_test_scripts) |script| {
-            const run_native = b.addSystemCommand(&.{ "bash", script });
+            const run_native = b.addSystemCommand(&.{ "/usr/bin/lockf", "-k", gui_session_lock, "bash", script });
             run_native.setName(script);
             run_native.setCwd(b.path("."));
             // Scripts' zig test uses same zig (CI setup-zig not at /opt/zig).

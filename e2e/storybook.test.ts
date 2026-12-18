@@ -1898,6 +1898,9 @@ function sheetPanelEdgeX(pngPath: string, logicalY: number): number | null {
   return null;
 }
 
+/// Animation time of the Sheet mid-slide sample on backends without native frame capture.
+const SHEET_SAMPLE_MS = 60;
+
 test("Sheet: 交互 — 打开后 panel 贴边可见 + content 文本", async () => {
   await switchTo("sheet");
   const backend = (await stats()).renderer_backend;
@@ -1918,14 +1921,16 @@ test("Sheet: 交互 — 打开后 panel 贴边可见 + content 文本", async ()
     assert(sample.requested_ms === 120 && sample.sample_ms >= 120 && sample.sample_ms <= 200,
       `Sheet sample missed 120ms deadline by more than one 80ms slow frame: ${sample.sample_ms}ms`);
   } else {
+    // Without native frame capture the sample instant used to be a wall-clock sleep plus the
+    // screenshot's latency, so a slow machine sampled the ease-out-quint tail (a GitHub runner
+    // read 781 against the settled 780). The locked clock makes the instant a property of the
+    // animation: its time advances only by animSleep's grants, so the screenshot shows the
+    // panel SHEET_SAMPLE_MS into the slide however long the click or the capture took. A
+    // frozen animation still reads exactly the settled edge.
+    await useAnimationClock(true);
     const btn = await screenPos("story.sheet.open");
     await clickAt(btn.x + btn.w / 2, btn.y + btn.h / 2);
-    // Without native frame capture the sample instant is sleep + screenshot
-    // latency. The overlay now starts on its first clean geometry observation
-    // (no extra two-frame warmup), so 120 ms lands in the ease-out-quint tail
-    // (~2 px from settle under suite load). 60 ms restores the old margin; a
-    // frozen animation still reads exactly the settled edge (780).
-    await sleep(60);
+    await animSleep(SHEET_SAMPLE_MS);
     await shot("sheet-mid-anim");
   }
 
@@ -6786,10 +6791,28 @@ test("Storybook: DevTools header theme toggle rebuilds panel in the other scheme
 //   CPU frame time. A cpu_p95 gate would fail randomly. GPU time comes from MTLCommandBuffer
 //   timestamps, immune to RPC stalls.
 //
-// Threshold: observed max 1811us -> 8000us (~4.4x headroom). Deliberately loose: a randomly failing
-//   gate equals no gate. Real regressions (drop cache tier, recompile PSO per frame) are 10x
-//   larger.
-const GPU_P95_BUDGET_US = 8000;
+// Criterion: a ratio, not a time. GPU frame time is a property of the machine: the same build
+//   reads ~1.2-3 ms on an M4 Max and ~5 ms on a GitHub runner's virtual GPU, with single
+//   windows spiking to 12 ms. So each scenario is measured against a reference scene in the
+//   same session (GPU_REFERENCE_STORY: a small story that animates on its own, through none
+//   of the scroll / retained-layer / text paths the gate watches), alternating reference and
+//   scenario and keeping each side's lowest P95. Noise only adds time, so the minimum is the
+//   estimate of the machine's real cost; a regression in the scenario stays in every round.
+//   At least GPU_GATE_MIN_ROUNDS rounds run, so one inflated reference window cannot pass a
+//   slow scenario; further rounds (up to GPU_GATE_ROUNDS) run only while the ratio is over.
+//
+// Threshold: both scenes are dominated by the per-frame fixed cost, so the measured ratio is
+//   1.07-1.16 (M4 Max) -> GPU_P95_MAX_RATIO 3. Deliberately loose: a randomly failing gate
+//   equals no gate. Real regressions (drop cache tier, repaint the whole list per frame) are
+//   10x larger.
+//
+// Limit: a slowdown of every frame of every scene (a pipeline rebuilt per frame) moves the
+//   reference too and is not seen here; only a same-machine comparison with the base build
+//   can gate that.
+const GPU_REFERENCE_STORY = "spinner";
+const GPU_P95_MAX_RATIO = 3;
+const GPU_GATE_MIN_ROUNDS = 2;
+const GPU_GATE_ROUNDS = 4;
 // Sample floor: P95 meaningless with few samples; empty loops return 0.
 // Skip sample count -> fake 'always green' gate.
 const MIN_TIMING_SAMPLES = 30;
@@ -6812,48 +6835,65 @@ async function virtualListState(): Promise<{ rect: any; labels: string }> {
   return { rect: list.rect, labels: texts.join(" | ") };
 }
 
+/// One timing window: reset, run `load`, and return its GPU P95 after proving the window is valid.
+async function gpuP95Of(label: string, load: () => Promise<void>): Promise<number> {
+  await resetTiming(); // P95 only counts this window's frames
+  await load();
+  const s = await stats();
+  appendLog(
+    `  [perf:${label}] samples=${s.timing_samples} gpu_p95=${s.gpu_p95_us}us ` +
+    `cpu_p95=${s.cpu_p95_us}us total_p95=${s.total_p95_us}us ` +
+    `(last frame: gpu=${s.gpu_execute_us} layout=${s.layout_us} render_gen=${s.render_gen_us} encode=${s.gpu_encode_us})`,
+  );
+  // Gate validity: insufficient samples -> P95 stuck at 0, assertion false-green.
+  assert(
+    s.timing_samples >= MIN_TIMING_SAMPLES,
+    `计时样本不足 ${label}: ${s.timing_samples} < ${MIN_TIMING_SAMPLES} — P95 不可信（门禁失效而非通过）`,
+  );
+  assert(s.gpu_p95_us > 0, `gpu_p95_us 为 0 (${label}) —— GPU 时间戳管线没出货，门禁形同虚设`);
+  return s.gpu_p95_us;
+}
+
 // The wheel goes to the story's own list (virtuallist: the 1000-row VirtualList; table: the
 // virtual Table body). A wheel over content that cannot scroll renders no frame, so the load must
 // come from content that really moves; the gate first proves it does.
 for (const key of ["table", "virtuallist"]) {
-  test(`perf gate: ${key} 滚动 GPU 帧时间 P95 < ${GPU_P95_BUDGET_US}us`, async () => {
-    await switchTo(key);
-    await sleep(700); // Wait entrance/layout settle, avoid first-frame PSO compile tainting sample
-    const before = await virtualListState();
-    const x = before.rect.x + before.rect.w / 2;
-    const y = before.rect.y + before.rect.h / 2;
-    await resetTiming(); // Clear loop -> P95 only counts this scenario's frames
-    // Generate real scroll load (retained layer repaint + path/text pipeline). Scroll down then up,
-    // content always moving: wheel stops at boundary = no frame = insufficient sample.
-    for (let i = 0; i < 40; i++) {
-      await scrollAt(x, y, 0, i < 20 ? -60 : 60);
-      await sleep(25);
-      if (i === 19) {
-        const moved = await virtualListState();
-        assert(moved.labels !== before.labels, `滚轮没有移动 ${key} 的列表内容（目标点 ${x},${y}）— 负载不成立`);
-      }
+  test(`perf gate: ${key} 滚动 GPU 帧时间 P95 < ${GPU_P95_MAX_RATIO}x 同机参考场景`, async () => {
+    let reference = Infinity, scenario = Infinity, round = 0;
+    const ratio = () => scenario / reference;
+    while (round < GPU_GATE_MIN_ROUNDS || (round < GPU_GATE_ROUNDS && !(ratio() < GPU_P95_MAX_RATIO))) {
+      round++;
+      await switchTo(GPU_REFERENCE_STORY);
+      await sleep(300); // entrance settle; the story's own animation then supplies the frames
+      reference = Math.min(reference, await gpuP95Of(`reference r${round}`, async () => {
+        await waitFor(async () => ((await stats()).timing_samples >= MIN_TIMING_SAMPLES + 10 ? true : null), 10_000, 50);
+      }));
+
+      await switchTo(key);
+      await sleep(700); // Wait entrance/layout settle, avoid first-frame PSO compile tainting sample
+      const before = await virtualListState();
+      const x = before.rect.x + before.rect.w / 2;
+      const y = before.rect.y + before.rect.h / 2;
+      scenario = Math.min(scenario, await gpuP95Of(`${key} r${round}`, async () => {
+        // Generate real scroll load (retained layer repaint + path/text pipeline). Scroll down then
+        // up, content always moving: wheel stops at boundary = no frame = insufficient sample.
+        for (let i = 0; i < 40; i++) {
+          await scrollAt(x, y, 0, i < 20 ? -60 : 60);
+          await sleep(25);
+          if (i === 19) {
+            const moved = await virtualListState();
+            assert(moved.labels !== before.labels, `滚轮没有移动 ${key} 的列表内容（目标点 ${x},${y}）— 负载不成立`);
+          }
+        }
+      }));
+      appendLog(`  [perf:${key}] round ${round}: best ${scenario}us / reference ${reference}us = ${ratio().toFixed(2)}x`);
     }
-    const s = await stats();
-    appendLog(
-      `  [perf:${key}] samples=${s.timing_samples} gpu_p95=${s.gpu_p95_us}us ` +
-      `cpu_p95=${s.cpu_p95_us}us total_p95=${s.total_p95_us}us ` +
-      `(last frame: gpu=${s.gpu_execute_us} layout=${s.layout_us} render_gen=${s.render_gen_us} encode=${s.gpu_encode_us})`,
-    );
-    // Pre-check gate validity: insufficient samples -> P95 stuck at 0, assertion false-green.
     assert(
-      s.timing_samples >= MIN_TIMING_SAMPLES,
-      `计时样本不足 ${s.timing_samples} < ${MIN_TIMING_SAMPLES} — P95 不可信（门禁失效而非通过）`,
+      ratio() < GPU_P95_MAX_RATIO,
+      `GPU 帧时间回退：${key} 滚动 gpu_p95 最低 ${scenario}us，是同机参考场景（${reference}us）的 ${ratio().toFixed(2)} 倍，` +
+      `超过 ${GPU_P95_MAX_RATIO} 倍（${round} 轮各取最小值）。细分见 log 的 layout/render_gen/encode。`,
     );
-    assert(
-      s.gpu_p95_us > 0,
-      `gpu_p95_us 为 0 —— GPU 时间戳管线没出货，门禁形同虚设`,
-    );
-    assert(
-      s.gpu_p95_us < GPU_P95_BUDGET_US,
-      `GPU 帧时间回退：${key} 滚动 gpu_p95=${s.gpu_p95_us}us 超预算 ${GPU_P95_BUDGET_US}us ` +
-      `(本机基线 ~1.2-1.8ms)。细分见 log 的 layout/render_gen/encode。`,
-    );
-  }, { serial: "asserts a GPU frame-time P95 budget; other instances sharing the GPU inflate it" });
+  }, { serial: "asserts a GPU frame-time ratio; other instances sharing the GPU inflate it" });
 }
 
 test("Surface: resize 后 screenshot readback 仍有效（usage 单一出口回归）", async () => {
