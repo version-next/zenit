@@ -467,6 +467,14 @@ export interface FrameStats {
   /** macOS 27 system glass tint amount the glass resolves with (pinned by the e2e runner); null =
    *  no such setting on this OS (the fixed macOS 26.4 coating). */
   glass_tint_amount?: number | null;
+  /** Accessibility display preferences in effect (scripts/run_storybook_e2e.sh pins them off). */
+  a11y_preferences?: {
+    reduce_motion: boolean;
+    reduce_transparency: boolean;
+    increase_contrast: boolean;
+    differentiate_without_color: boolean;
+    invert_colors: boolean;
+  };
   retained_hits: number;
   retained_misses: number;
   retained_partial_repaints: number;

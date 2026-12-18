@@ -9,6 +9,7 @@ cp "$repo/scripts/check_oss_boundary.sh" "$repo/scripts/check_package_imports.py
 mkdir -p "$fixture/tools"
 printf '.{\n    .paths = .{\n        "build.zig.zon",\n        "src/ui",\n    },\n}\n' >"$fixture/build.zig.zon"
 printf 'pub const unpackaged = true;\n' >"$fixture/tools/helper.zig"
+printf 'true\n' >"$fixture/tools/helper.sh"
 printf '@import("std")\n@import("zenit_reflection")\n@import("zenit_time")\n@import("zenit_corner_radii")\n@import("zenit_environment")\n@import("calendar_time")\n' >"$fixture/src/ui/root.zig"
 printf 'developer cache\n' >"$fixture/.zig-cache/o/sentinel"
 cat >"$fixture/bin/zig" <<'MOCK'
@@ -47,9 +48,16 @@ exit 0
 MOCK
 chmod +x "$fixture/bin/"*
 printf '@import("std")\n' >"$fixture/src/ui/extra.zig"
+printf 'true\n' >"$fixture/src/ui/gate.sh"
 git -C "$fixture" init -q
 git -C "$fixture" add build.zig.zon src tools
-for scenario in success build-failure no-modules missing-binary nm-failure strings-failure forbidden static-forbidden symbol-leak string-leak package-import; do
+for scenario in success build-failure no-modules missing-binary nm-failure strings-failure forbidden static-forbidden symbol-leak string-leak package-import package-script; do
+  # A packaged script that runs an unpackaged one breaks in the tarball. Naming the file inside a
+  # pattern is not running it, so the passing scenarios keep that form.
+  case "$scenario" in
+    package-script) printf '#!/usr/bin/env bash\nsource tools/helper.sh\n' ;;
+    *) printf '#!/usr/bin/env bash\ngrep -q %s build.zig.zon || true\n' "'bash tools/helper.sh'" ;;
+  esac >"$fixture/src/ui/gate.sh"
   case "$scenario" in
     static-forbidden) printf '@import("workspace")\n' ;;
     package-import) printf '@import("std")\nconst helper = @import("../../tools/helper.zig");\n' ;;

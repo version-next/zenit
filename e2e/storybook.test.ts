@@ -604,6 +604,14 @@ async function clickSelectChevron(id: string): Promise<void> {
 test("server reachable", async () => {
   await waitForServerReady(15000);
   assert((await health()).status === "ok");
+  // Glass, overlay and transition readings are measured with every accessibility display
+  // preference off. The runner pins them (ZENIT_A11Y_PREFS=none) whatever the machine is set to;
+  // a run that follows the machine instead must not report those readings as failures.
+  if (process.env.ZENIT_A11Y_PREFS === "none") {
+    const prefs = (await stats()).a11y_preferences;
+    assert(prefs != null && Object.values(prefs).every((on) => on === false),
+      `accessibility preferences are pinned off but the app reports ${JSON.stringify(prefs)}`);
+  }
 }, { fatal: true });
 
 async function scrollingState(part: string, prefix = "story.scrolling") {
@@ -1186,17 +1194,35 @@ test("Steps: 连接线连贯（横向贯穿圆心 / 纵向末段贴圆圈）+ �
     return [png.pixels[i], png.pixels[i + 1], png.pixels[i + 2]];
   };
   const bg = px(h.rect.x + 2, h.rect.y + h.rect.h - 2);
-  const differs = (p: number[]) => Math.abs(p[0] - bg[0]) + Math.abs(p[1] - bg[1]) + Math.abs(p[2] - bg[2]) > 30;
+  const distance = (p: number[]) => Math.abs(p[0] - bg[0]) + Math.abs(p[1] - bg[1]) + Math.abs(p[2] - bg[2]);
+  const differs = (p: number[]) => distance(p) > 30;
+  // The connectors are 1 pt lines. At 2x one covers whole device pixels; at 1x it sits on a
+  // fractional position and is drawn into the one pixel it mostly covers, which the rounded centre
+  // can miss. So "drawn here" means: some device pixel the line's rect covers across its thickness
+  // differs from the background. Same rule at every scale, and an undrawn line still fails (all
+  // those pixels are background).
+  const devicePx = (col: number, row: number) => {
+    const i = (row * png.width + col) * png.channels;
+    return [png.pixels[i], png.pixels[i + 1], png.pixels[i + 2]];
+  };
+  const span = (from: number, to: number) => {
+    const first = Math.floor(from * scale);
+    return Array.from({ length: Math.max(1, Math.ceil(to * scale) - first) }, (_, k) => first + k);
+  };
+  const strongest = (pixels: number[][]) => pixels.reduce((a, b) => (distance(b) > distance(a) ? b : a));
   for (let i = 0; i + 1 < hCircles.length; i++) {
     const midX = (hCircles[i].x + hCircles[i].w + hCircles[i + 1].x) / 2;
-    const p = px(midX, cy(hCircles[0]));
+    const col = Math.round(midX * scale);
+    const p = strongest(span(track.y, track.y + track.h).map((row) => devicePx(col, row)));
     appendLog(`  h gap ${i} mid pixel=${p} bg=${bg}`);
     assert(differs(p), `横向第 ${i}→${i + 1} 段连接线没画出来（pixel=${p} ≈ bg=${bg}）`);
   }
   const lastConn = rows[rows.length - 2].children[0].children[1].rect;
   const lastCircle = rows[rows.length - 1].children[0].children[0].rect;
+  const lastConnCols = span(lastConn.x, lastConn.x + lastConn.w);
   for (let y = lastConn.y + 1; y < lastCircle.y + 2; y += 0.5) {
-    const p = px(cx(lastConn), y);
+    const row = Math.round(y * scale);
+    const p = strongest(lastConnCols.map((col) => devicePx(col, row)));
     assert(differs(p), `纵向末段连接线在 y=${y.toFixed(1)} 断开（pixel=${p}，末圆圈顶 ${lastCircle.y}）`);
   }
   // white number ink centroid in dark circle vs circle center (in inscribed square, avoid

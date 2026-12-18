@@ -18,19 +18,17 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+source scripts/code_search.sh
 
 # 2026-10-03: all non-storybook examples dropped to zero.
 BASELINE=0
 
 scan() {
-    rg -n "$@" -g '!examples/storybook/**' examples || {
-        status=$?
-        # rg 1 means no match; zero literals pass, tool error means script failure.
-        if (( status != 1 )); then exit 2; fi
-    }
+    # No match (status 1) means zero literals; code_search exits 2 itself on a tool error.
+    code_search -n "$@" ':!examples/storybook/*' || true
 }
-zig_hits=$(scan -g '*.zig' -g '*.yix' 'Color\.hex\(|\.font_size = [0-9]')
-yss_hits=$(scan -g '*.yss' '#[0-9a-fA-F]{6}\b|font-size: *[0-9]')
+zig_hits=$(scan 'Color\.hex\(|\.font_size = [0-9]' -- 'examples/*.zig' 'examples/*.yix')
+yss_hits=$(scan '#[0-9a-fA-F]{6}([^[:alnum:]_]|$)|font-size: *[0-9]' -- 'examples/*.yss')
 matches=$(printf '%s\n%s' "$zig_hits" "$yss_hits" | sed '/^$/d')
 count=0
 if [[ -n "$matches" ]]; then

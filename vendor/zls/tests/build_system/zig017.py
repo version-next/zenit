@@ -2,6 +2,7 @@
 """Real Zig 0.17 build protocol regressions; requires ZLS and Zig executables."""
 import argparse
 import json
+import os
 from pathlib import Path
 import queue
 import re
@@ -13,12 +14,19 @@ import time
 
 
 class Client:
-    def __init__(self, binary, config, root):
+    def __init__(self, binary, config, root, local_cache=None):
+        # ZLS takes the build's local cache from ZIG_LOCAL_CACHE_DIR when it is set (CI sets
+        # it), else from the build root. Pin which one each case exercises instead of inheriting
+        # the caller's environment.
+        env = dict(os.environ)
+        env.pop("ZIG_LOCAL_CACHE_DIR", None)
+        if local_cache is not None:
+            env["ZIG_LOCAL_CACHE_DIR"] = local_cache
         self.errors = tempfile.TemporaryFile()
         self.process = subprocess.Popen(
             [str(binary), "--config-path", str(config), "--enable-stderr-logs"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors,
-            cwd=root,
+            cwd=root, env=env,
         )
         self.inbox = queue.Queue()
         self.next_id = 0
@@ -282,7 +290,9 @@ def main():
         (root / "main.zig").write_text(TEXT, encoding="utf8")
         (root / "dep.zig").write_text("pub const answer: u32 = 42;\n", encoding="utf8")
         (root / "header.h").write_text("#define HEADER_VALUE 91\n", encoding="utf8")
-        client = Client(binary, config, root)
+        # A relative ZIG_LOCAL_CACHE_DIR resolves against ZLS's working directory: the main
+        # graph runs with it, the cases below without, so both cache paths are checked for leaks.
+        client = Client(binary, config, root, local_cache="local-cache")
         successful = False
         try:
             client.open(root / "main.zig", TEXT)

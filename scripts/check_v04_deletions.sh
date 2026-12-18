@@ -13,6 +13,7 @@ set -euo pipefail
 PHASE="${1:-all}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+source scripts/code_search.sh
 
 fail=0
 
@@ -73,8 +74,8 @@ if [[ "$PHASE" == "P2" || "$PHASE" == "all" ]]; then
 
     # RenderCommand IR enum 0-refs enforce -- word-boundary exclude RenderCommandEncoder
     # (Metal API / encoder struct name)
-    rc_refs=$( { rg "\bRenderCommand\b" --type zig -c . </dev/null 2>/dev/null || true; } | awk -F: 'BEGIN{s=0} {s+=$2} END {print s+0}')
-    rc_files=$( { rg "\bRenderCommand\b" --type zig -l . </dev/null 2>/dev/null || true; } | wc -l | tr -d ' ')
+    rc_refs=$( { code_search -c '(^|[^[:alnum:]_])RenderCommand([^[:alnum:]_]|$)' -- '*.zig' || true; } | awk -F: 'BEGIN{s=0} {s+=$2} END {print s+0}')
+    rc_files=$( { code_search -l '(^|[^[:alnum:]_])RenderCommand([^[:alnum:]_]|$)' -- '*.zig' || true; } | wc -l | tr -d ' ')
     if [[ "$rc_refs" -gt 0 ]]; then
         echo "  [FAIL P2] RenderCommand refs regressed: $rc_refs > 0 (IR 已删，不允许重建)"
         fail=1
@@ -172,7 +173,7 @@ if [[ "$PHASE" == "P3" || "$PHASE" == "all" ]]; then
     # MockNode defines its own frame_state.rect is test mock fixture internal detail. 2026-05-10:
     # test_harness/tree_serializer.zig doc comment +1 -> 12.
     if awk '/^pub const NodeFrameState = struct/,/^};/' src/ui/core/node.zig \
-        | rg -q '^\s*rect\s*:'; then
+        | grep -Eq '^[[:space:]]*rect[[:space:]]*:'; then
         echo "  [FAIL P3] NodeFrameState.rect field regressed"
         fail=1
     else
@@ -250,8 +251,8 @@ if [[ "$PHASE" == "P4" || "$PHASE" == "all" ]]; then
     # The split is structural: tests stay in their own module and are explicitly
     # collected. Adding more coverage must not break the gate. Since the UI package
     # split, UI tests are collected by the UI test root rather than by ui.zig.
-    hooks_tests=$(rg -c '^test "' src/ui/hooks_test.zig 2>/dev/null || true)
-    if [[ -z "$hooks_tests" || "$hooks_tests" -lt 20 ]] || ! rg -q '@import\("hooks_test\.zig"\)' src/ui/ui_test_root.zig; then
+    hooks_tests=$(grep -c '^test "' src/ui/hooks_test.zig || true)
+    if [[ -z "$hooks_tests" || "$hooks_tests" -lt 20 ]] || ! grep -Eq '@import\("hooks_test\.zig"\)' src/ui/ui_test_root.zig; then
         echo "  [FAIL P4] hooks test split lost coverage: expected at least 20 tests and explicit ui_test_root.zig import"
         fail=1
     else
@@ -274,13 +275,13 @@ if [[ "$PHASE" == "P5" || "$PHASE" == "all" ]]; then
     # measureMonospaceTextWidth are excluded by \b + following `(` or `,` shape.
 
     # (a) Free function declaration: pub fn measureTextWidth( with first param not self
-    mtw_free_decl=$( (rg -n "^\s*(pub )?fn measureTextWidth\s*\(" --type zig . </dev/null 2>/dev/null || true) \
-        | (grep -v "fn measureTextWidth\s*(\s*self\s*:" || true) \
+    mtw_free_decl=$( (code_search -n '^[[:space:]]*(pub )?fn measureTextWidth[[:space:]]*\(' -- '*.zig' || true) \
+        | (grep -Ev 'fn measureTextWidth[[:space:]]*\([[:space:]]*self[[:space:]]*:' || true) \
         | wc -l | tr -d ' ')
     if [[ "$mtw_free_decl" != "0" ]]; then
         echo "  [FAIL P5] measureTextWidth 自由函数声明复活: $mtw_free_decl 处 (Phase E 已物理删，替代品 measureTextWidthByFontKind)"
-        (rg -n "^\s*(pub )?fn measureTextWidth\s*\(" --type zig . </dev/null 2>/dev/null || true) \
-            | (grep -v "fn measureTextWidth\s*(\s*self\s*:" || true) | head -5 | sed 's/^/      /'
+        (code_search -n '^[[:space:]]*(pub )?fn measureTextWidth[[:space:]]*\(' -- '*.zig' || true) \
+            | (grep -Ev 'fn measureTextWidth[[:space:]]*\([[:space:]]*self[[:space:]]*:' || true) | head -5 | sed 's/^/      /'
         fail=1
     else
         echo "  [ok   P5] measureTextWidth 自由函数声明 0 处 (真删完工)"
@@ -288,12 +289,12 @@ if [[ "$PHASE" == "P5" || "$PHASE" == "all" ]]; then
 
     # (b) Free function / module-qualified calls. Exclude `.measureTextWidth(` method calls
     # (preceded by `.`, receiver not text_layout module alias).
-    mtw_free_call=$( (rg -n "(^|[^.\w])measureTextWidth\s*\(|\btext_layout\.measureTextWidth\s*\(" --type zig . </dev/null 2>/dev/null || true) \
+    mtw_free_call=$( (code_search -n '(^|[^.[:alnum:]_])measureTextWidth[[:space:]]*\(|(^|[^[:alnum:]_])text_layout\.measureTextWidth[[:space:]]*\(' -- '*.zig' || true) \
         | (grep -v "fn measureTextWidth" || true) \
         | wc -l | tr -d ' ')
     if [[ "$mtw_free_call" != "0" ]]; then
         echo "  [FAIL P5] measureTextWidth 自由函数调用点复活: $mtw_free_call 处"
-        (rg -n "(^|[^.\w])measureTextWidth\s*\(|\btext_layout\.measureTextWidth\s*\(" --type zig . </dev/null 2>/dev/null || true) \
+        (code_search -n '(^|[^.[:alnum:]_])measureTextWidth[[:space:]]*\(|(^|[^[:alnum:]_])text_layout\.measureTextWidth[[:space:]]*\(' -- '*.zig' || true) \
             | (grep -v "fn measureTextWidth" || true) | head -5 | sed 's/^/      /'
         fail=1
     else

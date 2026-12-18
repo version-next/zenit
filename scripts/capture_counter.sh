@@ -20,7 +20,7 @@ cleanup() {
         wait "$app_pid" 2>/dev/null || true
     fi
     rm -rf "$rpc_directory"
-    if rg -q 'error\(gpa\):.*leaked|panic:' "$shot_directory/app.log"; then
+    if grep -Eq 'error\(gpa\):.*leaked|panic:' "$shot_directory/app.log"; then
         echo "counter capture: app panic or leaked allocation; see $shot_directory/app.log" >&2
         exit 87
     fi

@@ -308,7 +308,7 @@ fn loadBuildConfigurationInner(
                 },
             };
             defer gpa.free(cwd);
-            break :path try Dir.path.resolve(gpa, &.{ cwd, p });
+            break :path try Dir.path.resolve(arena, &.{ cwd, p });
         }
         break :path try Dir.path.resolve(arena, &.{ build_root.path.?, std.zig.default_local_zig_cache_basename });
     };

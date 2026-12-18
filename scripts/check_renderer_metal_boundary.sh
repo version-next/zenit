@@ -3,6 +3,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+source scripts/code_search.sh
 APPROVED="scripts/renderer_metal_approved_paths.txt"
 BASELINE="scripts/renderer_metal_leak_baseline.txt"
 CURRENT="$(mktemp /tmp/zenit-renderer-metal-current.XXXXXX)"
@@ -12,13 +13,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-PATTERN='Backend\.metal_bindings|\bmtl\.|MTL[A-Z][A-Za-z0-9_]*|metal_[a-zA-Z0-9_]+'
+PATTERN='Backend\.metal_bindings|(^|[^[:alnum:]_])mtl\.|MTL[A-Z][A-Za-z0-9_]*|metal_[a-zA-Z0-9_]+'
 # Check code only, not comments: strip everything after // before matching.
 # 2026-09-22: text_renderer.zig had a comment line mentioning 'leaked MTLBuffer/PSO/CoreText
 # resources', matched as new Metal dependency—mentioning Metal type in comment is not a dependency.
 # (Inline strings with // don't exist in src/render; if they do, it's conservative false-positive,
 # not false-negative.)
-{ rg -n "$PATTERN" src/render --glob '*.zig' || true; } |
+{ code_search -n "$PATTERN" -- 'src/render/*.zig' || true; } |
   awk -F: '{ line=$0; sub(/\/\/.*/, "", line); if (line ~ /Backend\.metal_bindings|[^a-zA-Z0-9_]mtl\.|MTL[A-Z]|metal_[a-zA-Z0-9_]/) print }' |
   awk -F: '{ count[$1]++ } END { for (path in count) print count[path], path }' |
   sort -k2 >"$CURRENT"

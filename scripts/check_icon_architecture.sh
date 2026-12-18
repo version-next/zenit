@@ -5,6 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source scripts/code_search.sh
 
 fail() {
   echo "icon architecture: FAIL: $*" >&2
@@ -24,12 +25,12 @@ grep -q 'pub const icons = @import("icons").provider;' src/ui/ui.zig \
 grep -q 'pub const system_icons = @import("icons").system;' src/ui/ui.zig \
   || fail "ui.system_icons must come from the semantic provider import"
 
-if rg -n '@import\("[^\"]*icons(_(lucide|untitled))?_generated\.zig"\)' \
-    src --glob '*.zig' --glob '!icons_*_generated.zig'; then
+if code_search -n '@import\("[^\"]*icons(_(lucide|untitled))?_generated\.zig"\)' \
+    -- 'src/*.zig' ':!src/*icons_*_generated.zig'; then
   fail "framework source must not import a generated provider by relative path"
 fi
 
-provider_importers=$(rg -l '@import\("zenit_icons"\)' src/ui --glob '*.zig' --glob '*.yix' | LC_ALL=C sort)
+provider_importers=$(code_search -l '@import\("zenit_icons"\)' -- 'src/ui/*.zig' 'src/ui/*.yix' | LC_ALL=C sort)
 expected_importers=$(printf '%s\n' \
   src/ui/icons_pkg.zig \
   src/ui/system_icons_lucide.zig | LC_ALL=C sort)
@@ -37,10 +38,10 @@ expected_importers=$(printf '%s\n' \
   || fail "only the icon package and semantic adapters may import the full provider"
 # Components reach icons only through semantic names, not the package's
 # provider re-export, and their module is not given the provider at all.
-if rg -n '@import\("icons"\)\.provider' src/ui/components --glob '*.zig' --glob '*.yix'; then
+if code_search -n '@import\("icons"\)\.provider' -- 'src/ui/components/*.zig' 'src/ui/components/*.yix'; then
   fail "components must use zenit_system_icons, not the full provider"
 fi
-if rg -n 'libs\.addImport\("zenit_icons"|copyImports\(ui_libs,[^)]*"zenit_icons"' build.zig; then
+if grep -En 'libs\.addImport\("zenit_icons"|copyImports\(ui_libs,[^)]*"zenit_icons"' build.zig; then
   fail "the component module must not import the full provider"
 fi
 
@@ -53,10 +54,10 @@ semantic_names=(
   wrap_lines unwrap_lines success failure file document image
 )
 for name in "${semantic_names[@]}"; do
-  rg -q "^pub const ${name} =" src/ui/system_icons_lucide.zig \
+  grep -Eq "^pub const ${name} =" src/ui/system_icons_lucide.zig \
     || fail "Lucide semantic adapter is missing '$name'"
   if [[ -f private/zenit-icons-untitled/system_icons.zig ]]; then
-    rg -q "^pub const ${name} =" private/zenit-icons-untitled/system_icons.zig \
+    grep -Eq "^pub const ${name} =" private/zenit-icons-untitled/system_icons.zig \
       || fail "Untitled semantic adapter is missing '$name'"
   fi
 done
@@ -72,7 +73,7 @@ grep -q '@embedFile("icons_common/' src/ui/icons_common_generated.zig \
 [[ ! -e src/ui/svg_assets_generated.zig ]] \
   || fail "legacy common icon generated module must stay deleted"
 
-if rg -q 'perl -pi|build[^#]*gen-icons|find src examples templates' scripts/switch_icon_set.sh; then
+if grep -Eq 'perl -pi|build[^#]*gen-icons|find src examples templates' scripts/switch_icon_set.sh; then
   fail "switch_icon_set.sh must not rewrite generated files or call sites"
 fi
 grep -q -- '-Dicon-set=' scripts/switch_icon_set.sh \

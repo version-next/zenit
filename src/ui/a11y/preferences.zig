@@ -16,7 +16,9 @@
 //! Platform injects reader via `system_reader`; native side calls exported
 //! `zenit_a11y_preferences_changed` when system settings change. Tests and manual QA use
 //! `ZENIT_A11Y_PREFS=reduce_motion,reduce_transparency,...` env var to stack (without changing
-//! user's system settings).
+//! user's system settings). A leading `none` drops the system value instead of stacking on it
+//! (`ZENIT_A11Y_PREFS=none` = every preference off, `none,reduce_motion` = only reduce_motion), so
+//! a test run can pin the preferences both ways; the E2E runner pins `none` by default.
 
 const std = @import("std");
 
@@ -115,19 +117,33 @@ pub fn set(p: Preferences) void {
     g_version +%= 1;
 }
 
-/// Parse `ZENIT_A11Y_PREFS`: comma-separated pref names, unknown names ignored.
-pub fn parseOverride(text: []const u8) Preferences {
-    var p = Preferences{};
+/// A parsed `ZENIT_A11Y_PREFS`: the preferences it turns on, and whether they stack on the
+/// system's (the default) or replace them (the list names `none`).
+pub const Override = struct {
+    prefs: Preferences = .{},
+    replaces_system: bool = false,
+
+    /// The effective preferences given the system's.
+    pub fn apply(self: Override, system: Preferences) Preferences {
+        return if (self.replaces_system) self.prefs else system.merge(self.prefs);
+    }
+};
+
+/// Parse `ZENIT_A11Y_PREFS`: comma-separated pref names, unknown names ignored; `none` makes the
+/// list replace the system preferences instead of stacking on them.
+pub fn parseOverride(text: []const u8) Override {
+    var o = Override{};
     var it = std.mem.tokenizeAny(u8, text, ", ");
     while (it.next()) |name| {
+        if (std.mem.eql(u8, name, "none")) o.replaces_system = true;
         inline for (@import("zenit_reflection").fields(Preferences)) |field| {
-            if (field.type == bool and std.mem.eql(u8, name, field.name)) @field(p, field.name) = true;
+            if (field.type == bool and std.mem.eql(u8, name, field.name)) @field(o.prefs, field.name) = true;
         }
     }
-    return p;
+    return o;
 }
 
-fn envOverride() Preferences {
+fn envOverride() Override {
     // getEnvVarOwned not posix.getenv: Windows env block is WTF-16, posix.getenv unavailable there.
     // Value is just comma-separated names, fixed stack buffer sufficient; overlength treated as no
     // override.
@@ -141,7 +157,7 @@ fn envOverride() Preferences {
 pub fn refresh() bool {
     const before = g_version;
     const system: Preferences = if (system_reader) |read| Preferences.fromBits(read()) else .{};
-    set(system.merge(envOverride()));
+    set(envOverride().apply(system));
     // Tests and captures pin the glass tint amount with ZENIT_GLASS_TINT_AMOUNT (macOS also
     // honours the process argument `-NSGlassTintAmount x`, read through NSUserDefaults).
     const system_tint: ?f32 = if (glass_tint_reader) |read| blk: {
@@ -163,10 +179,22 @@ test "Preferences: 位布局与平台约定一致，parseOverride 只认已知�
     try std.testing.expectEqual(@as(u8, 4), (Preferences{ .increase_contrast = true }).bits());
     try std.testing.expectEqual(@as(u8, 8), (Preferences{ .differentiate_without_color = true }).bits());
     try std.testing.expectEqual(@as(u8, 16), (Preferences{ .invert_colors = true }).bits());
-    const p = parseOverride("reduce_motion, bogus,reduce_transparency");
-    try std.testing.expect(p.reduce_motion and p.reduce_transparency and !p.increase_contrast);
+    const o = parseOverride("reduce_motion, bogus,reduce_transparency");
+    try std.testing.expect(o.prefs.reduce_motion and o.prefs.reduce_transparency and !o.prefs.increase_contrast);
+    try std.testing.expect(!o.replaces_system);
     // High bits cannot leak into padding.
     try std.testing.expectEqual(@as(u8, 0x1F), Preferences.fromBits(0xFFFF_FFFF).bits());
+}
+
+test "ZENIT_A11Y_PREFS: names stack on the system preferences, none replaces them" {
+    const system = Preferences{ .reduce_transparency = true, .increase_contrast = true };
+    // Stacking can only turn preferences on.
+    try std.testing.expectEqual((Preferences{ .reduce_motion = true, .reduce_transparency = true, .increase_contrast = true }).bits(), parseOverride("reduce_motion").apply(system).bits());
+    try std.testing.expectEqual(system.bits(), parseOverride("").apply(system).bits());
+    // `none` pins: every preference off, or exactly the ones named, whatever the system says.
+    try std.testing.expectEqual(@as(u8, 0), parseOverride("none").apply(system).bits());
+    try std.testing.expectEqual((Preferences{ .reduce_motion = true }).bits(), parseOverride("none,reduce_motion").apply(system).bits());
+    try std.testing.expectEqual((Preferences{ .reduce_motion = true }).bits(), parseOverride("reduce_motion, none").apply(system).bits());
 }
 
 test "glass tint amount: clamps, bumps the version only on change, env text parses as a number" {

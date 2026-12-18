@@ -7,14 +7,22 @@ WORKFLOW=.github/workflows/ci.yml
 test -s "$WORKFLOW"
 
 require() {
-  if ! rg -q "$1" "$WORKFLOW"; then
+  if ! grep -Eq -- "$1" "$WORKFLOW"; then
     echo "CI contract missing: $2" >&2
     exit 1
   fi
 }
 
+# Gates run on runners without ripgrep, where a missing `rg` failed some gates and silently
+# passed others (`rg ... || true` read as "no match"). Scripts search with grep or
+# scripts/code_search.sh (git grep, fails closed) instead.
+if grep -En '(^|[;&|({[:space:]]|\$\()rg[[:space:]]|["'\'']rg["'\'']' scripts/*.sh scripts/*.py tools/*.py; then
+  echo "CI contract: gate scripts must not call ripgrep; use grep or scripts/code_search.sh" >&2
+  exit 1
+fi
+
 # v1 reverses the archive platform/architecture and cannot install modern releases.
-if rg -q 'uses: mlugg/setup-zig@v1([[:space:]]|$)' "$WORKFLOW"; then
+if grep -Eq 'uses: mlugg/setup-zig@v1([[:space:]]|$)' "$WORKFLOW"; then
   echo "CI must use a release-aware Zig installer, not setup-zig v1" >&2
   exit 1
 fi
@@ -83,7 +91,7 @@ require 'zig build window-chrome -Doptimize=Debug' 'lifetime fixture must use De
 require 'python3 tools/window_lifetime_gate\.py \\' 'native window lifetime gate'
 require 'ZENIT_E2E_TEST_FILE: "e2e/multi-window-screenshot\.test\.ts"' 'explicit multi-window screenshot E2E'
 
-if rg -q "if:.*hashFiles\('src/bench/baselines/main.json'\)" "$WORKFLOW"; then
+if grep -Eq "if:.*hashFiles\('src/bench/baselines/main.json'\)" "$WORKFLOW"; then
   echo "benchmark comparison may not silently skip when its baseline is missing" >&2
   exit 1
 fi

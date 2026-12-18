@@ -1132,6 +1132,20 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
                 // keeps its fixed (macOS 26.4) coating. Glass assertions pick their native baseline by it.
                 jw.key("glass_tint_amount");
                 if (ui.a11y.preferences.glassTintAmount()) |amount| jw.floatValue(amount) else jw.nullValue();
+                // Accessibility display preferences in effect (system value, or the e2e runner's
+                // ZENIT_A11Y_PREFS pin): glass, overlay and transition assertions assume all off.
+                jw.key("a11y_preferences");
+                {
+                    const prefs = ui.a11y.preferences.current();
+                    jw.beginObject();
+                    inline for (@import("zenit_reflection").fields(ui.a11y.preferences.Preferences)) |field| {
+                        if (field.type == bool) {
+                            jw.key(field.name);
+                            jw.booleanValue(@field(prefs, field.name));
+                        }
+                    }
+                    jw.endObject();
+                }
                 // Hover state: nearest test_id on the hovered path and stationary-pointer
                 // re-resolution counters (core/cx_hover.zig).
                 // Anchor transitions (ui.fx.anchor_transition.flight_stats, cumulative; subtree

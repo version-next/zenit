@@ -243,6 +243,13 @@ GLASS_TINT_AMOUNT="${ZENIT_E2E_GLASS_TINT_AMOUNT-1}"
 if [[ -n "$GLASS_TINT_AMOUNT" && "$(uname -s)" == Darwin ]]; then
   APP_ARGS+=(-NSGlassTintAmount "$GLASS_TINT_AMOUNT")
 fi
+# Accessibility display preferences (reduce transparency and motion, increase contrast, ...)
+# change what glass, overlays and transitions draw, and every reading is measured with all of
+# them off. A machine may have them on (the GitHub macOS runner image turns on reduce
+# transparency and reduce motion), so pin them off: `none` drops the system values
+# (src/ui/a11y/preferences.zig). An explicit ZENIT_A11Y_PREFS is kept; ZENIT_E2E_A11Y_PREFS=
+# (empty) follows the machine's settings.
+export ZENIT_A11Y_PREFS="${ZENIT_A11Y_PREFS-${ZENIT_E2E_A11Y_PREFS-none}}"
 ZENIT_E2E_PASTEBOARD="$PASTEBOARD" \
 ZENIT_E2E_ISOLATE_POINTER="${ZENIT_E2E_ISOLATE_POINTER:-1}" ZENIT_E2E_FILE_RPC_DIR="$RPCDIR" "$APP" ${APP_ARGS[@]+"${APP_ARGS[@]}"} >"$APP_LOG" 2>&1 &
 APP_PID=$!

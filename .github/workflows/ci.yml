@@ -56,7 +56,10 @@ jobs:
   framework-checks:
     name: Framework checks
     runs-on: macos-latest
-    timeout-minutes: 20
+    # Sized for a cold Zig cache, which is every run on GitHub: setup-zig clears a cache above its
+    # 2 GiB cache-size-limit and these caches are larger. A cold run of either job is 10-13 min on a
+    # 16-core M4 Max and roughly 3x that on the 3-core macOS runner, plus ~5 min of setup.
+    timeout-minutes: 75
 
     steps:
       - uses: actions/checkout@v4
@@ -276,7 +279,10 @@ jobs:
   framework-tests:
     name: Framework tests
     runs-on: macos-latest
-    timeout-minutes: 20
+    # Sized for a cold Zig cache, which is every run on GitHub: setup-zig clears a cache above its
+    # 2 GiB cache-size-limit and these caches are larger. A cold run of either job is 10-13 min on a
+    # 16-core M4 Max and roughly 3x that on the 3-core macOS runner, plus ~5 min of setup.
+    timeout-minutes: 75
 
     steps:
       - uses: actions/checkout@v4
