@@ -800,8 +800,14 @@ export async function startZenit({ wasm, container, dark = false, stats = null, 
       }
     }
     for (const [el, x, y] of scrolls) {
-      if (Math.abs(el.scrollLeft - x) > 0.5) el.scrollLeft = x;
-      if (Math.abs(el.scrollTop - y) > 0.5) el.scrollTop = y;
+      const moveX = Math.abs(el.scrollLeft - x) > 0.5, moveY = Math.abs(el.scrollTop - y) > 0.5;
+      if (moveX) el.scrollLeft = x;
+      if (moveY) el.scrollTop = y;
+      // The browser reports this write back with a scroll event at its next rendering step,
+      // which can land after newer input: a thumb drag's next pointermove is processed first,
+      // and replaying the echoed offset then undid it (every other drag step was lost). Remember
+      // where the write left the scroller (after clamping) so the echo is dropped.
+      if (moveX || moveY) el._zEcho = [el.scrollLeft, el.scrollTop];
     }
     for (const sc of scrollers) syncRail(sc);
     ex.zw_consumed();
@@ -1074,6 +1080,12 @@ export async function startZenit({ wasm, container, dark = false, stats = null, 
   container.addEventListener('scroll', (e) => {
     const el = e.target;
     if (!el.dataset || !el.dataset.zScroll) return;
+    // One echo of zenit's own write (see apply) is dropped; any other position is the browser's
+    // or the user's and is reported. The mark is consumed either way, so scrolling back to the
+    // written offset later is still reported.
+    const echo = el._zEcho;
+    el._zEcho = null;
+    if (echo && Math.abs(echo[0] - el.scrollLeft) <= 0.5 && Math.abs(echo[1] - el.scrollTop) <= 0.5) return;
     ex.zw_scroll_set(+el.dataset.zid, el.scrollLeft, el.scrollTop); schedule();
   }, { capture: true, passive: true });
   // The scroller a wheel at `t` moves. `rail`: the pointer is over its scrollbar (the

@@ -1066,6 +1066,93 @@ test "transparent caret SDF writes premultiplied BGRA8 ink" {
     try std.testing.expectEqualSlices(u8, &.{ 32, 64, 128, 128 }, pixels[(4 * 8 + 4) * 4 ..][0..4]);
 }
 
+const SdfProbeRect = struct { x: f32, y: f32, w: f32, h: f32, gradient: bool = false };
+
+/// Draw `rects` (opaque white fills, or a black-to-white horizontal gradient) over transparent
+/// black into an 8x8 BGRA8 target at `scale`, and return the pixels.
+fn renderSdfProbe(scale: f32, rects: []const SdfProbeRect) ![8 * 8 * 4]u8 {
+    const a = std.testing.allocator;
+    const mtl = gpu.Backend.metal_bindings;
+    const raw = mtl.metal_create_system_default_device() orelse return error.MetalDeviceUnavailable;
+    var device = gpu.Backend.Device{ .raw_device = raw, .features = .{}, .limits = .{} };
+    defer device.deinit();
+    var queue = gpu.Backend.Queue{ .raw = mtl.metal_device_new_command_queue(raw) orelse return error.MetalQueueUnavailable };
+    defer queue.deinit();
+    var sdf = try @import("sdf_renderer.zig").SdfRenderer.init(a, &device);
+    defer sdf.deinit();
+    var target = try device.createTexture(a, .{
+        .size = .{ .width = 8, .height = 8 },
+        .format = .bgra8_unorm,
+        .memory = .host_upload,
+        .usage = .{ .render_attachment = true },
+    });
+    defer target.destroy();
+    var encoder = try gpu.Backend.CommandEncoder.init(&queue);
+    errdefer encoder.deinit();
+    var view = target.binding().createView();
+    defer view.destroy();
+    var pass = try encoder.beginRenderPass(.{ .color_attachments = &.{.{
+        .view = view,
+        .load_op = .clear,
+        .store_op = .store,
+        .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    }} });
+    sdf.beginFrame(8 / scale, 8 / scale, scale, 0);
+    for (rects) |r| {
+        if (r.gradient)
+            try sdf.addGradientRect(r.x, r.y, r.w, r.h, .{ 0, 0, 0, 1 }, .{ 1, 1, 1, 1 }, .horizontal, @splat(0))
+        else
+            try sdf.addRoundedRect(r.x, r.y, r.w, r.h, .{ 1, 1, 1, 1 }, @splat(0));
+    }
+    try sdf.flush(&pass);
+    pass.end();
+    var command = try encoder.finish();
+    defer command.deinit();
+    command.submit();
+    command.waitUntilCompleted();
+    try std.testing.expect(command.completedSuccessfully());
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    try target.readBgra8(8, 8, &pixels, 8 * 4);
+    return pixels;
+}
+
+fn probeAlpha(pixels: *const [8 * 8 * 4]u8, x: usize) u8 {
+    return pixels[(4 * 8 + x) * 4 + 3];
+}
+
+// A 1 pt line between pixel centres covers two pixels by half. The quad used to stop at the
+// rect, so the pixel whose centre lay outside was never shaded and the line lost half its ink
+// (a GlassToolbar separator at 1x read 240 for the native 234). Integer edges must not grow.
+test "SDF fills keep both half-covered pixels of a fractional edge at 1x and 2x" {
+    inline for (.{ 1.0, 2.0 }) |scale| {
+        const s: f32 = scale;
+        // Device columns: a 1 px line over 2.5..3.5, an aligned 1 px line over 5..6.
+        const pixels = try renderSdfProbe(s, &.{
+            .{ .x = 2.5 / s, .y = 0, .w = 1 / s, .h = 8 / s },
+            .{ .x = 5 / s, .y = 0, .w = 1 / s, .h = 8 / s },
+        });
+        const p = &pixels;
+        errdefer std.debug.print("scale {d}: alpha by column {any}\n", .{ s, [_]u8{ probeAlpha(p, 0), probeAlpha(p, 1), probeAlpha(p, 2), probeAlpha(p, 3), probeAlpha(p, 4), probeAlpha(p, 5), probeAlpha(p, 6), probeAlpha(p, 7) } });
+        try std.testing.expectEqual(@as(u8, 0), probeAlpha(p, 1));
+        try std.testing.expect(@abs(@as(i32, probeAlpha(p, 2)) - 128) <= 1);
+        try std.testing.expect(@abs(@as(i32, probeAlpha(p, 3)) - 128) <= 1);
+        try std.testing.expectEqual(@as(u8, 0), probeAlpha(p, 4));
+        try std.testing.expectEqual(@as(u8, 255), probeAlpha(p, 5));
+        try std.testing.expectEqual(@as(u8, 0), probeAlpha(p, 6));
+    }
+}
+
+// The AA margin widens the quad; gradients stay laid out on the rect, not on the quad.
+test "SDF linear gradient spans the rect, not the AA-expanded quad" {
+    const pixels = try renderSdfProbe(1, &.{.{ .x = 0, .y = 0, .w = 8, .h = 8, .gradient = true }});
+    for (0..8) |x| {
+        const want: f32 = (@as(f32, @floatFromInt(x)) + 0.5) / 8 * 255;
+        const got: f32 = @floatFromInt(pixels[(4 * 8 + x) * 4 + 1]);
+        errdefer std.debug.print("column {d}: green {d}, want {d:.1}\n", .{ x, got, want });
+        try std.testing.expect(@abs(got - want) <= 2);
+    }
+}
+
 test "cropped main target retains raster mapping across nested shape isolation" {
     const a = std.testing.allocator;
     const ce = @import("command_encoder.zig");

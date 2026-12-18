@@ -45,7 +45,7 @@ struct InstanceData
 layout(binding = 0, std140) uniform Params
 {
     Uniforms uniforms;
-} _1780;
+} _1869;
 
 layout(binding = 1, std430) readonly buffer instances
 {
@@ -61,318 +61,318 @@ layout(location = 0) out vec4 _entryPointOutput;
 
 void main()
 {
-    vec4 _3362 = instances_1._data[input_instance_id].corner_radii * _1780.uniforms.scale_factor;
-    float _3377 = instances_1._data[input_instance_id].border_width * _1780.uniforms.scale_factor;
-    bool _4260 = input_local_pos.y < 0.0;
-    float _4262 = _3362.x;
-    float _4264 = _3362.w;
-    float _4270 = _3362.y;
-    float _4272 = _3362.z;
-    float _4274 = (input_local_pos.x < 0.0) ? (_4260 ? _4262 : _4264) : (_4260 ? _4270 : _4272);
-    vec2 _4281 = (abs(input_local_pos) - input_size) + vec2(_4274);
-    float _4293 = (min(max(_4281.x, _4281.y), 0.0) + length(max(_4281, vec2(0.0)))) - _4274;
-    float _4508 = dFdxFine(_4293);
-    float _4510 = dFdyFine(_4293);
-    float _3456 = max(length(vec2(_4508, _4510)) * 0.5, 0.5);
-    float _4521 = -_3456;
-    float _4523 = smoothstep(_3456, _4521, _4293);
-    bvec2 _4530 = bvec2(_1780.uniforms.raster_clip_pos != 0u);
-    vec2 _4531 = vec2(_4530.x ? gl_FragCoord.xy.x : input_screen_pos.x, _4530.y ? gl_FragCoord.xy.y : input_screen_pos.y);
-    float _6695 = 0.0;
+    vec4 _3425 = instances_1._data[input_instance_id].corner_radii * _1869.uniforms.scale_factor;
+    float _3440 = instances_1._data[input_instance_id].border_width * _1869.uniforms.scale_factor;
+    bool _4310 = input_local_pos.y < 0.0;
+    float _4312 = _3425.x;
+    float _4314 = _3425.w;
+    float _4320 = _3425.y;
+    float _4322 = _3425.z;
+    float _4324 = (input_local_pos.x < 0.0) ? (_4310 ? _4312 : _4314) : (_4310 ? _4320 : _4322);
+    vec2 _4331 = (abs(input_local_pos) - input_size) + vec2(_4324);
+    float _4343 = (min(max(_4331.x, _4331.y), 0.0) + length(max(_4331, vec2(0.0)))) - _4324;
+    float _4558 = dFdxFine(_4343);
+    float _4560 = dFdyFine(_4343);
+    float _3519 = max(length(vec2(_4558, _4560)) * 0.5, 0.5);
+    float _4571 = -_3519;
+    float _4573 = smoothstep(_3519, _4571, _4343);
+    bvec2 _4580 = bvec2(_1869.uniforms.raster_clip_pos != 0u);
+    vec2 _4581 = vec2(_4580.x ? gl_FragCoord.xy.x : input_screen_pos.x, _4580.y ? gl_FragCoord.xy.y : input_screen_pos.y);
+    float _6831 = 0.0;
     do
     {
         if ((input_rect_clip.z < 0.0) || (input_rect_clip.w < 0.0))
         {
-            _6695 = 1.0;
+            _6831 = 1.0;
             break;
         }
-        vec2 _4609 = abs(_4531 - ((input_rect_clip.xy + (input_rect_clip.zw * 0.5)) * _1780.uniforms.scale_factor)) - ((input_rect_clip.zw * _1780.uniforms.scale_factor) * 0.5);
-        float _4622 = min(max(_4609.x, _4609.y), 0.0) + length(max(_4609, vec2(0.0)));
-        float _4595 = max((abs(dFdxFine(_4622)) + abs(dFdyFine(_4622))) * 0.5, 0.5);
-        _6695 = smoothstep(_4595, -_4595, _4622);
+        vec2 _4659 = abs(_4581 - ((input_rect_clip.xy + (input_rect_clip.zw * 0.5)) * _1869.uniforms.scale_factor)) - ((input_rect_clip.zw * _1869.uniforms.scale_factor) * 0.5);
+        float _4672 = min(max(_4659.x, _4659.y), 0.0) + length(max(_4659, vec2(0.0)));
+        float _4645 = max((abs(dFdxFine(_4672)) + abs(dFdyFine(_4672))) * 0.5, 0.5);
+        _6831 = smoothstep(_4645, -_4645, _4672);
         break;
     } while(false);
-    float _6735 = 0.0;
+    float _6871 = 0.0;
     do
     {
-        if (_1780.uniforms.clip_shape_kind == 0u)
+        if (_1869.uniforms.clip_shape_kind == 0u)
         {
-            _6735 = 1.0;
+            _6871 = 1.0;
             break;
         }
-        vec2 _4682 = (_1780.uniforms.clip_rect.xy + (_1780.uniforms.clip_rect.zw * 0.5)) * _1780.uniforms.scale_factor;
-        vec2 _4689 = (_1780.uniforms.clip_rect.zw * _1780.uniforms.scale_factor) * 0.5;
-        float _6733 = 0.0;
-        if (_1780.uniforms.clip_shape_kind == 1u)
+        vec2 _4732 = (_1869.uniforms.clip_rect.xy + (_1869.uniforms.clip_rect.zw * 0.5)) * _1869.uniforms.scale_factor;
+        vec2 _4739 = (_1869.uniforms.clip_rect.zw * _1869.uniforms.scale_factor) * 0.5;
+        float _6869 = 0.0;
+        if (_1869.uniforms.clip_shape_kind == 1u)
         {
-            vec4 _4698 = _1780.uniforms.clip_radii * _1780.uniforms.scale_factor;
-            vec2 _4701 = _4531 - _4682;
-            bool _4855 = _4701.y < 0.0;
-            float _4869 = (_4701.x < 0.0) ? (_4855 ? _4698.x : _4698.w) : (_4855 ? _4698.y : _4698.z);
-            vec2 _4876 = (abs(_4701) - _4689) + vec2(_4869);
-            _6733 = (min(max(_4876.x, _4876.y), 0.0) + length(max(_4876, vec2(0.0)))) - _4869;
+            vec4 _4748 = _1869.uniforms.clip_radii * _1869.uniforms.scale_factor;
+            vec2 _4751 = _4581 - _4732;
+            bool _4905 = _4751.y < 0.0;
+            float _4919 = (_4751.x < 0.0) ? (_4905 ? _4748.x : _4748.w) : (_4905 ? _4748.y : _4748.z);
+            vec2 _4926 = (abs(_4751) - _4739) + vec2(_4919);
+            _6869 = (min(max(_4926.x, _4926.y), 0.0) + length(max(_4926, vec2(0.0)))) - _4919;
         }
         else
         {
-            float _6734 = 0.0;
-            if (_1780.uniforms.clip_shape_kind == 2u)
+            float _6870 = 0.0;
+            if (_1869.uniforms.clip_shape_kind == 2u)
             {
-                _6734 = length((_4531 - _4682) / max(_4689, vec2(0.001000000047497451305389404296875))) - 1.0;
+                _6870 = length((_4581 - _4732) / max(_4739, vec2(0.001000000047497451305389404296875))) - 1.0;
             }
             else
             {
-                if (_1780.uniforms.clip_shape_kind == 3u)
+                if (_1869.uniforms.clip_shape_kind == 3u)
                 {
-                    uint _4722 = min(_1780.uniforms.clip_point_count, 32u);
-                    uint _4725 = min(_1780.uniforms.clip_contour_count, 8u);
-                    if ((_4722 < 3u) || (_4725 == 0u))
+                    uint _4772 = min(_1869.uniforms.clip_point_count, 32u);
+                    uint _4775 = min(_1869.uniforms.clip_contour_count, 8u);
+                    if ((_4772 < 3u) || (_4775 == 0u))
                     {
-                        _6735 = 1.0;
+                        _6871 = 1.0;
                         break;
                     }
-                    vec2 _4740 = _4531 - (_1780.uniforms.clip_rect.xy * _1780.uniforms.scale_factor);
-                    bool _6716 = false;
+                    vec2 _4790 = _4581 - (_1869.uniforms.clip_rect.xy * _1869.uniforms.scale_factor);
+                    bool _6852 = false;
                     do
                     {
-                        if (_1780.uniforms.clip_fill_rule == 0u)
+                        if (_1869.uniforms.clip_fill_rule == 0u)
                         {
-                            bool _6715 = false;
-                            _6715 = false;
-                            uint _4939 = 0u;
-                            bool _6837 = false;
-                            for (uint _6714 = 0u, _6725 = 0u; _6714 < _4725; _6725 = _4939, _6715 = _6837, _6714++)
+                            bool _6851 = false;
+                            _6851 = false;
+                            uint _4989 = 0u;
+                            bool _6977 = false;
+                            for (uint _6850 = 0u, _6861 = 0u; _6850 < _4775; _6861 = _4989, _6851 = _6977, _6850++)
                             {
-                                _4939 = min(_1780.uniforms.clip_polygon_end_points[_6714 / 4u][_6714 % 4u], _4722);
-                                if (_4939 <= (_6725 + 1u))
+                                _4989 = min(_1869.uniforms.clip_polygon_end_points[_6850 / 4u][_6850 % 4u], _4772);
+                                if (_4989 <= (_6861 + 1u))
                                 {
-                                    _6837 = _6715;
+                                    _6977 = _6851;
                                     continue;
                                 }
-                                bool _6728 = false;
-                                _6728 = _6715;
-                                bool _6842 = false;
-                                for (uint _6726 = _6725; _6726 < _4939; _6728 = _6842, _6726++)
+                                bool _6864 = false;
+                                _6864 = _6851;
+                                bool _6982 = false;
+                                for (uint _6862 = _6861; _6862 < _4989; _6864 = _6982, _6862++)
                                 {
-                                    uint _4955 = _6726 + 1u;
-                                    uint _4961 = (_4955 < _4939) ? _4955 : _6725;
-                                    uint _5054 = _6726 / 2u;
-                                    bvec2 _5064 = bvec2((_6726 % 2u) == 0u);
-                                    vec2 _4967 = vec2(_5064.x ? _1780.uniforms.clip_polygon_points[_5054].xy.x : _1780.uniforms.clip_polygon_points[_5054].zw.x, _5064.y ? _1780.uniforms.clip_polygon_points[_5054].xy.y : _1780.uniforms.clip_polygon_points[_5054].zw.y) * _1780.uniforms.scale_factor;
-                                    uint _5070 = _4961 / 2u;
-                                    bvec2 _5080 = bvec2((_4961 % 2u) == 0u);
-                                    vec2 _4973 = vec2(_5080.x ? _1780.uniforms.clip_polygon_points[_5070].xy.x : _1780.uniforms.clip_polygon_points[_5070].zw.x, _5080.y ? _1780.uniforms.clip_polygon_points[_5070].xy.y : _1780.uniforms.clip_polygon_points[_5070].zw.y) * _1780.uniforms.scale_factor;
-                                    float _4975 = _4973.y;
-                                    float _4977 = _4967.y;
-                                    float _4978 = _4975 - _4977;
-                                    float _4990 = _4740.y;
-                                    float _5003 = _4967.x;
-                                    if (((_4977 > _4990) != (_4975 > _4990)) && (_4740.x < ((((_4973.x - _5003) * (_4990 - _4977)) / ((abs(_4978) < 9.9999997473787516355514526367188e-05) ? ((_4978 < 0.0) ? (-9.9999997473787516355514526367188e-05) : 9.9999997473787516355514526367188e-05) : _4978)) + _5003)))
+                                    uint _5005 = _6862 + 1u;
+                                    uint _5011 = (_5005 < _4989) ? _5005 : _6861;
+                                    uint _5104 = _6862 / 2u;
+                                    bvec2 _5114 = bvec2((_6862 % 2u) == 0u);
+                                    vec2 _5017 = vec2(_5114.x ? _1869.uniforms.clip_polygon_points[_5104].xy.x : _1869.uniforms.clip_polygon_points[_5104].zw.x, _5114.y ? _1869.uniforms.clip_polygon_points[_5104].xy.y : _1869.uniforms.clip_polygon_points[_5104].zw.y) * _1869.uniforms.scale_factor;
+                                    uint _5120 = _5011 / 2u;
+                                    bvec2 _5130 = bvec2((_5011 % 2u) == 0u);
+                                    vec2 _5023 = vec2(_5130.x ? _1869.uniforms.clip_polygon_points[_5120].xy.x : _1869.uniforms.clip_polygon_points[_5120].zw.x, _5130.y ? _1869.uniforms.clip_polygon_points[_5120].xy.y : _1869.uniforms.clip_polygon_points[_5120].zw.y) * _1869.uniforms.scale_factor;
+                                    float _5025 = _5023.y;
+                                    float _5027 = _5017.y;
+                                    float _5028 = _5025 - _5027;
+                                    float _5040 = _4790.y;
+                                    float _5053 = _5017.x;
+                                    if (((_5027 > _5040) != (_5025 > _5040)) && (_4790.x < ((((_5023.x - _5053) * (_5040 - _5027)) / ((abs(_5028) < 9.9999997473787516355514526367188e-05) ? ((_5028 < 0.0) ? (-9.9999997473787516355514526367188e-05) : 9.9999997473787516355514526367188e-05) : _5028)) + _5053)))
                                     {
-                                        _6842 = !_6728;
+                                        _6982 = !_6864;
                                     }
                                     else
                                     {
-                                        _6842 = _6728;
+                                        _6982 = _6864;
                                     }
                                 }
-                                _6837 = _6728;
+                                _6977 = _6864;
                             }
-                            _6716 = _6715;
+                            _6852 = _6851;
                             break;
                         }
-                        int _6697 = 0;
-                        _6697 = 0;
-                        uint _5110 = 0u;
-                        int _6825 = 0;
-                        for (uint _6696 = 0u, _6698 = 0u; _6696 < _4725; _6698 = _5110, _6697 = _6825, _6696++)
+                        int _6833 = 0;
+                        _6833 = 0;
+                        uint _5160 = 0u;
+                        int _6965 = 0;
+                        for (uint _6832 = 0u, _6834 = 0u; _6832 < _4775; _6834 = _5160, _6833 = _6965, _6832++)
                         {
-                            _5110 = min(_1780.uniforms.clip_polygon_end_points[_6696 / 4u][_6696 % 4u], _4722);
-                            if (_5110 <= (_6698 + 1u))
+                            _5160 = min(_1869.uniforms.clip_polygon_end_points[_6832 / 4u][_6832 % 4u], _4772);
+                            if (_5160 <= (_6834 + 1u))
                             {
-                                _6825 = _6697;
+                                _6965 = _6833;
                                 continue;
                             }
-                            int _6701 = 0;
-                            _6701 = _6697;
-                            int _6832 = 0;
-                            for (uint _6699 = _6698; _6699 < _5110; _6701 = _6832, _6699++)
+                            int _6837 = 0;
+                            _6837 = _6833;
+                            int _6972 = 0;
+                            for (uint _6835 = _6834; _6835 < _5160; _6837 = _6972, _6835++)
                             {
-                                uint _5126 = _6699 + 1u;
-                                uint _5132 = (_5126 < _5110) ? _5126 : _6698;
-                                uint _5247 = _6699 / 2u;
-                                bvec2 _5257 = bvec2((_6699 % 2u) == 0u);
-                                vec2 _5138 = vec2(_5257.x ? _1780.uniforms.clip_polygon_points[_5247].xy.x : _1780.uniforms.clip_polygon_points[_5247].zw.x, _5257.y ? _1780.uniforms.clip_polygon_points[_5247].xy.y : _1780.uniforms.clip_polygon_points[_5247].zw.y) * _1780.uniforms.scale_factor;
-                                uint _5263 = _5132 / 2u;
-                                bvec2 _5273 = bvec2((_5132 % 2u) == 0u);
-                                vec2 _5144 = vec2(_5273.x ? _1780.uniforms.clip_polygon_points[_5263].xy.x : _1780.uniforms.clip_polygon_points[_5263].zw.x, _5273.y ? _1780.uniforms.clip_polygon_points[_5263].xy.y : _1780.uniforms.clip_polygon_points[_5263].zw.y) * _1780.uniforms.scale_factor;
-                                float _5146 = _5138.y;
-                                float _5148 = _4740.y;
-                                if (_5146 <= _5148)
+                                uint _5176 = _6835 + 1u;
+                                uint _5182 = (_5176 < _5160) ? _5176 : _6834;
+                                uint _5297 = _6835 / 2u;
+                                bvec2 _5307 = bvec2((_6835 % 2u) == 0u);
+                                vec2 _5188 = vec2(_5307.x ? _1869.uniforms.clip_polygon_points[_5297].xy.x : _1869.uniforms.clip_polygon_points[_5297].zw.x, _5307.y ? _1869.uniforms.clip_polygon_points[_5297].xy.y : _1869.uniforms.clip_polygon_points[_5297].zw.y) * _1869.uniforms.scale_factor;
+                                uint _5313 = _5182 / 2u;
+                                bvec2 _5323 = bvec2((_5182 % 2u) == 0u);
+                                vec2 _5194 = vec2(_5323.x ? _1869.uniforms.clip_polygon_points[_5313].xy.x : _1869.uniforms.clip_polygon_points[_5313].zw.x, _5323.y ? _1869.uniforms.clip_polygon_points[_5313].xy.y : _1869.uniforms.clip_polygon_points[_5313].zw.y) * _1869.uniforms.scale_factor;
+                                float _5196 = _5188.y;
+                                float _5198 = _4790.y;
+                                if (_5196 <= _5198)
                                 {
-                                    float _5152 = _5144.y;
-                                    int _6833 = 0;
-                                    if (_5152 > _5148)
+                                    float _5202 = _5194.y;
+                                    int _6973 = 0;
+                                    if (_5202 > _5198)
                                     {
-                                        float _5160 = _5138.x;
-                                        int _6834 = 0;
-                                        if ((((_5144.x - _5160) * (_5148 - _5146)) - ((_4740.x - _5160) * (_5152 - _5146))) > 0.0)
+                                        float _5210 = _5188.x;
+                                        int _6974 = 0;
+                                        if ((((_5194.x - _5210) * (_5198 - _5196)) - ((_4790.x - _5210) * (_5202 - _5196))) > 0.0)
                                         {
-                                            _6834 = _6701 + 1;
+                                            _6974 = _6837 + 1;
                                         }
                                         else
                                         {
-                                            _6834 = _6701;
+                                            _6974 = _6837;
                                         }
-                                        _6833 = _6834;
+                                        _6973 = _6974;
                                     }
                                     else
                                     {
-                                        _6833 = _6701;
+                                        _6973 = _6837;
                                     }
-                                    _6832 = _6833;
+                                    _6972 = _6973;
                                 }
                                 else
                                 {
-                                    float _5189 = _5144.y;
-                                    int _6835 = 0;
-                                    if (_5189 <= _5148)
+                                    float _5239 = _5194.y;
+                                    int _6975 = 0;
+                                    if (_5239 <= _5198)
                                     {
-                                        float _5197 = _5138.x;
-                                        int _6836 = 0;
-                                        if ((((_5144.x - _5197) * (_5148 - _5146)) - ((_4740.x - _5197) * (_5189 - _5146))) < 0.0)
+                                        float _5247 = _5188.x;
+                                        int _6976 = 0;
+                                        if ((((_5194.x - _5247) * (_5198 - _5196)) - ((_4790.x - _5247) * (_5239 - _5196))) < 0.0)
                                         {
-                                            _6836 = _6701 - 1;
+                                            _6976 = _6837 - 1;
                                         }
                                         else
                                         {
-                                            _6836 = _6701;
+                                            _6976 = _6837;
                                         }
-                                        _6835 = _6836;
+                                        _6975 = _6976;
                                     }
                                     else
                                     {
-                                        _6835 = _6701;
+                                        _6975 = _6837;
                                     }
-                                    _6832 = _6835;
+                                    _6972 = _6975;
                                 }
                             }
-                            _6825 = _6701;
+                            _6965 = _6837;
                         }
-                        _6716 = _6697 != 0;
+                        _6852 = _6833 != 0;
                         break;
                     } while(false);
-                    float _6718 = 0.0;
-                    uint _6719 = 0u;
-                    _6719 = 0u;
-                    _6718 = uintBitsToFloat(0x7f800000u /* inf */);
-                    uint _4757 = 0u;
-                    float _6838 = 0.0;
-                    for (uint _6717 = 0u; _6717 < _4725; _6719 = _4757, _6718 = _6838, _6717++)
+                    float _6854 = 0.0;
+                    uint _6855 = 0u;
+                    _6855 = 0u;
+                    _6854 = uintBitsToFloat(0x7f800000u /* inf */);
+                    uint _4807 = 0u;
+                    float _6978 = 0.0;
+                    for (uint _6853 = 0u; _6853 < _4775; _6855 = _4807, _6854 = _6978, _6853++)
                     {
-                        _4757 = min(_1780.uniforms.clip_polygon_end_points[_6717 / 4u][_6717 % 4u], _4722);
-                        if (_4757 <= (_6719 + 1u))
+                        _4807 = min(_1869.uniforms.clip_polygon_end_points[_6853 / 4u][_6853 % 4u], _4772);
+                        if (_4807 <= (_6855 + 1u))
                         {
-                            _6838 = _6718;
+                            _6978 = _6854;
                             continue;
                         }
-                        float _6722 = 0.0;
-                        _6722 = _6718;
-                        for (uint _6720 = _6719; _6720 < _4757; )
+                        float _6858 = 0.0;
+                        _6858 = _6854;
+                        for (uint _6856 = _6855; _6856 < _4807; )
                         {
-                            uint _4773 = _6720 + 1u;
-                            uint _4779 = (_4773 < _4757) ? _4773 : _6719;
-                            uint _5287 = _6720 / 2u;
-                            bvec2 _5297 = bvec2((_6720 % 2u) == 0u);
-                            vec2 _4785 = vec2(_5297.x ? _1780.uniforms.clip_polygon_points[_5287].xy.x : _1780.uniforms.clip_polygon_points[_5287].zw.x, _5297.y ? _1780.uniforms.clip_polygon_points[_5287].xy.y : _1780.uniforms.clip_polygon_points[_5287].zw.y) * _1780.uniforms.scale_factor;
-                            uint _5303 = _4779 / 2u;
-                            bvec2 _5313 = bvec2((_4779 % 2u) == 0u);
-                            vec2 _5322 = (vec2(_5313.x ? _1780.uniforms.clip_polygon_points[_5303].xy.x : _1780.uniforms.clip_polygon_points[_5303].zw.x, _5313.y ? _1780.uniforms.clip_polygon_points[_5303].xy.y : _1780.uniforms.clip_polygon_points[_5303].zw.y) * _1780.uniforms.scale_factor) - _4785;
-                            _6722 = min(_6722, length(_4740 - (_4785 + (_5322 * clamp(dot(_4740 - _4785, _5322) / max(dot(_5322, _5322), 9.9999997473787516355514526367188e-05), 0.0, 1.0)))));
-                            _6720++;
+                            uint _4823 = _6856 + 1u;
+                            uint _4829 = (_4823 < _4807) ? _4823 : _6855;
+                            uint _5337 = _6856 / 2u;
+                            bvec2 _5347 = bvec2((_6856 % 2u) == 0u);
+                            vec2 _4835 = vec2(_5347.x ? _1869.uniforms.clip_polygon_points[_5337].xy.x : _1869.uniforms.clip_polygon_points[_5337].zw.x, _5347.y ? _1869.uniforms.clip_polygon_points[_5337].xy.y : _1869.uniforms.clip_polygon_points[_5337].zw.y) * _1869.uniforms.scale_factor;
+                            uint _5353 = _4829 / 2u;
+                            bvec2 _5363 = bvec2((_4829 % 2u) == 0u);
+                            vec2 _5372 = (vec2(_5363.x ? _1869.uniforms.clip_polygon_points[_5353].xy.x : _1869.uniforms.clip_polygon_points[_5353].zw.x, _5363.y ? _1869.uniforms.clip_polygon_points[_5353].xy.y : _1869.uniforms.clip_polygon_points[_5353].zw.y) * _1869.uniforms.scale_factor) - _4835;
+                            _6858 = min(_6858, length(_4790 - (_4835 + (_5372 * clamp(dot(_4790 - _4835, _5372) / max(dot(_5372, _5372), 9.9999997473787516355514526367188e-05), 0.0, 1.0)))));
+                            _6856++;
                             continue;
                         }
-                        _6838 = _6722;
+                        _6978 = _6858;
                     }
-                    float _4816 = max(length(vec2(dFdxFine(_4531.x), dFdyFine(_4531.y))) * 0.5, 0.75);
-                    _6735 = smoothstep(_4816, -_4816, _6716 ? (-_6718) : _6718);
+                    float _4866 = max(length(vec2(dFdxFine(_4581.x), dFdyFine(_4581.y))) * 0.5, 0.75);
+                    _6871 = smoothstep(_4866, -_4866, _6852 ? (-_6854) : _6854);
                     break;
                 }
-                _6734 = 1.0;
+                _6870 = 1.0;
             }
-            _6733 = _6734;
+            _6869 = _6870;
         }
-        float _4838 = max((abs(dFdxFine(_6733)) + abs(dFdyFine(_6733))) * 0.5, 0.5);
-        _6735 = smoothstep(_4838, -_4838, _6733);
+        float _4888 = max((abs(dFdxFine(_6869)) + abs(dFdyFine(_6869))) * 0.5, 0.5);
+        _6871 = smoothstep(_4888, -_4888, _6869);
         break;
     } while(false);
-    vec4 _3550 = instances_1._data[input_instance_id].border_widths * _1780.uniforms.scale_factor;
-    float _3552 = _3550.x;
-    float _3554 = _3550.y;
-    float _3557 = _3550.z;
-    float _3560 = _3550.w;
-    bool _3579 = true && (_4523 > 0.0);
-    float _6776 = 0.0;
-    if (true && (((((_3552 + _3554) + _3557) + _3560) > 0.0) && true))
+    vec4 _3613 = instances_1._data[input_instance_id].border_widths * _1869.uniforms.scale_factor;
+    float _3615 = _3613.x;
+    float _3617 = _3613.y;
+    float _3620 = _3613.z;
+    float _3623 = _3613.w;
+    bool _3642 = true && (_4573 > 0.0);
+    float _6914 = 0.0;
+    if (true && (((((_3615 + _3617) + _3620) + _3623) > 0.0) && true))
     {
-        vec4 _3647 = max(_3362 - vec4(max(_3552, _3560), max(_3552, _3554), max(_3557, _3554), max(_3557, _3560)), vec4(0.0));
-        vec2 _3651 = input_local_pos - vec2((_3560 - _3554) * 0.5, (_3552 - _3557) * 0.5);
-        bool _5352 = _3651.y < 0.0;
-        float _5366 = (_3651.x < 0.0) ? (_5352 ? _3647.x : _3647.w) : (_5352 ? _3647.y : _3647.z);
-        vec2 _5373 = (abs(_3651) - max(vec2(input_size.x - ((_3554 + _3560) * 0.5), input_size.y - ((_3552 + _3557) * 0.5)), vec2(0.0))) + vec2(_5366);
-        _6776 = _4523 - smoothstep(_3456, _4521, (min(max(_5373.x, _5373.y), 0.0) + length(max(_5373, vec2(0.0)))) - _5366);
+        vec4 _3710 = max(_3425 - vec4(max(_3615, _3623), max(_3615, _3617), max(_3620, _3617), max(_3620, _3623)), vec4(0.0));
+        vec2 _3714 = input_local_pos - vec2((_3623 - _3617) * 0.5, (_3615 - _3620) * 0.5);
+        bool _5402 = _3714.y < 0.0;
+        float _5416 = (_3714.x < 0.0) ? (_5402 ? _3710.x : _3710.w) : (_5402 ? _3710.y : _3710.z);
+        vec2 _5423 = (abs(_3714) - max(vec2(input_size.x - ((_3617 + _3623) * 0.5), input_size.y - ((_3615 + _3620) * 0.5)), vec2(0.0))) + vec2(_5416);
+        _6914 = _4573 - smoothstep(_3519, _4571, (min(max(_5423.x, _5423.y), 0.0) + length(max(_5423, vec2(0.0)))) - _5416);
     }
     else
     {
-        float _6777 = 0.0;
-        if (true && (_3377 > 0.0))
+        float _6915 = 0.0;
+        if (true && (_3440 > 0.0))
         {
-            _6777 = _4523 - smoothstep(_3456, _4521, _4293 + _3377);
+            _6915 = _4573 - smoothstep(_3519, _4571, _4343 + _3440);
         }
         else
         {
-            _6777 = 0.0;
+            _6915 = 0.0;
         }
-        _6776 = _6777;
+        _6914 = _6915;
     }
-    vec4 _7017 = vec4(0.0);
-    if (_3579)
+    vec4 _7157 = vec4(0.0);
+    if (_3642)
     {
-        float _4149 = instances_1._data[input_instance_id].fill_color.w * _4523;
-        _7017 = vec4(instances_1._data[input_instance_id].fill_color.xyz * _4149, _4149) * 1.0;
+        float _4199 = instances_1._data[input_instance_id].fill_color.w * _4573;
+        _7157 = vec4(instances_1._data[input_instance_id].fill_color.xyz * _4199, _4199) * 1.0;
     }
     else
     {
-        _7017 = vec4(0.0);
+        _7157 = vec4(0.0);
     }
-    vec4 _7018 = vec4(0.0);
-    if (_3579)
+    vec4 _7158 = vec4(0.0);
+    if (_3642)
     {
-        vec2 _4172 = input_local_pos - (vec2(instances_1._data[input_instance_id].shadow_offset_x, instances_1._data[input_instance_id].shadow_offset_y) * _1780.uniforms.scale_factor);
-        bool _6307 = _4172.y < 0.0;
-        float _6321 = (_4172.x < 0.0) ? (_6307 ? _4262 : _4264) : (_6307 ? _4270 : _4272);
-        vec2 _6328 = (abs(_4172) - input_size) + vec2(_6321);
-        float _4193 = instances_1._data[input_instance_id].shadow_color.w * (_4523 * smoothstep(-max(instances_1._data[input_instance_id].shadow_blur * _1780.uniforms.scale_factor, 1.0), 0.0, (min(max(_6328.x, _6328.y), 0.0) + length(max(_6328, vec2(0.0)))) - _6321));
-        _7018 = _7017 + (vec4(instances_1._data[input_instance_id].shadow_color.xyz * _4193, _4193) * (1.0 - _7017.w));
+        vec2 _4222 = input_local_pos - (vec2(instances_1._data[input_instance_id].shadow_offset_x, instances_1._data[input_instance_id].shadow_offset_y) * _1869.uniforms.scale_factor);
+        bool _6426 = _4222.y < 0.0;
+        float _6440 = (_4222.x < 0.0) ? (_6426 ? _4312 : _4314) : (_6426 ? _4320 : _4322);
+        vec2 _6447 = (abs(_4222) - input_size) + vec2(_6440);
+        float _4243 = instances_1._data[input_instance_id].shadow_color.w * (_4573 * smoothstep(-max(instances_1._data[input_instance_id].shadow_blur * _1869.uniforms.scale_factor, 1.0), 0.0, (min(max(_6447.x, _6447.y), 0.0) + length(max(_6447, vec2(0.0)))) - _6440));
+        _7158 = _7157 + (vec4(instances_1._data[input_instance_id].shadow_color.xyz * _4243, _4243) * (1.0 - _7157.w));
     }
     else
     {
-        _7018 = _7017;
+        _7158 = _7157;
     }
-    vec4 _7019 = vec4(0.0);
-    if (true && (_6776 > 0.0))
+    vec4 _7159 = vec4(0.0);
+    if (true && (_6914 > 0.0))
     {
-        float _4221 = instances_1._data[input_instance_id].border_color.w * _6776;
-        _7019 = _7018 + (vec4(instances_1._data[input_instance_id].border_color.xyz * _4221, _4221) * (1.0 - _7018.w));
+        float _4271 = instances_1._data[input_instance_id].border_color.w * _6914;
+        _7159 = _7158 + (vec4(instances_1._data[input_instance_id].border_color.xyz * _4271, _4271) * (1.0 - _7158.w));
     }
     else
     {
-        _7019 = _7018;
+        _7159 = _7158;
     }
-    vec4 _4241 = _7019 * (_6695 * _6735);
-    if (_4241.w < 0.001000000047497451305389404296875)
+    vec4 _4291 = _7159 * (_6831 * _6871);
+    if (_4291.w < 0.001000000047497451305389404296875)
     {
         discard;
     }
-    _entryPointOutput = _4241;
+    _entryPointOutput = _4291;
 }
 

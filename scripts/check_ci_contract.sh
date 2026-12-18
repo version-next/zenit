@@ -66,7 +66,8 @@ while IFS= read -r job; do
     exit 1
   fi
 done <<<"$jobs"
-require 'test -s src/bench/baselines/main\.json' 'benchmark baseline must exist'
+require 'bash scripts/bench_against_base\.sh "\$BENCH_BASE" \.bench-output/current\.json 15' 'benchmarks gated against the base commit measured on the same runner'
+require 'BENCH_BASE: \$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.event\.before \}\}' 'bench base is the PR base or the pushed-from commit'
 require 'bun e2e/golden_compare\.ts --self-test' 'visual comparator contract test'
 require 'bash scripts/test_bench_regression_contract\.sh' 'benchmark comparison contract test'
 require 'python3 tools/generate_grapheme_data\.py --check' 'generated Unicode data must be reproducible'
@@ -93,6 +94,13 @@ require 'ZENIT_E2E_TEST_FILE: "e2e/multi-window-screenshot\.test\.ts"' 'explicit
 
 if grep -Eq "if:.*hashFiles\('src/bench/baselines/main.json'\)" "$WORKFLOW"; then
   echo "benchmark comparison may not silently skip when its baseline is missing" >&2
+  exit 1
+fi
+# A committed baseline was recorded on another machine; CI timings only compare to the base
+# commit measured on the same runner.
+if grep -Eq 'check_bench_regression\.sh[[:space:]\\]*src/bench/baselines/' "$WORKFLOW" ||
+   grep -Eq '^[[:space:]]+src/bench/baselines/[^[:space:]]+\.json[[:space:]]*\\?$' "$WORKFLOW"; then
+  echo "CI must not compare benchmark timings against a committed baseline from another machine" >&2
   exit 1
 fi
 

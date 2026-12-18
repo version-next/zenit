@@ -27,8 +27,8 @@ struct InstanceData
     uint _ext_reserved;
 };
 
-const vec2 _114[4] = vec2[](vec2(0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0));
-const uint _122[6] = uint[](0u, 1u, 2u, 1u, 3u, 2u);
+const vec2 _200[4] = vec2[](vec2(0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0));
+const uint _207[6] = uint[](0u, 1u, 2u, 1u, 3u, 2u);
 
 struct Uniforms
 {
@@ -55,7 +55,7 @@ layout(binding = 1, std430) readonly buffer instances
 layout(binding = 0, std140) uniform Params
 {
     Uniforms uniforms;
-} _146;
+} _231;
 
 uniform int zenit_first_instance;
 layout(location = 0) out vec2 _entryPointOutput_local_pos;
@@ -74,102 +74,104 @@ layout(location = 12) flat out vec3 _entryPointOutput_second_shadow_metrics;
 
 void main()
 {
-    uint _1058 = uint(gl_VertexID) % 6u;
-    vec2 _1111 = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.xy * _146.uniforms.scale_factor;
-    vec2 _1120 = (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.xy + instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.zw) * _146.uniforms.scale_factor;
-    vec2 _1156 = vec2(((max(max(max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].corner_radii.x, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].corner_radii.y), max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].corner_radii.z, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].corner_radii.w)), 0.0) + max(max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_width, max(max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_widths.x, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_widths.y), max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_widths.z, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_widths.w))), 0.0)) * _146.uniforms.scale_factor) + 2.0);
-    vec2 _1157 = _1111 + _1156;
-    vec2 _1161 = _1120 - _1156;
-    vec2 _1824 = vec2(0.0);
-    vec2 _1825 = vec2(0.0);
+    uint _1048 = uint(gl_VertexID) % 6u;
+    vec2 _1101 = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.xy * _231.uniforms.scale_factor;
+    vec2 _1110 = (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.xy + instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.zw) * _231.uniforms.scale_factor;
+    vec2 _1146 = vec2(((max(max(max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].corner_radii.x, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].corner_radii.y), max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].corner_radii.z, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].corner_radii.w)), 0.0) + max(max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_width, max(max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_widths.x, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_widths.y), max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_widths.z, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_widths.w))), 0.0)) * _231.uniforms.scale_factor) + 2.0);
+    vec2 _1147 = _1101 + _1146;
+    vec2 _1151 = _1110 - _1146;
+    vec2 _1834 = vec2(0.0);
+    vec2 _1835 = vec2(0.0);
     if ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip.z >= 0.0) && (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip.w >= 0.0))
     {
-        _1825 = max(_1157, (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip.xy * _146.uniforms.scale_factor) + vec2(2.0));
-        _1824 = min(_1161, ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip.xy + instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip.zw) * _146.uniforms.scale_factor) - vec2(2.0));
+        _1835 = max(_1147, (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip.xy * _231.uniforms.scale_factor) + vec2(2.0));
+        _1834 = min(_1151, ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip.xy + instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip.zw) * _231.uniforms.scale_factor) - vec2(2.0));
     }
     else
     {
-        _1825 = _1157;
-        _1824 = _1161;
+        _1835 = _1147;
+        _1834 = _1151;
     }
-    vec2 _1827 = vec2(0.0);
-    vec2 _1829 = vec2(0.0);
-    if (any(lessThanEqual(_1824, _1825)))
+    vec2 _1837 = vec2(0.0);
+    vec2 _1839 = vec2(0.0);
+    if (any(lessThanEqual(_1834, _1835)))
     {
-        vec2 _1201 = (_1111 + _1120) * 0.5;
-        _1829 = _1201;
-        _1827 = _1201;
+        vec2 _1191 = (_1101 + _1110) * 0.5;
+        _1839 = _1191;
+        _1837 = _1191;
     }
     else
     {
-        _1829 = _1824;
-        _1827 = _1825;
+        _1839 = _1834;
+        _1837 = _1835;
     }
-    vec2 _1826 = vec2(0.0);
-    vec2 _1828 = vec2(0.0);
+    vec2 _1836 = vec2(0.0);
+    vec2 _1838 = vec2(0.0);
     if (instances_1._data[uint((gl_InstanceID + zenit_first_instance))]._ext_reserved == 1u)
     {
-        _1828 = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].gradient_to_color.zw;
-        _1826 = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].gradient_to_color.xy;
+        _1838 = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].gradient_to_color.zw;
+        _1836 = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].gradient_to_color.xy;
     }
     else
     {
-        _1828 = _1829;
-        _1826 = _1827;
+        _1838 = _1839;
+        _1836 = _1837;
     }
-    uint _1217 = uint(gl_VertexID) / 6u;
-    vec2 _1830 = vec2(0.0);
-    vec2 _1831 = vec2(0.0);
-    switch (_1217)
+    vec2 _1206 = _1101 - vec2(1.0);
+    vec2 _1209 = _1110 + vec2(1.0);
+    uint _1211 = uint(gl_VertexID) / 6u;
+    vec2 _1840 = vec2(0.0);
+    vec2 _1841 = vec2(0.0);
+    switch (_1211)
     {
         case 0u:
         {
-            vec2 _1820 = _1120;
-            _1820.x = _1826.x;
-            _1831 = _1820;
-            _1830 = _1111;
+            vec2 _1830 = _1209;
+            _1830.x = _1836.x;
+            _1841 = _1830;
+            _1840 = _1206;
             break;
         }
         case 1u:
         {
-            vec2 _1817 = _1111;
-            _1817.x = _1828.x;
-            _1831 = _1120;
-            _1830 = _1817;
+            vec2 _1827 = _1206;
+            _1827.x = _1838.x;
+            _1841 = _1209;
+            _1840 = _1827;
             break;
         }
         case 2u:
         {
-            vec2 _1812 = _1111;
-            _1812.x = _1826.x;
-            _1831 = vec2(_1828.x, _1826.y);
-            _1830 = _1812;
+            vec2 _1822 = _1206;
+            _1822.x = _1836.x;
+            _1841 = vec2(_1838.x, _1836.y);
+            _1840 = _1822;
             break;
         }
         case 3u:
         {
-            vec2 _1809 = _1120;
-            _1809.x = _1828.x;
-            _1831 = _1809;
-            _1830 = vec2(_1826.x, _1828.y);
+            vec2 _1819 = _1209;
+            _1819.x = _1838.x;
+            _1841 = _1819;
+            _1840 = vec2(_1836.x, _1838.y);
             break;
         }
         default:
         {
-            _1831 = _1828;
-            _1830 = _1826;
+            _1841 = _1838;
+            _1840 = _1836;
             break;
         }
     }
-    vec2 _1253 = mix(_1830, _1831, _114[_122[_1058]]);
-    vec2 _1259 = ((_1253 / _146.uniforms.viewport_size) * vec2(2.0, -2.0)) + vec2(-1.0, 1.0);
-    vec4 _1262 = vec4(_1259, 0.0, 1.0);
-    _1262.y = -_1259.y;
-    gl_Position = _1262;
-    _entryPointOutput_local_pos = _1253 - ((_1111 + _1120) * 0.5);
-    _entryPointOutput_size = (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.zw * _146.uniforms.scale_factor) * 0.5;
-    _entryPointOutput_uv = _114[_122[_1058]];
-    _entryPointOutput_screen_pos = _1253;
+    vec2 _1247 = mix(_1840, _1841, _200[_207[_1048]]);
+    vec2 _1253 = ((_1247 / _231.uniforms.viewport_size) * vec2(2.0, -2.0)) + vec2(-1.0, 1.0);
+    vec4 _1256 = vec4(_1253, 0.0, 1.0);
+    _1256.y = -_1253.y;
+    gl_Position = _1256;
+    _entryPointOutput_local_pos = _1247 - ((_1101 + _1110) * 0.5);
+    _entryPointOutput_size = (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.zw * _231.uniforms.scale_factor) * 0.5;
+    _entryPointOutput_uv = _200[_207[_1048]];
+    _entryPointOutput_screen_pos = _1247;
     _entryPointOutput_rect_clip = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip;
     _entryPointOutput_instance_id = uint((gl_InstanceID + zenit_first_instance));
     _entryPointOutput_solid_fill = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].fill_color;
@@ -177,7 +179,7 @@ void main()
     _entryPointOutput_solid_radii = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].corner_radii;
     _entryPointOutput_solid_widths = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_widths;
     _entryPointOutput_solid_metrics = vec3(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].border_width, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow_offset_x, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow_offset_y);
-    _entryPointOutput_solid_shape = (_1217 == 4u) ? 99u : 0u;
+    _entryPointOutput_solid_shape = (_1211 == 4u) ? 99u : 0u;
     _entryPointOutput_second_shadow_metrics = vec3(0.0);
     gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;
 }

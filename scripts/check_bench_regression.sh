@@ -23,6 +23,10 @@
 #   - every result has a non-empty string name and a finite, non-negative numeric min_ns;
 #   - names are unique within each file (a rename plus a duplicate must not cancel out);
 #   - the file reports no failed cases (`.failures`, written by src/bench/runner.zig);
+#   - both files were measured on the same machine: when both record a host (ZENIT_BENCH_HOST,
+#     scripts/bench_host.sh) the two must match. Timings from different machines do not compare;
+#     a CI runner read 30-150% slower than the developer baseline on unchanged code. Compare
+#     against a base commit measured here instead (scripts/bench_against_base.sh);
 #   - every baseline case is present in current. Cases new in current are allowed (reported as
 #     "no baseline"). Retiring a case is explicit: list its exact name in BENCH_ALLOW_MISSING
 #     (comma/space separated) for the run that lands the removal, then refresh the baseline.
@@ -100,6 +104,16 @@ validate_bench_json() {
 
 validate_bench_json "baseline" "$BASELINE"
 validate_bench_json "current"  "$CURRENT"
+
+baseline_host=$(jq -r '.host // "unknown"' "$BASELINE")
+current_host=$(jq -r '.host // "unknown"' "$CURRENT")
+if [[ "$baseline_host" != unknown && "$current_host" != unknown && "$baseline_host" != "$current_host" ]]; then
+    echo "ERROR: baseline was measured on '$baseline_host', current on '$current_host'." >&2
+    echo "       Timings from different machines do not compare. Measure the base commit here" >&2
+    echo "       (scripts/bench_against_base.sh) or refresh the baseline on this machine" >&2
+    echo "       (scripts/refresh_bench_baseline.sh)." >&2
+    exit 2
+fi
 
 # -- baseline coverage: a case that vanished from current is not a pass --
 # The timing loop below walks current's names, so a baseline case that errored, was filtered out

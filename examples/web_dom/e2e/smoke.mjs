@@ -178,8 +178,14 @@ try {
     const t0 = await page.evaluate(() => document.getElementById('smoke-thumb').getBoundingClientRect().top);
     await page.evaluate(() => { window.__bar.length = 0; });
     followErr = 0;
+    // Each step waits for the thumb to reach the pointer, then measures where it settled: the
+    // check is where a drag maps the thumb, not how fast a slow machine paints. A 50 ms sleep read
+    // a 3-core CI runner's thumb one step behind (4.00 px). A thumb that never gets there still
+    // fails: the wait times out and the measured offset is reported.
     for (let i = 1; i <= 10; i++) {
-      await page.mouse.move(bar.x, bar.y + 2 + i * 4); await page.waitForTimeout(50);
+      await page.mouse.move(bar.x, bar.y + 2 + i * 4);
+      await page.waitForFunction(([t0, d]) => Math.abs(document.getElementById('smoke-thumb').getBoundingClientRect().top - t0 - d) < 1,
+        [t0, i * 4], { timeout: 2000 }).catch(() => {});
       const top = await page.evaluate(() => document.getElementById('smoke-thumb').getBoundingClientRect().top);
       followErr = Math.max(followErr, Math.abs(top - t0 - i * 4));
     }

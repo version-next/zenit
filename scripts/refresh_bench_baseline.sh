@@ -24,7 +24,7 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 COMMIT="$(git rev-parse --short HEAD)"
-HOST="$(uname -m)-$(sw_vers -productVersion 2>/dev/null || uname -s)"
+HOST="$(bash scripts/bench_host.sh)"
 
 echo "在 $COMMIT ($HOST) 上重采 baseline…"
 ZENIT_BENCH_COMMIT="$COMMIT" ZENIT_BENCH_HOST="$HOST" \

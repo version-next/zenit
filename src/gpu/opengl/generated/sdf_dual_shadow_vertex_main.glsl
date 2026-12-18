@@ -3,6 +3,15 @@
 #extension GL_ARB_shader_draw_parameters : enable
 #endif
 
+struct ShadowParam
+{
+    vec4 color;
+    float blur;
+    float offset_x;
+    float offset_y;
+    float _pad;
+};
+
 struct InstanceData
 {
     vec4 rect;
@@ -27,8 +36,8 @@ struct InstanceData
     uint _ext_reserved;
 };
 
-const vec2 _114[4] = vec2[](vec2(0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0));
-const uint _122[6] = uint[](0u, 1u, 2u, 1u, 3u, 2u);
+const vec2 _200[4] = vec2[](vec2(0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0));
+const uint _207[6] = uint[](0u, 1u, 2u, 1u, 3u, 2u);
 
 struct Uniforms
 {
@@ -47,16 +56,12 @@ struct Uniforms
     uint raster_clip_pos;
 };
 
-struct ShadowParam
-{
-    vec4 color;
-    float blur;
-    float offset_x;
-    float offset_y;
-    float _pad;
-};
+float _1484 = 0.0;
 
-float _1485 = 0.0;
+layout(binding = 3, std430) readonly buffer shadow_params
+{
+    ShadowParam _data[];
+} shadow_params_1;
 
 layout(binding = 1, std430) readonly buffer instances
 {
@@ -66,12 +71,7 @@ layout(binding = 1, std430) readonly buffer instances
 layout(binding = 0, std140) uniform Params
 {
     Uniforms uniforms;
-} _146;
-
-layout(binding = 3, std430) readonly buffer shadow_params
-{
-    ShadowParam _data[];
-} shadow_params_1;
+} _231;
 
 uniform int zenit_first_instance;
 layout(location = 0) out vec2 _entryPointOutput_local_pos;
@@ -90,44 +90,36 @@ layout(location = 12) flat out vec3 _entryPointOutput_second_shadow_metrics;
 
 void main()
 {
-    float _1063 = (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shape_type == 3u) ? 0.0 : (((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow_blur * 2.0) + abs(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow_offset_x)) + abs(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow_offset_y));
-    float _1473 = 0.0;
+    float _1233 = (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shape_type == 3u) ? 0.0 : (((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow_blur * 2.0) + abs(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow_offset_x)) + abs(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow_offset_y));
+    float _1475 = 0.0;
     if ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].packed_flags & 268435456u) != 0u)
     {
-        _1473 = _1063 + max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].noise_scale, 0.0);
+        _1475 = _1233 + max(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].noise_scale, 0.0);
     }
     else
     {
-        _1473 = _1063;
+        _1475 = _1233;
     }
-    float _1474 = 0.0;
+    float _1476 = 0.0;
     if ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].packed_flags & 33554432u) != 0u)
     {
-        _1474 = max(_1473, ((shadow_params_1._data[instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow2_index].blur * 2.0) + abs(shadow_params_1._data[instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow2_index].offset_x)) + abs(shadow_params_1._data[instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow2_index].offset_y));
+        _1476 = max(_1475, ((shadow_params_1._data[instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow2_index].blur * 2.0) + abs(shadow_params_1._data[instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow2_index].offset_x)) + abs(shadow_params_1._data[instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shadow2_index].offset_y));
     }
     else
     {
-        _1474 = _1473;
+        _1476 = _1475;
     }
-    float _1475 = 0.0;
-    if (((((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].shape_type == 0u) && (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].packed_flags == 0u)) && (_1474 == 0.0)) && all(greaterThan(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.zw, vec2(0.0)))) && (min(instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.z * _146.uniforms.scale_factor, instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.w * _146.uniforms.scale_factor) <= 2.0))
-    {
-        _1475 = 0.5 / _146.uniforms.scale_factor;
-    }
-    else
-    {
-        _1475 = _1474;
-    }
-    vec2 _1161 = ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.xy - vec2(_1475)) * _146.uniforms.scale_factor) + (_114[_122[uint(gl_VertexID)]] * ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.zw + vec2(_1475 * 2.0)) * _146.uniforms.scale_factor));
-    vec2 _1249 = ((_1161 / _146.uniforms.viewport_size) * 2.0) - vec2(1.0);
-    vec4 _1257 = vec4(_1249.x, _1485, 0.0, 1.0);
-    vec2 _1269 = (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.zw * _146.uniforms.scale_factor) * 0.5;
-    _1257.y = _1249.y;
-    gl_Position = _1257;
-    _entryPointOutput_local_pos = _1161 - ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.xy * _146.uniforms.scale_factor) + _1269);
-    _entryPointOutput_size = _1269;
-    _entryPointOutput_uv = _114[_122[uint(gl_VertexID)]];
-    _entryPointOutput_screen_pos = _1161;
+    float _1282 = _1476 + (1.0 / _231.uniforms.scale_factor);
+    vec2 _1058 = ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.xy - vec2(_1282)) * _231.uniforms.scale_factor) + (_200[_207[uint(gl_VertexID)]] * ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.zw + vec2(_1282 * 2.0)) * _231.uniforms.scale_factor));
+    vec2 _1146 = ((_1058 / _231.uniforms.viewport_size) * 2.0) - vec2(1.0);
+    vec4 _1154 = vec4(_1146.x, _1484, 0.0, 1.0);
+    vec2 _1166 = (instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.zw * _231.uniforms.scale_factor) * 0.5;
+    _1154.y = _1146.y;
+    gl_Position = _1154;
+    _entryPointOutput_local_pos = _1058 - ((instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect.xy * _231.uniforms.scale_factor) + _1166);
+    _entryPointOutput_size = _1166;
+    _entryPointOutput_uv = _200[_207[uint(gl_VertexID)]];
+    _entryPointOutput_screen_pos = _1058;
     _entryPointOutput_rect_clip = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].rect_clip;
     _entryPointOutput_instance_id = uint((gl_InstanceID + zenit_first_instance));
     _entryPointOutput_solid_fill = instances_1._data[uint((gl_InstanceID + zenit_first_instance))].fill_color;

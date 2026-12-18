@@ -81,5 +81,14 @@ expect_exit 2 "null min_ns is a schema error" "$TEST_DIR/pair.json" "$TEST_DIR/n
 expect_exit 2 "string min_ns is a schema error" "$TEST_DIR/pair.json" "$TEST_DIR/string-b.json"
 expect_exit 2 "runner-reported failure" "$TEST_DIR/pair.json" "$TEST_DIR/failed-b.json"
 
+# -- host contract: timings from two machines never compare --
+jq '.host = "arm64-27.2.1-Mac16,5"' "$TEST_DIR/pair.json" >"$TEST_DIR/host-dev.json"
+jq '.host = "arm64-26.7.3-VirtualMac2,1"' "$TEST_DIR/pair.json" >"$TEST_DIR/host-runner.json"
+jq '.host = "unknown"' "$TEST_DIR/pair.json" >"$TEST_DIR/host-unknown.json"
+expect_exit 0 "same host" "$TEST_DIR/host-dev.json" "$TEST_DIR/host-dev.json"
+expect_exit 2 "different hosts" "$TEST_DIR/host-dev.json" "$TEST_DIR/host-runner.json"
+expect_exit 0 "an unrecorded host is not a mismatch" "$TEST_DIR/host-unknown.json" "$TEST_DIR/host-runner.json"
+
 echo "benchmark noise-floor regression contract: PASS"
 echo "benchmark case-set contract: PASS"
+echo "benchmark host contract: PASS"

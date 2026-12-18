@@ -45,7 +45,7 @@ struct InstanceData
 layout(binding = 0, std140) uniform Params
 {
     Uniforms uniforms;
-} _1780;
+} _1869;
 
 layout(binding = 1, std430) readonly buffer instances
 {
@@ -61,387 +61,387 @@ layout(location = 0) out vec4 _entryPointOutput;
 
 void main()
 {
-    vec4 _3354 = instances_1._data[input_instance_id].corner_radii * _1780.uniforms.scale_factor;
-    bool _3384 = instances_1._data[input_instance_id].shape_type == 0u;
-    float _6615 = 0.0;
-    if (_3384)
+    vec4 _3417 = instances_1._data[input_instance_id].corner_radii * _1869.uniforms.scale_factor;
+    bool _3447 = instances_1._data[input_instance_id].shape_type == 0u;
+    float _6772 = 0.0;
+    if (_3447)
     {
-        bool _4252 = input_local_pos.y < 0.0;
-        float _4266 = (input_local_pos.x < 0.0) ? (_4252 ? _3354.x : _3354.w) : (_4252 ? _3354.y : _3354.z);
-        vec2 _4273 = (abs(input_local_pos) - input_size) + vec2(_4266);
-        _6615 = (min(max(_4273.x, _4273.y), 0.0) + length(max(_4273, vec2(0.0)))) - _4266;
+        bool _4302 = input_local_pos.y < 0.0;
+        float _4316 = (input_local_pos.x < 0.0) ? (_4302 ? _3417.x : _3417.w) : (_4302 ? _3417.y : _3417.z);
+        vec2 _4323 = (abs(input_local_pos) - input_size) + vec2(_4316);
+        _6772 = (min(max(_4323.x, _4323.y), 0.0) + length(max(_4323, vec2(0.0)))) - _4316;
     }
     else
     {
-        float _6616 = 0.0;
+        float _6773 = 0.0;
         if (instances_1._data[input_instance_id].shape_type == 1u)
         {
-            _6616 = length(input_local_pos) - min(input_size.x, input_size.y);
+            _6773 = length(input_local_pos) - min(input_size.x, input_size.y);
         }
         else
         {
-            float _6617 = 0.0;
+            float _6774 = 0.0;
             if (instances_1._data[input_instance_id].shape_type == 2u)
             {
-                _6617 = abs(input_local_pos.y) - _3354.x;
+                _6774 = abs(input_local_pos.y) - _3417.x;
             }
             else
             {
-                float _6618 = 0.0;
+                float _6775 = 0.0;
                 if (instances_1._data[input_instance_id].shape_type == 3u)
                 {
-                    float _3421 = instances_1._data[input_instance_id].border_width * _1780.uniforms.scale_factor;
-                    float _3425 = _3354.x;
-                    float _6614 = 0.0;
+                    float _3484 = instances_1._data[input_instance_id].border_width * _1869.uniforms.scale_factor;
+                    float _3488 = _3417.x;
+                    float _6771 = 0.0;
                     do
                     {
-                        float _4315 = _3421 * 0.5;
-                        float _4325 = abs(length(input_local_pos) - (_3425 - _4315)) - _4315;
-                        float _4329 = clamp(instances_1._data[input_instance_id].shadow_offset_y - instances_1._data[input_instance_id].shadow_offset_x, 0.0, 6.283185482025146484375);
-                        if (_4329 >= 6.283085346221923828125)
+                        float _4365 = _3484 * 0.5;
+                        float _4375 = abs(length(input_local_pos) - (_3488 - _4365)) - _4365;
+                        float _4379 = clamp(instances_1._data[input_instance_id].shadow_offset_y - instances_1._data[input_instance_id].shadow_offset_x, 0.0, 6.283185482025146484375);
+                        if (_4379 >= 6.283085346221923828125)
                         {
-                            _6614 = _4325;
+                            _6771 = _4375;
                             break;
                         }
-                        if (_4329 <= 0.0)
+                        if (_4379 <= 0.0)
                         {
-                            _6614 = max(_4325, 0.0) + 1.0;
+                            _6771 = max(_4375, 0.0) + 1.0;
                             break;
                         }
-                        float _4345 = max(_3425 - _3421, 0.0);
-                        vec2 _4394 = vec2(cos(instances_1._data[input_instance_id].shadow_offset_x), sin(instances_1._data[input_instance_id].shadow_offset_x));
-                        float _4401 = _3425 - _4345;
-                        vec2 _4402 = _4394 * _4401;
-                        vec2 _4405 = input_local_pos - (_4394 * _4345);
-                        float _4353 = instances_1._data[input_instance_id].shadow_offset_x + _4329;
-                        vec2 _4430 = vec2(cos(_4353), sin(_4353));
-                        vec2 _4438 = _4430 * _4401;
-                        vec2 _4441 = input_local_pos - (_4430 * _4345);
-                        float _4358 = min(length(_4405 - (_4402 * clamp(dot(_4405, _4402) / max(dot(_4402, _4402), 9.9999999747524270787835121154785e-07), 0.0, 1.0))), length(_4441 - (_4438 * clamp(dot(_4441, _4438) / max(dot(_4438, _4438), 9.9999999747524270787835121154785e-07), 0.0, 1.0))));
-                        float _4366 = atan(input_local_pos.y, input_local_pos.x) - instances_1._data[input_instance_id].shadow_offset_x;
-                        _6614 = ((_4366 - (floor(_4366 * 0.15915493667125701904296875) * 6.283185482025146484375)) <= _4329) ? max(_4325, -_4358) : _4358;
+                        float _4395 = max(_3488 - _3484, 0.0);
+                        vec2 _4444 = vec2(cos(instances_1._data[input_instance_id].shadow_offset_x), sin(instances_1._data[input_instance_id].shadow_offset_x));
+                        float _4451 = _3488 - _4395;
+                        vec2 _4452 = _4444 * _4451;
+                        vec2 _4455 = input_local_pos - (_4444 * _4395);
+                        float _4403 = instances_1._data[input_instance_id].shadow_offset_x + _4379;
+                        vec2 _4480 = vec2(cos(_4403), sin(_4403));
+                        vec2 _4488 = _4480 * _4451;
+                        vec2 _4491 = input_local_pos - (_4480 * _4395);
+                        float _4408 = min(length(_4455 - (_4452 * clamp(dot(_4455, _4452) / max(dot(_4452, _4452), 9.9999999747524270787835121154785e-07), 0.0, 1.0))), length(_4491 - (_4488 * clamp(dot(_4491, _4488) / max(dot(_4488, _4488), 9.9999999747524270787835121154785e-07), 0.0, 1.0))));
+                        float _4416 = atan(input_local_pos.y, input_local_pos.x) - instances_1._data[input_instance_id].shadow_offset_x;
+                        _6771 = ((_4416 - (floor(_4416 * 0.15915493667125701904296875) * 6.283185482025146484375)) <= _4379) ? max(_4375, -_4408) : _4408;
                         break;
                     } while(false);
-                    _6618 = _6614;
+                    _6775 = _6771;
                 }
                 else
                 {
-                    float _6619 = 0.0;
+                    float _6776 = 0.0;
                     if (instances_1._data[input_instance_id].shape_type == 4u)
                     {
-                        float _6613 = 0.0;
+                        float _6770 = 0.0;
                         do
                         {
-                            vec2 _4466 = max(input_size, vec2(0.001000000047497451305389404296875));
-                            float _4471 = length(input_local_pos / _4466);
-                            if (_4471 < 9.9999999747524270787835121154785e-07)
+                            vec2 _4516 = max(input_size, vec2(0.001000000047497451305389404296875));
+                            float _4521 = length(input_local_pos / _4516);
+                            if (_4521 < 9.9999999747524270787835121154785e-07)
                             {
-                                _6613 = -min(_4466.x, _4466.y);
+                                _6770 = -min(_4516.x, _4516.y);
                                 break;
                             }
-                            _6613 = (_4471 - 1.0) / max(length(input_local_pos / (_4466 * _4466)) / _4471, 9.9999999747524270787835121154785e-07);
+                            _6770 = (_4521 - 1.0) / max(length(input_local_pos / (_4516 * _4516)) / _4521, 9.9999999747524270787835121154785e-07);
                             break;
                         } while(false);
-                        _6619 = _6613;
+                        _6776 = _6770;
                     }
                     else
                     {
-                        _6619 = 1.0;
+                        _6776 = 1.0;
                     }
-                    _6618 = _6619;
+                    _6775 = _6776;
                 }
-                _6617 = _6618;
+                _6774 = _6775;
             }
-            _6616 = _6617;
+            _6773 = _6774;
         }
-        _6615 = _6616;
+        _6772 = _6773;
     }
-    float _4500 = dFdxFine(_6615);
-    float _4502 = dFdyFine(_6615);
-    float _3448 = max(length(vec2(_4500, _4502)) * 0.5, 0.5);
-    float _4515 = smoothstep(_3448, -_3448, _6615);
-    bvec2 _4522 = bvec2(_1780.uniforms.raster_clip_pos != 0u);
-    vec2 _4523 = vec2(_4522.x ? gl_FragCoord.xy.x : input_screen_pos.x, _4522.y ? gl_FragCoord.xy.y : input_screen_pos.y);
-    float _6628 = 0.0;
+    float _4550 = dFdxFine(_6772);
+    float _4552 = dFdyFine(_6772);
+    float _3511 = max(length(vec2(_4550, _4552)) * 0.5, 0.5);
+    float _4565 = smoothstep(_3511, -_3511, _6772);
+    bvec2 _4572 = bvec2(_1869.uniforms.raster_clip_pos != 0u);
+    vec2 _4573 = vec2(_4572.x ? gl_FragCoord.xy.x : input_screen_pos.x, _4572.y ? gl_FragCoord.xy.y : input_screen_pos.y);
+    float _6785 = 0.0;
     do
     {
         if ((input_rect_clip.z < 0.0) || (input_rect_clip.w < 0.0))
         {
-            _6628 = 1.0;
+            _6785 = 1.0;
             break;
         }
-        vec2 _4601 = abs(_4523 - ((input_rect_clip.xy + (input_rect_clip.zw * 0.5)) * _1780.uniforms.scale_factor)) - ((input_rect_clip.zw * _1780.uniforms.scale_factor) * 0.5);
-        float _4614 = min(max(_4601.x, _4601.y), 0.0) + length(max(_4601, vec2(0.0)));
-        float _4587 = max((abs(dFdxFine(_4614)) + abs(dFdyFine(_4614))) * 0.5, 0.5);
-        _6628 = smoothstep(_4587, -_4587, _4614);
+        vec2 _4651 = abs(_4573 - ((input_rect_clip.xy + (input_rect_clip.zw * 0.5)) * _1869.uniforms.scale_factor)) - ((input_rect_clip.zw * _1869.uniforms.scale_factor) * 0.5);
+        float _4664 = min(max(_4651.x, _4651.y), 0.0) + length(max(_4651, vec2(0.0)));
+        float _4637 = max((abs(dFdxFine(_4664)) + abs(dFdyFine(_4664))) * 0.5, 0.5);
+        _6785 = smoothstep(_4637, -_4637, _4664);
         break;
     } while(false);
-    float _6668 = 0.0;
+    float _6825 = 0.0;
     do
     {
-        if (_1780.uniforms.clip_shape_kind == 0u)
+        if (_1869.uniforms.clip_shape_kind == 0u)
         {
-            _6668 = 1.0;
+            _6825 = 1.0;
             break;
         }
-        vec2 _4674 = (_1780.uniforms.clip_rect.xy + (_1780.uniforms.clip_rect.zw * 0.5)) * _1780.uniforms.scale_factor;
-        vec2 _4681 = (_1780.uniforms.clip_rect.zw * _1780.uniforms.scale_factor) * 0.5;
-        float _6666 = 0.0;
-        if (_1780.uniforms.clip_shape_kind == 1u)
+        vec2 _4724 = (_1869.uniforms.clip_rect.xy + (_1869.uniforms.clip_rect.zw * 0.5)) * _1869.uniforms.scale_factor;
+        vec2 _4731 = (_1869.uniforms.clip_rect.zw * _1869.uniforms.scale_factor) * 0.5;
+        float _6823 = 0.0;
+        if (_1869.uniforms.clip_shape_kind == 1u)
         {
-            vec4 _4690 = _1780.uniforms.clip_radii * _1780.uniforms.scale_factor;
-            vec2 _4693 = _4523 - _4674;
-            bool _4847 = _4693.y < 0.0;
-            float _4861 = (_4693.x < 0.0) ? (_4847 ? _4690.x : _4690.w) : (_4847 ? _4690.y : _4690.z);
-            vec2 _4868 = (abs(_4693) - _4681) + vec2(_4861);
-            _6666 = (min(max(_4868.x, _4868.y), 0.0) + length(max(_4868, vec2(0.0)))) - _4861;
+            vec4 _4740 = _1869.uniforms.clip_radii * _1869.uniforms.scale_factor;
+            vec2 _4743 = _4573 - _4724;
+            bool _4897 = _4743.y < 0.0;
+            float _4911 = (_4743.x < 0.0) ? (_4897 ? _4740.x : _4740.w) : (_4897 ? _4740.y : _4740.z);
+            vec2 _4918 = (abs(_4743) - _4731) + vec2(_4911);
+            _6823 = (min(max(_4918.x, _4918.y), 0.0) + length(max(_4918, vec2(0.0)))) - _4911;
         }
         else
         {
-            float _6667 = 0.0;
-            if (_1780.uniforms.clip_shape_kind == 2u)
+            float _6824 = 0.0;
+            if (_1869.uniforms.clip_shape_kind == 2u)
             {
-                _6667 = length((_4523 - _4674) / max(_4681, vec2(0.001000000047497451305389404296875))) - 1.0;
+                _6824 = length((_4573 - _4724) / max(_4731, vec2(0.001000000047497451305389404296875))) - 1.0;
             }
             else
             {
-                if (_1780.uniforms.clip_shape_kind == 3u)
+                if (_1869.uniforms.clip_shape_kind == 3u)
                 {
-                    uint _4714 = min(_1780.uniforms.clip_point_count, 32u);
-                    uint _4717 = min(_1780.uniforms.clip_contour_count, 8u);
-                    if ((_4714 < 3u) || (_4717 == 0u))
+                    uint _4764 = min(_1869.uniforms.clip_point_count, 32u);
+                    uint _4767 = min(_1869.uniforms.clip_contour_count, 8u);
+                    if ((_4764 < 3u) || (_4767 == 0u))
                     {
-                        _6668 = 1.0;
+                        _6825 = 1.0;
                         break;
                     }
-                    vec2 _4732 = _4523 - (_1780.uniforms.clip_rect.xy * _1780.uniforms.scale_factor);
-                    bool _6649 = false;
+                    vec2 _4782 = _4573 - (_1869.uniforms.clip_rect.xy * _1869.uniforms.scale_factor);
+                    bool _6806 = false;
                     do
                     {
-                        if (_1780.uniforms.clip_fill_rule == 0u)
+                        if (_1869.uniforms.clip_fill_rule == 0u)
                         {
-                            bool _6648 = false;
-                            _6648 = false;
-                            uint _4931 = 0u;
-                            bool _6770 = false;
-                            for (uint _6647 = 0u, _6658 = 0u; _6647 < _4717; _6658 = _4931, _6648 = _6770, _6647++)
+                            bool _6805 = false;
+                            _6805 = false;
+                            uint _4981 = 0u;
+                            bool _6931 = false;
+                            for (uint _6804 = 0u, _6815 = 0u; _6804 < _4767; _6815 = _4981, _6805 = _6931, _6804++)
                             {
-                                _4931 = min(_1780.uniforms.clip_polygon_end_points[_6647 / 4u][_6647 % 4u], _4714);
-                                if (_4931 <= (_6658 + 1u))
+                                _4981 = min(_1869.uniforms.clip_polygon_end_points[_6804 / 4u][_6804 % 4u], _4764);
+                                if (_4981 <= (_6815 + 1u))
                                 {
-                                    _6770 = _6648;
+                                    _6931 = _6805;
                                     continue;
                                 }
-                                bool _6661 = false;
-                                _6661 = _6648;
-                                bool _6775 = false;
-                                for (uint _6659 = _6658; _6659 < _4931; _6661 = _6775, _6659++)
+                                bool _6818 = false;
+                                _6818 = _6805;
+                                bool _6936 = false;
+                                for (uint _6816 = _6815; _6816 < _4981; _6818 = _6936, _6816++)
                                 {
-                                    uint _4947 = _6659 + 1u;
-                                    uint _4953 = (_4947 < _4931) ? _4947 : _6658;
-                                    uint _5046 = _6659 / 2u;
-                                    bvec2 _5056 = bvec2((_6659 % 2u) == 0u);
-                                    vec2 _4959 = vec2(_5056.x ? _1780.uniforms.clip_polygon_points[_5046].xy.x : _1780.uniforms.clip_polygon_points[_5046].zw.x, _5056.y ? _1780.uniforms.clip_polygon_points[_5046].xy.y : _1780.uniforms.clip_polygon_points[_5046].zw.y) * _1780.uniforms.scale_factor;
-                                    uint _5062 = _4953 / 2u;
-                                    bvec2 _5072 = bvec2((_4953 % 2u) == 0u);
-                                    vec2 _4965 = vec2(_5072.x ? _1780.uniforms.clip_polygon_points[_5062].xy.x : _1780.uniforms.clip_polygon_points[_5062].zw.x, _5072.y ? _1780.uniforms.clip_polygon_points[_5062].xy.y : _1780.uniforms.clip_polygon_points[_5062].zw.y) * _1780.uniforms.scale_factor;
-                                    float _4967 = _4965.y;
-                                    float _4969 = _4959.y;
-                                    float _4970 = _4967 - _4969;
-                                    float _4982 = _4732.y;
-                                    float _4995 = _4959.x;
-                                    if (((_4969 > _4982) != (_4967 > _4982)) && (_4732.x < ((((_4965.x - _4995) * (_4982 - _4969)) / ((abs(_4970) < 9.9999997473787516355514526367188e-05) ? ((_4970 < 0.0) ? (-9.9999997473787516355514526367188e-05) : 9.9999997473787516355514526367188e-05) : _4970)) + _4995)))
+                                    uint _4997 = _6816 + 1u;
+                                    uint _5003 = (_4997 < _4981) ? _4997 : _6815;
+                                    uint _5096 = _6816 / 2u;
+                                    bvec2 _5106 = bvec2((_6816 % 2u) == 0u);
+                                    vec2 _5009 = vec2(_5106.x ? _1869.uniforms.clip_polygon_points[_5096].xy.x : _1869.uniforms.clip_polygon_points[_5096].zw.x, _5106.y ? _1869.uniforms.clip_polygon_points[_5096].xy.y : _1869.uniforms.clip_polygon_points[_5096].zw.y) * _1869.uniforms.scale_factor;
+                                    uint _5112 = _5003 / 2u;
+                                    bvec2 _5122 = bvec2((_5003 % 2u) == 0u);
+                                    vec2 _5015 = vec2(_5122.x ? _1869.uniforms.clip_polygon_points[_5112].xy.x : _1869.uniforms.clip_polygon_points[_5112].zw.x, _5122.y ? _1869.uniforms.clip_polygon_points[_5112].xy.y : _1869.uniforms.clip_polygon_points[_5112].zw.y) * _1869.uniforms.scale_factor;
+                                    float _5017 = _5015.y;
+                                    float _5019 = _5009.y;
+                                    float _5020 = _5017 - _5019;
+                                    float _5032 = _4782.y;
+                                    float _5045 = _5009.x;
+                                    if (((_5019 > _5032) != (_5017 > _5032)) && (_4782.x < ((((_5015.x - _5045) * (_5032 - _5019)) / ((abs(_5020) < 9.9999997473787516355514526367188e-05) ? ((_5020 < 0.0) ? (-9.9999997473787516355514526367188e-05) : 9.9999997473787516355514526367188e-05) : _5020)) + _5045)))
                                     {
-                                        _6775 = !_6661;
+                                        _6936 = !_6818;
                                     }
                                     else
                                     {
-                                        _6775 = _6661;
+                                        _6936 = _6818;
                                     }
                                 }
-                                _6770 = _6661;
+                                _6931 = _6818;
                             }
-                            _6649 = _6648;
+                            _6806 = _6805;
                             break;
                         }
-                        int _6630 = 0;
-                        _6630 = 0;
-                        uint _5102 = 0u;
-                        int _6758 = 0;
-                        for (uint _6629 = 0u, _6631 = 0u; _6629 < _4717; _6631 = _5102, _6630 = _6758, _6629++)
+                        int _6787 = 0;
+                        _6787 = 0;
+                        uint _5152 = 0u;
+                        int _6919 = 0;
+                        for (uint _6786 = 0u, _6788 = 0u; _6786 < _4767; _6788 = _5152, _6787 = _6919, _6786++)
                         {
-                            _5102 = min(_1780.uniforms.clip_polygon_end_points[_6629 / 4u][_6629 % 4u], _4714);
-                            if (_5102 <= (_6631 + 1u))
+                            _5152 = min(_1869.uniforms.clip_polygon_end_points[_6786 / 4u][_6786 % 4u], _4764);
+                            if (_5152 <= (_6788 + 1u))
                             {
-                                _6758 = _6630;
+                                _6919 = _6787;
                                 continue;
                             }
-                            int _6634 = 0;
-                            _6634 = _6630;
-                            int _6765 = 0;
-                            for (uint _6632 = _6631; _6632 < _5102; _6634 = _6765, _6632++)
+                            int _6791 = 0;
+                            _6791 = _6787;
+                            int _6926 = 0;
+                            for (uint _6789 = _6788; _6789 < _5152; _6791 = _6926, _6789++)
                             {
-                                uint _5118 = _6632 + 1u;
-                                uint _5124 = (_5118 < _5102) ? _5118 : _6631;
-                                uint _5239 = _6632 / 2u;
-                                bvec2 _5249 = bvec2((_6632 % 2u) == 0u);
-                                vec2 _5130 = vec2(_5249.x ? _1780.uniforms.clip_polygon_points[_5239].xy.x : _1780.uniforms.clip_polygon_points[_5239].zw.x, _5249.y ? _1780.uniforms.clip_polygon_points[_5239].xy.y : _1780.uniforms.clip_polygon_points[_5239].zw.y) * _1780.uniforms.scale_factor;
-                                uint _5255 = _5124 / 2u;
-                                bvec2 _5265 = bvec2((_5124 % 2u) == 0u);
-                                vec2 _5136 = vec2(_5265.x ? _1780.uniforms.clip_polygon_points[_5255].xy.x : _1780.uniforms.clip_polygon_points[_5255].zw.x, _5265.y ? _1780.uniforms.clip_polygon_points[_5255].xy.y : _1780.uniforms.clip_polygon_points[_5255].zw.y) * _1780.uniforms.scale_factor;
-                                float _5138 = _5130.y;
-                                float _5140 = _4732.y;
-                                if (_5138 <= _5140)
+                                uint _5168 = _6789 + 1u;
+                                uint _5174 = (_5168 < _5152) ? _5168 : _6788;
+                                uint _5289 = _6789 / 2u;
+                                bvec2 _5299 = bvec2((_6789 % 2u) == 0u);
+                                vec2 _5180 = vec2(_5299.x ? _1869.uniforms.clip_polygon_points[_5289].xy.x : _1869.uniforms.clip_polygon_points[_5289].zw.x, _5299.y ? _1869.uniforms.clip_polygon_points[_5289].xy.y : _1869.uniforms.clip_polygon_points[_5289].zw.y) * _1869.uniforms.scale_factor;
+                                uint _5305 = _5174 / 2u;
+                                bvec2 _5315 = bvec2((_5174 % 2u) == 0u);
+                                vec2 _5186 = vec2(_5315.x ? _1869.uniforms.clip_polygon_points[_5305].xy.x : _1869.uniforms.clip_polygon_points[_5305].zw.x, _5315.y ? _1869.uniforms.clip_polygon_points[_5305].xy.y : _1869.uniforms.clip_polygon_points[_5305].zw.y) * _1869.uniforms.scale_factor;
+                                float _5188 = _5180.y;
+                                float _5190 = _4782.y;
+                                if (_5188 <= _5190)
                                 {
-                                    float _5144 = _5136.y;
-                                    int _6766 = 0;
-                                    if (_5144 > _5140)
+                                    float _5194 = _5186.y;
+                                    int _6927 = 0;
+                                    if (_5194 > _5190)
                                     {
-                                        float _5152 = _5130.x;
-                                        int _6767 = 0;
-                                        if ((((_5136.x - _5152) * (_5140 - _5138)) - ((_4732.x - _5152) * (_5144 - _5138))) > 0.0)
+                                        float _5202 = _5180.x;
+                                        int _6928 = 0;
+                                        if ((((_5186.x - _5202) * (_5190 - _5188)) - ((_4782.x - _5202) * (_5194 - _5188))) > 0.0)
                                         {
-                                            _6767 = _6634 + 1;
+                                            _6928 = _6791 + 1;
                                         }
                                         else
                                         {
-                                            _6767 = _6634;
+                                            _6928 = _6791;
                                         }
-                                        _6766 = _6767;
+                                        _6927 = _6928;
                                     }
                                     else
                                     {
-                                        _6766 = _6634;
+                                        _6927 = _6791;
                                     }
-                                    _6765 = _6766;
+                                    _6926 = _6927;
                                 }
                                 else
                                 {
-                                    float _5181 = _5136.y;
-                                    int _6768 = 0;
-                                    if (_5181 <= _5140)
+                                    float _5231 = _5186.y;
+                                    int _6929 = 0;
+                                    if (_5231 <= _5190)
                                     {
-                                        float _5189 = _5130.x;
-                                        int _6769 = 0;
-                                        if ((((_5136.x - _5189) * (_5140 - _5138)) - ((_4732.x - _5189) * (_5181 - _5138))) < 0.0)
+                                        float _5239 = _5180.x;
+                                        int _6930 = 0;
+                                        if ((((_5186.x - _5239) * (_5190 - _5188)) - ((_4782.x - _5239) * (_5231 - _5188))) < 0.0)
                                         {
-                                            _6769 = _6634 - 1;
+                                            _6930 = _6791 - 1;
                                         }
                                         else
                                         {
-                                            _6769 = _6634;
+                                            _6930 = _6791;
                                         }
-                                        _6768 = _6769;
+                                        _6929 = _6930;
                                     }
                                     else
                                     {
-                                        _6768 = _6634;
+                                        _6929 = _6791;
                                     }
-                                    _6765 = _6768;
+                                    _6926 = _6929;
                                 }
                             }
-                            _6758 = _6634;
+                            _6919 = _6791;
                         }
-                        _6649 = _6630 != 0;
+                        _6806 = _6787 != 0;
                         break;
                     } while(false);
-                    float _6651 = 0.0;
-                    uint _6652 = 0u;
-                    _6652 = 0u;
-                    _6651 = uintBitsToFloat(0x7f800000u /* inf */);
-                    uint _4749 = 0u;
-                    float _6771 = 0.0;
-                    for (uint _6650 = 0u; _6650 < _4717; _6652 = _4749, _6651 = _6771, _6650++)
+                    float _6808 = 0.0;
+                    uint _6809 = 0u;
+                    _6809 = 0u;
+                    _6808 = uintBitsToFloat(0x7f800000u /* inf */);
+                    uint _4799 = 0u;
+                    float _6932 = 0.0;
+                    for (uint _6807 = 0u; _6807 < _4767; _6809 = _4799, _6808 = _6932, _6807++)
                     {
-                        _4749 = min(_1780.uniforms.clip_polygon_end_points[_6650 / 4u][_6650 % 4u], _4714);
-                        if (_4749 <= (_6652 + 1u))
+                        _4799 = min(_1869.uniforms.clip_polygon_end_points[_6807 / 4u][_6807 % 4u], _4764);
+                        if (_4799 <= (_6809 + 1u))
                         {
-                            _6771 = _6651;
+                            _6932 = _6808;
                             continue;
                         }
-                        float _6655 = 0.0;
-                        _6655 = _6651;
-                        for (uint _6653 = _6652; _6653 < _4749; )
+                        float _6812 = 0.0;
+                        _6812 = _6808;
+                        for (uint _6810 = _6809; _6810 < _4799; )
                         {
-                            uint _4765 = _6653 + 1u;
-                            uint _4771 = (_4765 < _4749) ? _4765 : _6652;
-                            uint _5279 = _6653 / 2u;
-                            bvec2 _5289 = bvec2((_6653 % 2u) == 0u);
-                            vec2 _4777 = vec2(_5289.x ? _1780.uniforms.clip_polygon_points[_5279].xy.x : _1780.uniforms.clip_polygon_points[_5279].zw.x, _5289.y ? _1780.uniforms.clip_polygon_points[_5279].xy.y : _1780.uniforms.clip_polygon_points[_5279].zw.y) * _1780.uniforms.scale_factor;
-                            uint _5295 = _4771 / 2u;
-                            bvec2 _5305 = bvec2((_4771 % 2u) == 0u);
-                            vec2 _5314 = (vec2(_5305.x ? _1780.uniforms.clip_polygon_points[_5295].xy.x : _1780.uniforms.clip_polygon_points[_5295].zw.x, _5305.y ? _1780.uniforms.clip_polygon_points[_5295].xy.y : _1780.uniforms.clip_polygon_points[_5295].zw.y) * _1780.uniforms.scale_factor) - _4777;
-                            _6655 = min(_6655, length(_4732 - (_4777 + (_5314 * clamp(dot(_4732 - _4777, _5314) / max(dot(_5314, _5314), 9.9999997473787516355514526367188e-05), 0.0, 1.0)))));
-                            _6653++;
+                            uint _4815 = _6810 + 1u;
+                            uint _4821 = (_4815 < _4799) ? _4815 : _6809;
+                            uint _5329 = _6810 / 2u;
+                            bvec2 _5339 = bvec2((_6810 % 2u) == 0u);
+                            vec2 _4827 = vec2(_5339.x ? _1869.uniforms.clip_polygon_points[_5329].xy.x : _1869.uniforms.clip_polygon_points[_5329].zw.x, _5339.y ? _1869.uniforms.clip_polygon_points[_5329].xy.y : _1869.uniforms.clip_polygon_points[_5329].zw.y) * _1869.uniforms.scale_factor;
+                            uint _5345 = _4821 / 2u;
+                            bvec2 _5355 = bvec2((_4821 % 2u) == 0u);
+                            vec2 _5364 = (vec2(_5355.x ? _1869.uniforms.clip_polygon_points[_5345].xy.x : _1869.uniforms.clip_polygon_points[_5345].zw.x, _5355.y ? _1869.uniforms.clip_polygon_points[_5345].xy.y : _1869.uniforms.clip_polygon_points[_5345].zw.y) * _1869.uniforms.scale_factor) - _4827;
+                            _6812 = min(_6812, length(_4782 - (_4827 + (_5364 * clamp(dot(_4782 - _4827, _5364) / max(dot(_5364, _5364), 9.9999997473787516355514526367188e-05), 0.0, 1.0)))));
+                            _6810++;
                             continue;
                         }
-                        _6771 = _6655;
+                        _6932 = _6812;
                     }
-                    float _4808 = max(length(vec2(dFdxFine(_4523.x), dFdyFine(_4523.y))) * 0.5, 0.75);
-                    _6668 = smoothstep(_4808, -_4808, _6649 ? (-_6651) : _6651);
+                    float _4858 = max(length(vec2(dFdxFine(_4573.x), dFdyFine(_4573.y))) * 0.5, 0.75);
+                    _6825 = smoothstep(_4858, -_4858, _6806 ? (-_6808) : _6808);
                     break;
                 }
-                _6667 = 1.0;
+                _6824 = 1.0;
             }
-            _6666 = _6667;
+            _6823 = _6824;
         }
-        float _4830 = max((abs(dFdxFine(_6666)) + abs(dFdyFine(_6666))) * 0.5, 0.5);
-        _6668 = smoothstep(_4830, -_4830, _6666);
+        float _4880 = max((abs(dFdxFine(_6823)) + abs(dFdyFine(_6823))) * 0.5, 0.5);
+        _6825 = smoothstep(_4880, -_4880, _6823);
         break;
     } while(false);
-    vec4 _6906 = vec4(0.0);
-    if ((true && ((instances_1._data[input_instance_id].packed_flags & 16777216u) != 0u)) && (_4515 > 0.0))
+    vec4 _7067 = vec4(0.0);
+    if ((true && ((instances_1._data[input_instance_id].packed_flags & 16777216u) != 0u)) && (_4565 > 0.0))
     {
-        vec2 _4164 = input_local_pos - (vec2(instances_1._data[input_instance_id].shadow_offset_x, instances_1._data[input_instance_id].shadow_offset_y) * _1780.uniforms.scale_factor);
-        float _6705 = 0.0;
+        vec2 _4214 = input_local_pos - (vec2(instances_1._data[input_instance_id].shadow_offset_x, instances_1._data[input_instance_id].shadow_offset_y) * _1869.uniforms.scale_factor);
+        float _6864 = 0.0;
         do
         {
-            if (_3384)
+            if (_3447)
             {
-                bool _6299 = _4164.y < 0.0;
-                float _6313 = (_4164.x < 0.0) ? (_6299 ? _3354.x : _3354.w) : (_6299 ? _3354.y : _3354.z);
-                vec2 _6320 = (abs(_4164) - input_size) + vec2(_6313);
-                _6705 = (min(max(_6320.x, _6320.y), 0.0) + length(max(_6320, vec2(0.0)))) - _6313;
+                bool _6418 = _4214.y < 0.0;
+                float _6432 = (_4214.x < 0.0) ? (_6418 ? _3417.x : _3417.w) : (_6418 ? _3417.y : _3417.z);
+                vec2 _6439 = (abs(_4214) - input_size) + vec2(_6432);
+                _6864 = (min(max(_6439.x, _6439.y), 0.0) + length(max(_6439, vec2(0.0)))) - _6432;
                 break;
             }
             if (instances_1._data[input_instance_id].shape_type == 1u)
             {
-                _6705 = length(_4164) - min(input_size.x, input_size.y);
+                _6864 = length(_4214) - min(input_size.x, input_size.y);
                 break;
             }
             if (instances_1._data[input_instance_id].shape_type == 4u)
             {
-                float _6704 = 0.0;
+                float _6863 = 0.0;
                 do
                 {
-                    vec2 _6349 = max(input_size, vec2(0.001000000047497451305389404296875));
-                    float _6354 = length(_4164 / _6349);
-                    if (_6354 < 9.9999999747524270787835121154785e-07)
+                    vec2 _6468 = max(input_size, vec2(0.001000000047497451305389404296875));
+                    float _6473 = length(_4214 / _6468);
+                    if (_6473 < 9.9999999747524270787835121154785e-07)
                     {
-                        _6704 = -min(_6349.x, _6349.y);
+                        _6863 = -min(_6468.x, _6468.y);
                         break;
                     }
-                    _6704 = (_6354 - 1.0) / max(length(_4164 / (_6349 * _6349)) / _6354, 9.9999999747524270787835121154785e-07);
+                    _6863 = (_6473 - 1.0) / max(length(_4214 / (_6468 * _6468)) / _6473, 9.9999999747524270787835121154785e-07);
                     break;
                 } while(false);
-                _6705 = _6704;
+                _6864 = _6863;
                 break;
             }
-            _6705 = -1.0;
+            _6864 = -1.0;
             break;
         } while(false);
-        float _4185 = instances_1._data[input_instance_id].shadow_color.w * (_4515 * smoothstep(-max(instances_1._data[input_instance_id].shadow_blur * _1780.uniforms.scale_factor, 1.0), 0.0, _6705));
-        _6906 = vec4(instances_1._data[input_instance_id].shadow_color.xyz * _4185, _4185) * 1.0;
+        float _4235 = instances_1._data[input_instance_id].shadow_color.w * (_4565 * smoothstep(-max(instances_1._data[input_instance_id].shadow_blur * _1869.uniforms.scale_factor, 1.0), 0.0, _6864));
+        _7067 = vec4(instances_1._data[input_instance_id].shadow_color.xyz * _4235, _4235) * 1.0;
     }
     else
     {
-        _6906 = vec4(0.0);
+        _7067 = vec4(0.0);
     }
-    vec4 _4233 = _6906 * (_6628 * _6668);
-    if (_4233.w < 0.001000000047497451305389404296875)
+    vec4 _4283 = _7067 * (_6785 * _6825);
+    if (_4283.w < 0.001000000047497451305389404296875)
     {
         discard;
     }
-    _entryPointOutput = _4233;
+    _entryPointOutput = _4283;
 }
 

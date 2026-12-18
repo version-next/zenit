@@ -1196,11 +1196,11 @@ test("Steps: 连接线连贯（横向贯穿圆心 / 纵向末段贴圆圈）+ �
   const bg = px(h.rect.x + 2, h.rect.y + h.rect.h - 2);
   const distance = (p: number[]) => Math.abs(p[0] - bg[0]) + Math.abs(p[1] - bg[1]) + Math.abs(p[2] - bg[2]);
   const differs = (p: number[]) => distance(p) > 30;
-  // The connectors are 1 pt lines. At 2x one covers whole device pixels; at 1x it sits on a
-  // fractional position and is drawn into the one pixel it mostly covers, which the rounded centre
-  // can miss. So "drawn here" means: some device pixel the line's rect covers across its thickness
-  // differs from the background. Same rule at every scale, and an undrawn line still fails (all
-  // those pixels are background).
+  // The connectors are 1 pt lines. At 2x one covers whole device pixels; at 1x it can sit on a
+  // fractional position and shade two pixels partly, so the rounded centre is no reliable sample.
+  // "Drawn here" means: some device pixel the line's rect covers across its thickness differs from
+  // the background. Same rule at every scale, and an undrawn line still fails (all those pixels are
+  // background).
   const devicePx = (col: number, row: number) => {
     const i = (row * png.width + col) * png.channels;
     return [png.pixels[i], png.pixels[i + 1], png.pixels[i + 2]];

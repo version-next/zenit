@@ -226,6 +226,17 @@ int metal_cpu_flat_end_patch(void *raw,bool keep,void **out) {
         return rc==KERN_SUCCESS?0:2;
     }
 }
+// Device pixels the GPU vertex quad reaches past every SDF primitive
+// (kSdfQuadAaPadPx in sdf_primitives.metal). The GPU shades each pixel whose
+// centre the quad covers, so a fractional edge keeps its outer half-covered
+// pixel; a pixel-aligned edge gets zero coverage in the margin.
+#define CPU_FLAT_QUAD_AA_PAD 1.0f
+// Pixels a quad over (x,y,w,h) plus the margin shades, within the clip bounds.
+static void cpuFlatQuadSpan(const int cb[4],float x,float y,float w,float h,int out[4]){
+    const float p=CPU_FLAT_QUAD_AA_PAD;
+    out[0]=(int)fmaxf(cb[0],fminf(cb[2],ceilf(x-p-.5f)));out[1]=(int)fmaxf(cb[1],fminf(cb[3],ceilf(y-p-.5f)));
+    out[2]=(int)fmaxf(cb[0],fminf(cb[2],ceilf(x+w+p-.5f)));out[3]=(int)fmaxf(cb[1],fminf(cb[3],ceilf(y+h+p-.5f)));
+}
 // Rect and zero-radius shape clips use the same SDF/2x2-quad derivatives as
 // the Metal shaders. Fractional clip bounds must not be rounded to hard edges.
 static float cpuFlatDistance(const float r[4],float x,float y) {
@@ -314,9 +325,8 @@ int metal_cpu_flat_rect_bounds(void *raw,const float *rect,const float *clip,flo
     int cb[4];float mask[4];if(cpuFlatClip(f,clip,scale,cb,mask))return 2;
     float x=rect[0]*scale,y=rect[1]*scale,w=rect[2]*scale,h=rect[3]*scale;
     if(!isfinite(x+y+w+h)||w<0||h<0)return 2;
-    int x0=(int)fmaxf(cb[0],fminf(cb[2],ceilf(x-.5f))),y0=(int)fmaxf(cb[1],fminf(cb[3],ceilf(y-.5f)));
-    int x1=(int)fmaxf(cb[0],fminf(cb[2],ceilf(x+w-.5f))),y1=(int)fmaxf(cb[1],fminf(cb[3],ceilf(y+h-.5f)));
-    out[0]=x0;out[1]=y0;out[2]=x1-x0;out[3]=y1-y0;return 0;
+    int q[4];cpuFlatQuadSpan(cb,x,y,w,h,q);
+    out[0]=q[0];out[1]=q[1];out[2]=q[2]-q[0];out[3]=q[3]-q[1];return 0;
 }
 int metal_cpu_flat_rounded_shape_clip(void *raw,const float *rect,const float *radii,float scale,bool enabled) {
     ZenitCpuFlatFrame *f=(__bridge ZenitCpuFlatFrame *)raw;if(!f||!f.locked||!f.transaction)return 1;
@@ -443,6 +453,9 @@ int metal_cpu_flat_rect_rounded(void *raw,const float *rect,const float *radii,c
     int x1=(int)fmaxf(cb[0],fminf(cb[2],ceilf(x+w-.5f))),y1=(int)fmaxf(cb[1],fminf(cb[3],ceilf(y+h-.5f)));
     bool opaque=!rounded&&!direction&&color[3]==1&&mask[2]<0&&!f.hasShape&&
         x==roundf(x*.5f)*2&&y==roundf(y*.5f)*2&&w==roundf(w*.5f)*2&&h==roundf(h*.5f)*2;
+    // The opaque fill is pixel-aligned: its margin pixels have zero coverage, so it keeps the
+    // exact span. Every other rect is shaded over the GPU quad, margin included.
+    if(!opaque){int q[4];cpuFlatQuadSpan(cb,x,y,w,h,q);x0=q[0];y0=q[1];x1=q[2];y1=q[3];}
     const double profileStart=cpuFlatRectProfile?CACurrentMediaTime():0;
     uint64_t profileInterior=0,profileGradient=0,profileRowAa=0;
     if(f.needsInitialize){
@@ -568,8 +581,8 @@ int metal_cpu_flat_shadow(void *raw,const float *rect,const float *radii,const f
     // Vertex quad: the body expanded by 2*blur + |offset| (+ positive spread), logical.
     float expand=blur*2+fabsf(offsetX)+fabsf(offsetY)+fmaxf(spread,0);
     float qx=(rect[0]-expand)*scale,qy=(rect[1]-expand)*scale,qw=(rect[2]+expand*2)*scale,qh=(rect[3]+expand*2)*scale;
-    int x0=(int)fmaxf(cb[0],fminf(cb[2],ceilf(qx-.5f))),y0=(int)fmaxf(cb[1],fminf(cb[3],ceilf(qy-.5f)));
-    int x1=(int)fmaxf(cb[0],fminf(cb[2],ceilf(qx+qw-.5f))),y1=(int)fmaxf(cb[1],fminf(cb[3],ceilf(qy+qh-.5f)));
+    int q[4];cpuFlatQuadSpan(cb,qx,qy,qw,qh,q);
+    int x0=q[0],y0=q[1],x1=q[2],y1=q[3];
     if(f.needsInitialize)cpuFlatInitialize(f);
     f.dirty=true;
     float shape[4],shapeRadii[4];cpuFlatShapeSnapshot(f,shape,shapeRadii);
@@ -620,8 +633,8 @@ int metal_cpu_flat_rect_stops(void *raw,const float *rect,const float *radii,con
     int cb[4];float mask[4];if(cpuFlatClip(f,clip,scale,cb,mask))return 2;
     float x=rect[0]*scale,y=rect[1]*scale,w=rect[2]*scale,h=rect[3]*scale;
     if(!isfinite(x+y+w+h)||w<0||h<0)return 2;
-    int x0=(int)fmaxf(cb[0],fminf(cb[2],ceilf(x-.5f))),y0=(int)fmaxf(cb[1],fminf(cb[3],ceilf(y-.5f)));
-    int x1=(int)fmaxf(cb[0],fminf(cb[2],ceilf(x+w-.5f))),y1=(int)fmaxf(cb[1],fminf(cb[3],ceilf(y+h-.5f)));
+    int q[4];cpuFlatQuadSpan(cb,x,y,w,h,q);
+    int x0=q[0],y0=q[1],x1=q[2],y1=q[3];
     if(f.needsInitialize)cpuFlatInitialize(f);
     f.dirty=true;
     float shape[4],shapeRadii[4];cpuFlatShapeSnapshot(f,shape,shapeRadii);
@@ -847,8 +860,8 @@ int metal_cpu_flat_border_rect(void *raw,const float *rect,const float *radii,co
     innerRadii[0]=fmaxf(0,corners[0]-fmaxf(bw[0],bw[3]));innerRadii[1]=fmaxf(0,corners[1]-fmaxf(bw[0],bw[1]));
     innerRadii[2]=fmaxf(0,corners[2]-fmaxf(bw[2],bw[1]));innerRadii[3]=fmaxf(0,corners[3]-fmaxf(bw[2],bw[3]));
     for(unsigned k=0;k<4;k++)if(!isfinite(inner[k]))return 2;
-    int x0=(int)fmaxf(bounds[0],fminf(bounds[2],ceilf(body[0]-.5f))),y0=(int)fmaxf(bounds[1],fminf(bounds[3],ceilf(body[1]-.5f)));
-    int x1=(int)fmaxf(bounds[0],fminf(bounds[2],ceilf(body[0]+body[2]-.5f))),y1=(int)fmaxf(bounds[1],fminf(bounds[3],ceilf(body[1]+body[3]-.5f)));
+    int q[4];cpuFlatQuadSpan(bounds,body[0],body[1],body[2],body[3],q);
+    int x0=q[0],y0=q[1],x1=q[2],y1=q[3];
     // With transparent fill, a deep interior contributes exactly zero: both
     // outer and inner coverage are one. Leave a conservative corner/width band
     // plus two physical pixels for the shader's quad-derived AA footprint.

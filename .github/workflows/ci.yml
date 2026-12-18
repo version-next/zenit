@@ -199,40 +199,37 @@ jobs:
           zig build windows-arm64-gpu-resources-contract -Dwindows-gpu-contract-scope=all \
             -Doptimize=fast --prefix .ci-evidence/windows-arm64
 
-      # ── perf bench: run full + vs main baseline compare ──
-      # v0.2-P1 intro; plan gate force each phase must pass regression < 15%.
-      # baseline file src/bench/baselines/main.json (each v0.2 phase accept by
-      # maintainer update; PR vs main compare, exceed threshold block merge).
+      # ── perf bench: this commit against its base, both measured on this runner ──
+      # Absolute timings only compare on one machine (a runner reads 30-150% slower than the
+      # developer baseline in src/bench/baselines/main.json on unchanged code), so the gate builds
+      # the base commit's benchmarks here: the PR base, else the commit this push started from.
+      # A regression over 15% is re-run before it fails (18/62 cases jitter >15% on one sample).
       - name: Run perf benchmarks
         env:
           ZENIT_BENCH_COMMIT: ${{ github.sha }}
         run: |
-          ZENIT_BENCH_HOST="$(uname -m)-$(sw_vers -productVersion)"
+          ZENIT_BENCH_HOST="$(bash scripts/bench_host.sh)"
           export ZENIT_BENCH_HOST
           mkdir -p .bench-output
           zig build bench -- json=.bench-output/current.json
 
-      # BENCH_RERUN_CMD: exceed bench auto re-test confirm, fall back as outlier.
-      # Real bench has 18/62 jitter > 15% (a11y_tree_children_50 jitter 87%),
-      # no re-test must cycle fake red -- fake red train all people ignore gate.
-      - name: Compare bench vs main baseline
+      - name: Compare bench against the base commit on this runner
         env:
           BENCH_RERUN_CMD: 'zig build bench -- json=%OUT%'
           ZENIT_BENCH_COMMIT: ${{ github.sha }}
+          BENCH_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          ZENIT_BENCH_HOST="$(uname -m)-$(sw_vers -productVersion)"
+          ZENIT_BENCH_HOST="$(bash scripts/bench_host.sh)"
           export ZENIT_BENCH_HOST
-          test -s src/bench/baselines/main.json
-          bash scripts/check_bench_regression.sh \
-            src/bench/baselines/main.json \
-            .bench-output/current.json \
-            15
+          bash scripts/bench_against_base.sh "$BENCH_BASE" .bench-output/current.json 15
 
       - name: Upload bench results artifact
         uses: actions/upload-artifact@v4
         with:
           name: bench-${{ github.sha }}
-          path: .bench-output/current.json
+          path: |
+            .bench-output/current.json
+            .bench-output/base.json
           retention-days: 30
 
       - name: Upload framework check evidence

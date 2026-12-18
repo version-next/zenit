@@ -375,6 +375,7 @@
         "scripts/test_public_source_contract.sh",
         "scripts/capture_counter.sh",
         "scripts/check_a11y.sh",
+        "scripts/bench_host.sh",
         "scripts/check_bench_regression.sh",
         "scripts/check_ci_contract.sh",
         "scripts/check_compile_errors.sh",

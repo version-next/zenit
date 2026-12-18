@@ -507,6 +507,33 @@ inline void composite_premul(thread float4& dst, float4 src) {
 // Vertex shader
 // ============================================================================
 
+/// Device pixels the vertex quad reaches past the shape and its shadows on every side. Fill
+/// coverage is non-zero up to 0.5 px outside an edge (the sdf_aa_width floor), but only pixels
+/// whose centres the quad covers are shaded: without the margin an edge between pixel centres
+/// dropped the outer half-covered pixel, and a 1 pt line on a half point at 1x lost half its
+/// ink. Pixel-aligned edges are unchanged: the margin's pixel centres lie 0.5 px or more
+/// outside and get zero coverage. The CPU raster (native/macos/cpu_flat.inc) and the HLSL port
+/// use the same margin.
+constant float kSdfQuadAaPadPx = 1.0;
+
+/// Logical expansion of an instance's quad (shadows plus the AA margin), shared by the vertex
+/// quad and the fragment's gradient UV so both describe the same quad.
+inline float sdf_quad_expand(InstanceData inst, constant ShadowParam* shadow_params, float s) {
+    // Arcs carry their start / end angles in the shadow offset slots and draw no shadow:
+    // their quad is the ring's bounds (growing angles must not stretch it).
+    float expand = inst.shape_type == 3u ? 0.0 : inst.shadow_blur * 2.0 + abs(inst.shadow_offset_x) + abs(inst.shadow_offset_y);
+    // bit 28: outer shadow has spread (noise_scale reused), positive spread expands quad.
+    if ((inst.packed_flags & (1u << 28u)) != 0u) expand += max(inst.noise_scale, 0.0);
+    // Dual shadow: quad must cover whichever layer has larger expansion, else second shadow's
+    // large blur gets hard-cut at quad edge (bright rect rim around panel).
+    if ((inst.packed_flags & (1u << 25u)) != 0u) {
+        ShadowParam s2v = shadow_params[inst.shadow2_index];
+        float expand2 = s2v.blur * 2.0 + abs(s2v.offset_x) + abs(s2v.offset_y);
+        expand = max(expand, expand2);
+    }
+    return expand + kSdfQuadAaPadPx / s;
+}
+
 // kRing: shadow-only instances emit '4 rects (24 verts) = expanded quad minus inner hole'.
 // Hole = body shrunk (max radius + 2 physical px): body SDF <= -2px inside, fill coverage
 // is constant 1, shadow * (1 - fill_alpha) = 0, so output is already zero. kClip: clamp quad
@@ -538,19 +565,7 @@ inline VertexOutput sdf_vertex_impl(
 
     // Instance coords logical pixels, multiply by scale_factor to physical pixels.
     float s = uniforms.scale_factor;
-
-    // Arcs carry their start / end angles in the shadow offset slots and draw no shadow:
-    // their quad is the ring's bounds (growing angles must not stretch it).
-    float expand = inst.shape_type == 3u ? 0.0 : inst.shadow_blur * 2.0 + abs(inst.shadow_offset_x) + abs(inst.shadow_offset_y);
-    // bit 28: outer shadow has spread (noise_scale reused), positive spread expands quad.
-    if ((inst.packed_flags & (1u << 28u)) != 0u) expand += max(inst.noise_scale, 0.0);
-    // Dual shadow: quad must cover whichever layer has larger expansion, else second shadow's
-    // large blur gets hard-cut at quad edge (bright rect rim around panel).
-    if ((inst.packed_flags & (1u << 25u)) != 0u) {
-        ShadowParam s2v = shadow_params[inst.shadow2_index];
-        float expand2 = s2v.blur * 2.0 + abs(s2v.offset_x) + abs(s2v.offset_y);
-        expand = max(expand, expand2);
-    }
+    float expand = sdf_quad_expand(inst, shadow_params, s);
 
     float2 pos = (inst.rect.xy - expand) * s;
     float2 size = (inst.rect.zw + expand * 2.0) * s;
@@ -818,31 +833,31 @@ inline float4 sdf_fragment_impl(
         float4 fill = inst.fill_color;
         if (gradient_dir > 0u) {
             float t = 0.0;
+            // The quad's UV mapped back onto the rect (the quad is expanded by the shadows and
+            // the AA margin; see sdf_quad_expand), so every gradient kind is laid out on the rect.
+            const float quad_expand = sdf_quad_expand(inst, shadow_params, s);
+            const float2 rect_uv = (in.uv * (inst.rect.zw + quad_expand * 2.0) - float2(quad_expand)) / max(inst.rect.zw, float2(0.001));
 
             if (gradient_dir == 4u) {
-                // Radial gradient: use raw UV, no shadow expand.
+                // Radial gradient, in rect UV.
                 // shadow_offset_x/y reused as center offset (UV space, default 0,0=center 0.5,0.5).
                 float2 center_uv = float2(0.5 + inst.shadow_offset_x, 0.5 + inst.shadow_offset_y);
                 // bit 29: custom ellipse radii (UV units; CSS radial-gradient(rx ry at cx cy)).
                 if ((inst.packed_flags & (1u << 29u)) != 0u) {
                     float2 rr = max(float2(inst.noise_scale, inst.noise_intensity), float2(1e-4));
-                    t = length((in.uv - center_uv) / rr);
+                    t = length((rect_uv - center_uv) / rr);
                 } else {
-                    t = length(in.uv - center_uv) * 2.0;
+                    t = length(rect_uv - center_uv) * 2.0;
                 }
             } else if (gradient_dir == 5u) {
-                // Conic gradient: use raw UV, no shadow expand.
+                // Conic gradient, in rect UV.
                 // _ext_reserved reused as start angle (bitcast float, radians).
                 float start_angle = as_type<float>(inst._ext_reserved);
-                float angle = atan2(in.uv.y - 0.5, in.uv.x - 0.5) - start_angle;
+                float angle = atan2(rect_uv.y - 0.5, rect_uv.x - 0.5) - start_angle;
                 t = fract(angle / (2.0 * M_PI_F) + 0.5);
             } else {
-                // Linear gradient (vert/horiz/diag): same quad expansion as the vertex stage.
-                float expand = inst.shape_type == 3u ? 0.0 : inst.shadow_blur * 2.0 + abs(inst.shadow_offset_x) + abs(inst.shadow_offset_y);
-                float2 orig_size = inst.rect.zw;
-                float2 expanded_size = orig_size + expand * 2.0;
-                float2 remap_uv = (in.uv * expanded_size - float2(expand)) / max(orig_size, float2(0.001));
-                remap_uv = clamp(remap_uv, 0.0, 1.0);
+                // Linear gradient (vert/horiz/diag), padded at the rect's edges.
+                float2 remap_uv = clamp(rect_uv, 0.0, 1.0);
                 if      (gradient_dir == 1u) t = remap_uv.y;
                 else if (gradient_dir == 2u) t = remap_uv.x;
                 else                         t = (remap_uv.x + remap_uv.y) * 0.5;
