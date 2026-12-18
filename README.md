@@ -27,7 +27,7 @@ front so nobody has to guess.
 Because of that, we don't treat "it compiles and looks right" as evidence. What
 CI actually checks:
 
-- About 2,700 deterministic unit tests (`zig build test`), plus a separate run
+- About 5,400 deterministic unit tests (`zig build test`), plus a separate run
   on a null GPU backend and one against a real Metal device.
 - An allocation-failure campaign (`zig build test-allocation-campaign`) that
   fails each allocation in turn and checks for leaks and broken state, not just

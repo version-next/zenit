@@ -14,24 +14,25 @@
 const std = @import("std");
 const icons = @import("zenit_system_icons");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const theme = core.theme;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Source = reactive.Source;
 const Model = reactive.Model;
 const Handler = core.Handler;
-const bind_mod = @import("../../bind.zig");
+const hooks = @import("core").internal.hooks;
+const bind_mod = @import("core").internal.bind;
 const popover_mod = @import("../popover/mod.zig");
 const input_mod = @import("../input/mod.zig");
 const TextInputState = input_mod.TextInputState;
 const sm = @import("../select_headless/state_machine.zig");
-const events = @import("../../events.zig");
+const events = @import("core").internal.events;
 const KeyCode = events.KeyCode;
 const Modifiers = events.Modifiers;
 const EventResult = events.EventResult;
@@ -61,6 +62,7 @@ pub const ComboBoxProps = struct {
     placeholder: Source([]const u8) = .{ .value = "Type to search…" },
     label_text: Source([]const u8) = .{ .value = "" },
     width: f32 = 240,
+    panel_width: @import("../select/mod.zig").PanelWidth = .content,
     max_dropdown_height: f32 = 280,
     disabled: Source(bool) = .{ .value = false },
     /// Committed option value (null = unselected)
@@ -100,6 +102,7 @@ const comboHighlightBg = styles.comboHighlightBg;
 pub const ComboBoxState = struct {
     cx: *Cx,
     tokens: *const theme.ThemeTokens,
+    theme_source: *Signal(*const theme.ThemeTokens),
     value: reactive.Bound(?[]const u8),
     open: reactive.Bound(bool),
     disabled: Source(bool),
@@ -124,6 +127,8 @@ pub const ComboBoxState = struct {
     /// cleared at start)
     options: []const ComboOption = &.{},
     item_nodes: []*Node = &.{},
+    item_contexts: []ItemClickCtx = &.{},
+    hovered_index: ?usize = null,
     /// Selected index derived from value
     selected_index: ?usize = null,
     shown_open: bool = false,
@@ -169,6 +174,15 @@ pub const ComboBoxState = struct {
     // ---- View ----
 
     fn viewEffect(self: *ComboBoxState) void {
+        const tokens = self.theme_source.get();
+        if (tokens != self.tokens) {
+            self.tokens = tokens;
+            if (self.empty_node.children.items[0].getText()) |old| {
+                var text = old;
+                text.color = tokens.tokens.color.fg_tertiary;
+                self.empty_node.children.items[0].setText(text);
+            }
+        }
         self.applyView(true);
     }
 
@@ -197,7 +211,10 @@ pub const ComboBoxState = struct {
         self.selected_index = if (v) |s| self.indexOf(s) else null;
         if (closing) self.discardQuery() else self.syncInputText();
         if (opening and self.filter_reset_pending) _ = applyFilter(self, "");
-        if (!open) self.nav.highlight_index = null;
+        if (!open) {
+            self.nav.highlight_index = null;
+            self.hovered_index = null;
+        }
         // The closing panel keeps its highlighted row while it fades out; the next open repaints.
         if (closing) {
             syncComboA11y(self);
@@ -282,6 +299,8 @@ pub const ComboBoxState = struct {
         // Let runtime stop referencing previous round's nodes/array
         self.options = &.{};
         self.item_nodes = &.{};
+        self.item_contexts = &.{};
+        self.hovered_index = null;
         self.nav_options_len = 0;
         self.nav.highlight_index = null;
         const cx = self.cx;
@@ -291,9 +310,10 @@ pub const ComboBoxState = struct {
         try child.adoptResource(@ptrCast(parts), Parts.destroy);
         parts.nodes = try a.alloc(*Node, opts.len);
         parts.clicks = try a.alloc(ItemClickCtx, opts.len);
-        try view.mount(child, cx, container, view.items(RowCtx{ .state = self, .parts = parts }, opts, rowElement));
+        try view.mountScoped(child, cx, container, view.items(RowCtx{ .state = self, .parts = parts }, opts, rowElement));
         self.options = opts;
         self.item_nodes = parts.nodes;
+        self.item_contexts = parts.clicks;
         _ = applyFilter(self, self.input_state.getText());
         self.applyView(false);
     }
@@ -325,11 +345,20 @@ pub const ComboBoxState = struct {
             view.attrs(.{ .style = core.BoxStyle{ .width = .{ .grow = .{} } } }, view.text(.{ .style = comboItemTextStyle(opt.disabled, t) }, opt.label)),
             view.icon(.{ .style = .{ .width = check_px, .height = check_px, .opacity = 0 }, .tint = t.tokens.color.selection_fg }, icons.check),
         }));
+        errdefer cx.destroyDetached(item);
         parts.nodes[i] = item;
         parts.clicks[i] = .{ .state = self, .index = i };
         item.behavior.events.event_context = @ptrCast(&parts.clicks[i]);
         item.behavior.events.on_event = onItemEvent;
         if (!opt.disabled) {
+            const pressed = try hooks.usePressed(scope, cx, item);
+            parts.clicks[i].pressed = pressed;
+            try scope.createEffect(.{ .pressed = pressed, .item = &parts.clicks[i] }, struct {
+                fn update(c: anytype) void {
+                    _ = c.pressed.get();
+                    paintOption(c.item.state, c.item.index);
+                }
+            }.update);
             if (item.behavior.interaction.a11y) |*a| a.item_selection = .{ .context = @ptrCast(&parts.clicks[i]), .set = setAccessibleItemSelection };
         }
         return item;
@@ -346,6 +375,13 @@ pub const ComboBoxResult = struct {
     /// Open signal (null when ui.split)
     open: ?*Signal(bool),
     state: *ComboBoxState,
+
+    pub const public_parts = .{
+        .wrapper = core.PartAccess{ .test_id = true, .style = true },
+        .input = core.PartAccess{ .test_id = true, .style = true },
+        .panel = core.PartAccess{ .test_id = true, .style = true },
+    };
+
     /// `ui.view` integration (see src/ui/view_parts.zig).
     pub fn viewParts(self: ComboBoxResult) core.ViewParts {
         return .{ .root = self.wrapper };
@@ -355,6 +391,7 @@ pub const ComboBoxResult = struct {
 const ItemClickCtx = struct {
     state: *ComboBoxState,
     index: usize,
+    pressed: ?*Signal(bool) = null,
 };
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -393,6 +430,7 @@ fn applyFilter(state: *ComboBoxState, filter: []const u8) usize {
     state.empty_node.setDisplay(if (matched == 0) .flex else .none);
     // After filter change old highlight index invalid (item might be filtered)
     state.nav.highlight_index = null;
+    state.hovered_index = null;
     applyHighlightStyles(state);
     state.panel.markLayoutDirty();
     return matched;
@@ -400,27 +438,42 @@ fn applyFilter(state: *ComboBoxState, filter: []const u8) usize {
 
 /// Paint highlight bg to row node (only highlight has bg, rest transparent)
 fn applyHighlightStyles(state: *ComboBoxState) void {
-    const hi = state.highlightedIndex();
-    for (state.item_nodes, 0..) |item, i| {
-        const row_style = styles.optionStyle(state.tokens, state.selected_index == i).resolve(.{
-            .is_selected = state.selected_index == i,
-            .is_hovered = hi != null and hi.? == i,
-            .is_disabled = state.options[i].disabled,
-        });
-        const want = row_style.background.?;
-        if (item.children.items[0].getText()) |old| {
-            var text = old;
-            text.color = row_style.text_color.?;
-            item.children.items[0].setText(text);
-        }
-        item.setBackgroundRaw(want);
-        // The second child is the selected option's check icon.
-        if (item.children.items.len > 1) {
-            item.children.items[1].setOpacity(if (state.selected_index == i) 1 else 0);
-        }
-        item.markRenderDirty();
-    }
+    for (0..state.item_nodes.len) |i| paintOption(state, i);
     syncComboA11y(state);
+}
+
+fn paintOption(state: *ComboBoxState, i: usize) void {
+    if (i >= state.item_nodes.len) return;
+    const item = state.item_nodes[i];
+    const selected = state.selected_index == i;
+    const hovered = state.hovered_index == i;
+    const disabled = state.options[i].disabled or state.disabled.peek();
+    const focused = state.shown_open and state.highlightedIndex() == i and !disabled;
+    const pressed = if (state.item_contexts[i].pressed) |signal| signal.peek() and hovered else false;
+    const row_style = styles.optionStyle(state.tokens, selected).resolve(.{
+        .is_selected = selected,
+        .is_hovered = hovered or focused,
+        .is_pressed = pressed,
+        .is_disabled = disabled,
+    });
+    if (item.children.items[0].getText()) |old| {
+        var text = old;
+        text.color = row_style.text_color.?;
+        item.children.items[0].setText(text);
+    }
+    item.setBackground(row_style.background.?);
+    const outline = if (focused) styles.optionFocusOutline(state.tokens) else null;
+    if (!std.meta.eql(item.style.outline(), outline)) {
+        if (outline) |o| {
+            item.setStyleInline(state.cx.allocator, .{ .outline = o });
+        } else {
+            item.unsetStyleInline(.{ .outline = .{ .color = .TRANSPARENT } });
+        }
+    }
+    if (item.children.items.len > 1) {
+        _ = item.children.items[1].setTint(row_style.text_color.?);
+        item.children.items[1].setOpacity(if (selected) 1 else 0);
+    }
 }
 
 /// a11y state follows interaction: expanded with open,
@@ -497,7 +550,7 @@ fn comboKeyDown(key: KeyCode, _: Modifiers, context: ?*anyopaque) EventResult {
 
     switch (a) {
         .enter => {
-            if (state.highlightedIndex()) |idx| {
+            if (state.highlightedIndex() orelse state.hovered_index) |idx| {
                 commitIndex(state, idx);
             } else {
                 // No highlight + Enter: don't consume, let form submit etc. handle
@@ -577,19 +630,13 @@ fn onItemEvent(event: events.Event, context: ?*anyopaque) EventResult {
             return .stop;
         },
         .mouse_enter => {
-            for (ctx.state.nav_options_buf[0..ctx.state.nav_options_len], 0..) |nav_opt, visible_index| {
-                if (nav_opt.value == ctx.index and !nav_opt.disabled) {
-                    ctx.state.nav.highlight_index = @intCast(visible_index);
-                    applyHighlightStyles(ctx.state);
-                    return .handled;
-                }
-            }
+            ctx.state.hovered_index = ctx.index;
+            paintOption(ctx.state, ctx.index);
+            return .handled;
         },
         .mouse_leave => {
-            if (ctx.state.highlightedIndex() == ctx.index) {
-                ctx.state.nav.highlight_index = null;
-                applyHighlightStyles(ctx.state);
-            }
+            if (ctx.state.hovered_index == ctx.index) ctx.state.hovered_index = null;
+            paintOption(ctx.state, ctx.index);
             return .handled;
         },
         else => {},
@@ -611,13 +658,10 @@ const OwnedOptions = struct {
 /// (bg_primary panel + hover row).
 fn mountImpl(props: ComboBoxProps, scope: *Scope, cx: *Cx) !ComboBoxResult {
     const my_scope = try scope.childScope();
-    // Failure: dispose my_scope first (hook/resource destroyed at
-    // node lifetime) then free wrapper
-    var wrapper_node: ?*Node = null;
-    errdefer {
-        my_scope.dispose();
-        if (wrapper_node) |w| cx.freeNode(w);
-    }
+    // On failure dispose my_scope only: it cascades into the Popover scope, which frees its
+    // still-detached wrapper (Popover mount_ctx cleanup). Freeing the wrapper here as well is a
+    // double free.
+    errdefer my_scope.dispose();
     const allocator = cx.allocator;
     const t = cx.tokens;
     reactive.checkBorrow(my_scope, props.options);
@@ -641,22 +685,20 @@ fn mountImpl(props: ComboBoxProps, scope: *Scope, cx: *Cx) !ComboBoxResult {
         options = .{ .value = holder.items };
     }
 
-    // -- Popover (manual trigger; panel bottom_start anchored +
-    // follows trigger width) --
+    // The dropdown stays anchored while the input keeps keyboard focus.
     const pop = try popover_mod.Popover(.{
         .position = .bottom_start,
         .trigger = .manual,
+        .consume_outside_click = false,
         .offset = .{ .static = 4 },
-        .flip = false,
-        .width = props.width,
-        .match_trigger_width = true,
+        .width = if (props.panel_width == .trigger) props.width else null,
+        .match_trigger_width = props.panel_width == .trigger,
         .constrain_width_to_viewport = true,
         .max_height = props.max_dropdown_height,
         .open = pop_open,
         .on_open_change = props.on_open_change,
     }).mount(my_scope, cx);
-    wrapper_node = pop.wrapper;
-    pop.wrapper.meta.ownership.meta.component_name = "ComboBox";
+    pop.wrapper.component_name = "ComboBox";
 
     // ── State ──
     const state = try my_scope.allocator.create(ComboBoxState);
@@ -684,7 +726,7 @@ fn mountImpl(props: ComboBoxProps, scope: *Scope, cx: *Cx) !ComboBoxResult {
     pop.trigger.style.width = .{ .px = props.width };
     pop.trigger.style.height = .{ .fit = .{} };
     var input_result: input_mod.InputResult = undefined;
-    try view.mount(my_scope, cx, pop.trigger, view.capture(&input_result, input_mod.Input(.{
+    try view.mountScoped(my_scope, cx, pop.trigger, view.capture(&input_result, input_mod.Input(.{
         .value = initial_label orelse "",
         .placeholder = props.placeholder,
         .leading_icon_asset = icons.search,
@@ -731,7 +773,7 @@ fn mountImpl(props: ComboBoxProps, scope: *Scope, cx: *Cx) !ComboBoxResult {
     // (default collapsed)
     const Panel = struct { items_box: *Node = undefined, empty: *Node = undefined };
     var panel: Panel = .{};
-    try view.mount(my_scope, cx, pop.content, .{
+    try view.mountScoped(my_scope, cx, pop.content, .{
         view.capture(&panel.items_box, view.box(.{ .style = .{
             .width = .{ .grow = .{} },
             .height = .{ .fit = .{} },
@@ -749,6 +791,7 @@ fn mountImpl(props: ComboBoxProps, scope: *Scope, cx: *Cx) !ComboBoxResult {
     state.* = .{
         .cx = cx,
         .tokens = t,
+        .theme_source = try cx.themeSignal(),
         .value = value,
         .open = open,
         .disabled = props.disabled,
@@ -862,7 +905,7 @@ test "ComboBox: 过滤 + 点选写回输入框并提议 value / 关闭" {
         try testing.expectEqual(@as(f32, combo_item_height), item.style.height.px);
         try testing.expectEqual(@as(f32, 0), item.style.padding.top);
         try testing.expectEqual(@as(f32, 8), item.style.padding.left);
-        try testing.expect(item.style.overflow_hidden);
+        try testing.expect(item.style.clipsOverflow());
     }
 
     // Type "an" -> only Banana matches, panel opens

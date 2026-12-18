@@ -68,6 +68,14 @@ int zenit_gl_buffer_copy(ZenitGlBuffer *src, uint64_t src_offset, ZenitGlBuffer 
     return gl_result(d, diag, "glCopyBufferSubData");
 }
 
+int zenit_gl_storage_limit(ZenitGlDevice *d, uint64_t *limit, ZenitGlDiagnostic *diag) {
+    if (!limit) return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "storage_limit_output", 0);
+    int status = zenit_gl_make_current(d, diag); if (status) return status;
+    if (!d->storage_limit) d->api.gl_get_integer(0x90DE, &d->storage_limit);
+    *limit = (uint64_t)(uint32_t)d->storage_limit;
+    return gl_result(d, diag, "storage_limit");
+}
+
 struct ZenitGlTexture {
     ZenitGlDevice *device;
     uint32_t width, height, format, id, framebuffer;
@@ -95,10 +103,10 @@ static void pixel_end(ZenitGlDevice *d, int upload, const PixelState *s) {
     d->api.gl_pixel_store_i(upload ? 0x0CF4 : 0x0D04, s->skip_pixels);
     d->api.gl_bind_buffer(upload ? 0x88EC : 0x88EB, (uint32_t)s->buffer);
 }
-static uint32_t texture_external_format(uint32_t format) { return format == 1 ? 0x1903 : format == 3 ? 0x80E1 : 0x1908; }
+static uint32_t texture_external_format(uint32_t format) { return format == 1 ? 0x1903 : format == 3 ? 0x80E1 : format == 5 ? 0x1902 : 0x1908; }
 int zenit_gl_texture_create(ZenitGlDevice *d, uint32_t width, uint32_t height, uint32_t format, ZenitGlTexture **out, ZenitGlDiagnostic *diag) {
     if (out) *out = NULL;
-    if (!out || !width || !height || width > INT_MAX || height > INT_MAX || format < 1 || format > 4)
+    if (!out || !width || !height || width > INT_MAX || height > INT_MAX || format < 1 || format > 5)
         return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "texture_descriptor", 0);
     int status = zenit_gl_make_current(d, diag); if (status) return status;
     int max_size = 0; d->api.gl_get_integer(0x0D33, &max_size);
@@ -115,15 +123,16 @@ int zenit_gl_texture_create(ZenitGlDevice *d, uint32_t width, uint32_t height, u
     d->api.gl_gen_textures(1, &t->id);
     if (!t->id) { status = fail(diag, ZENIT_GL_API_FAILED, "glGenTextures", 0); goto restored; }
     d->api.gl_bind_texture(0x0DE1, t->id);
-    d->api.gl_tex_storage_2d(0x0DE1, 1, format == 1 ? 0x8229 : format == 4 ? 0x881A : 0x8058, (int)width, (int)height);
+    d->api.gl_tex_storage_2d(0x0DE1, 1, format == 1 ? 0x8229 : format == 4 ? 0x881A : format == 5 ? 0x8CAC : 0x8058, (int)width, (int)height);
     d->api.gl_tex_parameter_i(0x0DE1, 0x2801, 0x2601); d->api.gl_tex_parameter_i(0x0DE1, 0x2800, 0x2601);
     d->api.gl_tex_parameter_i(0x0DE1, 0x2802, 0x812F); d->api.gl_tex_parameter_i(0x0DE1, 0x2803, 0x812F);
-    d->api.gl_tex_sub_image_2d(0x0DE1, 0, 0, 0, (int)width, (int)height, texture_external_format(format), format == 4 ? 0x140B : 0x1401, zero);
+    d->api.gl_tex_sub_image_2d(0x0DE1, 0, 0, 0, (int)width, (int)height, texture_external_format(format),
+        format == 4 ? 0x140B : format == 5 ? 0x1406 : 0x1401, zero);
     status = gl_result(d, diag, "texture_storage_and_initialization"); if (status) goto restored;
     d->api.gl_gen_framebuffers(1, &t->framebuffer);
     if (!t->framebuffer) { status = fail(diag, ZENIT_GL_API_FAILED, "glGenFramebuffers", 0); goto restored; }
     d->api.gl_bind_framebuffer(0x8CA9, t->framebuffer);
-    d->api.gl_framebuffer_texture_2d(0x8CA9, 0x8CE0, 0x0DE1, t->id, 0);
+    d->api.gl_framebuffer_texture_2d(0x8CA9, format == 5 ? 0x8D00 : 0x8CE0, 0x0DE1, t->id, 0);
     uint32_t completeness = d->api.gl_check_framebuffer_status(0x8CA9);
     if (completeness != 0x8CD5) status = fail(diag, ZENIT_GL_API_FAILED, "texture_framebuffer_complete", completeness);
 restored:
@@ -157,7 +166,8 @@ int zenit_gl_texture_clear(ZenitGlTexture *t, const float rgba[4], ZenitGlDiagno
     unsigned char scissor = d->api.gl_is_enabled(0x0C11);
     d->api.gl_disable(0x0C11); d->api.gl_color_mask(1, 1, 1, 1);
     d->api.gl_bind_framebuffer(0x8CA9, t->framebuffer);
-    d->api.gl_clear_buffer_fv(0x1800, 0, rgba);
+    if (t->format == 5) { d->api.gl_depth_mask(1); d->api.gl_clear_buffer_fv(0x1801, 0, rgba); }
+    else d->api.gl_clear_buffer_fv(0x1800, 0, rgba);
     d->api.gl_bind_framebuffer(0x8CA9, (uint32_t)draw);
     d->api.gl_color_mask((unsigned char)mask[0], (unsigned char)mask[1], (unsigned char)mask[2], (unsigned char)mask[3]);
     if (scissor) d->api.gl_enable(0x0C11);
@@ -165,7 +175,7 @@ int zenit_gl_texture_clear(ZenitGlTexture *t, const float rgba[4], ZenitGlDiagno
 }
 int zenit_gl_texture_transfer(ZenitGlTexture *t, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
     uint8_t *bytes, size_t length, uint32_t stride, int upload, ZenitGlDiagnostic *diag) {
-    if (!t || !bytes || !width || !height || (upload != 0 && upload != 1) || x > t->width || width > t->width - x || y > t->height || height > t->height - y)
+    if (!t || t->format == 5 || !bytes || !width || !height || (upload != 0 && upload != 1) || x > t->width || width > t->width - x || y > t->height || height > t->height - y)
         return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "texture_transfer_region", 0);
     size_t row = (size_t)width * (t->format == 1 ? 1 : t->format == 4 ? 8 : 4);
     if (stride < row || height - 1 > (SIZE_MAX - row) / stride || length < (size_t)(height - 1) * stride + row || height > SIZE_MAX / row)
@@ -193,7 +203,7 @@ int zenit_gl_texture_transfer(ZenitGlTexture *t, uint32_t x, uint32_t y, uint32_
     free(packed); return status;
 }
 int zenit_gl_texture_copy(ZenitGlTexture *src, uint32_t x, uint32_t y, ZenitGlTexture *dst, uint32_t dx, uint32_t dy, uint32_t width, uint32_t height, ZenitGlDiagnostic *diag) {
-    if (!src || !dst || src->device != dst->device || src->format != dst->format || !width || !height ||
+    if (!src || !dst || src->device != dst->device || src->format != dst->format || src->format == 5 || !width || !height ||
         x > src->width || width > src->width - x || y > src->height || height > src->height - y ||
         dx > dst->width || width > dst->width - dx || dy > dst->height || height > dst->height - dy ||
         (src == dst && x < dx + width && dx < x + width && y < dy + height && dy < y + height))

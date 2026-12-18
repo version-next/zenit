@@ -26,11 +26,38 @@ require '^permissions:$' 'explicit least-privilege permissions'
 require '^concurrency:$' 'workflow concurrency policy'
 require 'cancel-in-progress:.*pull_request' 'main runs must not be auto-cancelled'
 require '^  required:$' 'aggregate required job'
-require 'needs: \[oss-boundary, storybook-e2e, windows-build\]' 'aggregate dependencies'
 require '^    if: always\(\)$' 'aggregate must run after failed/skipped dependencies'
-require 'test "\$CORE_RESULT" = success' 'core dependency fail-closed assertion'
-require 'test "\$E2E_RESULT" = success' 'E2E dependency fail-closed assertion'
-require 'test "\$WINDOWS_RESULT" = success' 'Windows build dependency fail-closed assertion'
+
+# Every job other than the aggregate gates it: listed in `required`'s needs, its result bound to a
+# variable, and that variable asserted to be success. A job added or split off without being wired
+# in fails here instead of silently falling out of branch protection.
+jobs=$(awk '/^jobs:$/ { in_jobs = 1; next }
+            in_jobs && /^[^ #]/ { in_jobs = 0 }
+            in_jobs && /^  [A-Za-z0-9_-]+:$/ { sub(/^  /, ""); sub(/:$/, ""); print }' "$WORKFLOW")
+for job in required framework-checks framework-tests storybook-e2e windows-build; do
+  if ! grep -qxF "$job" <<<"$jobs"; then
+    echo "CI contract missing: job $job" >&2
+    exit 1
+  fi
+done
+needs=$(grep -E '^    needs: \[.*\]$' "$WORKFLOW" | sed -E 's/^    needs: \[(.*)\]$/\1/' | tr -d ' ' | tr ',' '\n')
+while IFS= read -r job; do
+  [[ "$job" == required ]] && continue
+  if ! grep -qxF "$job" <<<"$needs"; then
+    echo "CI contract missing: the required job does not need $job" >&2
+    exit 1
+  fi
+  binding="\${{ needs.${job}.result }}"
+  var=$({ grep -F ": ${binding}" "$WORKFLOW" || true; } | sed -nE 's/^ *([A-Z][A-Z0-9_]*): .*/\1/p' | head -1)
+  if [[ -z "$var" ]]; then
+    echo "CI contract missing: the required job does not bind needs.${job}.result" >&2
+    exit 1
+  fi
+  if ! grep -qF "test \"\$${var}\" = success" "$WORKFLOW"; then
+    echo "CI contract missing: fail-closed assertion for $job (\$${var})" >&2
+    exit 1
+  fi
+done <<<"$jobs"
 require 'test -s src/bench/baselines/main\.json' 'benchmark baseline must exist'
 require 'bun e2e/golden_compare\.ts --self-test' 'visual comparator contract test'
 require 'bash scripts/test_bench_regression_contract\.sh' 'benchmark comparison contract test'
@@ -38,7 +65,7 @@ require 'python3 tools/generate_grapheme_data\.py --check' 'generated Unicode da
 require 'bash scripts/check_icon_architecture\.sh' 'icon provider architecture gate'
 require 'zig build gen-icons-lucide' 'Lucide generated module reproducibility gate'
 require 'zig build gen-component-index' 'component source index regeneration gate'
-require 'git diff --exit-code -- src/ui/component_index_generated\.zig' 'component source index drift must fail CI'
+require 'git diff --exit-code -- src/ui/devtools/component_index_generated\.zig' 'component source index drift must fail CI'
 require 'gen-icons-common' 'common Lucide icon reproducibility gate'
 require 'bash scripts/check_version_contract\.sh' 'version/tag/package identity contract'
 require 'zig build test-package-consumer' 'downstream package consumer gate'

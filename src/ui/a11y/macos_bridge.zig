@@ -464,6 +464,7 @@ fn validUtf8ChunkPrefix(bytes: []const u8) usize {
 /// return values are clamped down to scalar boundaries, matching NSString's
 /// behaviour for malformed half-surrogate range requests.
 fn utf16ForUtf8(client: core_types.TextInputClient, requested: usize) ?u64 {
+    if (client.utf16_for_utf8) |convert| return convert(client.context, requested);
     const total = client.text_len(client.context);
     const target = @min(requested, total);
     var byte_pos: usize = 0;
@@ -495,6 +496,7 @@ fn utf16ForUtf8(client: core_types.TextInputClient, requested: usize) ?u64 {
 }
 
 fn utf8ForUtf16(client: core_types.TextInputClient, requested: u64) ?u64 {
+    if (client.utf8_for_utf16) |convert| return convert(client.context, requested);
     const total = client.text_len(client.context);
     var byte_pos: usize = 0;
     var utf16_pos: u64 = 0;
@@ -1754,7 +1756,7 @@ test "macos_bridge: retained push preserves exact target flags priority and focu
     var labels = TestLabelCtx{ .map = std.AutoHashMap(u64, []const u8).init(testing.allocator) };
     defer labels.map.deinit();
     const text = "Danger";
-    const hash = std.hash.Wyhash.hash(0, text);
+    const hash = @import("trace").work_counters.hashText(0, text);
     try labels.map.put(hash, text);
     const id = AXId.node(.{ .index = 0, .generation = 0 });
     var ref = PushCxRef{ .window_id = 77, .label_ctx = &labels, .label_resolver = &TestLabelCtx.resolve };

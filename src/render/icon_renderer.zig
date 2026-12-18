@@ -10,7 +10,7 @@ const icon_shader_source: []const u8 = @import("shader_sources.zig").icon;
 const MAX_CLIP_POLYGON_POINTS = 32;
 const MAX_CLIP_POLYGON_CONTOURS = 8;
 
-const Uniforms = extern struct {
+pub const Uniforms = extern struct {
     viewport_size: [2]f32,
     scale_factor: f32,
     clip_shape_kind: u32 = 0,
@@ -304,6 +304,12 @@ pub const IconRenderer = struct {
         self.clip_polygon_points = @as([MAX_CLIP_POLYGON_POINTS][2]f32, @splat(.{ 0, 0 }));
         self.current_rect_clip = .{ 0, 0, -1, -1 };
         self.frame_index += 1;
+        // A burst may exceed the soft budget while all masks are in use. Repay
+        // that debt even if subsequent frames only hit the cache. Preserve the
+        // previous frame's working set to avoid rerasterizing hot oversized sets.
+        while (self.cache_bytes > MAX_CACHE_BYTES or self.cache.count() > MAX_CACHE_ENTRIES) {
+            if (!self.evictOldestBefore(self.frame_index -| 1)) break;
+        }
     }
 
     pub fn setViewport(self: *IconRenderer, width: f32, height: f32, scale: f32) void {
@@ -411,6 +417,7 @@ pub const IconRenderer = struct {
 
         try self.evictToFit(mask.pixels.len);
         const slot_id = try self.createMaskTexture(mask.width, mask.height, mask.pixels);
+        errdefer self.destroyTextureSlot(slot_id);
         try self.cache.put(key, .{
             .slot_id = slot_id,
             .bytes = mask.pixels.len,
@@ -422,26 +429,30 @@ pub const IconRenderer = struct {
 
     fn evictToFit(self: *IconRenderer, incoming_bytes: usize) !void {
         while ((self.cache.count() >= MAX_CACHE_ENTRIES or self.cache_bytes + incoming_bytes > MAX_CACHE_BYTES)) {
-            var oldest_key: ?IconMaskKey = null;
-            var oldest_frame: u64 = std.math.maxInt(u64);
-            var it = self.cache.iterator();
-            while (it.next()) |entry| {
-                // masks used this frame cannot be evicted: unflushed instances still reference by
-                // slot_id, and createMaskTexture immediately reuses freed slots -> those instances
-                // draw with new icon's mask (guarded like glyph_atlas.forceEvictOldestPage).
-                if (entry.value_ptr.last_used_frame >= self.frame_index) continue;
-                if (entry.value_ptr.last_used_frame < oldest_frame) {
-                    oldest_frame = entry.value_ptr.last_used_frame;
-                    oldest_key = entry.key_ptr.*;
-                }
-            }
-            // remainder all in use this frame: temporarily over budget, reclaim next frame
-            const key = oldest_key orelse return;
-            const removed = self.cache.fetchRemove(key) orelse return error.IconCacheExhausted;
-            self.destroyTextureSlot(removed.value.slot_id);
-            self.cache_bytes -|= removed.value.bytes;
-            self.stats.eviction_count += 1;
+            // Current-frame instances still refer to slot IDs until flush.
+            if (!self.evictOldestBefore(self.frame_index)) return;
         }
+    }
+
+    /// No allocation. Submitted GPU work retains its texture binding through
+    /// backend command ownership; only unflushed CPU slot references need protection.
+    fn evictOldestBefore(self: *IconRenderer, protected_frame: u64) bool {
+        var oldest_key: ?IconMaskKey = null;
+        var oldest_frame: u64 = std.math.maxInt(u64);
+        var it = self.cache.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.last_used_frame >= protected_frame) continue;
+            if (entry.value_ptr.last_used_frame < oldest_frame) {
+                oldest_frame = entry.value_ptr.last_used_frame;
+                oldest_key = entry.key_ptr.*;
+            }
+        }
+        const key = oldest_key orelse return false;
+        const removed = self.cache.fetchRemove(key) orelse return false;
+        self.destroyTextureSlot(removed.value.slot_id);
+        self.cache_bytes -|= removed.value.bytes;
+        self.stats.eviction_count += 1;
+        return true;
     }
 
     fn createMaskTexture(self: *IconRenderer, width: u32, height: u32, alpha_data: []const u8) !u32 {
@@ -631,4 +642,71 @@ test "snappedIconRect puts the mask on whole device pixels, one texel per pixel"
     const r3 = IconRenderer.snappedIconRect(7.1, 3.3, 28, 28, 1.75);
     try std.testing.expectApproxEqAbs(@round(r3[0] * 1.75), r3[0] * 1.75, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 16), r3[2], 1e-4);
+}
+
+test "icon cache: an allocation failure at any point of a miss releases the uploaded texture" {
+    // SKIP-REASON: deterministic allocation failures require the null GPU backend.
+    if (comptime gpu.backend_kind != .null_backend) return error.SkipZigTest;
+    const key = IconMaskKey{ .icon_id = 1, .rep_size = 16, .physical_width = 4, .physical_height = 4 };
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1) {
+        var device = gpu.Backend.Device{};
+        var r: IconRenderer = undefined;
+        try r.init(std.testing.allocator, &device);
+        defer r.deinit();
+        // Every allocation of the miss (mask raster, texture, slot table, cache) fails in turn.
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_at });
+        r.cache.deinit();
+        r.cache = std.AutoHashMap(IconMaskKey, CacheEntry).init(failing.allocator());
+        r.allocator = failing.allocator();
+        const result = r.acquireMaskTexture(key, .{ .size = 16, .shapes = &.{} });
+        if (!failing.has_induced_failure) {
+            _ = try result;
+            try std.testing.expectEqual(@as(u32, 1), r.cache.count());
+            // The sweep must have passed the GPU upload and the cache insertion.
+            try std.testing.expect(fail_at >= 2);
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+        try std.testing.expectEqual(@as(usize, 0), r.cache_bytes);
+        try std.testing.expectEqual(@as(u32, 0), r.cache.count());
+        for (r.textures.items) |slot| try std.testing.expect(slot == null);
+        // The next miss recovers with no stale slot.
+        failing.fail_index = std.math.maxInt(usize);
+        const recovered = try r.acquireMaskTexture(key, .{ .size = 16, .shapes = &.{} });
+        try std.testing.expect(r.textures.items[recovered] != null);
+        var live: usize = 0;
+        for (r.textures.items) |slot| live += @intFromBool(slot != null);
+        try std.testing.expectEqual(@as(usize, 1), live);
+        try std.testing.expectEqual(@as(usize, 16), r.cache_bytes);
+    }
+}
+
+test "icon cache repays cold budget debt without new misses and preserves recently used masks" {
+    // SKIP-REASON: deterministic texture ownership checks require null GPU objects.
+    if (comptime gpu.backend_kind != .null_backend) return error.SkipZigTest;
+    var device = gpu.Backend.Device{};
+    var r: IconRenderer = undefined;
+    try r.init(std.testing.allocator, &device);
+    defer r.deinit();
+    r.beginFrame(100, 100, 1);
+    const pixels: [16]u8 = @splat(255);
+    const key = IconMaskKey{ .icon_id = 1, .rep_size = 16, .physical_width = 4, .physical_height = 4 };
+    const slot = try r.createMaskTexture(4, 4, &pixels);
+    // Synthetic accounting avoids allocating 32 MiB just to exercise debt policy.
+    const debt = MAX_CACHE_BYTES + 1;
+    try r.cache.put(key, .{ .slot_id = slot, .bytes = debt, .last_used_frame = r.frame_index });
+    r.cache_bytes = debt;
+    r.beginFrame(100, 100, 1);
+    try std.testing.expect(r.textures.items[slot] != null); // previous frame is protected
+    for (0..3) |_| {
+        try std.testing.expectEqual(slot, try r.acquireMaskTexture(key, .{ .size = 16, .shapes = &.{} }));
+        r.beginFrame(100, 100, 1);
+        try std.testing.expect(r.textures.items[slot] != null);
+    }
+    try std.testing.expectEqual(@as(u64, 0), r.stats.rasterize_count);
+    r.beginFrame(100, 100, 1);
+    try std.testing.expect(r.textures.items[slot] == null); // now cold, no miss required
+    try std.testing.expectEqual(@as(usize, 0), r.cache_bytes);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.eviction_count);
 }

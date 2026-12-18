@@ -103,6 +103,39 @@ frames while another app uses the desktop. Set `ZENIT_E2E_BACKGROUND=0` to
 launch the suite in the foreground for inspection. Other test files keep
 their requested window mode.
 
+## Export live UI as `ui-tree/v1` JSON (`getUIJson`)
+
+`GET /ui_json` (and `POST /ui_json`) captures the live rendered window state as a normalized,
+flex-solver-verified `ui-tree/v1` JSON document — capturing any visible state including open
+modals/popovers, scrolled lists, sticky headers, transforms, theme tokens, shadows, gradients,
+glass `backdropBlur`, rich text `runs` (UTF-16 offsets), image assets, and inline `<svg>` vectors
+for icons and path shapes.
+
+```ts
+import { getUIJson } from "../zig-out/share/zenit/harness/client.ts";
+
+// Whole visible window as `ui-tree/v1` JSON:
+const uiTree = await getUIJson();
+
+// Scoped subtree, or write directly to disk:
+const panel = await getUIJson({ root: "sidebar.panel", visibleOnly: true, flatten: true });
+const saved = await getUIJson({ path: "/tmp/snapshot.ui.json" });
+```
+
+`POST /ui_json` accepts optional fields `{ "root": "<test_id>", "visible_only": true, "flatten": true, "path": "<file>" }`.
+Unlike `/tree`, `/ui_json` is not capped at the 256 KB inline result buffer (inline responses grow
+dynamically up to 32 MB, and `path` writes directly to disk with no wire cap).
+
+From the command line against any running `-Dtest-mode=true` app:
+
+```bash
+ZENIT_E2E_FILE_RPC_DIR="$rpc_dir" bun run tools/get_ui_json.ts --out /tmp/ui.json
+```
+
+The exported `ui-tree/v1` document is directly compatible with `libs/ui-tree` exporters
+(`uiTreeToPenSnapshot`, `uiTreeToFigmaScene`, `uiTreeToUiJson`, `renderUITreeHtml`) and can be
+used by AI to reconstruct live Zenit screens directly on a `.pen` canvas.
+
 ## Select a screenshot window
 
 `GET /windows` returns `{ windows: [{ window_id, native_id, bound, closing }] }`.

@@ -29,6 +29,13 @@ pub const PieceSummary = struct {
     last_line_chars: u32 = 0,
     /// longest row chars in subtree.
     longest_row_chars: u32 = 0,
+    /// UTF-16 code units (piece_stats.utf16Units). Lets native text-input
+    /// queries convert between UTF-8 and UTF-16 offsets in O(log N) instead of
+    /// decoding the document from its start.
+    utf16: usize = 0,
+    /// Code points that are not line breaks (piece_stats.textChars): the editor
+    /// status bar's character count in O(1) instead of rescanning the document.
+    text_chars: usize = 0,
 
     pub const ZERO: PieceSummary = .{};
 
@@ -44,6 +51,8 @@ pub const PieceSummary = struct {
         return .{
             .bytes = self.bytes + other.bytes,
             .lines = self.lines + other.lines,
+            .utf16 = self.utf16 + other.utf16,
+            .text_chars = self.text_chars + other.text_chars,
             // first_line_chars: self no newline, first extends to other.first_line.
             .first_line_chars = if (self.lines == 0)
                 self.first_line_chars +| other.first_line_chars
@@ -68,11 +77,15 @@ pub const TreePiece = struct {
     first_line_chars: u32 = 0,
     last_line_chars: u32 = 0,
     longest_row_chars: u32 = 0,
+    utf16: usize = 0,
+    text_chars: usize = 0,
 
     pub fn summary(self: TreePiece) PieceSummary {
         return .{
             .bytes = self.length,
             .lines = self.newline_count,
+            .utf16 = self.utf16,
+            .text_chars = self.text_chars,
             .first_line_chars = self.first_line_chars,
             .last_line_chars = self.last_line_chars,
             .longest_row_chars = self.longest_row_chars,
@@ -90,6 +103,8 @@ pub const TreePiece = struct {
             .first_line_chars = stats.first_line_chars,
             .last_line_chars = stats.last_line_chars,
             .longest_row_chars = stats.longest_row_chars,
+            .utf16 = piece_stats.utf16Units(text),
+            .text_chars = piece_stats.textChars(text),
         };
     }
 };
@@ -105,6 +120,13 @@ pub const ByteDim = struct {
 pub const LineDim = struct {
     pub fn fromSummary(s: PieceSummary) usize {
         return s.lines;
+    }
+};
+
+/// dimension: seek by UTF-16 code unit.
+pub const Utf16Dim = struct {
+    pub fn fromSummary(s: PieceSummary) usize {
+        return s.utf16;
     }
 };
 
@@ -377,12 +399,23 @@ pub const PieceTreeSnapshot = struct {
         };
     }
 
+    /// Pages are appended in offset order and never overlap, so binary search:
+    /// a linear walk was O(pages) per lookup (~2300 pages after 150 MB of pastes).
     fn getAddPageSlice(self: *const PieceTreeSnapshot, start: usize, len: usize) ?[]const u8 {
-        for (self.add_pages) |page| {
-            if (start < page.start or start >= page.start + page.data.len) continue;
-            const local_start = start - page.start;
-            if (len > page.data.len - local_start) return null;
-            return page.data[local_start .. local_start + len];
+        var lo: usize = 0;
+        var hi: usize = self.add_pages.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const page = self.add_pages[mid];
+            if (start < page.start) {
+                hi = mid;
+            } else if (start >= page.start + page.data.len) {
+                lo = mid + 1;
+            } else {
+                const local_start = start - page.start;
+                if (len > page.data.len - local_start) return null;
+                return page.data[local_start .. local_start + len];
+            }
         }
         return null;
     }
@@ -395,6 +428,16 @@ pub const PieceTree = struct {
     /// making every line lookup near EOF scan the whole file despite the
     /// SumTree carrying line summaries.
     const initial_piece_bytes: usize = 2 * 1024;
+    /// Same bound for inserted text. Inserts used to be cut at the add-page size
+    /// (64 KiB), so after pasting a large block every line lookup inside it
+    /// scanned up to 64 KiB byte by byte; the editor does several lookups per
+    /// visible row, which made scrolling through pasted text 30x slower than
+    /// through the loaded file. Must divide ADD_BUFFER_PAGE_SIZE so a piece
+    /// never straddles two add pages.
+    const inserted_piece_bytes: usize = initial_piece_bytes;
+    comptime {
+        std.debug.assert(ADD_BUFFER_PAGE_SIZE % inserted_piece_bytes == 0);
+    }
 
     tree: Tree,
     original_buffer: []const u8,
@@ -709,9 +752,59 @@ pub const PieceTree = struct {
         return self.tree.summary().bytes;
     }
 
+    /// UTF-16 offset of byte `offset`, O(log P + piece). An offset inside a
+    /// multi-byte scalar is clamped down to the scalar's start (what
+    /// NSTextInputClient expects); past the end is clamped to the end.
+    pub fn utf16OffsetOf(self: *const PieceTree, offset: usize) usize {
+        const total = self.totalLength();
+        var p = @min(offset, total);
+        var steps: usize = 0;
+        while (p > 0 and p < total and steps < 3) : (steps += 1) {
+            const chunk = self.getChunkAt(p) orelse break;
+            if (chunk.ptr[0] & 0xC0 != 0x80) break;
+            p -= 1;
+        }
+        if (p == 0) return 0;
+        if (p == total) return self.tree.summary().utf16;
+        const r = self.tree.seekWithSummary(ByteDim, p);
+        var units = r.preceding.utf16;
+        if (r.item) |piece| {
+            const buf = self.getPieceBuffer(piece) orelse return units;
+            units += piece_stats.utf16Units(buf[0..@min(r.offset_in_item, buf.len)]);
+        }
+        return units;
+    }
+
+    /// Byte offset of UTF-16 offset `units`, O(log P + piece). A unit inside a
+    /// surrogate pair is clamped down to the scalar's start; past the end is
+    /// clamped to the end. Inverse of `utf16OffsetOf` on scalar boundaries.
+    pub fn offsetOfUtf16(self: *const PieceTree, units: usize) usize {
+        const total = self.totalLength();
+        if (units == 0) return 0;
+        if (units >= self.tree.summary().utf16) return total;
+        const r = self.tree.seekWithSummary(Utf16Dim, units);
+        const piece = r.item orelse return total;
+        const buf = self.getPieceBuffer(piece) orelse return r.preceding.bytes;
+        const remaining = units - r.preceding.utf16;
+        var count: usize = 0;
+        for (buf, 0..) |b, i| {
+            const u = piece_stats.utf16UnitsOfByte(b);
+            if (u == 0) continue;
+            // Reached the target exactly, or it falls inside this scalar's pair.
+            if (count == remaining or count + u > remaining) return r.preceding.bytes + i;
+            count += u;
+        }
+        return r.preceding.bytes + buf.len;
+    }
+
     /// total lines O(1): newlines + 1.
     pub fn lineCount(self: *const PieceTree) usize {
         return self.tree.summary().lines + 1;
+    }
+
+    /// Code points other than line breaks in the whole text (piece_stats.textChars), O(1).
+    pub fn textCharCount(self: *const PieceTree) usize {
+        return self.tree.summary().text_chars;
     }
 
     /// longest row chars O(1): SumTree root summary direct read. align
@@ -1109,7 +1202,7 @@ pub const PieceTree = struct {
     fn pushInsertedPieces(self: *PieceTree, add_start: usize, text: []const u8) !void {
         var offset: usize = 0;
         while (offset < text.len) {
-            const chunk_len = @min(ADD_BUFFER_PAGE_SIZE, text.len - offset);
+            const chunk_len = @min(inserted_piece_bytes, text.len - offset);
             try self.tree.push(TreePiece.fromText(.add, add_start + offset, text[offset .. offset + chunk_len]));
             offset += chunk_len;
         }
@@ -1119,7 +1212,7 @@ pub const PieceTree = struct {
         var offset: usize = 0;
         var insert_idx = index;
         while (offset < text.len) {
-            const chunk_len = @min(ADD_BUFFER_PAGE_SIZE, text.len - offset);
+            const chunk_len = @min(inserted_piece_bytes, text.len - offset);
             try self.tree.insert(insert_idx, TreePiece.fromText(.add, add_start + offset, text[offset .. offset + chunk_len]));
             insert_idx += 1;
             offset += chunk_len;
@@ -1128,7 +1221,7 @@ pub const PieceTree = struct {
 
     fn insertedPieceCount(text_len: usize) usize {
         if (text_len == 0) return 0;
-        return (text_len + ADD_BUFFER_PAGE_SIZE - 1) / ADD_BUFFER_PAGE_SIZE;
+        return (text_len + inserted_piece_bytes - 1) / inserted_piece_bytes;
     }
 
     /// Scan text stats (aligns Zed TextSummary::from(str)).
@@ -2256,11 +2349,36 @@ test "PieceTree insertion accepts a borrowed add-buffer chunk across reallocatio
     defer pt.deinit();
     const content = (@as([("abcdef\n").len * (500)]u8, @bitCast(@as([500][("abcdef\n").len]u8, @splat(("abcdef\n").*)))) ++ "");
     try pt.insert(0, content);
+    // The chunk is one piece (inserted text is cut into bounded pieces), still large
+    // enough that re-inserting it grows, and so reallocates, the add buffer it borrows.
     const chunk = pt.getChunkAt(0).?;
+    try std.testing.expect(chunk.len > 0 and chunk.len <= content.len);
+    const chunk_len = chunk.len;
     try pt.insert(0, chunk.ptr[0..chunk.len]);
+    const expected = try std.mem.concat(std.testing.allocator, u8, &.{ content[0..chunk_len], content[0..] });
+    defer std.testing.allocator.free(expected);
     const buf = try std.testing.allocator.alloc(u8, pt.totalLength());
     defer std.testing.allocator.free(buf);
-    try std.testing.expectEqualStrings(content ++ content, try pt.getText(0, pt.totalLength(), buf));
+    try std.testing.expectEqualStrings(expected, try pt.getText(0, pt.totalLength(), buf));
+}
+
+test "PieceTree inserted text is cut into bounded pieces" {
+    // Line lookups scan inside one piece; a pasted block must not become 64 KiB pieces.
+    var pt = PieceTree.init(std.testing.allocator, std.testing.io);
+    defer pt.deinit();
+    const line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"; // 64 bytes
+    const big = try std.testing.allocator.alloc(u8, 3 * ADD_BUFFER_PAGE_SIZE + 100);
+    defer std.testing.allocator.free(big);
+    for (big, 0..) |*b, i| b.* = line[i % line.len];
+    try pt.insert(0, "head\n");
+    try pt.insert(pt.totalLength(), big);
+    var it = pt.tree.iterator();
+    while (it.next()) |piece| try std.testing.expect(piece.length <= 4 * 1024);
+    // Lookups stay correct across piece boundaries.
+    const lines_in_big = std.mem.count(u8, big, "\n");
+    try std.testing.expectEqual(@as(usize, 1 + lines_in_big + 1), pt.lineCount());
+    try std.testing.expectEqual(@as(usize, 5 + 64 * 1000), pt.lineToOffset(1 + 1000));
+    try std.testing.expectEqual(@as(usize, 1 + 1000), pt.offsetToLine(5 + 64 * 1000));
 }
 
 // ========================================================================
@@ -2906,4 +3024,100 @@ test "PieceTree public edits never retain zero-byte pieces" {
         _ = try snapshot.getText(0, bytes, &buffer);
         _ = try tree.getText(0, bytes, &buffer);
     }
+}
+
+/// Reference: UTF-16 offset of `p` by decoding `text` from the start (clamped
+/// down to the scalar containing `p`), the semantics native text input uses.
+fn referenceUtf16Of(text: []const u8, p: usize) usize {
+    var units: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch unreachable;
+        if (i + len > p) return units;
+        const cp = std.unicode.utf8Decode(text[i .. i + len]) catch unreachable;
+        units += if (cp > 0xFFFF) 2 else 1;
+        i += len;
+    }
+    return units;
+}
+
+fn referenceOffsetOfUtf16(text: []const u8, want: usize) usize {
+    var units: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (units == want) return i;
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch unreachable;
+        const cp = std.unicode.utf8Decode(text[i .. i + len]) catch unreachable;
+        const u: usize = if (cp > 0xFFFF) 2 else 1;
+        if (units + u > want) return i;
+        units += u;
+        i += len;
+    }
+    return text.len;
+}
+
+fn expectUtf16Mapping(pt: *const PieceTree, alloc: Allocator) !void {
+    const text = try alloc.alloc(u8, pt.totalLength());
+    defer alloc.free(text);
+    _ = try pt.getText(0, text.len, text);
+    for (0..text.len + 2) |p| {
+        try std.testing.expectEqual(referenceUtf16Of(text, p), pt.utf16OffsetOf(p));
+    }
+    const total16 = referenceUtf16Of(text, text.len);
+    try std.testing.expectEqual(total16, pt.tree.summary().utf16);
+    for (0..total16 + 2) |u| {
+        try std.testing.expectEqual(referenceOffsetOfUtf16(text, u), pt.offsetOfUtf16(u));
+    }
+}
+
+test "textCharCount tracks inserts and deletes without rescanning" {
+    const piece_stats_mod = @import("piece_stats.zig");
+    var pt = try PieceTree.initFromBuffer(std.testing.allocator, std.testing.io, "héllo\r\nwörld 😀\n");
+    defer pt.deinit();
+    var reference: std.ArrayListUnmanaged(u8) = .empty;
+    defer reference.deinit(std.testing.allocator);
+    try reference.appendSlice(std.testing.allocator, "héllo\r\nwörld 😀\n");
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    const inserts = [_][]const u8{ "中文", "\n", "x", "😀😀", "\r\n", "ab\ncd" };
+    for (0..300) |_| {
+        if (r.boolean() or reference.items.len < 8) {
+            const text = inserts[r.uintLessThan(usize, inserts.len)];
+            // 只在码点边界插入
+            var pos = r.uintAtMost(usize, reference.items.len);
+            while (pos < reference.items.len and reference.items[pos] & 0xC0 == 0x80) pos += 1;
+            try pt.insert(pos, text);
+            try reference.insertSlice(std.testing.allocator, pos, text);
+        } else {
+            var start = r.uintLessThan(usize, reference.items.len);
+            while (start > 0 and reference.items[start] & 0xC0 == 0x80) start -= 1;
+            var end = @min(reference.items.len, start + 1 + r.uintLessThan(usize, 6));
+            while (end < reference.items.len and reference.items[end] & 0xC0 == 0x80) end += 1;
+            try pt.delete(start, end - start);
+            reference.replaceRangeAssumeCapacity(start, end - start, &.{});
+        }
+        try std.testing.expectEqual(piece_stats_mod.textChars(reference.items), pt.textCharCount());
+    }
+}
+
+test "PieceTree UTF-16 offsets match a full decode across split scalars and edits" {
+    const alloc = std.testing.allocator;
+    // Odd-length unit so multi-byte scalars straddle the 2 KiB piece cuts.
+    const unit = "ab中文😀\né😀x\n";
+    var content: std.ArrayListUnmanaged(u8) = .empty;
+    defer content.deinit(alloc);
+    for (0..400) |_| try content.appendSlice(alloc, unit);
+
+    var pt = try PieceTree.initFromBuffer(alloc, std.testing.io, content.items);
+    defer pt.deinit();
+    try expectUtf16Mapping(&pt, alloc);
+
+    // Inserted (add-buffer) pieces, in the middle of a scalar-aligned spot.
+    try pt.insert(5, content.items[0 .. unit.len * 300]);
+    try expectUtf16Mapping(&pt, alloc);
+    // Delete a range that ends on a scalar boundary and splits pieces.
+    try pt.delete(3000, unit.len * 7);
+    try expectUtf16Mapping(&pt, alloc);
+    try pt.insert(pt.totalLength(), "尾😀");
+    try expectUtf16Mapping(&pt, alloc);
 }

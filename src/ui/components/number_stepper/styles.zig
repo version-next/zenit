@@ -1,5 +1,5 @@
 //! NumberStepper style layer.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 
 pub fn stepBtnStyle(t: *const core.ThemeTokens) core.BoxStyle {
     return .{
@@ -41,7 +41,7 @@ pub fn stepperValueStyle(disabled: bool, t: *const core.ThemeTokens) core.TextSt
 
 // TODO(token): size.stepper_arrows = 22 (RYMhT right-side stepper strip).
 pub fn arrowsStyle(t: *const core.ThemeTokens) core.BoxStyle {
-    return .{ .border_overlay = true, .width = .{ .px = @import("../../ui.zig").arb.px(22) }, .height = .{ .grow = .{} }, .align_self = .stretch, .direction = .column, .background = t.tokens.color.bg_secondary, .border_left_width = 1, .border_color = t.tokens.color.border };
+    return .{ .border_overlay = true, .width = .{ .px = @import("../component_ui.zig").arb.px(22) }, .height = .{ .grow = .{} }, .align_self = .stretch, .direction = .column, .background = t.tokens.color.bg_secondary, .border_left_width = 1, .border_color = t.tokens.color.border };
 }
 pub fn valueBoxStyle(t: *const core.ThemeTokens) core.BoxStyle {
     return .{ .direction = .row, .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .align_self = .stretch, .justify = .start, .align_items = .center, .padding = core.Padding.symmetric(0, t.tokens.space.space200) };

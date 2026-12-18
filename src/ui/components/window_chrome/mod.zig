@@ -1,8 +1,8 @@
 //! Optional window UI helpers. Applications can compose their own Header per backend.
 const std = @import("std");
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
-const bind = @import("../../bind.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
+const bind = @import("core").internal.bind;
 pub const chrome = @import("system_sdk").window_chrome;
 
 pub fn DragRegion(props: anytype, children: anytype) RegionBox(@TypeOf(view.box(props, children)), .drag) {

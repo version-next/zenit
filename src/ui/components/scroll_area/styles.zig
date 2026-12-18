@@ -1,5 +1,5 @@
 //! Scrollbar paints follow theme tokens, including their alpha, during fade.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 
 pub fn thumb(t: *const core.theme.ThemeTokens, active: bool, fade: f32) core.Color {
     const color = if (active) t.tokens.color.scrollbar_thumb_hover else t.tokens.color.scrollbar_thumb;

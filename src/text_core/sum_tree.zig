@@ -389,6 +389,62 @@ pub fn SumTree(comptime Item: type, comptime Summary: type) type {
             };
         }
 
+        pub const SummarySeekResult = struct {
+            index: usize = 0,
+            item: ?Item = null,
+            offset_in_item: usize = 0,
+            /// Summary of every item before `item` (all dimensions).
+            preceding: Summary = Summary.ZERO,
+        };
+
+        /// Like `seek`, but also accumulates the full Summary of the preceding
+        /// items, so one dimension can be converted to another in O(log N).
+        pub fn seekWithSummary(self: *const Self, comptime Dim: type, target: usize) SummarySeekResult {
+            var result = SummarySeekResult{};
+            var node = self.root orelse return result;
+            var remaining = target;
+            var base_index: usize = 0;
+            while (true) {
+                switch (node.data) {
+                    .leaf => |*leaf| {
+                        for (leaf.items[0..leaf.len], 0..) |item, i| {
+                            const s = item.summary();
+                            const dim_val = Dim.fromSummary(s);
+                            if (dim_val > remaining) {
+                                result.index = base_index + i;
+                                result.item = item;
+                                result.offset_in_item = remaining;
+                                return result;
+                            }
+                            remaining -= dim_val;
+                            result.preceding = result.preceding.add(s);
+                        }
+                        result.index = base_index + leaf.len;
+                        return result;
+                    },
+                    .internal => |*internal| {
+                        var descended = false;
+                        for (0..internal.len) |i| {
+                            const s = internal.summaries[i];
+                            const dim_val = Dim.fromSummary(s);
+                            if (dim_val > remaining) {
+                                node = internal.children[i];
+                                descended = true;
+                                break;
+                            }
+                            remaining -= dim_val;
+                            result.preceding = result.preceding.add(s);
+                            base_index += internal.counts[i];
+                        }
+                        if (!descended) {
+                            result.index = base_index;
+                            return result;
+                        }
+                    },
+                }
+            }
+        }
+
         /// O(log N) seek by Dimension. Dim needs fn fromSummary(Summary) usize
         pub fn seek(self: *const Self, comptime Dim: type, target: usize) SeekResult(Dim) {
             var result = SeekResult(Dim){};

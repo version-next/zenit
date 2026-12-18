@@ -25,7 +25,7 @@ fn mount(app: *zenit_app.App, out: []u8) ![]const u8 {
     const ext = try node.style.ensureExtFallible(app.cx.allocator);
     ext.inset = .{ .left = .{ .px = 400 }, .top = .{ .px = 350 } };
     ext.composited_group = true;
-    node.meta.ownership.meta.test_id = "review.retained.layer";
+    node.setTestId("review.retained.layer");
     try app.cx.root.?.appendChild(app.cx.allocator, node);
     app.cx.root.?.markLayoutDirty();
     app.cx.needs_redraw = true;

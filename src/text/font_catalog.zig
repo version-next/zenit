@@ -39,6 +39,40 @@ const bridge = @import("coretext/coretext_bridge.zig");
 
 pub const FamilyClass = bridge.FamilyClass;
 
+/// Browser (Web DOM host): the page reports installed families
+/// ("name\tclass\n" lines; class = FamilyClass int), probed synchronously
+/// with document.fonts.check over a curated list (Local Font Access needs a
+/// permission prompt, so it is not used for the catalog).
+extern "zenit" fn font_catalog(ptr: [*]u8, cap: usize) usize;
+
+fn scanWeb(allocator: std.mem.Allocator, arena_in: std.heap.ArenaAllocator) !FontCatalog {
+    var arena = arena_in;
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const buf = try a.alloc(u8, 64 * 1024);
+    const n = font_catalog(buf.ptr, buf.len);
+    var list: std.ArrayListUnmanaged(Family) = .empty;
+    var it = std.mem.splitScalar(u8, buf[0..@min(n, buf.len)], '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse line.len;
+        const class_int: c_int = if (tab < line.len) std.fmt.parseInt(c_int, line[tab + 1 ..], 10) catch 0 else 0;
+        const class: FamilyClass = @fromBackingInt(@intCast(class_int));
+        try list.append(a, .{
+            .name = line[0..tab],
+            .is_symbolic = class == .symbolic,
+            .can_render_name = class != .symbolic,
+            .is_variable = false,
+            .face_count = 1,
+            .class = class,
+            .lang = "",
+            .has_latin = class != .symbolic,
+            .sample_cps = if (class == .symbolic) &[_]u32{ 0x2665, 0x2663, 0x2660 } else &.{},
+        });
+    }
+    return .{ .allocator = allocator, .families = list.items, .arena = arena };
+}
+
 /// What to draw on this row in preview.
 pub const PreviewPlan = union(enum) {
     /// Render family name in the font itself.
@@ -157,6 +191,7 @@ pub const FontCatalog = struct {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
 
+        if (comptime builtin.cpu.arch.isWasm()) return scanWeb(allocator, arena);
         if (builtin.target.os.tag != .macos) {
             return .{
                 .allocator = allocator,
@@ -395,6 +430,73 @@ test "familyExists: 不存在的家族不能伪装成存在" {
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     try std.testing.expect(familyExists("Helvetica Neue"));
     try std.testing.expect(!familyExists("NoSuchFontXYZ__"));
+}
+
+test "coretext_font_weight_range / weight_value: 可变族给出范围，非可变族如实返回 0 / -1" {
+    // SKIP-REASON: depends on system font families; skipped (not passed) when absent.
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest;
+    var lo: c_int = 0;
+    var hi: c_int = 0;
+    var def: c_int = 0;
+    if (!familyExists("Menlo")) return error.SkipZigTest; // SKIP-REASON: Menlo is not installed on this host
+    try std.testing.expectEqual(@as(c_int, 0), bridge.coretext_font_weight_range("Menlo", &lo, &hi, &def));
+    const menlo = bridge.coretext_find_font("Menlo", 16, 400, 0) orelse return error.TestUnexpectedResult; // the family exists, so a missing face is a defect
+    defer bridge.coretext_release_font(menlo);
+    try std.testing.expect(bridge.coretext_font_weight_value(menlo) < 0);
+
+    if (!familyExists("STIX Two Text")) return error.SkipZigTest; // SKIP-REASON: STIX Two Text is not installed on this host
+    try std.testing.expectEqual(@as(c_int, 1), bridge.coretext_font_weight_range("STIX Two Text", &lo, &hi, &def));
+    try std.testing.expect(lo < hi and lo <= def and def <= hi);
+    try std.testing.expect(lo <= 450 and 450 <= hi);
+    const stix = bridge.coretext_find_font_exact_weight("STIX Two Text", 16, 450, 0) orelse return error.TestUnexpectedResult;
+    defer bridge.coretext_release_font(stix);
+    try std.testing.expectApproxEqAbs(@as(f64, 450), bridge.coretext_font_weight_value(stix), 0.5);
+}
+
+test "CoreText weighted file fonts reuse the graphics font for path aliases and new sizes" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest; // SKIP-REASON: CoreText exists only on macOS
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const fixture = "tools/fixtures/fonts/Lora-BoldItalic.ttf";
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, fixture, allocator, .limited(1024 * 1024));
+    defer allocator.free(bytes);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "font.ttf", .data = bytes });
+    var path_buf: [128]u8 = undefined;
+    var alias_buf: [128]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, ".zig-cache/tmp/{s}/font.ttf", .{tmp.sub_path}, 0);
+    const alias = try std.mem.printSentinel(&alias_buf, ".zig-cache/tmp/{s}/./font.ttf", .{tmp.sub_path}, 0);
+
+    const expected = bridge.coretext_create_font_from_path_weighted(fixture, 26, 700, 1) orelse return error.TestUnexpectedResult;
+    defer bridge.coretext_release_font(expected);
+    const first = bridge.coretext_create_font_from_path_weighted(path, 14, 400, 0) orelse return error.TestUnexpectedResult;
+    const first_size = bridge.coretext_font_get_size(first);
+    bridge.coretext_release_font(first);
+    try std.testing.expectEqual(@as(f32, 14), first_size);
+
+    // The aliased path can only work after unlinking if the cache owns the parsed font.
+    try tmp.dir.deleteFile(io, "font.ttf");
+    const hit = bridge.coretext_create_font_from_path_weighted(alias, 26, 700, 1) orelse return error.TestUnexpectedResult;
+    defer bridge.coretext_release_font(hit);
+    try std.testing.expectEqual(@as(f32, 26), bridge.coretext_font_get_size(hit));
+    try std.testing.expectEqual(bridge.coretext_font_identity_hash(expected), bridge.coretext_font_identity_hash(hit));
+}
+
+test "CoreText cache keeps per-call weight for a variable italic file" {
+    if (builtin.target.os.tag != .macos) return error.SkipZigTest; // SKIP-REASON: CoreText exists only on macOS
+    const path = "/System/Library/Fonts/Supplemental/STIXTwoText-Italic.ttf";
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest, // SKIP-REASON: the system STIX Two italic font is absent on minimal macOS images
+        else => return err,
+    };
+
+    for ([_]c_int{ 450, 650 }) |weight| {
+        const font = bridge.coretext_create_font_from_path_weighted(path, 18, weight, 1) orelse return error.TestUnexpectedResult;
+        defer bridge.coretext_release_font(font);
+        try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(weight)), bridge.coretext_font_weight_value(font), 0.5);
+    }
 }
 
 test "sampleForLang: 主子标签匹配" {

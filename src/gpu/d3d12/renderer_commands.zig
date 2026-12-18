@@ -680,6 +680,10 @@ pub const CommandBuffer = struct {
         self.shared.serial = serial;
         self.shared.releaseUpload();
     }
+    /// The GPU got this work, also when `submitChecked` failed afterwards.
+    pub fn wasExecuted(self: *const CommandBuffer) bool {
+        return self.shared.serial != null;
+    }
     pub fn submit(self: *CommandBuffer) void {
         self.submitChecked() catch {
             _ = error_count.fetchAdd(1, .monotonic);

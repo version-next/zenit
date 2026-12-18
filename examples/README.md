@@ -9,6 +9,7 @@ Most examples write their UI in Yix: `view.yix` holds the components and `styles
 | [`hello_button/`](hello_button/) | Minimal Button + scoped state, ui.view and ui.on |
 | [`counter_reactive/`](counter_reactive/) | Signal + computed text + cva variants in ui.view |
 | [`zig_native/`](zig_native/) | Reusable components in plain Zig (no Yix / YSS): props, `Model` controlled value, slots, sva recipes, keyed list |
+| [`point_cloud/`](point_cloud/) | Custom GPU layer: 1.5M streamed points (volcanic ash) + aircraft on a globe / Murdoch III map, device thread → GPU zero-copy |
 | [`virtual_list_perf/`](virtual_list_perf/) | 100k-row `VirtualList` (constant cost regardless of dataset size) |
 | [`text_input/`](text_input/) | `Input` and `Textarea`, including IME (CJK) support — exercises `text_core` integration |
 | [`multi_window/`](multi_window/) | Public `MultiWindowApp`: two native windows, isolated routing, single/last-window teardown |

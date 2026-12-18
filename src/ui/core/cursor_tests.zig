@@ -30,7 +30,7 @@ fn regionQuery(_: *const ui.Node, x: f32, _: f32, _: ?*anyopaque) ?ui.CursorRegi
 test "cursor: stationary style update survives automation consuming scene dirtiness" {
     const f = try Fixture.init();
     defer f.cx.deinit();
-    f.cx.handleMouseMove(150, 20);
+    f.cx.handleMouseMoveEx(150, 20, .{});
     try testing.expectEqual(ui.CursorShape.text, f.cx.current_cursor);
     f.b.setCursor(.crosshair);
     f.cx.updateAutomationCursor(20, 20, false);
@@ -45,12 +45,12 @@ test "cursor: query only applies on live hit ancestry, not owner lifetime" {
     const f = try Fixture.init();
     defer f.cx.deinit();
     f.a.setCursorQuery(regionQuery, null);
-    f.cx.handleMouseMove(20, 20);
+    f.cx.handleMouseMoveEx(20, 20, .{});
     try testing.expectEqual(ui.CursorShape.ew_resize, f.cx.current_cursor);
     try testing.expectEqual(@as(u64, 42), f.cx.cursor_state.decision.region_id);
-    f.cx.handleMouseMove(150, 20);
+    f.cx.handleMouseMoveEx(150, 20, .{});
     try testing.expectEqual(ui.CursorShape.text, f.cx.current_cursor);
-    f.cx.handleMouseMove(70, 20);
+    f.cx.handleMouseMoveEx(70, 20, .{});
     try testing.expectEqual(ui.CursorShape.pointer, f.cx.current_cursor);
 }
 
@@ -58,7 +58,7 @@ test "cursor: stationary geometry and occlusion replace the decision without cal
     const f = try Fixture.init();
     defer f.cx.deinit();
     f.a.setCursorQuery(regionQuery, null);
-    f.cx.handleMouseMove(20, 20);
+    f.cx.handleMouseMoveEx(20, 20, .{});
     f.a.setTranslateX(200);
     f.cx.layout();
     try testing.expectEqual(ui.CursorShape.default, f.cx.current_cursor);
@@ -80,7 +80,7 @@ test "cursor: stationary geometry and occlusion replace the decision without cal
 test "cursor: same-owner leases compose, updates do not steal order, release is exact" {
     const f = try Fixture.init();
     defer f.cx.deinit();
-    f.cx.handleMouseMove(20, 20);
+    f.cx.handleMouseMoveEx(20, 20, .{});
     f.cx.setPointerCapture(f.a);
     const first = try f.cx.acquireCursor(f.a, .grabbing);
     f.cx.setPointerCapture(f.a); // Reasserting capture is not a new session.
@@ -117,7 +117,7 @@ test "cursor: capture epochs reject stale tokens including same-owner reacquisit
 test "cursor: replacing capture immediately drops the previous owner's cursor" {
     const f = try Fixture.init();
     defer f.cx.deinit();
-    f.cx.handleMouseMove(150, 20);
+    f.cx.handleMouseMoveEx(150, 20, .{});
     f.cx.setPointerCapture(f.a);
     _ = try f.cx.acquireCursor(f.a, .grabbing);
     f.cx.setPointerCapture(f.b);
@@ -136,7 +136,7 @@ test "cursor: blur cancels raw capture and calls loss callback once" {
             n.* += 1;
         }
     }.call;
-    f.cx.handleMouseMove(150, 20);
+    f.cx.handleMouseMoveEx(150, 20, .{});
     f.cx.setPointerCapture(f.a);
     _ = try f.cx.acquireCursor(f.a, .grabbing);
     f.cx.cancelPointerInteractions(.window_blur);
@@ -149,7 +149,7 @@ test "cursor: blur cancels raw capture and calls loss callback once" {
 test "cursor: detach invalidates leases without a mouse leave" {
     const f = try Fixture.init();
     defer f.cx.deinit();
-    f.cx.handleMouseMove(20, 20);
+    f.cx.handleMouseMoveEx(20, 20, .{});
     f.cx.setPointerCapture(f.a);
     _ = try f.cx.acquireCursor(f.a, .grabbing);
     f.cx.detachChild(f.root, f.a);
@@ -177,9 +177,9 @@ test "cursor: native handoff is different from defer and hidden" {
     const f = try Fixture.init();
     defer f.cx.deinit();
     f.a.setCursor(.uncontrolled);
-    f.cx.handleMouseMove(20, 20);
+    f.cx.handleMouseMoveEx(20, 20, .{});
     try testing.expectEqual(ui.CursorShape.uncontrolled, f.cx.current_cursor);
-    f.cx.handleMouseMove(150, 20);
+    f.cx.handleMouseMoveEx(150, 20, .{});
     try testing.expectEqual(ui.CursorShape.text, f.cx.current_cursor);
 }
 
@@ -197,8 +197,8 @@ test "cursor: leave callback may destroy the next hover target" {
             return .ignored;
         }
     }.call;
-    f.cx.handleMouseMove(20, 20);
-    f.cx.handleMouseMove(150, 20);
+    f.cx.handleMouseMoveEx(20, 20, .{});
+    f.cx.handleMouseMoveEx(150, 20, .{});
     try testing.expectEqual(ui.CursorShape.default, f.cx.current_cursor);
     try testing.expect(f.cx.hovered_handle == null);
 }

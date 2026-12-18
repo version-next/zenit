@@ -1,4 +1,5 @@
 #include "d3d12_resources.h"
+#include "../automation_environment.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -20,7 +21,26 @@ struct D12CommandPoolEntry { ID3D12CommandAllocator *allocator; ID3D12GraphicsCo
 static constexpr uint32_t COMMAND_POOL_CAPACITY=8, PAGE_POOL_CAPACITY=16;
 struct ZenitD12Device { ID3D12Device *raw; LONG refs; int software; bool vertex_viewport_index; ZenitD12DriverInfo driver_info; SRWLOCK atomic_lock; volatile LONG atomic_state; ZenitAtomicProbe *pending_probe;
     SRWLOCK pool_lock; D12CommandPoolEntry command_pool[COMMAND_POOL_CAPACITY]; uint32_t command_pool_count;
-    ID3D12DescriptorHeap *page_pool[2][PAGE_POOL_CAPACITY]; uint32_t page_pool_count[2]; };
+    ID3D12DescriptorHeap *page_pool[2][PAGE_POOL_CAPACITY]; uint32_t page_pool_count[2];
+    // Sticky device-removed observation. GetDeviceRemovedReason is a kernel
+    // call (D3DKMTGetDeviceState); hot paths read this flag and fence values.
+    volatile LONG removed; };
+// Queries the device (a kernel transition) and records a removal. Use where a
+// fresh answer matters: before blocking on a fence, after a failed Present.
+static bool d12_device_check_removed(ZenitD12Device *device) {
+    if (device->removed) return true;
+    if (!FAILED(device->raw->GetDeviceRemovedReason())) return false;
+    InterlockedExchange(&device->removed, 1); return true;
+}
+// Removal as last observed, without a kernel call. A removed device signals
+// every fence to UINT64_MAX, so callers that also read a fence see removal
+// there; d12_fence_value records it here.
+static bool d12_device_known_removed(const ZenitD12Device *device) { return device->removed != 0; }
+static uint64_t d12_fence_value(ZenitD12Device *device, ID3D12Fence *fence) {
+    uint64_t completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX) InterlockedExchange(&device->removed, 1);
+    return completed;
+}
 static void release_pool_entry(D12CommandPoolEntry &e) {
     if (e.list) e.list->Release(); if (e.allocator) e.allocator->Release();
     if (e.timestamps) e.timestamps->Release();
@@ -53,7 +73,7 @@ static bool d12_debug_requested() {
     LONG v = InterlockedCompareExchange(&state, 0, 0);
     if (!v) {
         char buf[4] = {};
-        v = GetEnvironmentVariableA("ZENIT_D3D12_DEBUG", buf, sizeof(buf)) && buf[0] == '1' ? 2 : 1;
+        v = zenitAutomationEnvironmentA("ZENIT_D3D12_DEBUG", buf, sizeof(buf)) && buf[0] == '1' ? 2 : 1;
         InterlockedExchange(&state, v);
     }
     return v == 2;
@@ -119,7 +139,7 @@ extern "C" int zenit_d12_device_create(int force_warp, ZenitD12Device **out) {
             if (raw) break;
         }
     }
-    if (!raw && !force_warp && GetEnvironmentVariableW(L"ZENIT_D3D12_REQUIRE_HARDWARE",nullptr,0)) {
+    if (!raw && !force_warp && zenitAutomationEnvironmentW(L"ZENIT_D3D12_REQUIRE_HARDWARE",nullptr,0)) {
         fprintf(stderr,"[d3d12-adapter] required hardware unavailable; refusing WARP fallback\n");
         factory->Release(); return 2;
     }
@@ -175,7 +195,7 @@ extern "C" int zenit_d12_device_atomic_workaround(ZenitD12Device *device, int te
         LARGE_INTEGER started, ended, frequency;
         QueryPerformanceFrequency(&frequency); QueryPerformanceCounter(&started);
         char override_value[16]={};
-        DWORD length=GetEnvironmentVariableA("ZENIT_D3D12_UAV_ATOMIC_SWITCH",override_value,sizeof(override_value));
+        DWORD length=zenitAutomationEnvironmentA("ZENIT_D3D12_UAV_ATOMIC_SWITCH",override_value,sizeof(override_value));
         if (length>=sizeof(override_value) || (length && strcmp(override_value,"0") && strcmp(override_value,"1"))) {
             fprintf(stderr,"[d3d12-atomic-probe] invalid ZENIT_D3D12_UAV_ATOMIC_SWITCH; expected 0 or 1\n");
             state=3;
@@ -286,6 +306,16 @@ extern "C" int zenit_d12_buffer_create(ZenitD12Device *device, uint64_t size, ui
     *out = buffer;
     return 0;
 }
+extern "C" int zenit_d12_buffer_create_in_place(ZenitD12Device *device, uint64_t size, uint32_t usage, uint32_t stride, ZenitD12Buffer **out) {
+    if (!out) return 1;
+    *out = nullptr;
+    if (usage != (MAP_WRITE | STORAGE) || !stride || stride > 2048 || stride % 4 || size % stride) return 1;
+    // Draws already bind upload-heap storage directly.
+    return zenit_d12_buffer_create(device, size, usage, out);
+}
+extern "C" int zenit_d12_buffer_did_write(ZenitD12Buffer *buffer, uint64_t size) {
+    return buffer && buffer->mapping && size <= buffer->size ? 0 : 1;
+}
 extern "C" void zenit_d12_buffer_retain(ZenitD12Buffer *buffer) { if (buffer) InterlockedIncrement(&buffer->refs); }
 extern "C" void zenit_d12_buffer_release(ZenitD12Buffer *buffer) {
     if (!buffer || InterlockedDecrement(&buffer->refs) != 0) return;
@@ -360,7 +390,7 @@ extern "C" void zenit_d12_commands_release(ZenitD12Commands *commands) {
     // until its fence), so its allocator, list and readback may be reused.
     auto device=commands->owner;
     D12CommandPoolEntry entry={commands->allocator,commands->list};
-    bool reusable=!FAILED(device->raw->GetDeviceRemovedReason()) && (commands->closed || SUCCEEDED(commands->list->Close()));
+    bool reusable=!d12_device_known_removed(device) && (commands->closed || SUCCEEDED(commands->list->Close()));
     // Only the frame pair (no per-draw profile) has the standard query layout.
     if (reusable && commands->timestamp_heap && !commands->draw_timings && commands->timestamp_readback->refs==1) {
         entry.timestamps=commands->timestamp_heap; commands->timestamp_heap=nullptr;
@@ -391,7 +421,7 @@ extern "C" void zenit_d12_commands_release(ZenitD12Commands *commands) {
     }
     for (uint32_t type=0;type<2;++type) for (auto page=commands->descriptor_pages[type];page;) {
         auto next=page->next; bool pooled=false;
-        if (page->capacity==(type?256u:1024u) && !FAILED(device->raw->GetDeviceRemovedReason())) {
+        if (page->capacity==(type?256u:1024u) && !d12_device_known_removed(device)) {
             AcquireSRWLockExclusive(&device->pool_lock);
             if (device->page_pool_count[type]<PAGE_POOL_CAPACITY) { device->page_pool[type][device->page_pool_count[type]++]=page->heap; pooled=true; }
             ReleaseSRWLockExclusive(&device->pool_lock);
@@ -473,7 +503,7 @@ extern "C" int zenit_d12_commands_enable_timestamps(ZenitD12Commands *commands) 
     // Explicit diagnostic mode only. Per-draw queries serialize pipeline work
     // and can perturb throughput; normal builds retain only the frame pair.
     char enabled[8] = {};
-    bool profile = GetEnvironmentVariableA("ZENIT_WINDOWS_FRAME_TIMING", enabled, sizeof(enabled)) && enabled[0]=='1';
+    bool profile = zenitAutomationEnvironmentA("ZENIT_WINDOWS_FRAME_TIMING", enabled, sizeof(enabled)) && enabled[0]=='1';
 #ifdef ZENIT_D12_TEST
     profile = profile || test_draw_profile;
 #endif
@@ -510,8 +540,8 @@ extern "C" int zenit_d12_commands_elapsed_micros(ZenitD12Commands *commands, uin
     if (!micros) return 1;
     *micros = 0;
     if (!commands || !commands->submitted || !commands->timestamp_fence || !commands->timestamp_frequency) return 3;
-    uint64_t completed = commands->timestamp_fence->GetCompletedValue();
-    if (completed == UINT64_MAX || FAILED(commands->owner->raw->GetDeviceRemovedReason())) return 4;
+    uint64_t completed = d12_fence_value(commands->owner, commands->timestamp_fence);
+    if (completed == UINT64_MAX || d12_device_known_removed(commands->owner)) return 4;
     if (completed < commands->timestamp_serial) return 3;
     uint64_t ticks[2];
     memcpy(ticks, commands->timestamp_readback->mapping, sizeof(ticks));
@@ -585,8 +615,8 @@ extern "C" int zenit_d12_queue_create(ZenitD12Device *device, ZenitD12Queue **ou
 }
 extern "C" int zenit_d12_queue_collect(ZenitD12Queue *queue) {
     if (!queue) return 1;
-    uint64_t completed = queue->fence->GetCompletedValue();
-    bool removed = completed == UINT64_MAX || FAILED(queue->owner->raw->GetDeviceRemovedReason());
+    uint64_t completed = d12_fence_value(queue->owner, queue->fence);
+    bool removed = completed == UINT64_MAX || d12_device_known_removed(queue->owner);
     while (queue->head && (removed || queue->head->serial <= completed)) {
         auto node = queue->head; queue->head = node->next;
         zenit_d12_commands_release(node->commands); free(node);
@@ -638,7 +668,7 @@ struct D12WaitProfile {
     double collect_us=0, event_us=0;
     D12WaitProfile(ZenitD12Queue *q,uint64_t target,uint32_t timeout):queue(q),serial(target) {
         char value[8]={};
-        enabled=q && timeout && GetEnvironmentVariableA("ZENIT_WINDOWS_FRAME_TIMING",value,sizeof(value)) && value[0]=='1';
+        enabled=q && timeout && zenitAutomationEnvironmentA("ZENIT_WINDOWS_FRAME_TIMING",value,sizeof(value)) && value[0]=='1';
         if (enabled) { QueryPerformanceFrequency(&frequency); QueryPerformanceCounter(&started); completed_before=q->fence->GetCompletedValue(); }
     }
     double now() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return double(t.QuadPart-started.QuadPart)*1e6/double(frequency.QuadPart); }
@@ -662,8 +692,8 @@ extern "C" int zenit_d12_queue_wait(ZenitD12Queue *queue, uint64_t serial, uint3
     }
     ULONGLONG deadline = GetTickCount64() + timeout_ms;
     for (;;) {
-        uint64_t completed = queue->fence->GetCompletedValue();
-        if (completed == UINT64_MAX || FAILED(queue->owner->raw->GetDeviceRemovedReason())) {
+        uint64_t completed = d12_fence_value(queue->owner, queue->fence);
+        if (completed == UINT64_MAX || d12_device_known_removed(queue->owner)) {
             zenit_d12_queue_collect(queue); return 4;
         }
         if (completed >= serial) {
@@ -674,6 +704,8 @@ extern "C" int zenit_d12_queue_wait(ZenitD12Queue *queue, uint64_t serial, uint3
         }
         ULONGLONG now = GetTickCount64();
         if (now >= deadline) return 3;
+        // About to block: confirm the device can still complete the fence.
+        if (d12_device_check_removed(queue->owner)) { zenit_d12_queue_collect(queue); return 4; }
         if (FAILED(queue->fence->SetEventOnCompletion(serial, queue->event))) return 2;
         phase=profile.enabled?profile.now():0;
         DWORD result = WaitForSingleObject(queue->event, (DWORD)(deadline - now));

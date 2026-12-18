@@ -63,11 +63,18 @@ extern "C" ZenitDWriteRasterContext *zenit_dwrite_raster_context_create() {
     if (FAILED(hr)) { zenit_dwrite_raster_context_destroy(ctx); return nullptr; }
     return ctx;
 }
+// Process-wide text settings epoch. window_bridge bumps it on WM_SETTINGCHANGE
+// and WM_DISPLAYCHANGE (font smoothing, ClearType and monitor rendering
+// parameters change only through those), so a window refresh reads memory
+// instead of GetPropW plus two SystemParametersInfoW calls every frame.
+static volatile LONG64 text_settings_epoch;
+extern "C" void zenit_dwrite_text_settings_changed() { InterlockedIncrement64(&text_settings_epoch); }
 extern "C" int zenit_dwrite_raster_context_refresh(ZenitDWriteRasterContext *ctx, void *window, uint64_t epoch, float out[8]) {
     if (!ctx || ctx->thread != GetCurrentThreadId()) return -1;
-    if (window) epoch = (uint64_t)(uintptr_t)GetPropW(static_cast<HWND>(window), L"Zenit.TextSettingsGeneration");
+    if (window) epoch = (uint64_t)InterlockedCompareExchange64(&text_settings_epoch, 0, 0);
     HMONITOR monitor = window ? MonitorFromWindow(static_cast<HWND>(window), MONITOR_DEFAULTTONEAREST) : MonitorFromPoint(POINT{0,0}, MONITOR_DEFAULTTOPRIMARY);
-    bool enabled = zenit_dwrite_cleartype_enabled() != 0;
+    // Without a window there is no change notification: query every call.
+    bool enabled = window && ctx->params && ctx->epoch == epoch ? ctx->cleartype : zenit_dwrite_cleartype_enabled() != 0;
     bool changed = !ctx->params || ctx->monitor != monitor || ctx->epoch != epoch || ctx->cleartype != enabled;
     if (changed) {
         IDWriteRenderingParams *params = nullptr; IDWriteRenderingParams1 *raw = nullptr; IDWriteFactory1 *factory = nullptr;

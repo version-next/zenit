@@ -219,6 +219,12 @@ pub const LayerTree = struct {
     /// node has a promoted layer, so the per-node promoted-state passes would only
     /// rewrite the defaults `appendRetainedMetadata` already stored.
     frame_promoted_count: u32 = 0,
+    /// The plan's own copies of the glass-group shape tables its layers composite
+    /// (`CompositedLayer.glass.group`). An effect names the table through the group's style
+    /// handle, which lives as long as the group component; the plan is read after the frame
+    /// that built it (a capture of the displayed frame), when the group may be gone. Reset
+    /// when the next plan is built.
+    plan_glass_tables: std.heap.ArenaAllocator,
 
     const RootChain = struct { head: u32, tail: u32 };
 
@@ -232,6 +238,7 @@ pub const LayerTree = struct {
             .config = config,
             .frame_ops = .empty,
             .frame_layer_ids = .empty,
+            .plan_glass_tables = std.heap.ArenaAllocator.init(allocator),
         };
     }
 
@@ -248,6 +255,7 @@ pub const LayerTree = struct {
         self.plan_by_node.deinit(self.allocator);
         self.frame_root_chains.deinit(self.allocator);
         self.frame_root_next.deinit(self.allocator);
+        self.plan_glass_tables.deinit();
         self.* = undefined;
     }
 
@@ -831,22 +839,45 @@ pub const LayerTree = struct {
         return null;
     }
 
-    /// Rest position of the composite quad origin in the target frame: the owner's content frame
-    /// (world transform without its own scale/rotation) places the source origin; the transient
-    /// motion the owner carries in its translate (parent-local units) is taken back out.
-    fn surfaceRestOrigin(
+    /// The composite at rest (CompositedLayer.surface_rest_origin / surface_rest_scale): the
+    /// owner's own scale at its rest value (scene_runtime content_rest_scale, about its transform
+    /// origin; 1 when the rest is unknown, which still pins the grid for the whole animation) and
+    /// the transient motion it carries in its translate (content_motion, parent-local units)
+    /// taken back out. The owner's content frame (world transform without its own scale/rotation)
+    /// places the source; rotation is left out (a rotated surface is not grid-aligned).
+    pub const SurfaceRest = struct { origin: ?[2]f32 = null, scale: ?[2]f32 = null };
+
+    ///
+    /// An effect nested in another effect of the same node composites in that node's own world
+    /// frame: its matrix is the source offset alone (scale 1, no motion) at every frame, so that
+    /// is its rest pose. Measuring it from the owner's content frame mixed the owner's current
+    /// scale and translate into it (rest scale S_rest / S_current).
+    pub fn surfaceRest(
         parent_inverse: types.Transform2D,
+        same_owner: bool,
         node_runtime: ?scene_runtime_mod.SceneNodeRuntime,
         source: ComputedRect,
-    ) ?[2]f32 {
-        const runtime = node_runtime orelse return null;
+    ) SurfaceRest {
+        if (same_owner) return .{ .origin = .{ source.x, source.y }, .scale = .{ 1, 1 } };
+        const runtime = node_runtime orelse return .{};
         const ct = runtime.content_transform;
-        const world = ct.applyPoint(source.x, source.y);
+        const s = runtime.content_rest_scale orelse [2]f32{ 1, 1 };
+        const o = runtime.transform_origin;
+        // The source origin under the owner's rest scale, in its local frame.
+        const local = [2]f32{ o[0] + s[0] * (source.x - o[0]), o[1] + s[1] * (source.y - o[1]) };
+        const world = ct.applyPoint(local[0], local[1]);
         // The translate sits under the parent's linear transform, which the content frame shares.
         const m = runtime.content_motion;
         const rest = parent_inverse.applyPoint(world.x - (ct.a * m[0] + ct.c * m[1]), world.y - (ct.b * m[0] + ct.d * m[1]));
-        if (!std.math.isFinite(rest.x) or !std.math.isFinite(rest.y)) return null;
-        return .{ rest.x, rest.y };
+        if (!std.math.isFinite(rest.x) or !std.math.isFinite(rest.y)) return .{};
+        // Linear part of the rest composite: parent-relative content frame x rest scale.
+        const lin = parent_inverse.mul(ct);
+        const scale: ?[2]f32 = if (runtime.content_rest_scale) |rs| .{
+            @sqrt(lin.a * lin.a + lin.b * lin.b) * @abs(rs[0]),
+            @sqrt(lin.c * lin.c + lin.d * lin.d) * @abs(rs[1]),
+        } else null;
+        if (scale) |v| if (!std.math.isFinite(v[0]) or !std.math.isFinite(v[1]) or !(v[0] > 0) or !(v[1] > 0)) return .{ .origin = .{ rest.x, rest.y } };
+        return .{ .origin = .{ rest.x, rest.y }, .scale = scale };
     }
 
     pub fn planBuildFromPropertyTree(
@@ -858,6 +889,9 @@ pub const LayerTree = struct {
     ) void {
         self.plan_epoch +%= 1;
         self.planClear();
+        // Every layer that survives this build is written again below with a table of this
+        // plan; the ones that are not are swept before anything reads them.
+        _ = self.plan_glass_tables.reset(.retain_capacity);
         for (effects, 0..) |effect, i| {
             if (!effect.requires_offscreen) continue;
 
@@ -877,32 +911,17 @@ pub const LayerTree = struct {
             // Always true.
             const has_surface_transform = true;
 
-            // -- CA-pure composite model --
-            // Unified path (no has_surface_transform fork):
-            //  - surface content is lowered by owner_world^-1 to the **owner-unscaled-local** frame
-            //    (see mod.zig surface_inverse=self.world.invert()): owner at (0,0), no owner
-            //    scale/rotate.
-            //  - so texture src region = opacity_bounds projected to the same frame =
-            //    owner_world^-1 * opacity_bounds.
-            //  - composite writeback = parent_inverse * owner_world (position+scale+rotate).
-            //    owner_world is CA's M: places owner-local content in world + animation scale.
-            //    At rest (scale=1), owner_world degenerates to Translate(owner_pos) -> exact
-            //    center, no drift.
             const owner_world = if (transform) |tx| tx.world else types.Transform2D.identity();
-            const owner_world_inv = owner_world.invert();
-            // src = bounds projected to owner-unscaled-local (same frame as content). The texture
-            // covers that rect, but GPU addImageUVWithTransform draws a **texture-local quad
-            // [0,w]x[0,h]**
-            // (quad origin = src top-left). So the composite matrix must map quad(0,0)=src_origin
-            // to world:
-            //   M = parent_inverse * owner_world * Translate(src.x, src.y)
-            // owner_world has position+scale+rotate (scale around transform-origin); Translate(src)
-            // aligns quad origin to src top-left. At rest, top-level parent_inverse is identity;
-            // nested it becomes the world-to-parent content frame.
-            const surface_source_bounds = owner_world_inv.transformRect(world_bounds);
+            // Content is lowered in the owner's unscaled local frame, which is already the
+            // frame of effect.local_bounds. Inverting the world AABB would inflate that rect
+            // by an angle-dependent amount. The composite maps the texture's (0, 0) from
+            // the local source origin into the parent content frame.
+            const surface_source_bounds = effect.local_bounds;
             // A child surface composites into its nearest capturing ancestor's
             // content frame. Backdrop blur samples in place and does not open one.
             var parent_inverse = types.Transform2D.identity();
+            // The capturing ancestor is another effect of the same node (its world frame).
+            var same_owner = false;
             var ancestor_id = effect.parent;
             while (ancestor_id != INVALID_ID and ancestor_id < effects.len) {
                 const ancestor = effects[ancestor_id];
@@ -911,6 +930,7 @@ pub const LayerTree = struct {
                         parent_inverse = transforms[ancestor.transform_id].inverse_world;
                         // Descendant traversal excludes the owner's animated scale
                         // and rotation. Same-node effects share the owner's own frame.
+                        same_owner = ancestor.node_id == effect.node_id;
                         if (ancestor.node_id != effect.node_id) {
                             if (scene_runtime) |runtime| {
                                 if (runtime.get(ancestor.node_id)) |owner| parent_inverse = owner.content_transform.invert();
@@ -928,6 +948,14 @@ pub const LayerTree = struct {
                 surface_source_bounds.y,
             ));
 
+            // An effect that cannot be planned whole is skipped (see the reservation below).
+            var glass = effect.glass;
+            if (glass.group) |table| {
+                const own = self.plan_glass_tables.allocator().create(types.GlassGroupShapes) catch continue;
+                own.* = table.*;
+                glass.group = own;
+            }
+            const rest = surfaceRest(parent_inverse, same_owner, node_runtime, surface_source_bounds);
             var layer = CompositedLayer{
                 .root_node_id = effect.node_id,
                 .content_bounds_local = effect.local_bounds,
@@ -936,9 +964,11 @@ pub const LayerTree = struct {
                 .effect_id = @intCast(i),
                 .effect_kind = effect.kind,
                 .opacity = effect.opacity,
-                .glass = effect.glass,
+                .glass = glass,
                 .blend_mode = effect.blend_mode,
                 .warp = effect.warp,
+                .edge_fade = effect.edge_fade,
+                .edge_fade_rect = effect.edge_fade_rect,
                 .corner_radius = effect.corner_radius,
                 .promotion_reason = if (promoted) promotion_reason else .{},
                 .has_surface_transform = has_surface_transform,
@@ -947,7 +977,8 @@ pub const LayerTree = struct {
                 .surface_parent_inverse = parent_inverse,
                 .surface_source_bounds = surface_source_bounds,
                 .surface_draw_bounds = surface_draw_bounds,
-                .surface_rest_origin = surfaceRestOrigin(parent_inverse, node_runtime, surface_source_bounds),
+                .surface_rest_origin = rest.origin,
+                .surface_rest_scale = rest.scale,
             };
             if (node_runtime) |runtime| {
                 layer.content_version = runtime.content_version;
@@ -996,7 +1027,6 @@ pub const LayerTree = struct {
                 // inherits.
                 var apply_clip_id = runtime.clip_id;
                 if (apply_clip_id != INVALID_ID and apply_clip_id < clips.len and
-                    effect.kind != .backdrop_blur and
                     clips[apply_clip_id].owner_wraps_children and
                     clips[apply_clip_id].node_id == runtime.node_id)
                 {
@@ -1549,6 +1579,9 @@ pub const CompositedLayer = struct {
     opacity: f32 = 1.0,
     blend_mode: types.BlendMode = .normal,
     warp: types.ContentWarp = .{},
+    edge_fade: types.EdgeFade = .{},
+    edge_fade_rect: ComputedRect = ComputedRect.init(0, 0, 0, 0),
+    /// `glass.group` is the plan's own copy of the shape table (LayerTree.plan_glass_tables).
     glass: types.ResolvedGlassParams = .{},
     corner_radius: [4]f32 = .{ 0, 0, 0, 0 },
     content_version: u32 = 0,
@@ -1561,11 +1594,17 @@ pub const CompositedLayer = struct {
     surface_source_bounds: ComputedRect = ComputedRect.init(0, 0, 0, 0),
     surface_draw_bounds: ComputedRect = ComputedRect.init(0, 0, 0, 0),
     /// Where the composite quad origin (surface_draw_transform's translation) lands in the target
-    /// frame at rest: owner scale/rotation 1/0 and transient motion (an overlay slide) removed.
-    /// The encoder anchors the texture's pixel grid to this point, so the texture holds the same
-    /// pixels for the whole animation and composes onto the direct-draw grid once it settles.
+    /// frame at rest: the owner's scale at its rest value, rotation left out and transient motion
+    /// (an overlay slide, a single-run translate animation) removed (LayerTree.surfaceRest). The
+    /// encoder anchors the texture's pixel grid to this point, so the texture holds the same pixels
+    /// for the whole animation and composes texel for pixel once it settles.
     /// null: unknown (grid follows the current matrix).
     surface_rest_origin: ?[2]f32 = null,
+    /// surface_draw_transform's per-axis linear scale at rest (column lengths, owner scale at its
+    /// rest value). A magnified surface rasterizes at this scale for the whole animation
+    /// (opacity_layer.rasterMagnification), and the rest origin is aligned under it. null: a scale
+    /// animation repeats (raster follows the current matrix; alignment assumes scale 1).
+    surface_rest_scale: ?[2]f32 = null,
 };
 
 /// Composite op.
@@ -1719,6 +1758,32 @@ test "LayerTree: 一帧退场超过 64 个 layer 时 plan_by_node 一次清干�
     try testing.expectEqual(@as(u32, 0), t.liveLayerCount());
     // Old: single pass left 86 destroyed keys.
     try testing.expectEqual(@as(usize, 0), t.plan_by_node.count());
+}
+
+test "LayerTree: rotated composited_group keeps exact owner-local source bounds" {
+    var tree = LayerTree.init(testing.allocator, .{});
+    defer tree.deinit();
+
+    const source = ComputedRect.init(-2.25, 3.125, 105.375, 53.625);
+    const effects = [_]property_tree_mod.EffectNode{
+        .{ .parent = INVALID_ID, .transform_id = 0, .node_id = 1, .kind = .opacity, .requires_offscreen = true, .local_bounds = ComputedRect.init(0, 0, 200, 140) },
+        .{ .parent = 0, .transform_id = 1, .node_id = 2, .kind = .composited_group, .requires_offscreen = true, .local_bounds = source },
+    };
+    const T = types.Transform2D;
+    const parent = T.translation(13, 27).mul(T.rotation(0.12, 0, 0));
+    for ([_]f32{ 0.06, -0.18, 0.41, -0.67 }) |angle| {
+        const local = T.translation(51, 33).mul(T.rotation(angle, 0, 0)).mul(T.scale(1.03, 1.03, 0, 0));
+        const world = parent.mul(local);
+        const transforms = [_]property_tree_mod.TransformNode{
+            .{ .parent = 0, .node_id = 1, .local = parent, .world = parent, .inverse_world = parent.invert(), .content = parent },
+            .{ .parent = 0, .node_id = 2, .local = local, .world = world, .inverse_world = world.invert(), .content = local },
+        };
+        tree.planBuildFromPropertyTree(&effects, &.{}, &transforms, null);
+        const layer = tree.planCompositedAt(1) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(source, layer.surface_source_bounds);
+        try testing.expectEqual(world.transformRect(source), layer.surface_bounds_world);
+        try testing.expectEqual(parent.invert().transformRect(layer.surface_bounds_world), layer.surface_draw_bounds);
+    }
 }
 
 test "LayerTree: planBuildFromPropertyTree 在任意分配点失败都不 abort、不留半截 op 三元组" {

@@ -64,6 +64,7 @@ int zenit_wayland_ime_discard(ZenitWaylandWindow *window);
 int zenit_wayland_ime_set_cursor_rect(ZenitWaylandWindow *window, int32_t x, int32_t y, int32_t width, int32_t height);
 int zenit_wayland_ime_set_surrounding(ZenitWaylandWindow *window, const char *text, size_t length, uint32_t cursor, uint32_t anchor);
 int zenit_wayland_poll(ZenitWaylandWindow *window, int timeout_ms);
+int zenit_wayland_poll_wake(ZenitWaylandWindow *window, int timeout_ms, int wake_fd);
 int zenit_wayland_metrics(ZenitWaylandWindow *window, ZenitWaylandSurface *out);
 int zenit_wayland_request_frame(ZenitWaylandWindow *window);
 int zenit_wayland_request_frame_clock(ZenitWaylandWindow *window);

@@ -1,6 +1,6 @@
 //! Badge / StatusBadge view. Styles in styles.yss, shared types and tests in mod.zig.
 const std = @import("std");
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const mod = @import("mod.zig");
 const S = @import("styles.yss");
 const BadgeStatus = mod.BadgeStatus;

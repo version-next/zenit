@@ -17,7 +17,7 @@ pub const LineCol = struct {
     col: usize,
 };
 
-const grapheme = @import("grapheme.zig");
+const grapheme = @import("text_primitives").grapheme;
 
 /// DocCursor - generic document cursor
 /// Doc: any type providing
@@ -305,12 +305,7 @@ pub fn DocCursor(comptime Doc: type) type {
             return @min(p, total);
         }
 
-        pub fn isWordSeparator(c: u8) bool {
-            return switch (c) {
-                ' ', '\t', '\n', '\r', '.', ',', ';', ':', '!', '?', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`', '/', '\\', '|', '@', '#', '$', '%', '^', '&', '*', '-', '+', '=', '~' => true,
-                else => false,
-            };
-        }
+        pub const isWordSeparator = @import("text_primitives").isWordSeparator;
 
         /// Test if ASCII byte is 'word-internal character' (letter/digit/underscore).
         /// Complement to isWordSeparator (for ASCII).

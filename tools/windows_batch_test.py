@@ -32,19 +32,33 @@ class BatchContract(unittest.TestCase):
     def test_offline_strict_prepares_every_stage_without_credentials_or_network(self):
         code, plan = self.invoke(["--prepare-only", "--require-a11y"])
         self.assertEqual(code, 0)
-        self.assertEqual(len(plan), 36)
+        self.assertEqual(len(plan), 37)
         self.assertEqual(sum(p["kind"] == "e2e" for p in plan), 34)
-        self.assertEqual(len({p["exe_name"] for p in plan}), 6)
+        self.assertEqual(len({p["exe_name"] for p in plan}), 7)
         self.assertTrue(all(p["blocking"] for p in plan))
 
     def test_d3d11_x86_strict_plan_keeps_all_gates_and_native_backend(self):
         code, plan = self.invoke(["--prepare-only", "--require-a11y", "--renderer", "d3d11", "--arch", "x86"])
         self.assertEqual(code, 0)
-        self.assertEqual(len(plan), 36)
+        self.assertEqual(len(plan), 37)
         self.assertTrue(all(stage["blocking"] for stage in plan))
         native = next(stage for stage in plan if stage["name"] == "gpu-contracts")
         self.assertEqual(native["exe_name"], "zenit-windows-d3d11-contract.exe")
         self.assertEqual(native["renderer"], "d3d11")
+
+    def test_build_installs_every_stage_executable(self):
+        # Callers that prebuild (the real-hardware script) rely on build_steps(); a stage whose
+        # executable is not listed there would only fail after the worker queue was set up.
+        for renderer in ("d3d12", "d3d11"):
+            built = {exe for _, exes in batch.build_steps(renderer) for exe in exes}
+            for hover in (False, True):
+                needed = {stage["exe_name"] for stage in batch.stages(True, renderer, True, hover) if stage.get("exe_name")}
+                self.assertEqual(needed - built, set(), (renderer, hover))
+            with tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(sorted(batch.missing_artifacts(Path(tmp), renderer)), sorted(built))
+                for exe in built:
+                    (Path(tmp) / exe).write_bytes(b"")
+                self.assertEqual(batch.missing_artifacts(Path(tmp), renderer), [])
 
     def test_stage_filter_keeps_only_named_stages_and_rejects_unknown_names(self):
         code, plan = self.invoke(["--prepare-only", "--require-a11y", "--stages", "input,accessibility-text"])
@@ -58,7 +72,7 @@ class BatchContract(unittest.TestCase):
     def test_full_application_suites_are_unfiltered_and_blocking(self):
         code, plan = self.invoke(["--prepare-only", "--require-a11y", "--renderer", "d3d11", "--full-app-suites"])
         self.assertEqual(code, 0)
-        self.assertEqual(len(plan), 38)
+        self.assertEqual(len(plan), 39)
         for name in ["storybook-full", "text-input-full"]:
             stage = next(stage for stage in plan if stage["name"] == name)
             self.assertTrue(stage["blocking"])
@@ -85,6 +99,34 @@ class BatchContract(unittest.TestCase):
             self.assertTrue(batch.judge(stage, root)[0])
             (root / "windows-probe-stdout.log").write_text("")
             self.assertFalse(batch.judge(stage, root)[0])
+
+    def test_accessibility_native_is_required_and_rejects_partial_crash_timeout_and_leaks(self):
+        stage = next(s for s in batch.stages(True) if s["name"] == "accessibility-native")
+        self.assertTrue(stage["blocking"])
+        self.assertEqual(stage["exe_name"], "zenit-windows-drop-contract.exe")
+        cases = "\n".join("Windows UIA demand case: " + case + " PASS" for case in (
+            "lease and balanced event-only subscriptions", "stale proxy and deferred owner refresh",
+            "disconnect, callback destruction and HWND reuse", "property subsets and allocation rollback",
+            "single-pass offsets and allocation rollback", "static text names and retained ownership"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = root / "stage-result.json"
+            stdout = root / "windows-probe-stdout.log"
+            stderr = root / "windows-probe-stderr.log"
+            result.write_text('{"exit_code": 0, "error": ""}')
+            stderr.write_text("")
+            valid = cases + "\nWindows native contracts: 100/100 checks passed\n"
+            stdout.write_text(valid)
+            self.assertTrue(batch.judge(stage, root)[0])
+            for invalid in (cases, valid.replace("stale proxy and deferred owner refresh", "missing case"),
+                            valid.replace("100/100", "99/100"), valid + cases.splitlines()[0] + "\n",
+                            valid + "runtime error: test crash\n", valid + "error(gpa): memory address 0x123 leaked:\n"):
+                stdout.write_text(invalid)
+                self.assertFalse(batch.judge(stage, root)[0])
+            stdout.write_text(valid)
+            for state in ({"exit_code": 2, "error": ""}, {"exit_code": 0, "error": "timeout"}):
+                result.write_text(json.dumps(state))
+                self.assertFalse(batch.judge(stage, root)[0])
 
     def test_lifetime_probe_requires_all_cases_completion_and_no_allocator_leaks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -167,7 +209,7 @@ class BatchContract(unittest.TestCase):
 
     def test_accessibility_suites_target_their_actual_application(self):
         plan = batch.stages(True)
-        accessibility = {p["name"]: p["exe_name"] for p in plan if p["name"].startswith("accessibility")}
+        accessibility = {p["name"]: p["exe_name"] for p in plan if p["kind"] == "e2e" and p["name"].startswith("accessibility")}
         self.assertEqual(accessibility.pop("accessibility"), batch.queue.E2E_APPS["render-gallery"])
         self.assertEqual(len(accessibility), 6)
         self.assertTrue(all(exe == batch.queue.E2E_APPS["storybook"] for exe in accessibility.values()))

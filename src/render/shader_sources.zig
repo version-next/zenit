@@ -9,3 +9,7 @@ pub const icon: []const u8 = if (gpu.is_direct3d or gpu.backend_kind == .vulkan 
 pub const text: []const u8 = if (gpu.is_direct3d or gpu.backend_kind == .vulkan or gpu.backend_kind == .opengl) gpu.Backend.shaders.text else @embedFile("shaders/text.metal");
 pub const sdf: []const u8 = if (gpu.is_direct3d or gpu.backend_kind == .vulkan or gpu.backend_kind == .opengl) gpu.Backend.shaders.sdf else @embedFile("shaders/sdf_primitives.metal");
 pub const glass: []const u8 = if (gpu.is_direct3d or gpu.backend_kind == .vulkan or gpu.backend_kind == .opengl) gpu.Backend.shaders.glass else @embedFile("shaders/glass.metal");
+pub const ascii_sweep: []const u8 = @embedFile("shaders/ascii_sweep.metal");
+pub const point_layer: []const u8 = if (gpu.is_direct3d or gpu.backend_kind == .vulkan or gpu.backend_kind == .opengl) gpu.Backend.shaders.point_layer else point_layer_prelude ++ @embedFile("shaders/point_layer.metal");
+/// Goes ahead of every point layer material in source form (Metal and Direct3D).
+pub const point_layer_prelude = if (gpu.is_direct3d) gpu.Backend.shaders.point_layer_prelude else @embedFile("shaders/point_layer_prelude.metal");

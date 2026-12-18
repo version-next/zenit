@@ -14,6 +14,8 @@ const TaskPriority = core.TaskPriority;
 const WorkKey = core.WorkKey;
 const cx_cursor = @import("cx_cursor.zig");
 const cx_hover = @import("cx_hover.zig");
+const cx_inbox = @import("cx_inbox.zig");
+const cx_node_lifetime = @import("cx_node_lifetime.zig");
 const cx_render = @import("cx_render.zig");
 const cx_runtime_index = @import("cx_runtime_index.zig");
 const debug_env = @import("debug_env.zig");
@@ -26,6 +28,9 @@ const wantsFrameDebugEnabled = debug_env.wantsFrameDebugEnabled;
 pub const max_frame_dt_seconds: f32 = 1.0;
 
 pub fn advanceFrameClock(self: *Cx) void {
+    // Before the idle check: tests set test_frame_step_ms directly as well as through
+    // setTestFrameStep.
+    syncOverlayClockMode(self);
     const now = @import("zenit_time").Instant.now(self.io) catch return;
     // always update last_frame_instant (even idle frames record current time), so next active
     // frame's dt starts from 'now', not dumping entire idle duration into animation.
@@ -135,6 +140,7 @@ pub fn layout(self: *Cx) void {
         self.perf.frame_index_rebuild_ran = @intFromBool(index_ran);
     }
     self.text.syncLegacyMeasureHooks();
+    self.attachPendingPortal() catch {};
     if (self.root) |r| {
         const had_dirty = r.frame_state.state_bits.dirty.core.layout or r.frame_state.state_bits.dirty.core.subtree_layout;
         const had_interaction_dirty = r.frame_state.state_bits.dirty.pipeline.subtree_interaction;
@@ -153,7 +159,11 @@ pub fn layout(self: *Cx) void {
         defer if (stage_timer) |*t| {
             interaction_index_us = t.read() / 1000;
         };
-        if (had_dirty or had_interaction_dirty) {
+        // Translate-only moves go to the index in place; the ones it cannot move are interaction
+        // work below.
+        const translation_fallback = cx_runtime_index.commitPendingTranslations(self, &partial_interaction_roots);
+        if (translation_fallback) index_ran = true;
+        if (had_dirty or had_interaction_dirty or translation_fallback) {
             // OOM not swallowed: see rebuildRuntimeIndexesIfCurrentRootDirty note.
             if (r.frame_state.state_bits.dirty.runtime.subtree_dirty) {
                 cx_runtime_index.rebuildRuntimeIndexesWithRoots(self, partial_interaction_roots) catch @panic("OOM: rebuildRuntimeIndexes (frame end)");
@@ -216,7 +226,19 @@ pub fn clearTimer(self: *Cx, id: u64) void {
     }
 }
 
+// Overlay exit deadlines (OverlayLayer.exit_deadline_ns) are timers too: they come due on the
+// same clock, are reported and fired through the same three entry points, so every host that
+// honours timers (including an occluded window, which honours nothing else) commits a close on
+// time without a frame. A locked test clock (test_frame_step_ms) makes frames the only time:
+// exits then finish on frames alone, as before.
+
+fn nextOverlayExitNs(self: *const Cx) ?u64 {
+    if (self.test_frame_step_ms != null) return null;
+    return self.overlay_stack.nextExitDeadlineNs();
+}
+
 fn hasDueTimer(self: *const Cx) bool {
+    if (nextOverlayExitNs(self)) |left| if (left == 0) return true;
     if (self.timers.items.len == 0) return false;
     const now = currentDeferredTimeNs(self);
     for (self.timers.items) |t| {
@@ -226,10 +248,13 @@ fn hasDueTimer(self: *const Cx) bool {
 }
 
 pub fn nextTimerDelayNs(self: *const Cx) ?u64 {
-    if (self.timers.items.len == 0) return null;
+    var best: ?u64 = nextOverlayExitNs(self);
+    if (self.timers.items.len == 0) return best;
     const now = currentDeferredTimeNs(self);
-    var best: u64 = std.math.maxInt(u64);
-    for (self.timers.items) |t| best = @min(best, t.due_ns -| now);
+    for (self.timers.items) |t| {
+        const left = t.due_ns -| now;
+        best = if (best) |b| @min(b, left) else left;
+    }
     return best;
 }
 
@@ -238,9 +263,10 @@ pub fn fireDueTimers(self: *Cx) void {
     // 'due on entry' and fires in callback stack; remaining timers from outer loop ok. note:
     // callback may set 0-delay timer, don't double-fire it in this round.
     if (self.firing_timers) return;
-    if (self.timers.items.len == 0) return;
     self.firing_timers = true;
     defer self.firing_timers = false;
+    commitDueOverlayExits(self);
+    if (self.timers.items.len == 0) return;
     const now = currentDeferredTimeNs(self);
     // on entry only snapshot due timer ids (this round only fires these, newly-set timers deferred
     // to next round), fetch from table before firing: earlier callback in round may clearTimer
@@ -264,6 +290,15 @@ pub fn fireDueTimers(self: *Cx) void {
         t.callback(t.context);
     }
     if (fired > 0) self.needs_redraw = true;
+}
+
+/// Overlay exits whose deadline passed commit now, as the frame finishing them would; the
+/// focus they hand back is restored at once (a frame would drain it right after the timers).
+fn commitDueOverlayExits(self: *Cx) void {
+    if (self.test_frame_step_ms != null) return;
+    if (self.overlay_stack.commitDueExits() == 0) return;
+    cx_node_lifetime.drainOverlayFocusRestore(self);
+    self.needs_redraw = true;
 }
 
 fn takeTimer(self: *Cx, id: u64) ?Timer {
@@ -294,10 +329,19 @@ pub fn nextWakeDelayNs(self: *const Cx) ?u64 {
     if (self.deferred_scheduler.nextReadyDelayNs(now_ns)) |delay_ns| {
         best = if (best) |b| @min(b, delay_ns) else delay_ns;
     }
+    // An overlay waiting out its open delay sleeps until the delay ends.
+    if (self.overlay_stack.nextEnterDelayNs()) |delay_ns| {
+        best = if (best) |b| @min(b, delay_ns) else delay_ns;
+    }
+    // A held press waiting for its long-press threshold.
+    if (gestureDeadlineNs(self)) |delay_ns| {
+        best = if (best) |b| @min(b, delay_ns) else delay_ns;
+    }
     return best;
 }
 
 pub fn wantsFrame(self: *Cx) bool {
+    syncOverlayClockMode(self);
     _ = self.processScheduledRedraw();
     if (!self.caret_flip_host and self.caret_phase_valid and
         @import("zenit_time").monotonicTimestamp(self.io) >= self.caret_next_ns)
@@ -307,10 +351,15 @@ pub fn wantsFrame(self: *Cx) bool {
         self.needs_redraw = true;
         return true;
     }
-    const budget_left = self.test_frame_step_ms != null and (self.test_clock_budget_ms orelse 0) > 0;
+    // External frame sources (custom GPU layers) first: their poll latches state
+    // and may mark an anchor node render-dirty before the frame is built.
+    const sources = self.pollFrameSources();
+    const budget_left = sources or (self.test_frame_step_ms != null and (self.test_clock_budget_ms orelse 0) > 0);
     const wants = if (wantsFrameDebugEnabled()) wantsFrameDiagnosed(self) or budget_left else budget_left or self.needs_redraw or
         self.a11y_prefs_version != a11y_preferences.version() or
         hasDueTimer(self) or
+        // A notified inbox: the host's next frame delivers it (Cx.deliverInboxes) before layout.
+        cx_inbox.pending(self) or
         self.hasReadyWork() or
         self.hasPendingSceneWork() or
         cx_hover.pending(self);
@@ -324,7 +373,7 @@ pub fn wantsFrame(self: *Cx) bool {
 /// ZENIT_DEBUG_WANTS_FRAME=1: print wantsFrame subconditions line-by-line, locate which keeps true
 /// when 'static canvas yet wants render every frame'. only when env enabled.
 fn wantsFrameDiagnosed(self: *Cx) bool {
-    const needs = self.needs_redraw or hasDueTimer(self);
+    const needs = self.needs_redraw or hasDueTimer(self) or cx_inbox.pending(self);
     const ready = self.hasReadyWork();
     const scene = self.hasPendingSceneWork();
     const hover = cx_hover.pending(self);
@@ -362,11 +411,28 @@ fn wantsFrameDiagnosed(self: *Cx) bool {
     return want;
 }
 
+/// A locked test clock makes the frame clock the only time overlays wait by
+/// (OverlayStack.logical_clock_only). Synced at every frame decision and clock advance.
+pub fn syncOverlayClockMode(self: *Cx) void {
+    self.overlay_stack.logical_clock_only = self.test_frame_step_ms != null;
+}
+
 pub fn hasPendingSceneWork(self: *const Cx) bool {
     const root = self.root orelse return false;
     return !cx_render.isTreeFullyClean(self, root) or
         self.last_tick_animations_active or
-        self.overlay_stack.hasActiveAnimations();
+        self.overlay_stack.hasActiveAnimations() or
+        // An open delay that just ended: this frame starts the enter (the clock, the zero-dirty
+        // fast path and wantsFrame all read this same predicate).
+        self.overlay_stack.hasDueEnterDelay() or
+        // A long press whose threshold was reached: render must not take the zero-dirty fast
+        // path, which returns before the gesture tick that begins it.
+        (if (gestureDeadlineNs(self)) |left| left == 0 else false);
+}
+
+fn gestureDeadlineNs(self: *const Cx) ?u64 {
+    if (self.gesture_arena.recognizers.items.len == 0) return null;
+    return self.gesture_arena.nextDeadlineNs(@import("zenit_time").nanoTimestamp(self.io));
 }
 
 pub fn debugPrintRenderDirtyNodes(self: *const Cx, node: *Node) void {
@@ -383,8 +449,8 @@ pub fn debugPrintRenderDirtyNodes(self: *const Cx, node: *Node) void {
         node.id,
         node.frame_state.state_bits.dirty.core.render,
         node.frame_state.state_bits.dirty.core.subtree_render,
-        node.meta.ownership.meta.component_name orelse "(nil)",
-        node.meta.ownership.meta.test_id orelse "(nil)",
+        node.component_name orelse "(nil)",
+        node.testId() orelse "(nil)",
     });
 }
 

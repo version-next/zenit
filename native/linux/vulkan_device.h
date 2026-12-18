@@ -65,6 +65,14 @@ int zenit_vk_buffer_write(ZenitVkBuffer *, uint64_t offset, const uint8_t *, siz
 int zenit_vk_buffer_read(ZenitVkBuffer *, uint64_t offset, uint8_t *, size_t, ZenitVkDiagnostic *);
 int zenit_vk_buffer_copy(ZenitVkBuffer *src, uint64_t src_offset, ZenitVkBuffer *dst,
                          uint64_t dst_offset, uint64_t size, ZenitVkDiagnostic *);
+/* The persistent mapping. Other threads may write ranges no submitted work
+ * reads; zenit_vk_buffer_flush publishes them before the next draw. */
+void *zenit_vk_buffer_mapping(ZenitVkBuffer *);
+int zenit_vk_buffer_flush(ZenitVkBuffer *, ZenitVkDiagnostic *);
+/* Largest storage-buffer range one draw binding may cover. */
+uint64_t zenit_vk_storage_limit(ZenitVkDevice *);
+/* Formats: 1 R8, 2 RGBA8, 3 BGRA8, 4 RGBA16F, 5 D32F (attachment only: no
+ * transfers, copies or sampling; a clear reads the depth from rgba[0]). */
 int zenit_vk_texture_create(ZenitVkDevice *, uint32_t width, uint32_t height,
                             uint32_t format, ZenitVkTexture **out, ZenitVkDiagnostic *);
 void zenit_vk_texture_destroy(ZenitVkTexture *);
@@ -95,6 +103,9 @@ typedef struct {
     uint32_t format, blend_enabled;
     uint32_t source_rgb, destination_rgb, rgb_operation;
     uint32_t source_alpha, destination_alpha, alpha_operation;
+    /* Depth attachment: 0 (none) or the D32 texture format. Compare order:
+     * never, less, equal, less_equal, greater, not_equal, greater_equal, always. */
+    uint32_t depth_format, depth_compare, depth_write;
 } ZenitVkPipelineState;
 /* Blend factors use the renderer order: zero, one, src_color,
  * one_minus_src_color, src_alpha, one_minus_src_alpha, dst_color,
@@ -123,6 +134,7 @@ typedef struct {
 typedef struct {
     float viewport[6]; /* x,y,width,height,min_depth,max_depth */
     uint32_t scissor[4]; /* x,y,width,height; zero extent is legal */
+    ZenitVkTexture *depth; /* required iff the pipeline has a depth format; target-sized */
 } ZenitVkDrawRegion;
 int zenit_vk_pipeline_draw_region(ZenitVkPipeline *, ZenitVkTexture *,
     const ZenitVkDrawBinding *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,

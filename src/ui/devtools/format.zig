@@ -9,8 +9,8 @@
 //! sequences, sampled for 4 byte).
 
 const std = @import("std");
-const core = @import("../core.zig");
-const utf8 = @import("text_core").utf8;
+const core = @import("core").ui_core;
+const utf8 = @import("text_primitives").utf8;
 const Sizing = core.Sizing;
 const Padding = core.Padding;
 

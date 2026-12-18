@@ -14,7 +14,7 @@ fn probe(app: *App, path: []const u8, out: []u8) ![]const u8 {
     if (std.mem.endsWith(u8, path, "poison")) {
         const stage = try ui.box(app.cx, .{ .position = .absolute, .width = .{ .px = 380 }, .height = .{ .px = 220 }, .background = ui.Color.WHITE }, .{});
         (try stage.style.ensureExtFallible(app.allocator)).inset = .{ .left = .{ .px = 400 }, .top = .{ .px = 350 } };
-        stage.meta.ownership.meta.test_id = "review.glyph-gutter.stage";
+        stage.setTestId("review.glyph-gutter.stage");
         const transformed = try ui.box(app.cx, .{ .position = .absolute, .width = .{ .px = 230 }, .height = .{ .px = 80 }, .rotate = 0.19, .scale_x = 1.37, .scale_y = 1.37 }, .{});
         (try transformed.style.ensureExtFallible(app.allocator)).inset = .{ .left = .{ .px = 65.3 }, .top = .{ .px = 60.7 } };
         try transformed.appendChild(app.allocator, try ui.text(app.cx, "IIII WMWM", .{ .font_size = 34, .color = ui.Color.BLACK }));

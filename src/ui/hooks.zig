@@ -22,6 +22,9 @@ const HandlerRef = core.HandlerRef;
 /// One subscription per scope; all subscriptions share the node's hover event.
 /// A linked list permits either scope to detach first without retaining its signal.
 const HoverListener = struct {
+    const Callbacks = struct { enter: core.EventCallback, leave: core.EventCallback };
+    const module_callbacks: Callbacks = .{ .enter = onEnter, .leave = onLeave };
+
     node: ?*Node,
     next: ?*HoverListener,
     signal: *Signal(bool),
@@ -29,6 +32,8 @@ const HoverListener = struct {
     owner: *core.SignalOwner,
     on_hover: ?HandlerRef,
     on_leave: ?HandlerRef,
+    // A hot-loaded module has its own addresses for these functions.
+    callbacks: *const Callbacks = &module_callbacks,
     queued: if (@import("zenit_environment").dev_preview) bool else void = if (@import("zenit_environment").dev_preview) false else {},
 
     fn head(node: *Node) ?*HoverListener {
@@ -38,8 +43,8 @@ const HoverListener = struct {
 
     fn publish(node: *Node, listener: ?*HoverListener, enter: ?HandlerRef, leave: ?HandlerRef) void {
         node.meta.per_frame.hooks.slots.hover_listeners = listener;
-        node.behavior.events.on_hover = if (listener) |l| Cx.simpleHandler(onEnter, l) else enter;
-        node.behavior.events.on_leave = if (listener) |l| Cx.simpleHandler(onLeave, l) else leave;
+        node.behavior.events.on_hover = if (listener) |l| Cx.simpleHandler(l.callbacks.enter, l) else enter;
+        node.behavior.events.on_leave = if (listener) |l| Cx.simpleHandler(l.callbacks.leave, l) else leave;
     }
 
     fn pendingHead(node: *Node) ?*HoverListener {
@@ -136,7 +141,7 @@ const HoverListener = struct {
 fn ownsHandler(handler: ?HandlerRef, listener: *HoverListener, comptime enter: bool) bool {
     const h = handler orelse return false;
     return h.context == @as(*anyopaque, @ptrCast(listener)) and
-        h.callback == (if (enter) HoverListener.onEnter else HoverListener.onLeave) and h.payload_callback == null;
+        h.callback == (if (enter) listener.callbacks.enter else listener.callbacks.leave) and h.payload_callback == null;
 }
 
 /// Direct writes to hover event slots after subscribing are a programming error.
@@ -149,6 +154,42 @@ pub fn hoverHandlersIntact(node: *Node) bool {
 
 pub fn assertHoverHandlers(node: *Node) void {
     std.debug.assert(hoverHandlersIntact(node));
+}
+
+test "hover dispatch and republishing honor each listener's module callbacks" {
+    const t = std.testing;
+    const Foreign = struct {
+        fn enter(raw: *anyopaque) void {
+            HoverListener.onEnter(raw);
+        }
+        fn leave(raw: *anyopaque) void {
+            HoverListener.onLeave(raw);
+        }
+        const callbacks: HoverListener.Callbacks = .{ .enter = enter, .leave = leave };
+    };
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    const scope = try Scope.init(t.allocator, null, cx.owner);
+    defer scope.dispose();
+    const node = try core.box(cx, .{}, .{});
+    cx.root = node;
+    const hover = try useHover(scope, node);
+    const listener = HoverListener.head(node).?;
+    listener.callbacks = &Foreign.callbacks;
+    HoverListener.publish(node, listener, null, null);
+    const child = try scope.childScope();
+    _ = try useHover(child, node);
+    child.dispose();
+    try t.expectEqual(&Foreign.enter, node.behavior.events.on_hover.?.callback);
+    try t.expect(hoverHandlersIntact(node));
+    node.behavior.events.on_hover.?.invoke();
+    try t.expect(hover.peek());
+    node.behavior.events.on_leave.?.invoke();
+    try t.expect(!hover.peek());
+    const installed = node.behavior.events.on_hover;
+    node.behavior.events.on_hover = Cx.simpleHandler(HoverListener.onEnter, listener);
+    defer node.behavior.events.on_hover = installed;
+    try t.expect(!hoverHandlersIntact(node));
 }
 
 /// Set the public callback without replacing internal hover subscriptions.
@@ -474,6 +515,7 @@ pub const FocusRingConfig = struct {
 const FocusRingCtx = struct {
     signal: *Signal(bool),
     fm: *FocusManager,
+    cx_lifetime: *Cx.LifetimeToken,
     subscription_id: u64 = 0,
     active: bool = false,
     node: ?*Node = null,
@@ -517,7 +559,7 @@ pub fn updateFocusRingConfig(cx: *Cx, node: *Node, config: FocusRingConfig) void
         else => {},
     }
     // Force the next pre-render update even when opacity is already settled.
-    node.setStyle(state.allocator, .outline, null);
+    node.unsetStyleInline(.{ .outline = .{ .color = .TRANSPARENT } });
     node.markRenderDirty();
 }
 
@@ -546,16 +588,16 @@ fn focusRingBeforeRender(node: *Node) void {
                 .width = anim_state.focus_width,
                 .offset = anim_state.focus_offset,
             };
-            // only setStyle if outline actually changed or animation in progress
+            // only write inline outline if outline actually changed or animation in progress
             if (anim_state.opacity_anim.isAnimating() or node.style.outline() == null) {
-                node.setStyle(anim_state.allocator, .outline, new_outline);
+                node.setStyleInline(anim_state.allocator, .{ .outline = new_outline });
                 node.markRenderDirty();
             }
         } else {
-            // fully transparent: clear only if outline is non-null (avoid unconditional setStyle
+            // fully transparent: clear only if outline is non-null (avoid unconditional write
             // every frame)
             if (node.style.outline() != null) {
-                node.setStyle(anim_state.allocator, .outline, null);
+                node.unsetStyleInline(.{ .outline = .{ .color = .TRANSPARENT } });
                 node.markRenderDirty();
             }
         }
@@ -607,25 +649,20 @@ fn focusRingVisibilityChanged(context: *anyopaque) void {
         if (focus_visible) {
             state.opacity_anim.setTo(1.0, now_ms);
             if (state.node) |n| {
-                // void callback cannot propagate; z_index is visual only, allocation failure
-                // degrades gracefully but must never panic the process
-                if (n.style.ensureExtFallible(state.allocator)) |ext| {
-                    ext.z_index = 1;
-                } else |_| {}
-                n.setStyle(state.allocator, .outline, .{
-                    .color = state.focus_color,
-                    .width = state.focus_width,
-                    .offset = state.focus_offset,
+                n.setStyleInline(state.allocator, .{
+                    .z_index = 1,
+                    .outline = .{
+                        .color = state.focus_color,
+                        .width = state.focus_width,
+                        .offset = state.focus_offset,
+                    },
                 });
                 n.markRenderDirty();
             }
         } else {
             state.opacity_anim.setTo(0.0, now_ms);
             if (state.node) |n| {
-                // void callback, failure degrades without panic (same as above)
-                if (n.style.ensureExtFallible(state.allocator)) |ext| {
-                    ext.z_index = 0;
-                } else |_| {}
+                n.unsetStyleInline(.{ .z_index = 0 });
                 n.markRenderDirty();
             }
         }
@@ -806,6 +843,7 @@ pub fn useFocusRing(scope: *Scope, cx: *Cx, node: *Node, config: FocusRingConfig
     ring_ctx.* = .{
         .signal = is_focused,
         .fm = &cx.focus_manager,
+        .cx_lifetime = cx.retainLifetimeToken(),
         .node = node,
         .anim_state = anim_state,
         .prev_on_focus = node.behavior.events.on_focus,
@@ -813,9 +851,11 @@ pub fn useFocusRing(scope: *Scope, cx: *Cx, node: *Node, config: FocusRingConfig
     };
     {
         errdefer scope.allocator.destroy(ring_ctx);
+        errdefer ring_ctx.cx_lifetime.release();
         try scope.registerResource(@ptrCast(ring_ctx), struct {
             fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
                 const s: *FocusRingCtx = @ptrCast(@alignCast(ptr));
+                s.cx_lifetime.release();
                 allocator.destroy(s);
             }
         }.destroy);
@@ -825,9 +865,14 @@ pub fn useFocusRing(scope: *Scope, cx: *Cx, node: *Node, config: FocusRingConfig
         fn detach(c: *FocusRingCtx) void {
             // Node invalidation already unsubscribes; its Cx may now be gone.
             const n = c.node orelse return;
+            defer c.node = null;
+            if (!c.cx_lifetime.focus_manager_alive) return;
             c.fm.unsubscribeVisibility(c.subscription_id);
+            // An application may replace both event wrappers before freeing
+            // the node: invalidation then cannot reach this context through
+            // them, but it still clears the animation state's node.
+            if (c.anim_state) |state| if (state.node != n) return;
             detachFocusHandlers(n, c);
-            c.node = null;
         }
     }.detach;
     if (comptime @import("zenit_environment").dev_preview) {
@@ -872,22 +917,17 @@ pub fn useFocusRing(scope: *Scope, cx: *Cx, node: *Node, config: FocusRingConfig
             const now_ms = @import("core/render_engine/mod.zig").current_frame_time_ms;
             if (c.is_focused.get()) {
                 c.anim_state.opacity_anim.setTo(1.0, now_ms);
-                // void callback cannot propagate; z_index is visual only, allocation failure
-                // degrades gracefully but must never panic the process
-                if (c.node.style.ensureExtFallible(c.allocator)) |ext| {
-                    ext.z_index = 1;
-                } else |_| {}
-                c.node.setStyle(c.allocator, .outline, .{
-                    .color = c.anim_state.focus_color,
-                    .width = c.anim_state.focus_width,
-                    .offset = c.anim_state.focus_offset,
+                c.node.setStyleInline(c.allocator, .{
+                    .z_index = 1,
+                    .outline = .{
+                        .color = c.anim_state.focus_color,
+                        .width = c.anim_state.focus_width,
+                        .offset = c.anim_state.focus_offset,
+                    },
                 });
             } else {
                 c.anim_state.opacity_anim.setTo(0.0, now_ms);
-                // void callback, failure degrades without panic (same as above)
-                if (c.node.style.ensureExtFallible(c.allocator)) |ext| {
-                    ext.z_index = 0;
-                } else |_| {}
+                c.node.unsetStyleInline(.{ .z_index = 0 });
             }
             c.node.markRenderDirty();
         }

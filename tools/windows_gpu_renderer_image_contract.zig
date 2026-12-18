@@ -29,8 +29,13 @@ const Instance = extern struct {
     sampling: [4]f32 = .{ 0, 0, 0, 0 },
     clip: [4]f32 = .{ 0, 0, -1, -1 },
 };
+/// The full image uniform block: the shared clip header (also used by the SDF contract) followed
+/// by the edge-fade feather, which stays off (zero strength) in these cases.
+const Params = extern struct { clip: Uniforms, edge_fade_rect: [4]f32 = @splat(0), edge_fade_width: [4]f32 = @splat(0), edge_fade_clear: [4]f32 = @splat(0), edge_fade_strength: [4]f32 = @splat(0), edge_fade_uv_map: [4]f32 = @splat(0) };
 comptime {
-    if (@sizeOf(Uniforms) != 352 or @offsetOf(Uniforms, "clip_radii") != 32 or @offsetOf(Uniforms, "ends") != 64 or @offsetOf(Uniforms, "points") != 96 or @sizeOf(Instance) != 128 or @offsetOf(Instance, "radii") != 64 or @offsetOf(Instance, "clip") != 112) @compileError("Image renderer ABI mismatch");
+    const abi = @import("windows_gpu_contract_abi.zig");
+    abi.expectSameLayout(Params, @import("render").ImageUniforms);
+    abi.expectSameLayout(Instance, @import("render").ImageInstance);
 }
 fn smooth(signed_distance: f64, aa: f64) f64 {
     const t = std.math.clamp((aa - signed_distance) / (2 * aa), 0, 1);
@@ -143,8 +148,9 @@ pub fn run() !void {
             pass.setPipeline(&pipeline);
             pass.setVertexBuffer(1, &buffer, 128);
             pass.setFragmentBuffer(1, &buffer, 128);
-            try pass.setVertexBytesChecked(0, std.mem.asBytes(&uniforms));
-            try pass.setFragmentBytesChecked(0, std.mem.asBytes(&uniforms));
+            const params = Params{ .clip = uniforms };
+            try pass.setVertexBytesChecked(0, std.mem.asBytes(&params));
+            try pass.setFragmentBytesChecked(0, std.mem.asBytes(&params));
             pass.setFragmentTexture(0, &texture);
             pass.setFragmentSampler(0, &sampler);
             try pass.drawChecked(6, 1, 0, 1);
@@ -185,7 +191,7 @@ pub fn run() !void {
     }
     const baseline = output;
     for (0..64) |i| std.mem.swap(u8, &output[i * 4], &output[i * 4 + 2]);
-    std.debug.print("RENDERER_IMAGE_RGBA8_HEX={s}\nPASS: production HLSL image, {d} draws/{d} CPU-reference pixels (byte tolerance2), stride128/uniform352, vertex instance properties, nonzero instance/buffer offsets, premultiplied/straight alpha, opacity/tint, UV subrect, rotation/mirror, scale1/2, per-corner rounded/rect/ellipse/polygon clips\n", .{ std.fmt.bytesToHex(output, .lower), draws, draws * 64 });
+    std.debug.print("RENDERER_IMAGE_RGBA8_HEX={s}\nPASS: production HLSL image, {d} draws/{d} CPU-reference pixels (byte tolerance2), stride{d}/uniform{d}, vertex instance properties, nonzero instance/buffer offsets, premultiplied/straight alpha, opacity/tint, UV subrect, rotation/mirror, scale1/2, per-corner rounded/rect/ellipse/polygon clips\n", .{ std.fmt.bytesToHex(output, .lower), draws, draws * 64, @sizeOf(Instance), @sizeOf(Params) });
     // Damage clear is replace, with load preserving pixels outside the scissor.
     var clear_module = try p.ShaderModule.initFromSource(&device, @import("render").shader_sources.damage_clear);
     defer clear_module.deinit();

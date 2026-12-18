@@ -38,8 +38,9 @@ import {
   resetTiming,
   getE2eTimeoutMs,
   request,
+  windows,
 } from "./client";
-import { test, run, assert, getSessionDir, appendLog, currentTestOrdinal } from "./runner";
+import { test, run, assert, beforeEach, getSessionDir, appendLog, currentTestOrdinal } from "./runner";
 import { statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { decodePng as decodePngFile, countDarkPixels, countNonBackgroundPixels } from "./png";
@@ -89,8 +90,10 @@ function decodedCaptureScale(image: ReturnType<typeof decodePngFile>): number {
 
 const captureWidths = new Map<string, number>();
 async function screenshot(path: string) {
-  const width = (await tree()).rect.w;
-  assert(width > 0, "missing native client width");
+  // DevTools can mirror a large scene. Hidden rows are irrelevant to the capture dimensions.
+  const root = await tree({ visibleOnly: true });
+  const width = root.rect?.w;
+  assert(typeof width === "number" && width > 0, `missing native client width: ${JSON.stringify(root)}`);
   const result = await captureScreenshot(path);
   assert(result.ok === true, `screenshot failed: ${path}`);
   captureWidths.set(path, width);
@@ -210,7 +213,9 @@ const EXPECT: Record<string, string[]> = {
   stepper: ["0–10, step 1", "5", "step 0.25, clamped to 0–1", "0.25", "At the maximum", "10", "Disabled", "3"],
   group: ["Horizontal button group", "Day", "Week", "Month", "Year", "Copy", "Top", "Middle", "Bottom"],
   input: ["Types", "Name", "Email", "Password", "Your name", "you@example.com", "Sizes", "Search", "Required", "With helper", "3–20 characters", "With error", "This field is invalid", "Readonly", "Read only value", "Disabled"],
+  inputoverflow: ["Long value at rest", "Next to adornments", "Website", ".com", "States", "Readonly"],
   textarea: ["Notes", "With helper", "Max 500 characters", "With error", "Please write more", "Disabled"],
+  textareaoverflow: ["Taller than rows", "Unbroken word", "CJK", "Line six is the last one."],
   editabletext: ["Quarterly roadmap", "title → Quarterly roadmap"],
   select: ["Select", "With icon", "Clearable", "Searchable", "Multiple · LG", "Multiple searchable · XS", "Option 1"],
   combobox: ["Fruit", "Type to search fruit"],
@@ -238,6 +243,7 @@ const EXPECT: Record<string, string[]> = {
   icons: ["activity", "check", "heart", "calendar", "Sizes & tints"],
   tabs: ["underline", "pill", "tab", "Overview", "Details", "Settings", "Disabled", "Sizes", "One", "Two", "Three"],
   accordion: ["Section One", "Section Two", "Section Three", "Panel body content."],
+  disclosure: ["Thinking", "Read PDU log", "· 4 steps · 1 failed · 1 rejected", "Run command", "Rejected", "Check power supplies"],
   menu: ["Actions", "Recent", "Open another file"], // item in closed popover, verify after opening interaction test below
   breadcrumb: ["Home", "Library", "Data"],
   steps: ["Horizontal", "Account", "Create account", "Profile", "Fill details", "Done", "Finish", "Vertical"],
@@ -246,10 +252,12 @@ const EXPECT: Record<string, string[]> = {
   popover: ["Toggle Popover", "Positions", "Hover me"],
   modal: ["Open Modal"],
   sheet: ["Open Sheet"],
-  zindex: ["Sibling z-index", "Overflow container", "Pop", "Tip", "Open Nested Modal"],
+  zindex: ["Layering · ZIndex", "Sibling z-index", "Escaping a clipped container", "StackTier ladder · nested modal", "3000", "Open nested modals"],
+  anchortransition: ["Terminal", "Files", "History", "Reduce motion", "Owned by the first tab."],
+  genie: ["Genie", "Path + scale", "Fade", "Slow motion", "All 104 tests passed."],
   divider: ["Styles", "Labeled", "LEFT", "OR", "RIGHT", "Vertical", "Left", "Middle", "Right"],
   stack: ["HStack gap=8", "VStack gap=8", "One", "Two", "Three"],
-  layoutbox: ["Coverage matrix", "Padding-box anatomy", "content 624 × 132", "Percentage inset", "Flex vs Grid", "Sizing modes", "Overflow clipping"],
+  layoutbox: ["Box model · dynamic lists · scrolling", "Padding-box anatomy", "grow fills the inset", "Grid · 70px / 1fr / 2fr", "VirtualList · dynamic height", "Back-fill", "Scrolling · wheel, trackpad, nested", "Overflow clipping"],
   virtuallist: ["Row 0", "Row 1"],
   virtuallistdynamic: ["#0", "#1"],
   scrolling: ["Vertical · wheel / trackpad", "Horizontal · sideways scroll", "Inner list"],
@@ -262,12 +270,14 @@ const EXPECT: Record<string, string[]> = {
   glasstoolbar: ["last: (none)", "view: 0", "dark view: 0"],
   glassiosbars: ["iOS bars (idiom .ios)"],
   glasspopover: ["Menu: appears at once"],
+  edgeeffect: ["Edge effect", "Sphinx of black quartz, judge my vow. 0123456789"],
   glasschrome: ["Scroll +90", "Scroll −90", "Ship v1.0", "Board"],
   glassmotion: ["Morph", "Floating glass toolbar", "Scroll +80", "Materialize", "Toggle glass"],
   glasssplit: ["Split toolbar", "Expand card", "Toolbar expands", "Card collapses"],
   glassunion: [], // ink: INK_TARGET
   glassadapt: ["bar: light", "panel: light"],
   glassconcentric: [], // Nested glass scene: verify stage pixels below.
+  joinedsurface: ["Overview", "Activity", "Members", "Files", "Selection rows (radius 4, join 4)"],
   glassextension: [], // Striped extension scene: verify stage pixels below.
   canvasevents: ["scroll (none)", "magnify (none)", "drag (none)", "clip (none)", "Clipboard PNG roundtrip"],
   drag: ["state: idle", "clicks: 0", "width: 240px", "Horizontal resize"],
@@ -298,10 +308,13 @@ const EXPECT: Record<string, string[]> = {
   blendlab: ["Liquid Glass Hamburgefonstiv 0123"],
   glassedge: [], // the scene is in the window portal; ink: INK_TARGET
   popoverregress: ["Tall Popover"],
+  cjkweights: ["连接拒绝重新探测同意共享"],
+  popovertext: ["Scale fade", "Dropdown"],
   cornerclip: ["Per-corner overflow clip", "Attached group", "Shader clip", "Opacity fold", "Clip surface (glass)", "Clip layer (nested in a rounded clip)", "Half turn", "Half turn, opacity fold", "Mirrored", "Nested: uniform 20 > TR 10", "Nested x3: TL / TR / BR", "Crossing: uniform 20 > 70 wide, TR 12", "Crossing x3: TL 20 > TR 16 > BL 12", "Nested x3, opacity fold", "Oversized TL, direct", "Oversized TL, opacity fold", "Oversized TL, blend composite", "Oversized TL, clip layer"],
   paintreplay: ["Add row", "Remove row", "alpha", "beta", "Rounded card with clipped children", "translucent pill"],
   heavytext: ["Heavy text overflow", "glyph00"],
   textanimjitter: ["Rotate 360", "Opacity: fading in and out, steadily"],
+  textmotion: ["Magnify", "Overshoot", "Slide (group)", "Slide (direct)", "Reset", "Settled glyphs move as one picture 0123"],
   cleanup: ["Toggle child", "cleanups: 0", "cleanup child mounted"],
   // assert only provider-neutral system icon contract; Storybook independent of vendor naming.
   interactionlifecycle: ["Settled focus destination", "Click removes this target", "Path hit area: left 80 px only"],
@@ -534,6 +547,11 @@ async function animSleep(ms: number): Promise<void> {
   }
 }
 
+// A test that locks or slows the animation clock leaves it so for the app instance. Tests that
+// mount a fixture without switchTo (the review fixtures) would inherit it: under a locked clock
+// frames keep coming while time stands still, so `settle` never sees the app go idle.
+beforeEach(useRealtimeClock);
+
 let freshMountOrdinal = -1;
 async function switchTo(storyKey: string): Promise<void> {
   await useRealtimeClock();
@@ -588,8 +606,8 @@ test("server reachable", async () => {
   assert((await health()).status === "ok");
 }, { fatal: true });
 
-async function scrollingState(part: string) {
-  const nodes = await query(`story.scrolling.${part}.status`);
+async function scrollingState(part: string, prefix = "story.scrolling") {
+  const nodes = await query(`${prefix}.${part}.status`);
   const text: string[] = [];
   for (const node of nodes) collectText(node, text);
   const value = text.join(" ");
@@ -598,8 +616,8 @@ async function scrollingState(part: string) {
   return { x: Number(match![1]), y: Number(match![2]), text: value };
 }
 
-async function scrollPanel(part: string, dx: number, dy: number, mods = {}) {
-  const r = await screenPos(`story.scrolling.${part}`);
+async function scrollPanel(part: string, dx: number, dy: number, mods = {}, prefix = "story.scrolling") {
+  const r = await screenPos(`${prefix}.${part}`);
   await scrollAt(r.x + 40, r.y + Math.min(40, r.h / 2), dx, dy, mods);
   await sleep(80);
 }
@@ -928,35 +946,38 @@ test("LayoutBox: padding-box / percent / stretch / Flex / Grid geometry", async 
   const contentEdge = await rect("story.layoutbox.absolute.content-edge");
   near(guide.x - parent.x, 32, "content guide x");
   near(guide.y - parent.y, 28, "content guide y");
-  near(guide.w, 624, "content guide width");
-  near(guide.h, 132, "content guide height");
+  near(guide.w, parent.w - 64, "content guide width");
+  near(guide.h, 124, "content guide height");
   near(origin.x - parent.x, 0, "left:0 origin x");
   near(origin.y - parent.y, 0, "top:0 origin y");
   near(parent.x + parent.w - (outer.x + outer.w), 0, "right:0 gap");
   near(parent.y + parent.h - (outer.y + outer.h), 0, "bottom:0 gap");
-  near(parent.x + parent.w - (contentEdge.x + contentEdge.w), 44, "content-edge right gap");
-  near(parent.y + parent.h - (contentEdge.y + contentEdge.h), 20, "content-edge bottom gap");
+  near(parent.x + parent.w - (contentEdge.x + contentEdge.w), 32, "content-edge right gap");
+  near(parent.y + parent.h - (contentEdge.y + contentEdge.h), 28, "content-edge bottom gap");
 
   const percentParent = await rect("story.layoutbox.percent.parent");
   const percent = await rect("story.layoutbox.percent.marker");
-  near(percent.x - percentParent.x, 85.5, "left:25%");
+  near(percent.x - percentParent.x, percentParent.w * 0.25, "left:25%");
   near(percent.y - percentParent.y, 75, "top:50%");
 
   const stretchParent = await rect("story.layoutbox.stretch.parent");
   const stretch = await rect("story.layoutbox.stretch.child");
   near(stretch.x - stretchParent.x, 14, "stretch left");
   near(stretch.y - stretchParent.y, 18, "stretch top");
-  near(stretch.w, 306, "stretch width");
+  near(stretch.w, stretchParent.w - 36, "stretch width");
   near(stretch.h, 120, "stretch height");
 
   const flexParent = await rect("story.layoutbox.flex.parent");
   const flexA = await rect("story.layoutbox.flex.a");
   const flexB = await rect("story.layoutbox.flex.b");
+  const flexGrow = await rect("story.layoutbox.flex.grow");
   const flexAbs = await rect("story.layoutbox.flex.absolute");
   near(flexA.x - flexParent.x, 20, "Flex first item starts at padding.left");
   near(flexB.x - flexParent.x, 104, "Flex gap + B margin-left");
-  near(flexAbs.x - flexParent.x, 308, "Flex absolute right:0 x");
-  near(flexAbs.y - flexParent.y, 0, "Flex absolute top:0 y");
+  near(flexGrow.x - (flexB.x + flexB.w), 20, "Flex gap + B margin-right");
+  near(flexParent.x + flexParent.w - (flexGrow.x + flexGrow.w), 20, "Flex grow ends at content edge");
+  near(flexParent.x + flexParent.w - (flexAbs.x + flexAbs.w), 6, "Flex absolute right:6 gap");
+  near(flexAbs.y - flexParent.y, 6, "Flex absolute top:6 gap");
 
   const gridParent = await rect("story.layoutbox.grid.parent");
   const gridA = await rect("story.layoutbox.grid.a");
@@ -966,19 +987,144 @@ test("LayoutBox: padding-box / percent / stretch / Flex / Grid geometry", async 
   near(gridA.x - gridParent.x, 20, "Grid first track x");
   near(gridA.w, 70, "Grid 70px track");
   near(gridB.x - gridParent.x, 98, "Grid 1fr track x");
-  near(gridB.w, 72, "Grid 1fr width");
-  near(gridC.x - gridParent.x, 178, "Grid 2fr track x");
-  near(gridC.w, 144, "Grid 2fr width");
-  near(gridAbs.x - gridParent.x, 308, "Grid absolute right:0 x");
-  near(gridAbs.y - gridParent.y, 136, "Grid absolute bottom:0 y");
+  near(gridB.w, (gridParent.w - 40 - 16 - 70) / 3, "Grid 1fr width");
+  near(gridC.x - (gridB.x + gridB.w), 8, "Grid 2fr track gap");
+  near(gridC.w, gridB.w * 2, "Grid 2fr width");
+  near(gridAbs.x + gridAbs.w, gridParent.x + gridParent.w, "Grid absolute right:0 x");
+  near(gridAbs.y + gridAbs.h, gridParent.y + gridParent.h, "Grid absolute bottom:0 y");
 
   const sizingParent = await rect("story.layoutbox.sizing.parent");
   const sizingPx = await rect("story.layoutbox.sizing.px");
   const sizingPercent = await rect("story.layoutbox.sizing.percent");
   const sizingGrow = await rect("story.layoutbox.sizing.grow");
   near(sizingPx.w, 80, "px sizing");
-  near(sizingPercent.w, 132, "20% of 660 content width");
+  near(sizingPercent.w, (sizingParent.w - 40) * 0.2, "20% of content width");
   near(sizingParent.x + sizingParent.w - (sizingGrow.x + sizingGrow.w), 20, "grow ends at content edge");
+});
+
+test("LayoutBox: measured virtual rows reflow and recycle when scrolling", async () => {
+  await switchTo("layoutbox");
+  const id = "story.layoutbox.list";
+  await screenPos(id);
+  const short = (await query(`${id}.short`))[0]?.rect;
+  const long = (await query(`${id}.long`))[0]?.rect;
+  assert(short && long && long.h > short.h * 2, "the long virtual row must wrap beyond the short row height");
+  await shot("layoutbox-dynamic-list");
+
+  const initial = (await tree()).rect;
+  try {
+    await resizeWindow(640, 700);
+    await waitFor(async () => {
+      const [row] = await query(`${id}.long`);
+      const [next] = await query(`${id}.after-long`);
+      return row && next && row.rect.w < long.w && row.rect.h > long.h &&
+        Math.abs(next.rect.y - row.rect.y - row.rect.h) < 1 ? true : null;
+    });
+    const [stage] = await query("story.layoutbox.absolute.parent");
+    assert(Math.abs(stage.rect.h - 180) < 1, "the padding diagram shrank when the page wrapped");
+    await screenPos(id);
+    await shot("layoutbox-dynamic-list-narrow");
+  } finally {
+    await resizeWindow(initial.w, initial.h);
+  }
+
+  const viewport = await screenPos(id);
+  await scrollAt(viewport.x + viewport.w / 2, viewport.y + viewport.h / 2, 0, -800);
+  await waitFor(async () => {
+    const [scrolled] = await query(id);
+    const rows: string[] = [];
+    collectText(scrolled, rows);
+    return !rows.includes("#0") && rows.some(text => /^#\d+$/.test(text) && Number(text.slice(1)) >= 20) ? true : null;
+  });
+  await shot("layoutbox-dynamic-list-scrolled");
+});
+
+test("LayoutBox: scroll scenes report axes, handoff and reset", async () => {
+  await switchTo("layoutbox");
+  const prefix = "story.layoutbox.scroll";
+  const read = (scene: string) => scrollingState(scene, prefix);
+  const wheel = (scene: string, dx: number, dy: number) => scrollPanel(scene, dx, dy, {}, prefix);
+  await wheel("vertical", 0, -60);
+  assert((await read("vertical")).y === 60, "vertical wheel must move 60 logical points");
+  const rail = await screenPos(`${prefix}.horizontal`);
+  await trackpadScroll(rail.x + 40, rail.y + 40, [[-40, 0]]);
+  const horizontal = await read("horizontal");
+  assert(horizontal.x === 40 && horizontal.y === 0 && horizontal.text.includes("ended/none"), `horizontal gesture: ${horizontal.text}`);
+  await clickTestId(`${prefix}.vertical.reset`);
+  await clickTestId(`${prefix}.horizontal.reset`);
+  await waitFor(async () => (await read("vertical")).y === 0 && (await read("horizontal")).x === 0 ? true : null);
+
+  const inner = await screenPos(`${prefix}.inner`);
+  const inside = (dy: number) => scrollAt(inner.x + 40, inner.y + 40, 0, dy);
+  await inside(-40);
+  await waitFor(async () => {
+    const state = await read("outer");
+    return state.y === 0 && state.text.includes("inner y=40") ? true : null;
+  });
+  // Twelve 30pt rows in a 112pt viewport. Move to the edge without
+  // overshooting so only the following wheel event reaches the outer area.
+  await inside(-(12 * 30 - inner.h - 40));
+  const edge = await waitFor(async () => {
+    const state = await read("outer");
+    const offset = Number(/inner y=(\d+)/.exec(state.text)?.[1]);
+    return state.y === 0 && offset > 40 ? offset : null;
+  });
+  await inside(-40);
+  await waitFor(async () => {
+    const state = await read("outer");
+    return state.y > 0 && state.text.endsWith(`inner y=${edge}`) ? true : null;
+  });
+  await shot("layoutbox-scroll-handoff");
+  await clickTestId(`${prefix}.outer.reset`);
+  await waitFor(async () => {
+    const state = await read("outer");
+    return state.y === 0 && state.text.endsWith("inner y=0") ? true : null;
+  });
+});
+
+test("LayoutBox: changing scroll readouts keeps the page still", async () => {
+  await switchTo("layoutbox");
+  const prefix = "story.layoutbox.scroll";
+  const names = ["vertical", "horizontal", "outer"] as const;
+  const rect = async (id: string) => {
+    const [node] = await query(id);
+    assert(node?.rect.h > 0, `missing layout rect for ${id}`);
+    return node.rect;
+  };
+  const vertical = await screenPos(`${prefix}.vertical`);
+  const horizontal = await rect(`${prefix}.horizontal`);
+  const inner = await rect(`${prefix}.inner`);
+  const positions = [vertical, horizontal, inner];
+  const measure = async () => ({
+    pageY: (await rect("story.layoutbox")).y,
+    nextSectionY: (await rect("story.layoutbox.sizing.parent")).y,
+    readoutHeights: await Promise.all(names.map(async name => (await rect(`${prefix}.${name}.status`)).h)),
+  });
+  const initial = await measure();
+  const check = async (phase: string) => {
+    const actual = await measure();
+    assert(Math.abs(actual.pageY - initial.pageY) < 0.5 &&
+      Math.abs(actual.nextSectionY - initial.nextSectionY) < 0.5 &&
+      actual.readoutHeights.every((height, i) => Math.abs(height - initial.readoutHeights[i]) < 0.5),
+    `${phase} moved page geometry from ${JSON.stringify(initial)} to ${JSON.stringify(actual)}`);
+  };
+  await shot("layoutbox-readouts-idle");
+  for (const [i, name] of names.entries()) {
+    const { x, y } = positions[i];
+    const dx = name === "horizontal" ? -72.5 : 0;
+    const dy = name === "horizontal" ? 0 : -72.5;
+    await scrollAt(x + 40, y + 40, 0, 0, { phase: "began" });
+    await scrollAt(x + 40, y + 40, dx, dy, { phase: "changed" });
+    await waitFor(async () => (await scrollingState(name, prefix)).text.includes("changed/none") ? true : null);
+    await check(`${name} gesture`);
+    await scrollAt(x + 40, y + 40, 0, 0, { phase: "ended" });
+    await scrollAt(x + 40, y + 40, dx, dy, { momentum: "began" });
+    await scrollAt(x + 40, y + 40, dx, dy, { momentum: "changed" });
+    await waitFor(async () => (await scrollingState(name, prefix)).text.includes("none/changed") ? true : null);
+    await check(`${name} momentum`);
+    await scrollAt(x + 40, y + 40, 0, 0, { momentum: "ended" });
+  }
+  await shot("layoutbox-readouts-after-scroll");
 });
 
 // -- interaction: Checkbox click changes status text --
@@ -1818,6 +1964,18 @@ function findRectByText(node: any, label: string): any {
   for (const c of node?.children ?? []) {
     const r = findRectByText(c, label);
     if (r) return r;
+  }
+  return null;
+}
+
+function findVisibleRectByText(node: any, label: string, minimumOpacity = 0.05, opacity = 1): any {
+  if (!node || node.hidden || node.visible === false) return null;
+  opacity *= node.opacity ?? 1;
+  if (opacity < minimumOpacity) return null;
+  if (node.text === label) return node.rect;
+  for (const child of node.children ?? []) {
+    const rect = findVisibleRectByText(child, label, minimumOpacity, opacity);
+    if (rect) return rect;
   }
   return null;
 }
@@ -3034,6 +3192,96 @@ test("Select: RYMhT component family", async () => {
   await shot("select-rymht-multiple-search-xs-reclosed");
 });
 
+test("Select: option press and keyboard focus remain distinct from hover", async () => {
+  await switchTo("select");
+  const trigger = "story.select.with-icon";
+  assert((await clickTestId(trigger)).ok === true, "select trigger click failed");
+  const row = (i: number) => query(`${trigger}.option-${i}`).then(rows => rows[0]);
+  const first = await waitFor(async () => {
+    const n = await row(1);
+    return n && (n as any).effective_opacity >= 0.999 ? n : null;
+  });
+  const panel = (await query("story.select.with-icon.panel"))[0];
+  const field = (await query(trigger))[0];
+  assert(panel.rect.w < field.rect.w && first.rect.w > 0, "default panel must fit its options, independent of the trigger");
+  const third = await row(3);
+  assert(third != null, "third option missing");
+  const { x, y, w, h } = third.rect;
+  await mouseMove(x + w / 2, y + h / 2);
+  await shot("select-option-hover");
+  const hovered = centerPixel(`${DIR}/story-select-option-hover.png`, third.rect);
+  await mouseDown(x + w / 2, y + h / 2);
+  await shot("select-option-pressed");
+  const pressed = centerPixel(`${DIR}/story-select-option-pressed.png`, third.rect);
+  assert(pressed[0] <= hovered[0] - 4, `pressed option did not darken: ${pressed} vs ${hovered}`);
+  // Release outside the row so the press doesn't select it.
+  await mouseUp(x + w + 40, y + h / 2);
+  await mouseMove(x + w + 40, y + h / 2);
+  await key("down");
+  await mouseMove(x + w / 2, y + h / 2);
+  await shot("select-option-keyboard-and-hover");
+  const focus = centerPixel(`${DIR}/story-select-option-keyboard-and-hover.png`, {
+    x: first.rect.x - 3, y: first.rect.y + first.rect.h / 2, w: 0, h: 0,
+  });
+  assert(focus[2] > focus[0] + 70, `first option lost its focus outline: ${focus}`);
+  await key("return");
+  await waitFor(async () => {
+    const labels: string[] = [];
+    for (const n of await query(trigger)) collectText(n, labels);
+    return labels.includes("Option 1") ? true : null;
+  });
+});
+
+test("Menu: submenu delay, pointer crossing and keyboard focus", async () => {
+  await switchTo("menu");
+  await clickTestId("story.menu.nested");
+  const find = async (label: string) => findVisibleRectByText(await tree(), label);
+  const exportRow = await waitFor(() => find("Export as"));
+  const hoverStart = performance.now();
+  await mouseMove(exportRow.x + 2, exportRow.y + exportRow.h / 2);
+  const immediate = await find("PDF");
+  if (performance.now() - hoverStart < 150) assert(immediate == null, "submenu opened on the first hover frame");
+  await waitFor(() => find("PDF"));
+  const html = await waitFor(() => find("HTML"));
+  await shot("menu-submenu-open");
+  // Aim diagonally toward the third child. The middle point crosses the Share row
+  // of the parent menu and should keep the submenu open.
+  const startX = exportRow.x + 2;
+  const endX = html.x + 2;
+  const startY = exportRow.y + exportRow.h / 2;
+  const endY = html.y + html.h / 2;
+  await mouseMove((startX + endX) / 2, (startY + endY) / 2);
+  await mouseMove(endX, endY);
+  await sleep(180);
+  assert(await find("PDF") != null, "submenu closed during diagonal crossing");
+  await shot("menu-submenu-crossed");
+  await key("escape");
+  // A hover-open submenu can be dismissed independently of the keyboard.
+  await key("escape");
+  await waitFor(async () => await find("Export as") == null ? true : null);
+
+  await clickTestId("story.menu.trigger");
+  await waitFor(() => find("New File"));
+  await key("end");
+  const copy = await find("Copy");
+  await mouseMove(copy.x + 2, copy.y + copy.h / 2);
+  await shot("menu-keyboard-focus-and-hover");
+  await key("space");
+  await waitFor(async () => (await query("story.menu.status"))[0]?.text === "picked → del" ? true : null);
+  await key("up");
+  await waitFor(() => find("New File"));
+  await key("home");
+  await key("return");
+  await waitFor(async () => (await query("story.menu.status"))[0]?.text === "picked → new" ? true : null);
+
+  const trigger = await screenPos("story.menu.trigger");
+  await mouseDown(trigger.x + trigger.w / 2, trigger.y + trigger.h / 2);
+  const open = await waitFor(() => find("Open…"));
+  await mouseMove(open.x + 2, open.y + open.h / 2);
+  await mouseUp(open.x + 2, open.y + open.h / 2);
+  await waitFor(async () => (await query("story.menu.status"))[0]?.text === "picked → open" ? true : null);
+});
+
 test("Menu: 交互 — 点开显示 items", async () => {
   await switchTo("menu");
   const pos = await screenPos("story.menu.trigger");
@@ -3091,12 +3339,22 @@ test("damage-rect: modal 内按钮悬停触发部分重绘（retained 层只重�
   // scenario selection: retained only covers promoted overlay (normal content not promoted). Modal
   // content in layer, button hover only small bg delta -> per-item diff small dirty -> partial.
   //
-  // The retained texture must still be resident when the hover frame renders. After 1 s without
-  // a GPU frame the runtime's idle trim releases the offscreen pool (by design), and the next
-  // frame repaints the layer in full. Fixed sleeps let that gap exceed 1 s whenever the machine
-  // is loaded (seen in a parallel run: partial 23 -> 23, one unprimed miss; reproduced every time
-  // with ZENIT_IDLE_TRIM_MS=300). Keep the frame loop running for the measurement and wait for
-  // states instead of sleeping.
+  // What the measurement may not assume:
+  // - That every frame re-encodes the layer. Frame-level damage (Metal) encodes only what changed,
+  //   so a frame where nothing changed skips the modal layer entirely: no retained hit, no miss.
+  //   Every frame is encoded in full only while frame damage backs off after unprofitable frames
+  //   (the modal's entrance), a window whose length depends on the frames before this test. A
+  //   "settled = retained hits grow" check therefore passed or timed out by test order.
+  // - That the layer's texture outlives a quiet spell. A retained texture the encoder has not
+  //   used for RETAINED_IDLE_NS (1 s) returns to the pool, and the idle trim releases the pool
+  //   after 1 s without a GPU frame; both by design. A layer repainted after either starts
+  //   unprimed and repaints in full. Frame damage leaves an unchanged layer unused, so continuous
+  //   redraw no longer keeps the texture resident; it only keeps frames (and the idle trim) going.
+  // So: settle on "no repaint for a while", then hover. A hover within a second of the last
+  // repaint is a partial repaint from its first frame; after a longer spell (a loaded machine can
+  // stretch the settle) only the frames after the first, unprimed one are, and only while the
+  // hover style is still animating. A hover that brought no partial repaint is followed by
+  // un-hover and hover again: the un-hover repaint primes the layer just before the next hover.
   await switchTo("modal");
   const btn = await screenPos("story.modal.open");
   await clickAt(btn.x + btn.w / 2, btn.y + btn.h / 2);
@@ -3104,33 +3362,55 @@ test("damage-rect: modal 内按钮悬停触发部分重绘（retained 层只重�
   try {
     const dlg = (await query("story.modal.dialog"))[0];
     assert(dlg != null, "modal dialog 未打开");
-    // Settled and primed: the layer composites from its texture (hits grow) with no repaint.
-    let before = await stats();
-    const settleStart = Date.now();
     const samples: string[] = [];
-    await waitFor(async () => {
-      await sleep(60); // continuous redraw: a few frames per sample
-      const now = await stats();
-      samples.push(`f${now.frame_count - before.frame_count}/h${now.retained_hits - before.retained_hits}/m${now.retained_misses - before.retained_misses}`);
-      const settled = now.retained_hits > before.retained_hits && now.retained_misses === before.retained_misses;
-      before = now;
-      return settled ? true : null;
-    }, getE2eTimeoutMs(5000), 0);
-    appendLog(`  settled in ${Date.now() - settleStart}ms: ${samples.join(" ")}`);
+    // Layer content settled: two samples in a row, each spanning a few frames, without a repaint.
+    // (A repainted layer's texture stays in flight for a few frames, so one short sample can
+    // fall between repaints of a running animation.)
+    const settle = async (label: string) => {
+      let prev = await stats();
+      let quiet = 0;
+      const start = Date.now();
+      await waitFor(async () => {
+        await sleep(60); // continuous redraw: a few frames per sample
+        const now = await stats();
+        const frames = now.frame_count - prev.frame_count;
+        const repainted = now.retained_misses !== prev.retained_misses;
+        quiet = !repainted && frames >= 3 ? quiet + 1 : 0;
+        prev = now;
+        return quiet >= 2 ? true : null;
+      }, getE2eTimeoutMs(5000), 0).catch(() => {
+        throw new Error(`${label}: modal layer kept repainting — ${samples.join("; ")}`);
+      });
+      samples.push(`${label} settled in ${Date.now() - start}ms`);
+    };
+    await settle("open");
     const okBtn = await screenPos("story.modal.ok");
-    await mouseMove(okBtn.x + okBtn.w / 2, okBtn.y + okBtn.h / 2);
+    const hover = { x: okBtn.x + okBtn.w / 2, y: okBtn.y + okBtn.h / 2 };
+    // Blank modal body to the right of the button: inside the layer, no hover style.
+    const away = { x: okBtn.x + okBtn.w + 120, y: okBtn.y + okBtn.h / 2 };
+    let before = await stats();
     let after = before;
-    await waitFor(async () => {
-      after = await stats();
-      return after.retained_partial_repaints > before.retained_partial_repaints ? true : null;
-    }, getE2eTimeoutMs(3000), 30).catch(() => {});
+    let hovered = false;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      before = await stats();
+      await mouseMove(hover.x, hover.y);
+      hovered = await waitFor(async () => {
+        after = await stats();
+        return after.retained_partial_repaints > before.retained_partial_repaints ? true : null;
+      }, getE2eTimeoutMs(1500), 30).then(() => true, () => false);
+      samples.push(
+        `hover#${attempt}: partial ${before.retained_partial_repaints}->${after.retained_partial_repaints} ` +
+        `misses ${before.retained_misses}->${after.retained_misses}`,
+      );
+      if (hovered) break;
+      await settle(`hover#${attempt}`);
+      await mouseMove(away.x, away.y);
+      await settle(`unhover#${attempt}`);
+    }
     await shot("modal-hover-partial-repaint");
-    appendLog(
-      `  partial: ${before.retained_partial_repaints} -> ${after.retained_partial_repaints}; ` +
-      `hits ${before.retained_hits} -> ${after.retained_hits}; misses ${before.retained_misses} -> ${after.retained_misses}`,
-    );
+    appendLog(`  ${samples.join("; ")}`);
     assert(
-      after.retained_partial_repaints > before.retained_partial_repaints,
+      hovered,
       `modal 内按钮悬停应触发 damage-rect 部分重绘 — partial_repaints ${before.retained_partial_repaints} -> ${after.retained_partial_repaints}`,
     );
   } finally {
@@ -3156,9 +3436,139 @@ test("zindex: 兄弟 z_index 覆盖 DOM 顺序（red z=3 最上）", async () =>
   await shot("zindex-static");
   const arena = (await query("story.zindex.siblings"))[0];
   assert(arena != null, "siblings arena 不存在");
-  // three 130x80 overlaps: x in [60,130], y in [20,80] (arena local) -> sample center
-  const px = centerPixel(`${DIR}/story-zindex-static.png`, { x: arena.rect.x + 60, y: arena.rect.y + 20, w: 70, h: 60 });
+  // Sample the unlabeled part of the three-card overlap.
+  const px = centerPixel(`${DIR}/story-zindex-static.png`, { x: arena.rect.x + 76, y: arena.rect.y + 52, w: 70, h: 44 });
   assertColorNear(px, [220, 50, 47], "三兄弟交叠区必须是 red（z=3, DOM 最先）", 20);
+
+  const noteTitle = "z_index has sibling semantics only";
+  const wideStory = (await query("story.zindex"))[0];
+  const wideNote = findRectByText(wideStory, noteTitle);
+  assert(wideNote && wideNote.x >= arena.rect.x + arena.rect.w - 1 &&
+    wideNote.x + wideNote.w <= wideStory.rect.x + wideStory.rect.w + 1, "wide layout must fit the notes beside the cards");
+
+  const initial = (await tree()).rect;
+  try {
+    await resizeWindow(640, 700);
+    await waitFor(async () => {
+      const story = (await query("story.zindex"))[0];
+      const cards = (await query("story.zindex.siblings"))[0]?.rect;
+      const note = findRectByText(story, noteTitle);
+      return cards && note && note.y >= cards.y + cards.h - 1 &&
+        note.x + note.w <= story.rect.x + story.rect.w + 1 ? true : null;
+    });
+    await shot("zindex-narrow");
+  } finally {
+    await resizeWindow(initial.w, initial.h);
+  }
+});
+
+test("Popover: click focus, outside press consumption and hover corridor", async () => {
+  await switchTo("popover");
+  const panelId = "story.popover.basic.panel";
+  const triggerId = "story.popover.basic.trigger";
+  const visible = async (id: string) => (await query(id)).find(n => (n as any).effective_opacity >= 0.999);
+  await clickTestId(triggerId);
+  const panel = await waitFor(() => visible(panelId));
+  const initialFocus = await focused();
+  assert(initialFocus.id === panel.id, `non-focusable popover contents must focus panel ${panel.id}, got ${JSON.stringify(initialFocus)}`);
+  await key("tab");
+  assert((await focused()).id === panel.id, "Tab escaped the popover");
+  await key("escape");
+  await waitFor(async () => await visible(panelId) ? null : true);
+  const trigger = (await query(triggerId))[0];
+  const restored = (await focused()).id;
+  const hasId = (n: any): boolean => n.id === restored || n.children?.some(hasId);
+  assert(trigger && hasId(trigger), "Escape failed to restore focus to the trigger");
+  await clickTestId(triggerId);
+  await waitFor(() => visible(panelId));
+  await clickTestId("story.popover.block.trigger");
+  await waitFor(async () => await visible(panelId) ? null : true);
+  assert(!await visible("story.popover.block.content"), "the first outside click activated Block Menu");
+  await clickTestId("story.popover.block.trigger");
+  await waitFor(() => visible("story.popover.block.content"));
+  await key("escape");
+  await waitFor(async () => await visible("story.popover.block.content") ? null : true);
+
+  const label = findRectByText(await tree(), "Hover me");
+  assert(label, "hover trigger missing");
+  const x = label.x + label.w / 2;
+  const hoverPanel = async (minimumOpacity?: number) => findVisibleRectByText(await tree(), "Hover-triggered", minimumOpacity);
+  await mouseMove(x, label.y + label.h / 2);
+  const popup = await waitFor(() => hoverPanel(0.999));
+  await mouseMove(x, popup.y - 2);
+  await shot("popover-hover-corridor");
+  await mouseMove(x, popup.y + popup.h / 2);
+  await sleep(180);
+  assert(await hoverPanel() != null, "crossing the gap closed the popover");
+  await shot("popover-hover-panel");
+  await mouseMove(popup.x + popup.w + 60, popup.y);
+  await waitFor(async () => await hoverPanel() == null ? true : null);
+  await mouseMove(x, label.y + label.h / 2);
+  const reopened = await waitFor(() => hoverPanel(0.999));
+  await mouseMove(x, reopened.y - 2);
+  assert(await hoverPanel() != null, "the grace period did not keep the panel open");
+  await waitFor(async () => await hoverPanel() == null ? true : null);
+});
+
+test("Popover: scrolling the anchor container dismisses the panel", async () => {
+  await switchTo("zindex");
+  const id = "story.zindex.pop.trigger";
+  const initial = (await tree()).rect;
+  try {
+    await resizeWindow(900, 420);
+    await sleep(200);
+    assert((await clickTestId(id)).ok === true, "scrolled popover trigger click failed");
+    await waitFor(async () => (await query("story.zindex.pop.slab")).find(n => (n as any).effective_opacity > 0.99));
+    const trigger = (await query(id))[0];
+    await shot("popover-before-anchor-scroll");
+    await scrollAt(760, 300, 0, 120);
+    await sleep(100);
+    if (Math.abs((await query(id))[0].rect.y - trigger.rect.y) <= 1) await scrollAt(760, 300, 0, -120);
+    await waitFor(async () => Math.abs((await query(id))[0].rect.y - trigger.rect.y) > 1 ? true : null);
+    await waitFor(async () => (await query("story.zindex.pop.slab")).some(n => (n as any).effective_opacity > 0.01) ? null : true);
+    await shot("popover-after-anchor-scroll");
+  } finally {
+    await resizeWindow(initial.w, initial.h);
+  }
+});
+
+test("Tooltip: hover delay, quick rehover and keyboard dismissal", async () => {
+  await switchTo("tooltip");
+  const root = (await query("story.tooltip"))[0];
+  const top = findRectByText(root, "Top");
+  const bottom = findRectByText(root, "Bottom");
+  assert(top && bottom, "tooltip fixtures missing");
+  const find = async (label: string) => findVisibleRectByText(await tree(), label);
+  try {
+    await useAnimationClock(true);
+    await mouseMove(top.x + top.w / 2, top.y + top.h / 2);
+    await animSleep(300);
+    assert(await find("Top tooltip") == null, "tooltip opened before 500ms");
+    await animSleep(400);
+    assert(await find("Top tooltip") != null, "tooltip did not open after 500ms");
+    await mouseMove(bottom.x + bottom.w / 2, bottom.y + bottom.h / 2);
+    await animSleep(230);
+    assert(await find("Bottom tooltip") != null, "quick rehover waited the full delay");
+    await shot("tooltip-quick-rehover");
+    await key("escape");
+    await animSleep(170);
+    assert(await find("Bottom tooltip") == null, "Escape did not dismiss tooltip");
+    await clickAt(top.x + top.w / 2, top.y + top.h / 2);
+    const triggerFocus = (await focused()).id;
+    assert(triggerFocus != null, "tooltip trigger did not get pointer focus");
+    await mouseMove(850, 400);
+    await key("right");
+    await animSleep(200);
+    assert(await find("Top tooltip") != null, "keyboard focus did not show tooltip promptly");
+    assert((await focused()).id === triggerFocus, "tooltip took focus from its trigger");
+    await shot("tooltip-keyboard-focus");
+    await mouseDown(850, 400);
+    await mouseUp(850, 400);
+    await animSleep(180);
+    assert(await find("Top tooltip") == null, "pointer down did not dismiss tooltip");
+  } finally {
+    await useRealtimeClock();
+  }
 });
 
 test("zindex: overflow 容器内 popover 溢出裁剪并盖住障碍物", async () => {
@@ -3299,12 +3709,15 @@ test("zindex: 三级嵌套 modal → popover → modal2（tier 链）", async ()
   await shot("zindex-modal2");
   const px = centerPixel(`${DIR}/story-zindex-modal2.png`, slab2.rect);
   assertColorNear(px, [20, 150, 140], "popover 里开出的 modal2 必须在最上（teal slab 可见）", 20);
-  // finish: Escape each layer
-  for (let i = 0; i < 3; i++) {
-    await key("escape");
-    await sleep(300);
-  }
-  await sleep(300);
+  const layerIsOpen = async (id: string) => (await query(id)).some(node => (node.effective_opacity ?? 0) > 0.01);
+  await key("escape");
+  await waitFor(async () => !(await layerIsOpen("story.zindex.modal2.dialog")) ? true : null);
+  assert(await layerIsOpen("story.zindex.modal.dialog"), "Escape closed the parent dialog along with the frontmost dialog");
+  await shot("zindex-after-first-escape");
+  await key("escape");
+  await waitFor(async () => !(await layerIsOpen("story.zindex.modal.pop.slab")) ? true : null);
+  await key("escape");
+  await waitFor(async () => !(await layerIsOpen("story.zindex.modal.dialog")) ? true : null);
 });
 
 function glassRegionRmse(pathA: string, pathB: string, r: {x:number;y:number;w:number;h:number}, exclude?: {x:number;y:number;radius:number}): number {
@@ -3654,6 +4067,29 @@ test("GlassEdge: 贴窗口边缘的 glass 无黑边", async () => {
   appendLog(`  right-edge darkest=(${r},${g},${b})`);
   assert(r + g + b > 330, `right-edge 出现黑边 fringe: darkest=(${r},${g},${b})`);
   assert((await health()).status === "ok", "app died after glassedge");
+});
+
+// macOS chrome: the title-bar wash spans the window under the floating sidebar. Ending it at the
+// workspace left a vertical seam beside the sidebar, which read as a second panel behind it.
+if (process.platform === "darwin") test("chrome: title-bar wash has no seam at the workspace edge", async () => {
+  await switchTo("button");
+  await shot("chrome-seam");
+  const png = `${DIR}/story-chrome-seam.png`;
+  const decoded = decodePng(png);
+  const scale = captureScale(png, decoded.width);
+  const edge = 216; // S.content_left
+  // The floating sidebar (x 8..208) casts its drop shadow across this edge: the workspace brightens
+  // smoothly, ~0.5 level per pt, from x 209 on, the same at y = 300 as under the title bar. A seam
+  // is a step at the edge on top of that slope, so compare the 1 pt step across the edge with the
+  // mean step of the columns either side of it.
+  for (const y of [4, 10, 20, 30, 50]) {
+    const cols = [-4, -3, -2, -1, 0, 1, 2, 3].map((dx) => meanRgbOf(decoded, { x: edge + dx, y, w: 1, h: 2 }, scale)[0]);
+    const steps = cols.slice(1).map((v, i) => v - cols[i]);
+    const across = steps[3]; // column edge-1 -> edge
+    const slope = (steps.reduce((a, b) => a + b, 0) - across) / (steps.length - 1);
+    appendLog(`  y=${y} cols=${cols.map((v) => v.toFixed(1)).join(" ")} step across=${across.toFixed(2)} slope=${slope.toFixed(2)}`);
+    assert(Math.abs(across - slope) <= 1.5, `title-bar seam at y=${y}: step ${across.toFixed(2)} across the edge vs ${slope.toFixed(2)} per pt either side (${cols.map((v) => v.toFixed(1)).join(" ")})`);
+  }
 });
 
 // ── CJK weights: every glyph of a semibold Han line is heavier than the regular line ──
@@ -4213,6 +4649,33 @@ function lumaAt(pngPath: string, x: number, y: number): number {
   return sum / n;
 }
 
+/// Which native macOS glass the running app renders, so the material readings below compare
+/// against the matching native capture.
+/// - "macos26": no system tint setting (before macOS 27, or not macOS): the fixed 26.4 coating,
+///   regular glass over gray 128 reads 213 + 0.137·128 = 230, small glass flips family.
+/// - "macos27-t1": macOS 27 follows the system Liquid Glass slider (NSGlassTintAmount); the e2e
+///   runner pins it to 1, the setting the macOS 27.2.1 baselines are captured at. Regular glass is
+///   clearer and small glass never flips family (docs/GLASS_NATIVE_FIDELITY.md "macOS 27").
+async function glassBaseline(): Promise<"macos26" | "macos27-t1"> {
+  const amount = (await stats()).glass_tint_amount;
+  if (amount == null) return "macos26";
+  assert(Math.abs(amount - 1) < 1e-3,
+    `glass readings are measured at NSGlassTintAmount 1 (scripts/run_storybook_e2e.sh pins it); this app follows ${amount} — unset ZENIT_E2E_GLASS_TINT_AMOUNT`);
+  return "macos27-t1";
+}
+
+/// macOS 27.2.1 AppKit regular glass, light appearance, NSGlassTintAmount 1, body centre
+/// (scripts/glass_native_model/baselines/macos-27.2.1-appkit/tint_amount/t1/gray<g>-regular-<size>-light.png;
+/// capN = capsule with an N pt shorter side, panel = 200 × 100 r20). Over white (gray 255) every
+/// size reads 251–255.
+const MAC27_T1 = {
+  gray0: { cap36: 178, cap64: 179, cap96: 181, panel: 185 },
+  gray32: { cap36: 188, cap64: 189, cap96: 191, panel: 195 },
+  gray128: { cap36: 217, cap64: 218, cap96: 220, panel: 224 },
+};
+/// Light 36 pt capsule coating at NSGlassTintAmount 1 (fit over the same captures: 179 + 0.29·in).
+const mac27T1Capsule = (backdrop: number) => 179 + 0.29 * backdrop;
+
 test("GlassSplit: 官方 glassEffectID 展开/收起——合并态单一形状无凸起、过渡期液态桥接、静止不吸附、收起汇集复原（视觉验收）", async () => {
   await switchTo("glasssplit");
   await settle(600);
@@ -4455,15 +4918,22 @@ test("GlassPopover: 玻璃按钮弹出带箭头的玻璃弹出层——原生 .p
   const img = decodePng(`${DIR}/story-glasspopover-open.png`);
   const scale = decodedCaptureScale(img);
   const px = (x: number, y: number) => img.pixels[(Math.round((st!.y + y) * scale) * img.width + Math.round((st!.x + x) * scale)) * img.channels];
-  // each line glass coverage width (logical pt; cumulative coverage % from 128->230, antialiasing)
+  // Native regular glass over the gray 128 stage: 230 on 26.4; macOS 27 follows the system tint
+  // amount and the body's size: this 200 × 63 pt body reads 218 at NSGlassTintAmount 1
+  // (tint_amount/t1, 64 pt shorter side).
+  const nativeGlass = (await glassBaseline()) === "macos26" ? 230 : MAC27_T1.gray128.cap64;
+  const glass = px(70, 88);
+  // each line glass coverage width (logical pt; cumulative coverage from 128 -> the body's own
+  // glass reading, antialiasing): the outline is measured against this glass, whatever its coating
   const coverage = (img2: typeof img, y: number) => {
     const row = Math.round((st!.y + y) * scale); let sum = 0;
     for (let x = Math.round((st!.x + 40) * scale); x < Math.round((st!.x + 280) * scale); x++) {
       const v = img2.pixels[(row * img2.width + x) * img2.channels];
-      sum += Math.max(0, Math.min(1.2, (v - 128) / 102));
+      sum += Math.max(0, Math.min(1.2, (v - 128) / (glass - 128)));
     }
     return sum / scale;
   };
+  assert(Math.abs(glass - nativeGlass) <= 5, `弹出层玻璃在灰 128 上应为 ${nativeGlass}（原生 regular），实测 ${glass}`);
   // native: body 200w, radius ~19 (6pt from bottom, line 89w 188.1); arrow 90-degree top, line 98w
   // 19.0, line 103w 9.3 (body bottom line 95)
   const body = coverage(img, 89), a98 = coverage(img, 98), a103 = coverage(img, 103);
@@ -4474,8 +4944,6 @@ test("GlassPopover: 玻璃按钮弹出带箭头的玻璃弹出层——原生 .p
   const beside = [px(50, 60), px(140, 100), px(180, 100), px(160, 22)];
   appendLog(`  popover surroundings: ${JSON.stringify(beside)} (native 128)`);
   assert(beside.every((v) => Math.abs(v - 128) <= 3), `弹出层周围应无投影: ${JSON.stringify(beside)}`);
-  const glass = px(70, 88);
-  assert(Math.abs(glass - 230) <= 5, `弹出层玻璃在灰 128 上应为 230（原生 regular），实测 ${glass}`);
   await key("escape");
   await sleep(600);
   await shot("glasspopover-closed");
@@ -4506,11 +4974,14 @@ test("GlassMenu: 菜单当帧出现、玻璃面板无投影、打开期间触发
   await sleep(500);
   await shot("glassmenu-open");
   const open = decodePng(`${DIR}/story-glassmenu-open.png`);
-  // native panel 108.25..196.25 x 135..216.5, gray 128 base 230; all four edges 128 (no shadow)
+  // native panel 108.25..196.25 x 135..216.5 (88 × 81.5 pt), all four edges 128 (no shadow); body
+  // over gray 128: 230 on 26.4; on macOS 27 at NSGlassTintAmount 1 a regular body of 81.5 pt reads
+  // 219 (tint_amount/t1: 218 at 64 pt, 220 at 96 pt)
+  const nativeInside = (await glassBaseline()) === "macos26" ? 230 : 219;
   const inside = sample(open, 114, 210), left = sample(open, 100, 170), right = sample(open, 204, 170), below = sample(open, 150, 224);
   const btnBefore = sample(before, 120, 113), btnOpen = sample(open, 120, 113);
   appendLog(`  menu: inside=${inside} around=${left},${right},${below} button ${btnBefore}->${btnOpen}`);
-  assert(Math.abs(inside - 230) <= 5, `菜单玻璃面板应为 230，实测 ${inside}`);
+  assert(Math.abs(inside - nativeInside) <= 5, `菜单玻璃面板应为 ${nativeInside}，实测 ${inside}`);
   assert([left, right, below].every((v) => Math.abs(v - 128) <= 3), `菜单面板周围应无投影: ${left},${right},${below}`);
   assert(btnBefore - btnOpen >= 12, `菜单打开期间触发按钮应保持按下（压暗），${btnBefore} -> ${btnOpen}`);
   await key("escape");
@@ -4550,11 +5021,22 @@ test("GlassToolbar: 首次挂载按回读落族——读数几帧内到达、不
   // readback key.
   assert(after.timedOut === 0, `自启动以来不应有任何探测超时（${after.timedOut}）`);
   assert(after.maxFrames <= 8, `回读应在几帧内到达（自启动最大 ${after.maxFrames} 帧）`);
-  assert(after.resolved >= before.resolved + 6, `toolbar 的 6 块小玻璃都应按读数落族（resolved ${before.resolved} -> ${after.resolved}）`);
+  const mac26 = (await glassBaseline()) === "macos26";
+  if (mac26) {
+    assert(after.resolved >= before.resolved + 6, `toolbar 的 6 块小玻璃都应按读数落族（resolved ${before.resolved} -> ${after.resolved}）`);
+  } else {
+    // macOS 27 small glass never flips family, so no glass waits for a first-frame reading
+    // (glass_profile macos27.family.flip_max_dim = 0).
+    assert(after.resolved === before.resolved, `macOS 27 不翻族，不应有首帧落族探测（resolved ${before.resolved} -> ${after.resolved}）`);
+  }
   const path = `${DIR}/glasstoolbar-mount.png`;
   assert((await screenshot(path)).ok === true, "screenshot failed");
   const v = lumaAt(path, r.x + r.w / 2, r.y + 4);
-  assert(v < 60, `暗舞台工具栏应是暗族（${v.toFixed(0)}）`);
+  appendLog(`  dark stage toolbar body ${v.toFixed(0)} (${mac26 ? "26.4: dark family < 60" : `macOS 27: light family, native ${MAC27_T1.gray32.cap36}`})`);
+  if (mac26) assert(v < 60, `暗舞台工具栏应是暗族（${v.toFixed(0)}）`);
+  // native_family_fresh.swift (NATIVE_DIAG_BACKGROUND=1, -NSGlassTintAmount 1, 27.2.1): a 44 pt
+  // capsule inserted over gray 31 reads 188 from its first frame and for the next 2 s (no flip).
+  else assert(Math.abs(v - MAC27_T1.gray32.cap36) <= 6, `macOS 27：暗舞台工具栏保持浅色族，应约 ${MAC27_T1.gray32.cap36}（${v.toFixed(0)}）`);
   assert((await health()).status === "ok", "app died after glasstoolbar mount");
 });
 
@@ -4601,8 +5083,14 @@ test("GlassToolbar: NSToolbar 玻璃胶囊——悬停/按下/选中底板叠加
   const body = lumaAt(rest, R.share.x + 4, R.share.y + 4);
   const sel0 = plateAt(rest, "view.0"), sep12 = sepAt(rest, "view.2"), sep01 = sepAt(rest, "view.1");
   const ink = inkIn(rest, "share");
-  appendLog(`  rest: glass ${body.toFixed(0)} selected ${sel0.toFixed(0)} sep 1|2 ${sep12} sep 0|1 ${sep01} icon ${ink} (native 247 / 222 / 234 / hidden / 74)`);
-  assert(Math.abs(body - 247) <= 3, `玻璃主体应约 247（${body.toFixed(0)}）`);
+  // Coating over the 241 stage: 247 on 26.4; macOS 27 at NSGlassTintAmount 1, the 36 pt capsule's
+  // 179 + 0.29·in. Plates, separators and icon ink are the 26.4 AppKit toolbar's (GlassToolbar has
+  // not been recalibrated against the 27.2 NSToolbar; see docs/GLASS_NATIVE_FIDELITY.md "macOS 27").
+  const mac26 = (await glassBaseline()) === "macos26";
+  const stageBg = lumaAt(rest, R.share.x + R.share.w / 2, R.share.y - 6);
+  const nativeBody = mac26 ? 247 : mac27T1Capsule(stageBg);
+  appendLog(`  rest: glass ${body.toFixed(0)} selected ${sel0.toFixed(0)} sep 1|2 ${sep12} sep 0|1 ${sep01} icon ${ink} stage ${stageBg.toFixed(0)} (native ${nativeBody.toFixed(0)} / 222 / 234 / hidden / 74)`);
+  assert(Math.abs(body - nativeBody) <= 3, `玻璃主体应约 ${nativeBody.toFixed(0)}（${body.toFixed(0)}）`);
   assert(Math.abs(sel0 - 222) <= 3, `选中段底板应约 222（${sel0.toFixed(0)}）`);
   assert(Math.abs(sep12 - 234) <= 3, `两未选中段之间应有 234 分隔线（${sep12}）`);
   assert(sep01 >= body - 3, `与选中段相邻处不应有分隔线（${sep01}）`);
@@ -4650,11 +5138,29 @@ test("GlassToolbar: NSToolbar 玻璃胶囊——悬停/按下/选中底板叠加
     for (let x = Math.round((cap1 - 1.5) * sc); x <= Math.round((cap1 + 1.5) * sc); x++) m = Math.max(m, img.pixels[(yy * img.width + x) * img.channels]);
     return m;
   };
+  const rimMin = (png: string) => {
+    const img = decodePng(png); const sc = decodedCaptureScale(img); let m = 255;
+    const yy = Math.round((R.share.y + R.share.h / 2) * sc);
+    for (let x = Math.round((cap1 - 1.5) * sc); x <= Math.round((cap1 + 1.5) * sc); x++) m = Math.min(m, img.pixels[(yy * img.width + x) * img.channels]);
+    return m;
+  };
   const rimI = rimMax(ina), belowI = lumaAt(ina, R.share.x + R.share.w / 2, R.share.y + R.share.h + 3);
   const rimK = rimMax(rest), belowK = lumaAt(rest, R.share.x + R.share.w / 2, R.share.y + R.share.h + 3);
+  const edgeK = rimMin(rest);
   await clickTestId("story.glasstoolbar.inactive");
-  appendLog(`  inactive: glass ${ib.toFixed(0)} selected ${ip.toFixed(0)} icon ${ii} rim ${rimI.toFixed(0)} below ${belowI.toFixed(0)} | key rim ${rimK.toFixed(0)} below ${belowK.toFixed(0)} (native 241 / 216 / 176 / flat / flat)`);
-  assert(rimK > 248 && belowK < 235, `获焦时应有边缘高光与投影（rim ${rimK.toFixed(0)} below ${belowK.toFixed(0)}）`);
+  appendLog(`  inactive: glass ${ib.toFixed(0)} selected ${ip.toFixed(0)} icon ${ii} rim ${rimI.toFixed(0)} below ${belowI.toFixed(0)} | key rim ${rimK.toFixed(0)} edge ${edgeK} below ${belowK.toFixed(0)} stage ${stageBg.toFixed(0)} (native 241 / 216 / 176 / flat / flat)`);
+  if (mac26) {
+    assert(rimK > 248 && belowK < 235, `获焦时应有边缘高光与投影（rim ${rimK.toFixed(0)} below ${belowK.toFixed(0)}）`);
+  } else {
+    // macOS 27.2.1 NSToolbar at rest (native_appkit_controls.swift, NATIVE_DIAG_BACKGROUND=1,
+    // -NSGlassTintAmount 1; title bar 254, light content 241 or white 255 alike): the capsule's
+    // sides carry a dark hairline (192, 62 below the title bar) and no highlight (the side never
+    // exceeds the body, 250); a compact capsule casts almost no shadow (251 just below, 3 under the
+    // title bar).
+    assert(rimK <= Math.max(stageBg, body) + 2, `macOS 27：胶囊侧边不应有高光（rim ${rimK.toFixed(0)} vs body ${body.toFixed(0)} / stage ${stageBg.toFixed(0)}）`);
+    assert(stageBg - edgeK >= 40, `macOS 27：胶囊侧边应有深色细线（edge ${edgeK} vs stage ${stageBg.toFixed(0)}，原生低 62）`);
+    assert(Math.abs(stageBg - belowK) <= 5, `macOS 27：compact 胶囊下方几乎无投影（below ${belowK.toFixed(0)} vs stage ${stageBg.toFixed(0)}，原生低 3）`);
+  }
   assert(rimI < 245 && belowI > 238, `失焦时边缘高光与投影应消失（rim ${rimI.toFixed(0)} below ${belowI.toFixed(0)}）`);
   // dark: 31 deep titlebar capsule flips dark family, baseline/icon/divider overlay white (native
   // darkAqua per-item measured)
@@ -4678,17 +5184,36 @@ test("GlassToolbar: NSToolbar 玻璃胶囊——悬停/按下/选中底板叠加
   await mouseDown(x, y); await settle(150); await shot("glasstoolbar-dark-press");
   const dPrs = dPlate(`${DIR}/story-glasstoolbar-dark-press.png`, "share");
   await mouseUp(x, y); await mouseMove(-10, -10); await sleep(150);
-  appendLog(`  dark: glass ${dBody.toFixed(0)} selected ${dSel.toFixed(0)} hover ${dHov.toFixed(0)} press ${dPrs.toFixed(0)} icon ${dIcon} (native 26 / 61 / 46 / 61 / 232)`);
-  assert(Math.abs(dBody - 26) <= 4, `暗族玻璃主体应约 26（${dBody.toFixed(0)}）——胶囊没翻进暗族？`);
-  assert(Math.abs(dSel - 61) <= 3 && Math.abs(dHov - 46) <= 3 && Math.abs(dPrs - 61) <= 3, `暗族底板应为叠白 61/46/61（${dSel.toFixed(0)}/${dHov.toFixed(0)}/${dPrs.toFixed(0)}）`);
-  assert(Math.abs(dIcon - 232) <= 4, `暗族图标应约 90% 白 232（${dIcon}）`);
+  const dInk = (() => {
+    const img = decodePng(dk); const sc = decodedCaptureScale(img); let m = 255;
+    for (let y = Math.round((D.share.y + 9) * sc); y < Math.round((D.share.y + 27) * sc); y++)
+      for (let x = Math.round((D.share.x + 9) * sc); x < Math.round((D.share.x + 27) * sc); x++) m = Math.min(m, img.pixels[(y * img.width + x) * img.channels]);
+    return m;
+  })();
+  appendLog(`  dark: glass ${dBody.toFixed(0)} selected ${dSel.toFixed(0)} hover ${dHov.toFixed(0)} press ${dPrs.toFixed(0)} icon ${dIcon} / dark ink ${dInk} (${mac26 ? "native 26 / 61 / 46 / 61 / 232" : `macOS 27 light family over 31: native body ${MAC27_T1.gray32.cap36}`})`);
+  if (mac26) {
+    assert(Math.abs(dBody - 26) <= 4, `暗族玻璃主体应约 26（${dBody.toFixed(0)}）——胶囊没翻进暗族？`);
+    assert(Math.abs(dSel - 61) <= 3 && Math.abs(dHov - 46) <= 3 && Math.abs(dPrs - 61) <= 3, `暗族底板应为叠白 61/46/61（${dSel.toFixed(0)}/${dHov.toFixed(0)}/${dPrs.toFixed(0)}）`);
+    assert(Math.abs(dIcon - 232) <= 4, `暗族图标应约 90% 白 232（${dIcon}）`);
+  } else {
+    // macOS 27 never flips (native_family_fresh.swift: a 44 pt capsule over gray 31 reads 188
+    // from its first frame, no switch): the dark title bar keeps the light family, so its plates
+    // are the light family's black overlays (13 / 26 of 255 over the body, as on the light stage)
+    // and its icons the light family's dark ink.
+    assert(Math.abs(dBody - MAC27_T1.gray32.cap36) <= 6, `macOS 27：暗标题栏上玻璃保持浅色族，应约 ${MAC27_T1.gray32.cap36}（${dBody.toFixed(0)}）`);
+    const over = (a: number) => dBody * (1 - a / 255);
+    assert(Math.abs(dSel - over(26)) <= 4 && Math.abs(dHov - over(13)) <= 4 && Math.abs(dPrs - over(26)) <= 4,
+      `macOS 27：浅色族底板应为叠黑 ${over(26).toFixed(0)}/${over(13).toFixed(0)}/${over(26).toFixed(0)}（${dSel.toFixed(0)}/${dHov.toFixed(0)}/${dPrs.toFixed(0)}）`);
+    assert(dInk < dBody * 0.45, `macOS 27：浅色族图标应是深色墨（${dInk} vs body ${dBody.toFixed(0)}）`);
+  }
   await clickTestId("story.glasstoolbar.inactive"); await mouseMove(-10, -10); await sleep(250);
   await shot("glasstoolbar-dark-inactive");
   const dIna = `${DIR}/story-glasstoolbar-dark-inactive.png`;
   const dib = lumaAt(dIna, D.share.x + 4, D.share.y + 4);
   await clickTestId("story.glasstoolbar.inactive");
-  appendLog(`  dark inactive: glass ${dib.toFixed(0)} (native 45, flat: 41 + 0.125·backdrop)`);
-  assert(Math.abs(dib - 45) <= 3, `暗族失焦玻璃应约 45（${dib.toFixed(0)}）`);
+  appendLog(`  dark inactive: glass ${dib.toFixed(0)} (${mac26 ? "native 45, flat: 41 + 0.125·backdrop" : "macOS 27 light family"})`);
+  if (mac26) assert(Math.abs(dib - 45) <= 3, `暗族失焦玻璃应约 45（${dib.toFixed(0)}）`);
+  else assert(dib > 100, `macOS 27：失焦后暗标题栏上的玻璃仍是浅色族（${dib.toFixed(0)}）`);
   assert(Math.abs(ib - 241) <= 3 && Math.abs(ip - 216) <= 3 && Math.abs(ii - 176) <= 6, `失焦外观应为 241/216/176（${ib.toFixed(0)}/${ip.toFixed(0)}/${ii}）`);
   assert((await health()).status === "ok", "app died after glasstoolbar");
 });
@@ -4731,11 +5256,20 @@ test("GlassAdapt: 滚动白→黑——悬浮玻璃条（36 pt）翻进暗族、
   appendLog(`  back: ${back}`);
   assert(top.startsWith("bar: light") && top.includes("panel: light"), `顶部白底：玻璃条与面板都应是亮族（${top}）`);
   assert(topBar > 220, `白底上玻璃条主体应是浅色（${topBar.toFixed(0)}）`);
-  assert(bottom.startsWith("bar: dark"), `纯黑上 36 pt 玻璃条应翻进暗族（${bottom}）`);
-  assert(botBar < 70, `暗族玻璃条主体应是深色（${botBar.toFixed(0)}）`);
-  assert(bottom.includes("panel: light") && botPanel > 150, `大块 regular 面板不翻族，纯黑上仍是浅色玻璃（${bottom} / ${botPanel.toFixed(0)}）`);
+  if ((await glassBaseline()) === "macos26") {
+    assert(bottom.startsWith("bar: dark"), `纯黑上 36 pt 玻璃条应翻进暗族（${bottom}）`);
+    assert(botBar < 70, `暗族玻璃条主体应是深色（${botBar.toFixed(0)}）`);
+    assert(bottom.includes("panel: light") && botPanel > 150, `大块 regular 面板不翻族，纯黑上仍是浅色玻璃（${bottom} / ${botPanel.toFixed(0)}）`);
+  } else {
+    // macOS 27 never flips: persistent glass scrolled from white onto black keeps the light coating
+    // (native_family_flip.swift; notes_toolbar/win-black.png: 36 / 52 pt glass on black stays light).
+    // Native bodies on black at NSGlassTintAmount 1: 36 pt capsule 178, large panel 185.
+    assert(bottom.startsWith("bar: light") && bottom.includes("panel: light"), `macOS 27：纯黑上玻璃条与面板都不翻族（${bottom}）`);
+    assert(Math.abs(botBar - MAC27_T1.gray0.cap36) <= 5, `macOS 27：纯黑上 36 pt 玻璃条应约 ${MAC27_T1.gray0.cap36}（${botBar.toFixed(0)}）`);
+    assert(Math.abs(botPanel - MAC27_T1.gray0.panel) <= 5, `macOS 27：纯黑上大面板应约 ${MAC27_T1.gray0.panel}（${botPanel.toFixed(0)}）`);
+  }
   assert(Math.abs(st!.y + st!.h - (pr.y + pr.h) - 20) < 1, `右下锚定的面板底边应距舞台底 20（${(st!.y + st!.h - (pr.y + pr.h)).toFixed(1)}）`);
-  assert(back.startsWith("bar: light"), `回到白底玻璃条应翻回亮族（${back}）`);
+  assert(back.startsWith("bar: light"), `回到白底玻璃条应是亮族（${back}）`);
   assert((await health()).status === "ok", "app died after glassadapt");
 });
 
@@ -4855,7 +5389,9 @@ test("GlassIdiom: 同一玻璃按 macOS / iOS 实测 profile 渲染——iOS reg
   const rect = async (id: string) => { const r = (await query(id))[0]?.rect; assert(r, `${id} missing`); return r!; };
   const luma = (c: number[]) => (c[0] + c[1] + c[2]) / 3;
   const chroma = (c: number[]) => Math.max(...c) - Math.min(...c);
-  // Over gray 128 (native 200x100: macOS 213 + 0.137 in = 230, iOS 0.71 coating = 216)
+  // Over gray 128 (native 200x100: macOS 26.4 213 + 0.137 in = 230, macOS 27 at NSGlassTintAmount 1
+  // 224, iOS 0.71 coating = 216)
+  const macNative = (await glassBaseline()) === "macos26" ? 230 : MAC27_T1.gray128.panel;
   const macGray = mean(await rect("story.glassidiom.macos.gray"), 30, 10, luma);
   const iosGray = mean(await rect("story.glassidiom.ios.gray"), 30, 10, luma);
   // Over colour bars: iOS keeps more of the backdrop chroma
@@ -4865,9 +5401,13 @@ test("GlassIdiom: 同一玻璃按 macOS / iOS 实测 profile 渲染——iOS reg
   const below = async (id: string) => { const r = await rect(id); return luma(rgb(r.x + r.w / 2, r.y + r.h + 4)); };
   const macShadow = await below("story.glassidiom.macos.compact"), iosShadow = await below("story.glassidiom.ios.compact");
   appendLog(`  gray body mac ${macGray.toFixed(0)} ios ${iosGray.toFixed(0)} | bars chroma mac ${macBars.toFixed(0)} ios ${iosBars.toFixed(0)} | compact shadow mac ${macShadow.toFixed(0)} ios ${iosShadow.toFixed(0)}`);
-  assert(Math.abs(macGray - 230) <= 4, `macOS 灰底面板应约 230（${macGray.toFixed(0)}）`);
+  assert(Math.abs(macGray - macNative) <= 4, `macOS 灰底面板应约 ${macNative}（${macGray.toFixed(0)}）`);
   assert(Math.abs(iosGray - 216) <= 4, `iOS 灰底面板应约 216（${iosGray.toFixed(0)}）`);
-  assert(iosBars > macBars * 1.15, `iOS 色度应高于 macOS（${iosBars.toFixed(0)} vs ${macBars.toFixed(0)}）`);
+  // Chroma gain of a 200 × 100 regular body (fitted on native uniform colour backdrops, unclipped
+  // channels): macOS 26.4 0.52, iOS 26.5 0.68, macOS 27 at NSGlassTintAmount 1 0.75
+  // (glass_profile.zig coatings). iOS is the more saturated one only against 26.4.
+  if (macNative === 230) assert(iosBars > macBars * 1.15, `iOS 色度应高于 macOS（${iosBars.toFixed(0)} vs ${macBars.toFixed(0)}）`);
+  else assert(macBars >= iosBars * 0.95, `macOS 27（tint 1）色度不应低于 iOS（${macBars.toFixed(0)} vs ${iosBars.toFixed(0)}）`);
   assert(iosShadow < macShadow - 3, `iOS compact 投影应更深（${iosShadow.toFixed(0)} vs ${macShadow.toFixed(0)}）`);
 });
 
@@ -6134,29 +6674,47 @@ test("Lifecycle Stress: Grid 在响应式回调中连续卸载/重挂 10 轮", a
 
 test("Storybook: DevTools shortcut and toolbar open a real window", async () => {
   await shot("storybook-devtools-before-open");
+  const liveWindows = async () => (await windows()).windows.filter((w) => !w.closing).length;
+  const baseWindows = await liveWindows();
+  // The panel header carries the view tabs; the window title ("Zenit Storybook DevTools") is the
+  // native title bar's since the 11-22 DevTools revamp dropped the in-panel title text. Tabs keep
+  // a zero-height bold copy of each label to reserve its width, so each label is collected twice.
+  const assertPanelOpen = async (how: string) => {
+    const header = await waitFor(async () => (await query("devtools.header.shell"))[0] ?? null, 3000, 40);
+    const texts: string[] = [];
+    collectText(header, texts);
+    for (const tab of ["Elements", "Components", "Console", "Profiler"])
+      assert(texts.includes(tab), `${how}打开的 DevTools 面板头缺 ${tab} 标签: ${texts.join(" │ ")}`);
+    const open = await waitFor(async () => ((await liveWindows()) === baseWindows + 1 ? true : null), 3000, 40).catch(() => null);
+    assert(open === true, `${how}应打开一个独立的 DevTools 窗口（窗口 ${baseWindows} -> ${await liveWindows()}）`);
+  };
+  const closePanel = async () => {
+    if ((await query("devtools.close")).length === 0) return;
+    await clickTestId("devtools.close");
+    await waitFor(async () => (await query("storybook.devtools"))[0] ?? null, 3000, 40);
+    const closed = await waitFor(async () => ((await liveWindows()) === baseWindows ? true : null), 3000, 40).catch(() => null);
+    assert(closed === true, `关闭后 DevTools 窗口应销毁（窗口 ${await liveWindows()}，开之前 ${baseWindows}）`);
+  };
 
-  // macOS Chrome-compatible shortcut: the target Cx flips inspector.enabled,
-  // then the Storybook multi-window host materializes the standalone panel.
-  await key("i", { cmd: true, alt: true });
-  await waitFor(async () => (await query("devtools.header.shell"))[0] ?? null, 3000, 40);
-  const shortcutTexts: string[] = [];
-  const shortcutHeader = (await query("devtools.header.shell"))[0];
-  collectText(shortcutHeader, shortcutTexts);
-  assert(shortcutTexts.join(" │ ").includes("Zenit Storybook DevTools"),
-    `DevTools 快捷键打开了窗口但标题不对: ${shortcutTexts.join(" │ ")}`);
-  await shot("storybook-devtools-open-shortcut");
+  try {
+    // macOS Chrome-compatible shortcut: the target Cx flips inspector.enabled,
+    // then the Storybook multi-window host materializes the standalone panel.
+    await key("i", { cmd: true, alt: true });
+    await assertPanelOpen("快捷键");
+    await shot("storybook-devtools-open-shortcut");
+    await closePanel();
+    await shot("storybook-devtools-closed-shortcut");
 
-  await clickTestId("devtools.close");
-  await waitFor(async () => (await query("storybook.devtools"))[0] ?? null, 3000, 40);
-  await shot("storybook-devtools-closed-shortcut");
-
-  // Toolbar is the discoverable equivalent of Cmd+Option+I.
-  await clickTestId("storybook.devtools");
-  await waitFor(async () => (await query("devtools.header.shell"))[0] ?? null, 3000, 40);
-  await shot("storybook-devtools-open-toolbar");
-  await clickTestId("devtools.close");
-  await waitFor(async () => (await query("storybook.devtools"))[0] ?? null, 3000, 40);
-  await shot("storybook-devtools-closed-toolbar");
+    // Toolbar is the discoverable equivalent of Cmd+Option+I.
+    await clickTestId("storybook.devtools");
+    await assertPanelOpen("工具栏按钮");
+    await shot("storybook-devtools-open-toolbar");
+    await closePanel();
+    await shot("storybook-devtools-closed-toolbar");
+  } finally {
+    // A failure above must not leave the DevTools window bound: later tests would query it.
+    await closePanel().catch(() => {});
+  }
 });
 
 test("Storybook: DevTools header theme toggle rebuilds panel in the other scheme", async () => {

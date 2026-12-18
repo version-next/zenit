@@ -108,9 +108,32 @@ base ← selected ← expanded ← hover ← active ← focus ← focus-visible 
 - 名字 = token 或枚举：token 按字段的类别取引用（`bg-primary` → `ui.tokenRef(.color, "bg-primary")`），名字不存在是编译错误，报在 `.yss` 的属性行。
   `column` / `center` / `fit` / `fill` 等枚举同理；宽高的 `grow` = 撑满剩余空间。
 - 颜色：`transparent`、`#rrggbb` / `#rrggbbaa`、`rgb()` / `rgba()`（alpha 0..1）、`mix(a, b, 权重)`；`{zig 表达式}` 原样嵌入（逃生口）。
+- **读主题的普通样式**：`{zig}` 里出现裸标识符 `t`（不是字段访问 `.t`）时，它是当前主题 `*const ui.theme.Values`：
+
+  ```
+  style themed_ring { outline: {ui.Outline{ .color = t.tokens.color.accent, .width = 2, .offset = 1 }}; }
+  ```
+
+  这样的样式生成无参的主题解析器 `ui.paramStyle(struct { … }).of(.{})`（与参数化样式同一运行时，换主题重算），视图里照常写 `S.themed_ring`。
+  它经 `ui.boxFrom` 解析，只承载盒属性：**不能写 `:hover` 等条件块和 `transition`**，`.yss` 编译器在条件 / 过渡所在行报错
+  （不会静默丢弃）；交互态与过渡写进同一节点上的另一个普通 style，用元组叠加。主题色优先写 token（包括渐变端点，见下条），
+  用不到 `{t}`。
 - 简写：`padding` / `margin` 收 1 / 2（竖 横）/ 4（上 右 下 左）个值；`border: 宽 [颜色]`；`shadow: md` 或 `shadow: x y blur [spread] 颜色`，
   多层用逗号分隔（`shadow: lg, 0 32 80 #00000019;`，CSS 顺序，最多 4 层，写入 `shadows`）；
   `transition: …` 整段原文是过渡描述（可以跨行），时长可以是 duration token（`background fast ease-out`）。
+- `gradient: 起色 止色 [方向]`：线性渐变，两端是颜色（token、`#hex`、`rgb()` / `rgba()`、`mix()`、参数化样式里的 `$p`），方向是
+  `horizontal` / `vertical` / `diagonal` / `radial` / `conic`，省略时 `vertical`（同 `ui.Gradient`）。可以写在 `:hover` / `:active` / `:disabled`
+  等条件块里（各状态整份替换渐变），换主题时端点跟随：
+
+  ```
+  style primary_fill {
+    gradient: button-primary-bg accent diagonal;
+    :hover { gradient: bg-hover accent diagonal; }
+    :disabled { gradient: disabled-bg disabled-bg diagonal; }
+  }
+  ```
+
+  单个 `{zig}` 值（整份 `ui.Gradient`）照旧可用。Zig 里同样可以写 `ui.css(.{ .gradient = .{ .from = .accent, .to = .bg_primary, .direction = .diagonal } })`。
 - `icon-color`：图标着色，随变体 / 条件走。
 - 用在 `<text>` 上的 `style` 可以同时写文字属性与盒属性，自动拆分（详见 YIX_REFERENCE §3.5）；文字唯一的条件是 `:hover`。
 

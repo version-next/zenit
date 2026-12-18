@@ -4,7 +4,7 @@ const stories = @import("stories.zig");
 const glass = ui.widgets.glass_box;
 
 fn find(n: *ui.Node, id: []const u8) ?*ui.Node {
-    if (n.meta.ownership.meta.test_id) |s| if (std.mem.eql(u8, s, id)) return n;
+    if (n.testId()) |s| if (std.mem.eql(u8, s, id)) return n;
     for (n.children.items) |c| if (find(c, id)) |r| return r;
     return null;
 }
@@ -233,7 +233,7 @@ test "LC3 story Notification hint click creates 36 high capsule" {
 
 fn countTestId(n: *ui.Node, id: []const u8) usize {
     var count: usize = 0;
-    if (n.meta.ownership.meta.test_id) |s| if (std.mem.eql(u8, s, id)) {
+    if (n.testId()) |s| if (std.mem.eql(u8, s, id)) {
         count += 1;
     };
     for (n.children.items) |child| count += countTestId(child, id);
@@ -453,7 +453,7 @@ test "LC3 story Scrolling keeps fixed row heights and overflow" {
 fn inventoryRect(n: *ui.Node, story: []const u8, path: []const u8, width: u32) !void {
     const r = n.rectFromWorldOrFallback();
     try expectFiniteRect(r);
-    if (@import("zenit_environment").has("ZENIT_LC3_INVENTORY")) std.debug.print("LC3B_RECT\t{s}\t{d}\t{s}\t{s}\t{d:.4}\t{d:.4}\t{d:.4}\t{d:.4}\n", .{ story, width, path, n.meta.ownership.meta.test_id orelse "", r.x, r.y, r.w, r.h });
+    if (@import("zenit_environment").has("ZENIT_LC3_INVENTORY")) std.debug.print("LC3B_RECT\t{s}\t{d}\t{s}\t{s}\t{d:.4}\t{d:.4}\t{d:.4}\t{d:.4}\n", .{ story, width, path, n.testId() orelse "", r.x, r.y, r.w, r.h });
     if (@import("zenit_environment").has("ZENIT_LC3_INVENTORY")) std.debug.print("LC3B_STYLE\t{s}\t{d}\t{s}\t{s}\t{any}\t{any}\t{s}\t{s}\t{any}\t{}\n", .{ story, width, path, @tagName(n.tag), n.style.width, n.style.height, @tagName(n.style.direction), @tagName(n.style.align_items), n.style.align_self(), n.style.no_cross_stretch() });
     if (@import("zenit_environment").has("ZENIT_LC3_INVENTORY")) {
         var hidden = false;
@@ -464,7 +464,7 @@ fn inventoryRect(n: *ui.Node, story: []const u8, path: []const u8, width: u32) !
             hidden = hidden or a.isPaintSkipped();
             min_opacity = @min(min_opacity, a.getOpacity());
             const ar = a.rectFromWorldOrFallback();
-            clipped_empty = clipped_empty or (a.style.overflow_hidden and (ar.w <= 0 or ar.h <= 0));
+            clipped_empty = clipped_empty or (a.style.clipsOverflow() and (ar.w <= 0 or ar.h <= 0));
         }
         std.debug.print("LC3C_BOX\t{s}\t{d}\t{s}\t{}\t{any}\t{any}\t{}\t{d:.6}\t{}\n", .{ story, width, path, hidden, n.style.padding, n.style.border.resolvedWidths(), n.style.border.overlay, min_opacity, clipped_empty });
     }
@@ -485,7 +485,9 @@ const inventory_builders = .{
     "buildNumberStepper",
     "buildGroup",
     "buildInput",
+    "buildInputOverflow",
     "buildTextarea",
+    "buildTextareaOverflow",
     "buildEditableText",
     "buildSelect",
     "buildComboBox",
@@ -513,10 +515,13 @@ const inventory_builders = .{
     "buildIconGallery",
     "buildTabs",
     "buildAccordion",
+    "buildDisclosure",
     "buildMenu",
     "buildBreadcrumb",
     "buildSteps",
     "buildNotification",
+    "buildAnchorTransition",
+    "buildGenie",
     "buildTooltip",
     "buildPopover",
     "buildModal",
@@ -537,12 +542,14 @@ const inventory_builders = .{
     "buildGlassToolbar",
     "buildGlassIosBars",
     "buildGlassPopover",
+    "buildEdgeEffect",
     "buildGlassChrome",
     "buildGlassMotion",
     "buildGlassSplit",
     "buildGlassUnion",
     "buildGlassAdapt",
     "buildGlassConcentric",
+    "buildJoinedSurface",
     "buildGlassExtension",
     "buildCanvasEvents",
     "buildDrag",
@@ -571,6 +578,7 @@ const inventory_builders = .{
     "buildPaintReplay",
     "buildHeavyText",
     "buildTextAnimJitter",
+    "buildTextMotion",
     "buildCleanup",
     "buildInteractionLifecycle",
     "buildTeardownStress",
@@ -650,13 +658,13 @@ fn inventorySupplement(scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
         .{ .value = 2, .label = "Second" },
     };
     const selected = try ui.select_headless.SelectHeadless(i32, .{ .options = &options, .value = @as(?i32, 1) }).mount(scope, cx);
-    selected.trigger.meta.ownership.meta.test_id = "lc3b.supplement.select-trigger";
+    selected.trigger.setTestId("lc3b.supplement.select-trigger");
     const region = try ui.view.render(scope, cx, W.WindowHeader(.{ .style = ui.BoxStyle{ .width = .{ .grow = .{} }, .height = .{ .px = 52 }, .align_items = .center } }, .{
         W.DragRegion(.{}, .{ui.view.text(.{}, "Header")}),
         W.ClientRegion(.{}, .{W.WindowControls(.{ .appearance = .windows, .native_regions = false })}),
     }));
     const source = try ui.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 24 }, .background = ui.Color.rgb(220, 40, 40) }, .{});
-    source.meta.ownership.meta.test_id = "lc3b.supplement.snapshot-source";
+    source.setTestId("lc3b.supplement.snapshot-source");
     return ui.box(cx, .{ .width = .{ .grow = .{} }, .gap = 8 }, .{ region, selected.wrapper, source });
 }
 
@@ -782,7 +790,7 @@ fn expectCenteredPaint(r: Rig, n: *ui.Node, outer: *ui.Node) !void {
     try std.testing.expect(painted);
 }
 fn checkBadgePaint(r: Rig, n: *ui.Node, count: *usize) !void {
-    if (n.meta.ownership.meta.component_name) |name| if (std.mem.eql(u8, name, "Badge")) {
+    if (n.component_name) |name| if (std.mem.eql(u8, name, "Badge")) {
         if (n.getText()) |text| if (text.content.len > 0) {
             try expectCenteredPaint(r, n, n);
             count.* += 1;
@@ -838,10 +846,35 @@ test "LC3 story closed popup border floors stay outside visible paint" {
             const layer = r.cx.overlay_stack.findLayerForNode(child) orelse return error.ExpectedOverlayLayer;
             if (!layer.suspended) continue;
             const rect = child.rectFromWorldOrFallback();
-            std.debug.print("LC3C_CLOSED name={s} rect={any} opacity={d:.6} clip={} skip={}\n", .{ child.meta.ownership.meta.component_name orelse "", rect, child.getOpacity(), child.style.overflow_hidden, child.isPaintSkipped() });
+            std.debug.print("LC3C_CLOSED name={s} rect={any} opacity={d:.6} clip={} skip={}\n", .{ child.component_name orelse "", rect, child.getOpacity(), child.style.clipsOverflow(), child.isPaintSkipped() });
             // Prewarming may deliberately keep work alive at exactly zero
             // opacity. That is invisible even when isPaintSkipped is false.
-            try std.testing.expect(child.getOpacity() == 0 or child.isPaintSkipped() or (child.style.overflow_hidden and (rect.w <= 0 or rect.h <= 0)));
+            try std.testing.expect(child.getOpacity() == 0 or child.isPaintSkipped() or (child.style.clipsOverflow() and (rect.w <= 0 or rect.h <= 0)));
         }
     }
+}
+
+test "LC3 story anchor transition collapses a card into its tab and expands it back" {
+    const r = try Rig.init(stories.buildAnchorTransition);
+    defer r.deinit();
+    r.cx.setViewport(760, 900);
+    _ = r.cx.render();
+    const card0 = r.get("story.anchor.card.0");
+    const card1 = r.get("story.anchor.card.1");
+    // Mount state: only the current tab's card is shown, without a run.
+    try std.testing.expectEqual(ui.Display.flex, card0.style.display);
+    try std.testing.expectEqual(ui.Display.none, card1.style.display);
+    // Select the second tab: card 0 collapses into tab 0, card 1 expands out of tab 1.
+    click(r.get("story.anchor.tab.1").children.items[0]);
+    var t: usize = 0;
+    while (t < 40) : (t += 1) {
+        r.cx.frame_time_ms += 16;
+        r.cx.frame_dt_ms = 16;
+        r.cx.requestRedraw();
+        _ = r.cx.render();
+        _ = r.cx.drainDeferredWork(r.cx.deferredBudgetUs());
+    }
+    try std.testing.expectEqual(ui.Display.none, card0.style.display);
+    try std.testing.expectEqual(ui.Display.flex, card1.style.display);
+    try std.testing.expectEqual(@as(f32, 1), card1.getOpacity());
 }

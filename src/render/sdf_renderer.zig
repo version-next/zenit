@@ -17,7 +17,7 @@ const MAX_CLIP_POLYGON_CONTOURS = 8;
 const sdf_shader_source: []const u8 = @import("shader_sources.zig").sdf;
 
 /// Uniforms struct, aligned with sdf_primitives.metal
-const Uniforms = extern struct {
+pub const Uniforms = extern struct {
     viewport_size: [2]f32, // Physical pixels
     scale_factor: f32,
     clip_shape_kind: u32 = 0,
@@ -228,6 +228,7 @@ pub const SdfRenderer = struct {
     /// fill / bordered / shadow_only. Missing -> fallback to general pipeline (see metalKind).
     specialized_shape_pipelines: [3]?gpu.Backend.RenderPipeline = @splat(null),
     material_pipelines: [3]?gpu.Backend.RenderPipeline = @splat(null),
+    shadow_gradient_pipeline: ?gpu.Backend.RenderPipeline = null,
     region_pipelines: [3]?gpu.Backend.RenderPipeline = @splat(null),
     rect_pipeline: ?gpu.Backend.RenderPipeline = null,
     rounded_clip_rect_pipeline: ?gpu.Backend.RenderPipeline = null,
@@ -404,6 +405,8 @@ pub const SdfRenderer = struct {
         errdefer if (rect_pipeline) |*value| value.deinit();
         var material_pipelines: [3]?gpu.Backend.RenderPipeline = @splat(null);
         errdefer for (&material_pipelines) |*slot| if (slot.*) |*value| value.deinit();
+        var shadow_gradient_pipeline: ?gpu.Backend.RenderPipeline = null;
+        errdefer if (shadow_gradient_pipeline) |*value| value.deinit();
         var plain_rect_pipeline: ?gpu.Backend.RenderPipeline = null;
         var tiled_rect_pipeline: ?gpu.Backend.RenderPipeline = null;
         var tiled_border_pipeline: ?gpu.Backend.RenderPipeline = null;
@@ -486,6 +489,20 @@ pub const SdfRenderer = struct {
 
             optimized_ready = true;
         }
+        // WARP keeps the existing small programs: older WARP JITs cannot
+        // reliably compile dynamic combinations of several SDF evaluations.
+        if (gpu.is_direct3d and optimized_ready and !device.isSoftware()) mixed: {
+            var vertex = shader.getFunction("sdf_shadow_gradient_vertex_main") catch break :mixed;
+            defer vertex.deinit();
+            var fragment = shader.getFunction("sdf_shadow_gradient_fragment_main") catch break :mixed;
+            defer fragment.deinit();
+            shadow_gradient_pipeline = gpu.Backend.createRenderPipeline(device, .{
+                .vertex_function = &vertex,
+                .fragment_function = &fragment,
+                .color_attachment_formats = &.{gpu.color_format},
+                .blend_state = .{ .source_rgb = .one, .destination_rgb = .one_minus_src_alpha, .source_alpha = .one, .destination_alpha = .one_minus_src_alpha },
+            }) catch break :mixed;
+        }
         if (!optimized_ready) {
             for (&region_pipelines) |*slot| {
                 if (slot.*) |*value| value.deinit();
@@ -540,6 +557,7 @@ pub const SdfRenderer = struct {
             .rounded_clip_rect_pipeline = rounded_clip_rect_pipeline,
             .plain_rect_pipeline = plain_rect_pipeline,
             .material_pipelines = material_pipelines,
+            .shadow_gradient_pipeline = shadow_gradient_pipeline,
             .tiled_rect_pipeline = tiled_rect_pipeline,
             .tiled_border_pipeline = tiled_border_pipeline,
             .shadow_ring_pipeline = shadow_ring_pipeline,
@@ -565,11 +583,24 @@ pub const SdfRenderer = struct {
         reordered: std.ArrayList(SDFInstance) = .empty,
         run_of: std.ArrayList(u16) = .empty,
         quads: std.ArrayList([4]f32) = .empty,
+        /// Spatial grid over the batch: per cell, a list threaded through `entries`.
+        cell_head: std.ArrayList(u32) = .empty,
+        entries: std.ArrayList(GridEntry) = .empty,
+        /// Query stamp per instance, so one visited through several cells is tested once.
+        stamp: std.ArrayList(u32) = .empty,
+        /// Instances whose quad spans too many cells; every query tests them.
+        big: std.ArrayList(u32) = .empty,
+
+        const GridEntry = struct { item: u32, next: u32 };
 
         fn deinit(self: *RunScratch, allocator: std.mem.Allocator) void {
             self.reordered.deinit(allocator);
             self.run_of.deinit(allocator);
             self.quads.deinit(allocator);
+            self.cell_head.deinit(allocator);
+            self.entries.deinit(allocator);
+            self.stamp.deinit(allocator);
+            self.big.deinit(allocator);
         }
     };
 
@@ -593,36 +624,86 @@ pub const SdfRenderer = struct {
     /// whose quads it does not touch (so every pixel blends in the same order): each instance
     /// joins the first run of its kind after the last run it overlaps, or opens a new run.
     /// A label grid (shadow, fill, border per control) otherwise splits into one draw per
-    /// instance. Leaves the batch as is when it cannot allocate or has too many runs.
+    /// instance. Leaves the batch as is when it cannot allocate, has too many runs, or the
+    /// overlap search exceeds its work budget.
     pub fn scheduleMetalRuns(items: []SDFInstance, shadow2: []const ShadowParam, scratch: *RunScratch, allocator: std.mem.Allocator) void {
-        if (items.len < 3) return;
+        if (items.len < 3 or items.len >= std.math.maxInt(u32)) return;
         const max_runs = 64;
-        scratch.run_of.resize(allocator, items.len) catch return;
-        scratch.quads.resize(allocator, items.len) catch return;
-        scratch.reordered.resize(allocator, items.len) catch return;
+        const n = items.len;
+        scratch.run_of.resize(allocator, n) catch return;
+        scratch.quads.resize(allocator, n) catch return;
+        scratch.reordered.resize(allocator, n) catch return;
+        scratch.stamp.resize(allocator, n) catch return;
+        @memset(scratch.stamp.items, 0);
+        const quads = scratch.quads.items;
+
+        // The floor of an instance is the highest run holding an earlier instance whose quad
+        // it overlaps. Testing every earlier instance is quadratic (a 26k-instance canvas
+        // took ~270ms a frame), so earlier quads are binned in a hashed grid of cells about
+        // twice the mean quad size and only those sharing a bucket are tested. Binning uses
+        // each quad's hull, so any pair the overlap test accepts shares a cell, inverted and
+        // infinite quads included; the cell size never depends on how far apart quads are.
+        var extent_sum: f64 = 0;
+        var extent_count: usize = 0;
+        for (items, quads) |*item, *q| {
+            q.* = instanceQuad(item, shadow2);
+            const e = @max(@abs(q[2] - q[0]), @abs(q[3] - q[1]));
+            if (std.math.isFinite(e) and e < 1e6) {
+                extent_sum += e;
+                extent_count += 1;
+            }
+        }
+        const mean: f64 = if (extent_count > 0) extent_sum / @as(f64, @floatFromInt(extent_count)) else 0;
+        const cell: f32 = @floatCast(@max(2 * mean, 1));
+        const buckets: usize = std.math.ceilPowerOfTwo(usize, @min(n, 1 << 16)) catch return;
+        scratch.cell_head.resize(allocator, buckets) catch return;
+        @memset(scratch.cell_head.items, std.math.maxInt(u32));
+        scratch.entries.clearRetainingCapacity();
+        scratch.big.clearRetainingCapacity();
+        // Past this much work (heavy overdraw, many huge quads) the batch stays as is.
+        const budget: usize = 64 * n + (1 << 16);
+        var work: usize = 0;
+
         var run_kind: [max_runs]MetalKind = undefined;
-        var run_bounds: [max_runs][4]f32 = undefined;
         var run_len: [max_runs]usize = @splat(0);
         var runs: usize = 0;
         var changed = false;
-        for (items, 0..) |*item, i| {
-            const q = instanceQuad(item, shadow2);
-            scratch.quads.items[i] = q;
-            const kind = metalKind(item.*);
-            // Last run this instance must stay above.
-            var floor: usize = 0;
-            var r = runs;
-            outer: while (r > 0) {
-                r -= 1;
-                const b = run_bounds[r];
-                if (!(q[0] < b[2] and b[0] < q[2] and q[1] < b[3] and b[1] < q[3])) continue;
-                for (scratch.quads.items[0..i], scratch.run_of.items[0..i]) |m, mr| {
-                    if (mr == r and q[0] < m[2] and m[0] < q[2] and q[1] < m[3] and m[1] < q[3]) {
-                        floor = r;
-                        break :outer;
+        for (items, 0..) |item, i| {
+            const q = quads[i];
+            const kind = metalKind(item);
+            const cells = gridCells(q, cell);
+            var first_same: ?usize = null;
+            for (0..runs) |k| if (run_kind[k] == kind) {
+                first_same = k;
+                break;
+            };
+            // Last run this instance must stay above. Only a floor past the first run of its
+            // kind can change the target, so the search starts there, and is skipped when no
+            // run of its kind exists or that run is the last one.
+            var floor: usize = first_same orelse 0;
+            if (first_same != null and first_same.? + 1 < runs) if (cells) |c| {
+                const stamp: u32 = @intCast(i + 1);
+                var probe: RunProbe = .{ .q = q, .floor = &floor, .top = runs - 1, .stamp = stamp, .scratch = scratch, .work = &work, .budget = budget };
+                if (cellCount(c) > max_cells_per_quad) {
+                    // A huge quad tests every earlier instance once.
+                    for (0..i) |j| if (!probe.visit(@intCast(j))) break;
+                } else query: {
+                    for (scratch.big.items) |j| if (!probe.visit(j)) break :query;
+                    var cy = c[1];
+                    while (cy <= c[3]) : (cy += 1) {
+                        var cx = c[0];
+                        while (cx <= c[2]) : (cx += 1) {
+                            var e = scratch.cell_head.items[bucketOf(cx, cy, buckets)];
+                            while (e != std.math.maxInt(u32)) {
+                                const entry = scratch.entries.items[e];
+                                e = entry.next;
+                                if (!probe.visit(entry.item)) break :query;
+                            }
+                        }
                     }
                 }
-            }
+                if (work > budget) return;
+            };
             var target: ?usize = null;
             for (floor..runs) |k| if (run_kind[k] == kind) {
                 target = k;
@@ -631,16 +712,30 @@ pub const SdfRenderer = struct {
             const t = target orelse blk: {
                 if (runs == max_runs) return;
                 run_kind[runs] = kind;
-                run_bounds[runs] = q;
                 runs += 1;
                 break :blk runs - 1;
             };
             // Joining an earlier run is the only way the order changes.
             if (t != runs - 1) changed = true;
-            const b = run_bounds[t];
-            run_bounds[t] = .{ @min(b[0], q[0]), @min(b[1], q[1]), @max(b[2], q[2]), @max(b[3], q[3]) };
             run_len[t] += 1;
             scratch.run_of.items[i] = @intCast(t);
+            if (cells) |c| {
+                work += @min(cellCount(c), max_cells_per_quad);
+                if (work > budget) return;
+                if (cellCount(c) > max_cells_per_quad) {
+                    scratch.big.append(allocator, @intCast(i)) catch return;
+                } else {
+                    var cy = c[1];
+                    while (cy <= c[3]) : (cy += 1) {
+                        var cx = c[0];
+                        while (cx <= c[2]) : (cx += 1) {
+                            const head = &scratch.cell_head.items[bucketOf(cx, cy, buckets)];
+                            scratch.entries.append(allocator, .{ .item = @intCast(i), .next = head.* }) catch return;
+                            head.* = @intCast(scratch.entries.items.len - 1);
+                        }
+                    }
+                }
+            }
         }
         if (!changed) return;
         var start: [max_runs]usize = undefined;
@@ -654,6 +749,58 @@ pub const SdfRenderer = struct {
             start[rk] += 1;
         }
         @memcpy(items, scratch.reordered.items);
+    }
+
+    const max_cells_per_quad = 256;
+
+    /// One instance's floor search: tests each earlier instance once and raises the floor
+    /// to the run of any it overlaps. Returns false once the search can stop (the floor is
+    /// the last run, or the work budget ran out).
+    const RunProbe = struct {
+        q: [4]f32,
+        floor: *usize,
+        top: usize,
+        stamp: u32,
+        scratch: *RunScratch,
+        work: *usize,
+        budget: usize,
+
+        fn visit(self: *RunProbe, j: u32) bool {
+            self.work.* += 1;
+            if (self.work.* > self.budget) return false;
+            const r = self.scratch.run_of.items[j];
+            if (r <= self.floor.*) return true;
+            const stamp = &self.scratch.stamp.items[j];
+            if (stamp.* == self.stamp) return true;
+            stamp.* = self.stamp;
+            const m = self.scratch.quads.items[j];
+            const q = self.q;
+            if (q[0] < m[2] and m[0] < q[2] and q[1] < m[3] and m[1] < q[3]) self.floor.* = r;
+            return self.floor.* != self.top;
+        }
+    };
+
+    /// Inclusive cell range (x0, y0, x1, y1) of a quad's hull, or null for a quad with a NaN
+    /// coordinate (the overlap test rejects it against everything).
+    fn gridCells(q: [4]f32, cell: f32) ?[4]i64 {
+        for (q) |v| if (std.math.isNan(v)) return null;
+        // Far beyond any target; infinite reach clamps here and spans too many cells.
+        const limit: f32 = 1 << 40;
+        var out: [4]i64 = undefined;
+        for (0..2) |a| {
+            const ends = [2]f32{ @min(q[a], q[a + 2]), @max(q[a], q[a + 2]) };
+            for (ends, 0..) |v, e| out[a + e * 2] = @intFromFloat(@floor(std.math.clamp(v / cell, -limit, limit)));
+        }
+        return out;
+    }
+
+    fn cellCount(c: [4]i64) u64 {
+        return @as(u64, @intCast(c[2] - c[0] + 1)) *| @as(u64, @intCast(c[3] - c[1] + 1));
+    }
+
+    fn bucketOf(cx: i64, cy: i64, buckets: usize) usize {
+        const h = @as(u64, @bitCast(cx)) *% 0x9e3779b97f4a7c15 ^ @as(u64, @bitCast(cy)) *% 0xc2b2ae3d27d4eb4f;
+        return @intCast((h ^ (h >> 29)) & (buckets - 1));
     }
 
     pub fn metalKind(item: SDFInstance) MetalKind {
@@ -748,6 +895,29 @@ pub const SdfRenderer = struct {
         }
         std.debug.assert(write == 0);
     }
+    fn shadowGradientKind(item: SDFInstance) ?bool {
+        if (item.shape_type != 0 or item.border_width != 0 or item.gradient_stop_count != 0) return null;
+        for (item.border_widths) |width| if (width != 0) return null;
+        if (item.packed_flags >= 1 and item.packed_flags <= 3 and item.shadow_color[3] == 0) return false;
+        if (item.rect[2] > 0 and item.rect[3] > 0 and item.fill_color[3] == 0 and item.shadow_color[3] > 0 and
+            item.shadow_blur > 0 and item.packed_flags & ~shadow_spread_flag == 0) return true;
+        return null;
+    }
+
+    /// Prefix only: neither reorder nor move an instance across another material.
+    /// Homogeneous runs keep their existing specialized pipeline.
+    pub fn shadowGradientRun(items: []const SDFInstance) usize {
+        if (items.len == 0) return 0;
+        const first = shadowGradientKind(items[0]) orelse return 0;
+        var mixed = false;
+        var n: usize = 1;
+        while (n < items.len) : (n += 1) {
+            const kind = shadowGradientKind(items[n]) orelse break;
+            mixed = mixed or kind != first;
+        }
+        return if (mixed) n else 0;
+    }
+
     fn pipelineKind(self: *const SdfRenderer, item: SDFInstance) PipelineKind {
         if (comptime gpu.is_direct3d) if (layerPass(item) != null) return .layer;
         if (item.shape_type == 0 and item.rect[2] > 0 and item.rect[3] > 0 and item.fill_color[3] == 0 and item.shadow_color[3] > 0 and
@@ -815,6 +985,7 @@ pub const SdfRenderer = struct {
         if (self.rect_pipeline) |*value| value.deinit();
         if (self.rounded_clip_rect_pipeline) |*value| value.deinit();
         for (&self.material_pipelines) |*slot| if (slot.*) |*value| value.deinit();
+        if (self.shadow_gradient_pipeline) |*value| value.deinit();
         if (self.plain_rect_pipeline) |*value| value.deinit();
         if (self.tiled_rect_pipeline) |*value| value.deinit();
         if (self.tiled_border_pipeline) |*value| value.deinit();
@@ -1551,6 +1722,12 @@ pub const SdfRenderer = struct {
                     .shadow_only => &self.specialized_shape_pipelines[2].?,
                 });
                 if (kind == .shadow_only) vertex_count = 24;
+            } else if (self.shadow_gradient_pipeline != null and self.clip_shape_kind == 0 and self.clip2.kind == 0 and
+                shadowGradientRun(self.instances.items[offset..]) > 1)
+            {
+                batch_count = shadowGradientRun(self.instances.items[offset..]);
+                vertex_count = 24;
+                render_pass.setPipeline(&self.shadow_gradient_pipeline.?);
             } else if (self.solid_pipeline) |*solid| {
                 const kind = self.pipelineKind(self.instances.items[offset]);
                 if (kind == .shadow_ring) vertex_count = 24;
@@ -1912,6 +2089,35 @@ fn runTag(item: SDFInstance) f32 {
     return if (item.shadow_blur > 0) item.shadow_color[0] else item.fill_color[0];
 }
 
+test "SDF ordered mixed runs: overlapping shadows and gradients keep every instance in place" {
+    var items: [1000]SDFInstance = undefined;
+    for (&items, 0..) |*item, i| {
+        // Deliberately overlap everything: sorting shadows ahead of fills
+        // would change blending even though this batching must remain legal.
+        item.* = runTestInstance(0, 0, 96, 64, if (i % 2 == 0) 16 else 0, @floatFromInt(i));
+        if (i % 2 != 0) item.packed_flags = @as(u32, @intCast((i / 2) % 3)) + 1;
+    }
+    const before = items;
+    try std.testing.expectEqual(@as(usize, 1000), SdfRenderer.shadowGradientRun(&items));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&before), std.mem.asBytes(&items));
+    // An unrelated material, a border and split-layer flags are barriers.
+    for ([_]u8{ 0, 1, 2, 3 }) |which| {
+        items = before;
+        switch (which) {
+            0 => items[500].shape_type = 1,
+            1 => items[500].border_widths[2] = 1,
+            2 => items[500].packed_flags |= @as(u32, 1) << 30,
+            else => items[500].gradient_stop_count = 2,
+        }
+        try std.testing.expectEqual(@as(usize, 500), SdfRenderer.shadowGradientRun(&items));
+        try std.testing.expectEqual(@as(usize, 0), SdfRenderer.shadowGradientRun(items[500..]));
+    }
+    items = before;
+    try std.testing.expectEqual(@as(usize, 0), SdfRenderer.shadowGradientRun(items[0..1]));
+    items[1] = items[0];
+    try std.testing.expectEqual(@as(usize, 0), SdfRenderer.shadowGradientRun(items[0..2]));
+}
+
 test "SDF runs: a grid of shadowed controls draws as one shadow run and one fill run" {
     var scratch: SdfRenderer.RunScratch = .{};
     defer scratch.deinit(std.testing.allocator);
@@ -1955,6 +2161,131 @@ test "SDF runs: every overlapping pair keeps its order, the batch stays a permut
             if (overlap) try std.testing.expect(position[a] < position[b]);
         };
     }
+}
+
+/// The quadratic schedule the grid replaced, kept as the oracle: same runs, same order.
+fn referenceMetalRuns(items: []SDFInstance, shadow2: []const ShadowParam, allocator: std.mem.Allocator) !void {
+    if (items.len < 3) return;
+    const max_runs = 64;
+    const quads = try allocator.alloc([4]f32, items.len);
+    defer allocator.free(quads);
+    const run_of = try allocator.alloc(u16, items.len);
+    defer allocator.free(run_of);
+    var run_kind: [max_runs]SdfRenderer.MetalKind = undefined;
+    var run_bounds: [max_runs][4]f32 = undefined;
+    var run_len: [max_runs]usize = @splat(0);
+    var runs: usize = 0;
+    var changed = false;
+    for (items, 0..) |*item, i| {
+        const q = SdfRenderer.instanceQuad(item, shadow2);
+        quads[i] = q;
+        const kind = SdfRenderer.metalKind(item.*);
+        var floor: usize = 0;
+        var r = runs;
+        outer: while (r > 0) {
+            r -= 1;
+            const b = run_bounds[r];
+            if (!(q[0] < b[2] and b[0] < q[2] and q[1] < b[3] and b[1] < q[3])) continue;
+            for (quads[0..i], run_of[0..i]) |m, mr| {
+                if (mr == r and q[0] < m[2] and m[0] < q[2] and q[1] < m[3] and m[1] < q[3]) {
+                    floor = r;
+                    break :outer;
+                }
+            }
+        }
+        var target: ?usize = null;
+        for (floor..runs) |k| if (run_kind[k] == kind) {
+            target = k;
+            break;
+        };
+        const t = target orelse blk: {
+            if (runs == max_runs) return;
+            run_kind[runs] = kind;
+            run_bounds[runs] = q;
+            runs += 1;
+            break :blk runs - 1;
+        };
+        if (t != runs - 1) changed = true;
+        const b = run_bounds[t];
+        run_bounds[t] = .{ @min(b[0], q[0]), @min(b[1], q[1]), @max(b[2], q[2]), @max(b[3], q[3]) };
+        run_len[t] += 1;
+        run_of[i] = @intCast(t);
+    }
+    if (!changed) return;
+    const reordered = try allocator.alloc(SDFInstance, items.len);
+    defer allocator.free(reordered);
+    var start: [max_runs]usize = undefined;
+    var acc: usize = 0;
+    for (0..runs) |k| {
+        start[k] = acc;
+        acc += run_len[k];
+    }
+    for (items, run_of) |item, rk| {
+        reordered[start[rk]] = item;
+        start[rk] += 1;
+    }
+    @memcpy(items, reordered);
+}
+
+test "SDF runs: the grid schedule matches the exhaustive one, odd quads included" {
+    const allocator = std.testing.allocator;
+    var scratch: SdfRenderer.RunScratch = .{};
+    defer scratch.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(0x9e1d);
+    const random = prng.random();
+    for (0..300) |round| {
+        const n: usize = if (round % 50 == 0) 1500 else 3 + random.uintLessThan(usize, 200);
+        const items = try allocator.alloc(SDFInstance, n);
+        defer allocator.free(items);
+        const expected = try allocator.alloc(SDFInstance, n);
+        defer allocator.free(expected);
+        const extent: f32 = if (random.boolean()) 200 else 3000;
+        for (items, 0..) |*item, i| {
+            const shadow: f32 = if (random.uintLessThan(u8, 3) == 0) 1 + random.float(f32) * 8 else 0;
+            item.* = runTestInstance(random.float(f32) * extent, random.float(f32) * extent, 4 + random.float(f32) * 80, 4 + random.float(f32) * 80, shadow, @floatFromInt(i));
+            switch (random.uintLessThan(u8, 24)) {
+                0 => item.shape_type = 1,
+                1, 2 => item.border_width = 1,
+                3 => item.rect[2] = -item.rect[2] - 30, // inverted quad
+                4 => item.packed_flags = 1 << 25, // second shadow out of range: infinite reach
+                5 => item.rect[1] = std.math.nan(f32),
+                6 => item.rect[0] = 1e30,
+                7 => item.rect = .{ -1e6, -1e6, 2e6, 2e6 },
+                else => {},
+            }
+        }
+        @memcpy(expected, items);
+        try referenceMetalRuns(expected, &.{}, allocator);
+        SdfRenderer.scheduleMetalRuns(items, &.{}, &scratch, allocator);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(items));
+    }
+}
+
+test "SDF runs: a 26k-instance card grid groups into one run per kind" {
+    const allocator = std.testing.allocator;
+    var scratch: SdfRenderer.RunScratch = .{};
+    defer scratch.deinit(allocator);
+    const cols = 120;
+    const cards = 120 * 72;
+    const items = try allocator.alloc(SDFInstance, cards * 3);
+    defer allocator.free(items);
+    for (0..cards) |c| {
+        const x: f32 = @floatFromInt((c % cols) * 30);
+        const y: f32 = @floatFromInt((c / cols) * 20);
+        items[c * 3] = runTestInstance(x, y, 24, 14, 2, @floatFromInt(c * 3));
+        items[c * 3 + 1] = runTestInstance(x, y, 24, 14, 0, @floatFromInt(c * 3 + 1));
+        items[c * 3 + 2] = runTestInstance(x, y, 24, 14, 0, @floatFromInt(c * 3 + 2));
+        items[c * 3 + 2].border_width = 1;
+    }
+    // A far-off quad must not crowd the rest into a few cells (the work budget would
+    // then leave the batch ungrouped).
+    items[0].rect = .{ -20000, 0, 10, 10 };
+    SdfRenderer.scheduleMetalRuns(items, &.{}, &scratch, allocator);
+    // Neighbouring shadows reach into the next card, so their order is kept, but
+    // every fill and border still draws after the whole shadow run.
+    for (items[0..cards]) |item| try std.testing.expectEqual(SdfRenderer.MetalKind.shadow_only, SdfRenderer.metalKind(item));
+    for (items[cards .. 2 * cards]) |item| try std.testing.expectEqual(SdfRenderer.MetalKind.fill, SdfRenderer.metalKind(item));
+    for (items[2 * cards ..]) |item| try std.testing.expectEqual(SdfRenderer.MetalKind.bordered, SdfRenderer.metalKind(item));
 }
 
 test "SDF runs: the quad covers shadow reach, spread and a second shadow" {

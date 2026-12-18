@@ -7,11 +7,11 @@ const c = d12.renderer_commands;
 const a = std.heap.page_allocator;
 // Layer-local mapping: local = inv · pixel + inv_offset (blend_composite.BlendUniforms).
 // The default is the axis-aligned rect at origin (1.25, 0.25).
-const Uniforms = extern struct { target_size: [2]f32 = .{ 8, 4 }, rect_size: [2]f32 = .{ 5.5, 3.5 }, src_uv_scale: [2]f32 = .{ 0.5, 0.5 }, inv_offset: [2]f32 = .{ -1.25, -0.25 }, inv: [4]f32 = .{ 1, 0, 0, 1 }, params: [4]f32, corner_radii: [4]f32 = .{ 0, 0, 0, 0 }, clip_rect: [4]f32 = .{ 0, 0, -1, -1 }, clip_shape: [4]f32 = .{ 0, 0, 0, 0 }, clip_shape_rect: [4]f32 = .{ 0, 0, 0, 0 }, clip_shape_radii: [4]f32 = .{ 0, 0, 0, 0 }, warp: [4]f32 = .{ 0, 0, 0, 0 }, src_uv_origin: [4]f32 = .{ 0, 0, 0, 0 } };
+const Uniforms = extern struct { target_size: [2]f32 = .{ 8, 4 }, rect_size: [2]f32 = .{ 5.5, 3.5 }, src_uv_scale: [2]f32 = .{ 0.5, 0.5 }, inv_offset: [2]f32 = .{ -1.25, -0.25 }, inv: [4]f32 = .{ 1, 0, 0, 1 }, params: [4]f32, corner_radii: [4]f32 = .{ 0, 0, 0, 0 }, clip_rect: [4]f32 = .{ 0, 0, -1, -1 }, clip_shape: [4]f32 = .{ 0, 0, 0, 0 }, clip_shape_rect: [4]f32 = .{ 0, 0, 0, 0 }, clip_shape_radii: [4]f32 = .{ 0, 0, 0, 0 }, warp: [4]f32 = .{ 0, 0, 0, 0 }, src_uv_origin: [4]f32 = .{ 0, 0, 0, 0 }, edge_fade_rect: [4]f32 = .{ 0, 0, 0, 0 }, edge_fade_width: [4]f32 = .{ 0, 0, 0, 0 }, edge_fade_clear: [4]f32 = .{ 0, 0, 0, 0 }, edge_fade_strength: [4]f32 = .{ 0, 0, 0, 0 } };
 comptime {
-    // zero warp = no lens warp, zero src_uv_origin = the quad's own texture origin (the pre-warp
-    // contract); the layout must match render/blend_composite.zig BlendUniforms byte for byte
-    if (@sizeOf(Uniforms) != 176 or @offsetOf(Uniforms, "warp") != 144 or @offsetOf(Uniforms, "src_uv_origin") != 160 or @offsetOf(Uniforms, "inv_offset") != 24 or @offsetOf(Uniforms, "inv") != 32 or @offsetOf(Uniforms, "params") != 48 or @offsetOf(Uniforms, "corner_radii") != 64 or @offsetOf(Uniforms, "clip_rect") != 80 or @offsetOf(Uniforms, "clip_shape_rect") != 112 or @offsetOf(Uniforms, "clip_shape_radii") != 128) @compileError("Blend uniform ABI mismatch");
+    // Zero warp = no lens warp, zero src_uv_origin = the quad's own texture origin, zero edge-fade
+    // strength = no feather.
+    @import("windows_gpu_contract_abi.zig").expectSameLayout(Uniforms, @import("render").BlendUniforms);
 }
 /// Corner radius of the quadrant `(x, y)` (relative to the rect centre) lies in: TL, TR, BR, BL.
 fn cornerRadius(x: f64, y: f64, radii: [4]f32) f64 {

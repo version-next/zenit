@@ -2,8 +2,8 @@
 /// Skeleton styles: skeleton block shape determined by variant and size, shimmer is sinusoidal
 /// cycle over time between base and highlight color.
 /// View in skeleton.yix; SkeletonVariant is public API defined in mod.zig.
-const ui = @import("../../ui.zig");
-const core = @import("../../core.zig");
+const ui = @import("../component_ui.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const std = @import("std");

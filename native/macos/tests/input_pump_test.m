@@ -5,6 +5,7 @@
 #include "empty_a11y.inc"
 #include "no_render_copy.inc"
 #include <assert.h>
+#import <objc/runtime.h>
 
 static NSMutableString *document;
 static BOOL liveFrameEnabled;
@@ -92,6 +93,447 @@ static void dispatchToClient(WindowWrapper *w) {
     [w.imePreeditQueue removeAllObjects];
     [w.imeCommitQueue removeAllObjects];
     w.hasImePreedit = w.hasImeCommit = NO;
+}
+
+// AppKit can publish the new source only after handling its first composing
+// key. The next key must not discard that already accepted first letter.
+@interface SourceTransitionInputContext : NSTextInputContext
+@property (nonatomic, copy) NSString *reportedSource;
+@property NSUInteger calls;
+@end
+@implementation SourceTransitionInputContext
+- (NSString *)selectedKeyboardInputSource { return self.reportedSource; }
+- (BOOL)handleEvent:(NSEvent *)event {
+    if (event.type != NSEventTypeKeyDown) return NO;
+    self.calls++;
+    MetalView *view = (MetalView *)self.client;
+    NSString *text = [view.markedTextStorage.string stringByAppendingString:event.characters];
+    [view setMarkedText:text selectedRange:NSMakeRange(text.length, 0)
+       replacementRange:NSMakeRange(NSNotFound, 0)];
+    self.reportedSource = @"com.apple.inputmethod.SCIM.ITABC";
+    return YES;
+}
+@end
+
+static void verifySourceTransitionPreservesFirstLetter(WindowWrapper *w, BOOL publishBeforeKey) {
+    NSTextInputContext *previous = w.metalView.zenitInputContext;
+    SourceTransitionInputContext *context = [[SourceTransitionInputContext alloc] initWithClient:w.metalView];
+    context.reportedSource = @"com.apple.keylayout.ABC";
+    w.metalView.zenitInputContext = context;
+    w.lastKeyboardInputSource = context.selectedKeyboardInputSource;
+    // Both event orders occur: the source may change before the first key,
+    // or only become observable after that key's setMarkedText callback.
+    if (publishBeforeKey) context.reportedSource = @"com.apple.inputmethod.SCIM.ITABC";
+    macos_set_text_input_enabled((__bridge void *)w, 1);
+    NSResponder *responder = w.window.firstResponder;
+    enqueue(@[key(w, @"n", 45)]);
+    for (int i = 0; i < 16 && w.keyEventQueue.count == 0; i++) pumpAppEventsWithTimeout(0);
+    assert(w.metalView.zenitInputContext == context);
+    assert(context.calls == 1 && [w.metalView.markedTextStorage.string isEqualToString:@"n"]);
+    dispatchToClient(w);
+    enqueue(@[key(w, @"i", 34)]);
+    for (int i = 0; i < 16 && w.keyEventQueue.count == 0; i++) pumpAppEventsWithTimeout(0);
+    assert(w.metalView.zenitInputContext == context);
+    assert(w.window.firstResponder == responder);
+    assert(context.calls == 2 && [w.metalView.markedTextStorage.string isEqualToString:@"ni"]);
+    assert([w.imePreeditQueue.lastObject.text isEqualToString:@"ni"]);
+    assert([w.lastKeyboardInputSource isEqualToString:context.reportedSource]);
+    macos_ime_discard((__bridge void *)w);
+    dispatchToClient(w);
+    w.metalView.zenitInputContext = previous;
+    w.lastKeyboardInputSource = previous.selectedKeyboardInputSource;
+    fprintf(stderr, "PASS: %s input-source publication preserves first composing letter and context\n",
+            publishBeforeKey ? "early" : "delayed");
+}
+
+// Drag motion is drained in one bounded batch like hover motion; the key
+// that follows it is still interpreted by the same pump, after the motion.
+static void verifyDragMotionBatch(WindowWrapper *w) {
+    macos_set_text_input_enabled((__bridge void *)w, 0);
+    dispatchToClient(w);
+    NSMutableArray<NSEvent *> *events = [NSMutableArray array];
+    for (int i = 0; i < 6; i++) {
+        [events addObject:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+            location:NSMakePoint(100 + i * 5, 100) modifierFlags:0 timestamp:0
+            windowNumber:w.window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+    }
+    [events addObject:key(w, @"d", 2)];
+    w.leftButtonPressed = YES; // Model a press already delivered to Zig.
+    enqueue(events);
+    pumpAppEventsWithTimeout(0);
+    assert(w.mouseMoveQueue.count > 0);
+    assert(w.keyEventQueue.count == 1);
+    w.leftButtonPressed = NO;
+    dispatchToClient(w);
+    fprintf(stderr, "PASS: queued drag motion drains in one native batch before the next key\n");
+}
+
+static void verifyResizeCursors(WindowWrapper *w) {
+    NSCursor *nwse = diagonalResizeFallback(YES), *nesw = diagonalResizeFallback(NO);
+    assert(nwse == diagonalResizeFallback(YES) && nesw == diagonalResizeFallback(NO));
+    assert(![nwse.image.TIFFRepresentation isEqual:nesw.image.TIFFRepresentation]);
+    assert(![nwse.image.TIFFRepresentation isEqual:NSCursor.arrowCursor.image.TIFFRepresentation]);
+    assert(NSEqualPoints(nwse.hotSpot, NSMakePoint(nwse.image.size.width / 2, nwse.image.size.height / 2)));
+    assert(NSEqualPoints(nesw.hotSpot, nwse.hotSpot));
+    const int shapes[] = {7, 8, 9, 10, 11, 12, 1};
+    NSCursor *expected[] = {NSCursor.openHandCursor, NSCursor.closedHandCursor,
+        NSCursor.resizeLeftRightCursor, NSCursor.resizeUpDownCursor,
+        diagonalResizeCursor(YES), diagonalResizeCursor(NO), NSCursor.arrowCursor};
+    for (NSUInteger i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        macos_set_cursor_shape((__bridge void *)w, shapes[i]);
+        assert([w.metalView.zenitDesiredCursor.image.TIFFRepresentation isEqual:expected[i].image.TIFFRepresentation]);
+    }
+    assert(![diagonalResizeCursor(YES).image.TIFFRepresentation isEqual:diagonalResizeCursor(NO).image.TIFFRepresentation]);
+    fprintf(stderr, "PASS: grab, grabbing, four resize axes, reset and cached macOS 14 diagonal artwork\n");
+}
+
+// Keep titlebar probes non-blocking while exercising the real hit policy.
+@interface TitlebarProbeWindow : ZenitWindow
+@property NSUInteger zoomCalls;
+@property NSUInteger miniaturizeCalls;
+@property BOOL pretendFullscreen;
+@end
+@implementation TitlebarProbeWindow
+- (void)zoom:(id)sender { self.zoomCalls++; }
+- (void)miniaturize:(id)sender { self.miniaturizeCalls++; }
+- (NSWindowStyleMask)styleMask {
+    return [super styleMask] | (self.pretendFullscreen ? NSWindowStyleMaskFullScreen : 0);
+}
+@end
+static int titlebarControl(void *ctx, float x, float y) { return x >= 100 && x <= 220; }
+static int titlebarRegion(void *ctx, float x, float y) { return (y >= 0 && y < 40) ? (titlebarControl(ctx, x, y) ? 1 : 2) : 0; }
+static NSEvent *mouseEventAt(WindowWrapper *w, NSEventType type, CGFloat x, CGFloat y, NSInteger count) {
+    NSPoint p = [w.window.contentView convertPoint:NSMakePoint(x, w.window.contentView.bounds.size.height - y) toView:nil];
+    return [NSEvent mouseEventWithType:type location:p
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:w.window.windowNumber context:nil eventNumber:0 clickCount:count
+        pressure:type == NSEventTypeLeftMouseUp ? 0 : 1];
+}
+static BOOL armed(WindowWrapper *w, CGFloat x, CGFloat y) {
+    w.pendingWindowDragEvent = nil;
+    NSEvent *event = mouseEventAt(w, NSEventTypeLeftMouseDown, x, y, 2);
+    const BOOL result = zenitArmTitlebarMouseDown(w, event);
+    assert(result == (w.pendingWindowDragEvent == event));
+    w.pendingWindowDragEvent = nil;
+    return result;
+}
+static void setDoubleClickAction(NSString *action) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *domain = [[defaults volatileDomainForName:NSArgumentDomain] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (action) domain[@"AppleActionOnDoubleClick"] = action;
+    else [domain removeObjectForKey:@"AppleActionOnDoubleClick"];
+    [defaults removeVolatileDomainForName:NSArgumentDomain];
+    [defaults setVolatileDomain:domain forName:NSArgumentDomain];
+}
+static void verifyTitlebarDoubleClick(WindowWrapper *live) {
+    WindowWrapper *w = [WindowWrapper new];
+    TitlebarProbeWindow *probe = [[TitlebarProbeWindow alloc] initWithContentRect:NSMakeRect(100, 100, 640, 400)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                  NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
+        backing:NSBackingStoreBuffered defer:NO];
+    probe.releasedWhenClosed = NO;
+    w.window = probe;
+    w.chromeHitCallback = titlebarRegion;
+    assert(armed(w, 300, 10));
+    assert(!armed(w, 150, 10));  // published control owns the click
+    assert(!armed(w, 300, 80));  // body
+    w.chromeFullscreenTransition = YES;
+    assert(!armed(w, 300, 10));
+    w.chromeFullscreenTransition = NO;
+    probe.pretendFullscreen = YES;
+    assert(!armed(w, 300, 10));
+    probe.pretendFullscreen = NO;
+    NSButton *close = [probe standardWindowButton:NSWindowCloseButton];
+    NSPoint native = [probe.contentView convertPoint:NSMakePoint(NSMidX(close.bounds), NSMidY(close.bounds)) fromView:close];
+    assert(!armed(w, native.x, probe.contentView.bounds.size.height - native.y));
+
+    // The double-click action follows the user's titlebar preference.
+    setDoubleClickAction(@"Maximize");
+    zenitPerformTitlebarDoubleClick(probe);
+    assert(probe.zoomCalls == 1 && probe.miniaturizeCalls == 0);
+    setDoubleClickAction(@"Minimize");
+    zenitPerformTitlebarDoubleClick(probe);
+    assert(probe.zoomCalls == 1 && probe.miniaturizeCalls == 1);
+    setDoubleClickAction(@"None");
+    zenitPerformTitlebarDoubleClick(probe);
+    assert(probe.zoomCalls == 1 && probe.miniaturizeCalls == 1);
+    [probe close];
+
+    // Real NSEvents through both pump entries: AppKit routes the armed press
+    // to MetalView, which zooms and restores the exact frame.
+    setDoubleClickAction(@"Maximize");
+    void *siblingPtr = macos_create_window(420, 260, "titlebar sibling isolation");
+    WindowWrapper *sibling = (__bridge WindowWrapper *)siblingPtr;
+    NSRect siblingFrame = sibling.window.frame;
+    NSRect original = live.window.frame;
+    live.chromeHitCallback = titlebarRegion;
+    for (int pass = 0; pass < 2; pass++) {
+        enqueue(@[mouseEventAt(live, NSEventTypeLeftMouseDown, 300, 10, 2)]);
+        // Bounded by time rather than pump count: under a loaded test run the
+        // window server may deliver the posted click several pumps later.
+        for (int i = 0; i < 300; i++) {
+            if (pass == 0) pumpAppEventsWithTimeout(10);
+            else {
+                macos_poll_events((__bridge void *)live);
+                if (live.window.isZoomed != (pass == 0)) [NSThread sleepForTimeInterval:0.01];
+            }
+            if (live.window.isZoomed == (pass == 0)) break;
+        }
+        assert(live.window.isZoomed == (pass == 0));
+        assert(live.mouseButtonQueue.count == 0); // never delivered to Zig
+        assert(NSEqualRects(siblingFrame, sibling.window.frame));
+        // Let the zoom animation settle before addressing the next click in
+        // window coordinates.
+        NSRect settled = NSZeroRect;
+        for (int i = 0; i < 200 && !NSEqualRects(settled, live.window.frame); i++) {
+            settled = live.window.frame;
+            pumpAppEventsWithTimeout(20);
+        }
+        dispatchToClient(live);
+    }
+    assert(NSEqualRects(original, live.window.frame));
+    live.chromeHitCallback = NULL;
+
+    // Window chrome hit callback, driven through the test entry points a
+    // harness uses (macos_test_post_mouse): a press on a drag point is claimed
+    // by the title-bar policy and never reaches Zig; a press on a control is
+    // delivered; a double click on a drag point zooms, a second one restores.
+    live.chromeHitCallback = titlebarRegion;
+    void *livePtr = (__bridge void *)live;
+    float frame[4];
+    macos_test_window_frame(livePtr, frame);
+    assert(frame[2] == (float)original.size.width && frame[3] == (float)original.size.height);
+    uint64_t taken = macos_test_titlebar_presses(livePtr);
+    assert(macos_test_post_mouse(livePtr, 0, 300, 10, 1) == 1);
+    assert(macos_test_post_mouse(livePtr, 1, 300, 10, 1) == 1);
+    for (int i = 0; i < 300 && macos_test_titlebar_presses(livePtr) == taken; i++) pumpAppEventsWithTimeout(10);
+    assert(macos_test_titlebar_presses(livePtr) == taken + 1);
+    for (int i = 0; i < 10; i++) pumpAppEventsWithTimeout(10);
+    assert(live.mouseButtonQueue.count == 0); // both halves of the titlebar click stay native
+    assert(NSEqualRects(original, live.window.frame)); // no physical pointer: the drag moves nothing
+    dispatchToClient(live);
+    assert(macos_test_post_mouse(livePtr, 0, 150, 10, 1) == 1); // titlebarRegion: 100..220 is a control
+    for (int i = 0; i < 300 && live.mouseButtonQueue.count == 0; i++) pumpAppEventsWithTimeout(10);
+    assert(live.mouseButtonQueue.count == 1);
+    assert(macos_test_titlebar_presses(livePtr) == taken + 1);
+    assert(macos_test_post_mouse(livePtr, 1, 150, 10, 1) == 1);
+    for (int i = 0; i < 20; i++) pumpAppEventsWithTimeout(10);
+    dispatchToClient(live);
+    for (int pass = 0; pass < 2; pass++) {
+        assert(macos_test_post_mouse(livePtr, 0, 300, 10, 2) == 1);
+        for (int i = 0; i < 300 && live.window.isZoomed != (pass == 0); i++) pumpAppEventsWithTimeout(10);
+        assert(live.window.isZoomed == (pass == 0));
+        assert(live.mouseButtonQueue.count == 0);
+        NSRect settled = NSZeroRect;
+        for (int i = 0; i < 200 && !NSEqualRects(settled, live.window.frame); i++) {
+            settled = live.window.frame;
+            pumpAppEventsWithTimeout(20);
+        }
+        dispatchToClient(live);
+    }
+    assert(NSEqualRects(original, live.window.frame));
+    assert(macos_test_titlebar_presses(livePtr) == taken + 3);
+    assert(macos_test_post_mouse(livePtr, 3, 300, 10, 1) == 0 && macos_test_post_mouse(livePtr, 0, 300, 10, 0) == 0);
+    live.chromeHitCallback = NULL;
+    setDoubleClickAction(nil);
+    macos_destroy_window(siblingPtr);
+    dispatchToClient(live);
+    fprintf(stderr, "PASS: titlebar hit policy, double-click preference, zoom/restore and window isolation\n");
+}
+
+static int panelTitlebarRegion(void *ctx, float x, float y) {
+    return y >= 0 && y < 38 ? titlebarRegion(ctx, x, y) : 0;
+}
+
+@interface MouseDownForwardingProbe : NSResponder
+@property BOOL receivedMouseDown;
+@end
+@implementation MouseDownForwardingProbe
+- (void)mouseDown:(NSEvent *)event { self.receivedMouseDown = YES; }
+@end
+
+static BOOL releaseDragButtonAfterSample;
+static NSUInteger dragButtonMask;
+
+static NSUInteger sampleDragButtons(id receiver, SEL selector) {
+    const NSUInteger buttons = dragButtonMask;
+    if (releaseDragButtonAfterSample) dragButtonMask = 0;
+    return buttons;
+}
+
+static void detachPanelForDrag(WindowWrapper *owner, WindowWrapper *panel) {
+    assert(!g_window_drag_active && panel.window.parentWindow == owner.window);
+    [owner.window removeChildWindow:panel.window];
+    assert(panel.window.parentWindow == nil);
+    g_window_drag_window = panel.window;
+    g_window_drag_parent = owner.window;
+    g_window_drag_active = YES;
+}
+
+static int checkPanelAttachedBeforeOwnerPress(void *ctx, float x, float y) {
+    WindowWrapper *panel = (__bridge WindowWrapper *)ctx;
+    assert(!g_window_drag_active && panel.window.parentWindow == panel.ownerWindow);
+    return 1;
+}
+
+static void verifyPanelDragFinish(WindowWrapper *owner, WindowWrapper *panel) {
+    Method pressedButtons = class_getClassMethod(NSEvent.class, @selector(pressedMouseButtons));
+    assert(pressedButtons);
+    IMP original = method_setImplementation(pressedButtons, (IMP)sampleDragButtons);
+
+    // Model a release after the entry check, during the wait for a wake event.
+    detachPanelForDrag(owner, panel);
+    NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+        subtype:ZENIT_WAKE_EVENT_SUBTYPE data1:ZENIT_WAKE_EVENT_DATA1 data2:0];
+    enqueue(@[wake]);
+    dragButtonMask = 1;
+    releaseDragButtonAfterSample = YES;
+    pumpAppEventsWithTimeout(10);
+    releaseDragButtonAfterSample = NO;
+    assert(!g_window_drag_active && panel.window.parentWindow == owner.window);
+
+    // A queued up can arrive after the physical button has already gone down again.
+    detachPanelForDrag(owner, panel);
+    dragButtonMask = 1;
+    enqueue(@[mouseEventAt(panel, NSEventTypeLeftMouseUp, 40, 10, 1)]);
+    for (int i = 0; i < 300 && g_window_drag_active; i++) pumpAppEventsWithTimeout(10);
+    assert(!g_window_drag_active && panel.window.parentWindow == owner.window);
+    assert(panel.mouseButtonQueue.count == 0);
+
+    // The old drag's up may never arrive. The next down must finish it before
+    // the owner's hit callback and the subsequent AppKit focus change.
+    [panel.window makeKeyWindow];
+    assert(panel.window.isKeyWindow && !owner.window.isKeyWindow);
+    detachPanelForDrag(owner, panel);
+    void *ownerPtr = (__bridge void *)owner;
+    macos_chrome_hit(ownerPtr, checkPanelAttachedBeforeOwnerPress, (__bridge void *)panel);
+    enqueue(@[mouseEventAt(owner, NSEventTypeLeftMouseDown, 40, 100, 1),
+              mouseEventAt(owner, NSEventTypeLeftMouseUp, 40, 100, 1)]);
+    for (int i = 0; i < 300 && owner.mouseButtonQueue.count < 2; i++) pumpAppEventsWithTimeout(10);
+    method_setImplementation(pressedButtons, original);
+    macos_chrome_hit(ownerPtr, NULL, NULL);
+    assert(owner.mouseButtonQueue.count == 2);
+    assert(!g_window_drag_active && panel.window.parentWindow == owner.window);
+    [owner.mouseButtonQueue removeAllObjects];
+    fprintf(stderr, "PASS: panel drag finishes after a wait, on release, and before a new owner press\n");
+}
+
+static void verifyNonKeyPanelTitlebar(WindowWrapper *owner) {
+    void *panelPtr = macos_create_panel(280, 150, "non-key titlebar panel");
+    assert(panelPtr && macos_chrome_configure(panelPtr, 2, 0, 0, 0));
+    WindowWrapper *panel = (__bridge WindowWrapper *)panelPtr;
+    macos_add_child_window((__bridge void *)owner, panelPtr);
+    macos_chrome_hit(panelPtr, panelTitlebarRegion, NULL);
+    const NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskResizable |
+                                   NSWindowStyleMaskFullSizeContentView;
+    assert([panel.window isKindOfClass:ZenitPanel.class] && (panel.window.styleMask & style) == style);
+
+    const CGFloat dragPoints[] = {10, 32};
+    for (NSUInteger i = 0; i < sizeof(dragPoints) / sizeof(dragPoints[0]); i++) {
+        const CGFloat y = dragPoints[i];
+        [owner.window makeKeyWindow];
+        assert(owner.window.isKeyWindow && !panel.window.isKeyWindow);
+        assert(panel.window.parentWindow == owner.window);
+        const uint64_t taken = panel.titlebarPressesTaken;
+        // Post straight to NSApp because macos_test_post_mouse makes its target key.
+        enqueue(@[mouseEventAt(panel, NSEventTypeLeftMouseDown, 40, y, 1),
+                  mouseEventAt(panel, NSEventTypeLeftMouseUp, 40, y, 1)]);
+        for (int i = 0; i < 300 && panel.titlebarPressesTaken == taken; i++) pumpAppEventsWithTimeout(10);
+        assert(panel.titlebarPressesTaken == taken + 1);
+        for (int i = 0; i < 16; i++) pumpAppEventsWithTimeout(0);
+        assert(panel.pendingWindowDragEvent == nil && panel.mouseButtonQueue.count == 0);
+        assert(!g_window_drag_active && panel.window.parentWindow == owner.window);
+    }
+
+    [owner.window makeKeyWindow];
+    assert(owner.window.isKeyWindow && !panel.window.isKeyWindow);
+    const uint64_t taken = panel.titlebarPressesTaken;
+    NSEvent *dragDown = mouseEventAt(panel, NSEventTypeLeftMouseDown, 40, 10, 1);
+    NSEvent *pinDown = mouseEventAt(panel, NSEventTypeLeftMouseDown, 150, 10, 1);
+    assert(zenitArmTitlebarMouseDown(panel, dragDown));
+    assert([panel.metalView acceptsFirstMouse:dragDown]);
+    assert(![panel.metalView acceptsFirstMouse:mouseEventAt(panel, NSEventTypeLeftMouseDown, 40, 10, 1)]);
+    assert(![panel.metalView acceptsFirstMouse:pinDown]);
+    assert(![panel.metalView acceptsFirstMouse:mouseEventAt(panel, NSEventTypeLeftMouseDown, 40, 80, 1)]);
+    panel.pendingWindowDragEvent = nil;
+    enqueue(@[pinDown, mouseEventAt(panel, NSEventTypeLeftMouseUp, 150, 10, 1)]);
+    for (int i = 0; i < 300 && panel.mouseButtonQueue.count < 2; i++) pumpAppEventsWithTimeout(10);
+    assert(panel.mouseButtonQueue.count == 2);
+    for (int i = 0; i < 2; i++) {
+        float x, y;
+        int button, pressed;
+        assert(macos_get_mouse_button_event(panelPtr, &x, &y, &button, &pressed));
+        assert(x == 150 && y == 10 && button == 0 && pressed == (i == 0));
+    }
+    assert(panel.titlebarPressesTaken == taken && panel.window.parentWindow == owner.window);
+
+    // When AppKit delivers a client press to the view, it must end there.
+    NSResponder *next = panel.metalView.nextResponder;
+    MouseDownForwardingProbe *probe = [MouseDownForwardingProbe new];
+    panel.metalView.nextResponder = probe;
+    [panel.metalView mouseDown:pinDown];
+    panel.metalView.nextResponder = next;
+    assert(!probe.receivedMouseDown);
+    fprintf(stderr, "PASS: non-key panel drag at y=10 and y=32, and client Pin click\n");
+
+    verifyPanelDragFinish(owner, panel);
+    [owner.window makeKeyWindow];
+    macos_destroy_window(panelPtr);
+}
+
+static void verifyHideAndReopen(WindowWrapper *live) {
+    void *ptr = macos_create_window(300, 200, "hidden by application");
+    WindowWrapper *hidden = (__bridge WindowWrapper *)ptr;
+    void *otherPtr = macos_create_window(300, 200, "ordered out elsewhere");
+    WindowWrapper *other = (__bridge WindowWrapper *)otherPtr;
+    for (int i = 0; i < 8; i++) pumpAppEventsWithTimeout(0);
+    assert(hidden.window.isVisible);
+    macos_hide_window(ptr);
+    assert(!hidden.window.isVisible && hidden.hiddenByApplication);
+    // Only application-hidden windows are restored; the native window and
+    // its wrapper survive the hide unchanged.
+    [other.window orderOut:nil];
+    [live.window orderOut:nil];
+    ZenitAppDelegate *delegate = [ZenitAppDelegate new];
+    assert([delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:YES]);
+    assert(!hidden.window.isVisible);
+    assert(![delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:NO]);
+    assert(hidden.window.isVisible && !hidden.hiddenByApplication);
+    assert(!other.window.isVisible);
+    // Nothing hidden by the application leaves AppKit's default in place.
+    [hidden.window orderOut:nil];
+    assert([delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:NO]);
+    // A presented window is no longer restored by a later reopen.
+    macos_hide_window(ptr);
+    macos_activate_window(ptr);
+    assert(!hidden.hiddenByApplication);
+    // A committed close cannot be revived by hide/reopen.
+    macos_hide_window(ptr);
+    macos_begin_window_close(ptr);
+    assert([delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:NO]);
+    for (int i = 0; i < 64 && !macos_window_close_completed(ptr); i++) pumpAppEventsWithTimeout(10);
+    macos_destroy_window(ptr);
+    macos_destroy_window(otherPtr);
+    [live.window makeKeyAndOrderFront:nil];
+    for (int i = 0; i < 8; i++) { pumpAppEventsWithTimeout(0); dispatchToClient(live); }
+    fprintf(stderr, "PASS: hide preserves the window; Dock reopen restores only application-hidden windows\n");
+}
+
+static void verifyMinimumContentSize(void) {
+    void *ptr = macos_create_window(300, 200, "minimum size");
+    int width = 0, height = 0;
+    assert(macos_chrome_minimum(ptr, 360, 150));
+    macos_get_window_size(ptr, &width, &height);
+    assert(width == 360 && height == 200); // grows only the short axis
+    macos_set_window_size(ptr, 100, 100);
+    macos_get_window_size(ptr, &width, &height);
+    assert(width == 360 && height == 150); // programmatic resize honors the minimum
+    macos_set_window_size(ptr, 500, 400);
+    macos_get_window_size(ptr, &width, &height);
+    assert(width == 500 && height == 400);
+    macos_destroy_window(ptr);
+    fprintf(stderr, "PASS: content minimum grows the window and bounds programmatic resizes\n");
 }
 
 // Observe the native ordering boundary with two logical client documents.
@@ -668,6 +1110,196 @@ static void verifyKeyboardIsolation(WindowWrapper *w, PumpInputContext *probe) {
     fprintf(stderr, "PASS: per-window keyboard isolation blocks quit/close/IME, preserves other windows and restores normal input\n");
 }
 
+// While composing, Return/Enter/Escape commit/cancel inside the input method
+// only; the same press must not also reach Zig as a submit/close key.
+@interface CompositionCommandContext : NSTextInputContext
+@property NSUInteger calls;
+@end
+@implementation CompositionCommandContext
+- (BOOL)handleEvent:(NSEvent *)event {
+    if (event.type != NSEventTypeKeyDown) return NO;
+    self.calls++;
+    if (event.keyCode == 53) {
+        if (self.client.hasMarkedText) {
+            [self.client setMarkedText:@"" selectedRange:NSMakeRange(0, 0)
+                      replacementRange:NSMakeRange(NSNotFound, 0)];
+        } else [self.client doCommandBySelector:@selector(cancelOperation:)];
+    } else {
+        if (self.client.hasMarkedText) {
+            [self.client insertText:@"你" replacementRange:NSMakeRange(NSNotFound, 0)];
+        } else [self.client doCommandBySelector:@selector(insertNewline:)];
+    }
+    return YES;
+}
+@end
+
+static void verifyCompositionCommandOwnership(WindowWrapper *w) {
+    NSTextInputContext *previous = w.metalView.zenitInputContext;
+    CompositionCommandContext *context = [[CompositionCommandContext alloc] initWithClient:w.metalView];
+    w.metalView.zenitInputContext = context;
+    w.lastKeyboardInputSource = context.selectedKeyboardInputSource;
+    dispatchToClient(w);
+    macos_set_text_input_enabled((__bridge void *)w, 1);
+    for (NSNumber *codeValue in @[@36, @76, @53]) {
+        unsigned short code = codeValue.unsignedShortValue;
+        NSString *text = code == 53 ? @"\x1b" : @"\r";
+        context.calls = 0;
+        [w.metalView setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0)
+                 replacementRange:NSMakeRange(NSNotFound, 0)];
+        dispatchToClient(w);
+        enqueue(@[key(w, text, code)]);
+        for (int i = 0; i < 16 && context.calls == 0; i++) pumpAppEventsWithTimeout(0);
+        assert(context.calls == 1 && !w.metalView.hasMarkedText);
+        // Composition ended inside the input method; no raw command packet.
+        assert(w.keyEventQueue.count == 0);
+        if (code == 53) {
+            assert(w.imeCommitQueue.count == 0);
+        } else {
+            assert(w.imeCommitQueue.count == 1);
+            assert([w.imeCommitQueue.firstObject.text isEqualToString:@"你"]);
+        }
+        dispatchToClient(w);
+        // A later press without composition still reaches widgets once.
+        enqueue(@[key(w, text, code)]);
+        for (int i = 0; i < 16 && context.calls == 1; i++) pumpAppEventsWithTimeout(0);
+        assert(context.calls == 2 && w.keyEventQueue.count == 1);
+        dispatchToClient(w);
+        // Key-up is never owned by the input method.
+        NSEvent *up = [NSEvent keyEventWithType:NSEventTypeKeyUp location:NSZeroPoint
+            modifierFlags:0 timestamp:0 windowNumber:w.window.windowNumber context:nil
+            characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
+        enqueue(@[up]);
+        for (int i = 0; i < 16 && w.keyEventQueue.count == 0; i++) pumpAppEventsWithTimeout(0);
+        assert(w.keyEventQueue.count == 1);
+        KeyEventPacket packet;
+        [w.keyEventQueue.firstObject getValue:&packet];
+        assert(packet.keycode == code && !packet.pressed);
+        dispatchToClient(w);
+    }
+    // Other keys while composing keep today's routing (key packet + IME).
+    [w.metalView setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0)
+             replacementRange:NSMakeRange(NSNotFound, 0)];
+    dispatchToClient(w);
+    context.calls = 0;
+    enqueue(@[key(w, @"\t", 48)]);
+    for (int i = 0; i < 16 && context.calls == 0; i++) pumpAppEventsWithTimeout(0);
+    assert(context.calls == 1 && w.keyEventQueue.count == 1);
+    [w.metalView unmarkText];
+    dispatchToClient(w);
+    macos_set_text_input_enabled((__bridge void *)w, 0);
+    w.metalView.zenitInputContext = previous;
+    w.lastKeyboardInputSource = previous.selectedKeyboardInputSource;
+    fprintf(stderr, "PASS: IME Return/Enter/Escape are owned by composition; later presses, key-up and other keys remain\n");
+}
+
+// Application event filters (zenit_native_event_filter.h). AppKit may also
+// deliver its own events through the pump, so probes count key-downs only and
+// run their reentrant actions on a key-down.
+typedef struct {
+    int keyCalls;
+    BOOL consumeKeys;
+    BOOL removeSelf;
+    void *removeOther; // FilterProbe * whose filter to remove on first key
+    void *addOther;
+} FilterProbe;
+static int probeFilter(void *ctx, void *raw) {
+    FilterProbe *p = ctx;
+    NSEvent *event = (__bridge NSEvent *)raw;
+    assert(!zenitIsWakeEvent(event)); // wake events are never offered
+    if (event.type != NSEventTypeKeyDown) return 0;
+    p->keyCalls++;
+    if (p->removeSelf) macos_remove_native_event_filter(probeFilter, p);
+    if (p->removeOther) { macos_remove_native_event_filter(probeFilter, p->removeOther); p->removeOther = NULL; }
+    if (p->addOther) { assert(macos_add_native_event_filter(probeFilter, p->addOther)); p->addOther = NULL; }
+    return p->consumeKeys;
+}
+static void pumpKey(WindowWrapper *w, NSEvent *event, int *keyCalls, int expected) {
+    enqueue(@[event]);
+    for (int i = 0; i < 16 && *keyCalls < expected && w.keyEventQueue.count == 0; i++) pumpAppEventsWithTimeout(0);
+}
+static void verifyNativeEventFilters(WindowWrapper *w) {
+    macos_set_text_input_enabled((__bridge void *)w, 0);
+    for (int i = 0; i < 16; i++) { pumpAppEventsWithTimeout(0); dispatchToClient(w); }
+    assert(g_event_filter_count == 0);
+    // Unregistered: routing unchanged.
+    enqueue(@[key(w, @"a", 0)]);
+    for (int i = 0; i < 16 && w.keyEventQueue.count == 0; i++) pumpAppEventsWithTimeout(0);
+    assert(w.keyEventQueue.count == 1);
+    dispatchToClient(w);
+
+    // Registered: a consumed key never reaches the window; unclaimed events do.
+    FilterProbe a = { .consumeKeys = YES };
+    assert(macos_add_native_event_filter(probeFilter, &a) == 1);
+    assert(macos_add_native_event_filter(probeFilter, &a) == 1); // set semantics
+    assert(g_event_filter_count == 1);
+    assert(macos_add_native_event_filter(NULL, &a) == 0);
+    pumpKey(w, key(w, @"b", 11), &a.keyCalls, 1);
+    pumpAppEventsWithTimeout(0);
+    assert(a.keyCalls == 1 && w.keyEventQueue.count == 0 && w.inputTextQueue.count == 0);
+    enqueue(@[click(w, NSEventTypeLeftMouseDown), click(w, NSEventTypeLeftMouseUp)]);
+    for (int i = 0; i < 16 && w.mouseButtonQueue.count < 2; i++) pumpAppEventsWithTimeout(0);
+    assert(w.mouseButtonQueue.count == 2);
+    dispatchToClient(w);
+    macos_set_text_input_enabled((__bridge void *)w, 0);
+    // The wake event ends the pump without reaching filters (callback assert).
+    macos_post_empty_event();
+    for (int i = 0; i < 4; i++) pumpAppEventsWithTimeout(0);
+    assert(a.keyCalls == 1);
+
+    // Chain order: the first consumer stops the chain.
+    FilterProbe b = { .consumeKeys = YES };
+    assert(macos_add_native_event_filter(probeFilter, &b));
+    pumpKey(w, key(w, @"c", 8), &a.keyCalls, 2);
+    pumpAppEventsWithTimeout(0);
+    assert(a.keyCalls == 2 && b.keyCalls == 0 && w.keyEventQueue.count == 0);
+
+    // Reentrancy: a removes itself and b (later in the snapshot) mid-dispatch,
+    // and adds c, which first sees the next event. b must not be called.
+    FilterProbe c = { 0 };
+    a.consumeKeys = NO; a.removeSelf = YES; a.removeOther = &b; a.addOther = &c;
+    pumpKey(w, key(w, @"d", 2), &a.keyCalls, 3);
+    assert(a.keyCalls == 3 && b.keyCalls == 0 && c.keyCalls == 0);
+    assert(w.keyEventQueue.count == 1); // nothing consumed: routed normally
+    assert(g_event_filter_count == 1 && g_event_filters[0].ctx == &c);
+    dispatchToClient(w);
+    pumpKey(w, key(w, @"e", 14), &c.keyCalls, 1);
+    assert(a.keyCalls == 3 && c.keyCalls == 1 && w.keyEventQueue.count == 1);
+    dispatchToClient(w);
+    // Self-removal while consuming: the event is still consumed, exactly once.
+    c.consumeKeys = YES; c.removeSelf = YES;
+    pumpKey(w, key(w, @"f", 3), &c.keyCalls, 2);
+    pumpAppEventsWithTimeout(0);
+    assert(c.keyCalls == 2 && w.keyEventQueue.count == 0 && g_event_filter_count == 0);
+
+    // Fixed capacity: no allocation, add fails when full, remove frees a slot.
+    FilterProbe many[ZENIT_MAC_EVENT_FILTER_CAPACITY + 1];
+    memset(many, 0, sizeof(many));
+    for (int i = 0; i < ZENIT_MAC_EVENT_FILTER_CAPACITY; i++)
+        assert(macos_add_native_event_filter(probeFilter, &many[i]) == 1);
+    assert(macos_add_native_event_filter(probeFilter, &many[ZENIT_MAC_EVENT_FILTER_CAPACITY]) == 0);
+    macos_remove_native_event_filter(probeFilter, &many[3]);
+    macos_remove_native_event_filter(probeFilter, &many[3]); // idempotent
+    assert(macos_add_native_event_filter(probeFilter, &many[ZENIT_MAC_EVENT_FILTER_CAPACITY]) == 1);
+    // Off the main thread registration is refused.
+    __block int offMain = -1;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    FilterProbe *freed = &many[3];
+    [NSThread detachNewThreadWithBlock:^{
+        offMain = macos_add_native_event_filter(probeFilter, freed);
+        dispatch_semaphore_signal(done);
+    }];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    assert(offMain == 0);
+    for (int i = 0; i <= ZENIT_MAC_EVENT_FILTER_CAPACITY; i++) macos_remove_native_event_filter(probeFilter, &many[i]);
+    assert(g_event_filter_count == 0);
+    // Unregistered again: routing unchanged.
+    enqueue(@[key(w, @"g", 5)]);
+    for (int i = 0; i < 16 && w.keyEventQueue.count == 0; i++) pumpAppEventsWithTimeout(0);
+    assert(w.keyEventQueue.count == 1);
+    dispatchToClient(w);
+    fprintf(stderr, "PASS: native event filters: default routing, consumption, chain order, wake exclusion, reentrant add/remove, main thread and fixed capacity\n");
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         testScrollDeltaUnits();
@@ -675,6 +1307,11 @@ int main(int argc, const char **argv) {
         void *ptr = macos_create_window(400, 240, "zenit input pump regression");
         assert(ptr);
         WindowWrapper *w = (__bridge WindowWrapper *)ptr;
+        verifyResizeCursors(w);
+        if (argc == 2 && strcmp(argv[1], "--cursors-only") == 0) {
+            macos_destroy_window(ptr);
+            return 0;
+        }
         document = [NSMutableString string];
         verifyCandidateAnchor(w);
         verifyScrollNormalization(w);
@@ -729,6 +1366,10 @@ int main(int argc, const char **argv) {
             macos_destroy_window(ptr);
             return 0;
         }
+        verifyTitlebarDoubleClick(w);
+        verifyNonKeyPanelTitlebar(w);
+        verifyHideAndReopen(w);
+        verifyMinimumContentSize();
         verifyUnmarkAndDiscard(w);
         verifyExplicitReplacementCommit(w);
         verifyCompositionStartsNewInsertIdentity(w);
@@ -743,6 +1384,11 @@ int main(int argc, const char **argv) {
         w.lastKeyboardInputSource = probe.selectedKeyboardInputSource;
         verifyKeyboardIsolation(w, probe);
         verifyReservedChords(w, probe);
+        verifyCompositionCommandOwnership(w);
+        verifyNativeEventFilters(w);
+        verifySourceTransitionPreservesFirstLetter(w, YES);
+        verifySourceTransitionPreservesFirstLetter(w, NO);
+        verifyDragMotionBatch(w);
         verifyQueuedTextBeforeFocusClick(w, probe);
 
         // First click and first key queued together: the old pump consumed

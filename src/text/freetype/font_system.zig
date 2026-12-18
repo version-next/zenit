@@ -241,6 +241,11 @@ pub const Font = struct {
         for (glyphs) |glyph| width += glyph.x_advance;
         return @abs(width);
     }
+    /// Family name of the FreeType face; caller owns the result, null when the face has none.
+    pub fn familyName(self: *const Font, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
+        if (self.ft_face.*.family_name == null) return null;
+        return try allocator.dupe(u8, std.mem.span(self.ft_face.*.family_name));
+    }
     pub fn debugName(self: *const Font, allocator: std.mem.Allocator) ?[]u8 {
         const family = if (self.ft_face.*.family_name != null) std.mem.span(self.ft_face.*.family_name) else "FreeType";
         return std.fmt.allocPrint(allocator, "{s} @ {d:.2}px", .{ family, self.pixelSize() }) catch null;

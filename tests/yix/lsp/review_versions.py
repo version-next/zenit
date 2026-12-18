@@ -160,9 +160,26 @@ def run(binary, compiler):
             response = wait(lambda m: m.get("id") == 2)
             check("discard hover whose source changed", response.get("result") is None, response)
             wait(lambda m: m.get("params", {}).get("message") == "change complete")
-            labels = [d["message"] for m in seen if m.get("method") == "textDocument/publishDiagnostics"
-                      for d in m["params"]["diagnostics"]]
-            check("publish coalesced versionless diagnostics", "coalesced" in labels, labels)
+            def published(target):
+                return [d for m in seen if m.get("method") == "textDocument/publishDiagnostics"
+                        and m["params"]["uri"] == target for d in m["params"]["diagnostics"]]
+            # ZLS notifications carry no version and are generated concurrently, so one for an
+            # earlier twin text can arrive after this edit. A Yix document's Zig diagnostics are
+            # computed by the proxy for the exact compile instead.
+            labels = [d["message"] for d in published(uri)]
+            check("ignore server diagnostics for a Yix twin", not {"coalesced", "stale", "current"} & set(labels), labels)
+            own = [d for d in published(uri) if d.get("source") == "zig"]
+            check("publish the proxy's Zig diagnostics for the current text",
+                  any("undeclared identifier 'ui'" in d["message"] and d["range"]["start"]["line"] >= 8 for d in own), own)
+            # A pass-through .zig document keeps the server's notifications, minus explicitly
+            # stale ones.
+            plain = (base / "plain.zig").as_uri()
+            send("textDocument/didOpen", {"textDocument": {"uri": plain, "languageId": "zig", "version": 1, "text": "const a = 1;\n"}})
+            send("textDocument/didChange", {"textDocument": {"uri": plain, "version": 2},
+                                             "contentChanges": [{"text": "const a = 2;\n"}]})
+            wait(lambda m: m.get("params", {}).get("message") == "change complete")
+            labels = [d["message"] for d in published(plain)]
+            check("publish coalesced versionless diagnostics for a .zig document", "coalesced" in labels, labels)
             check("reject explicitly stale diagnostics", "stale" not in labels, labels)
             check("publish current version diagnostics", "current" in labels, labels)
             send("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": 8, "character": 7}}, 4)

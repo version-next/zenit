@@ -35,6 +35,13 @@ pub const Buffer = struct {
         _ = self;
     }
 
+    /// Publish CPU writes to the first `size` bytes of an in-place buffer.
+    /// Shared storage: the GPU reads the CPU's writes directly.
+    pub fn didWrite(self: *Buffer, size: u64) !void {
+        _ = self;
+        _ = size;
+    }
+
     /// See `Texture.setVolatile`.
     pub fn setVolatile(self: *Buffer, make_volatile: bool) bool {
         return mtl.metal_resource_set_volatile(@ptrCast(self.raw), @intFromBool(make_volatile)) != 0;
@@ -107,6 +114,26 @@ pub const Texture = struct {
         }
         const required = @as(usize, bytes_per_row) * @as(usize, height);
         if (bytes_per_row < width * 4 or bytes.len < required) return error.InvalidTextureData;
+        if (mtl.metal_texture_read_bgra8(self.raw, bytes.ptr, bytes_per_row, width, height) == 0) {
+            return error.TextureReadFailed;
+        }
+    }
+
+    /// Read the top-left `width` x `height` region in the texture's own pixel
+    /// layout (any uncompressed colour format), for bit-exact comparisons of
+    /// non-BGRA8 targets. Same storage requirements as `readBgra8`.
+    pub fn readRegionBytes(self: *const Texture, width: u32, height: u32, bytes: []u8, bytes_per_row: u32) !void {
+        switch (self.format) {
+            .depth16_unorm, .depth24_plus, .depth24_plus_stencil8, .depth32_float, .depth32_float_stencil8, .stencil8 => return error.UnsupportedTextureFormat,
+            .bc1_rgba_unorm, .bc1_rgba_unorm_srgb, .bc2_rgba_unorm, .bc2_rgba_unorm_srgb, .bc3_rgba_unorm, .bc3_rgba_unorm_srgb, .bc4_r_unorm, .bc4_r_snorm, .bc5_rg_unorm, .bc5_rg_snorm, .bc6h_rgb_ufloat, .bc6h_rgb_float, .bc7_rgba_unorm, .bc7_rgba_unorm_srgb => return error.UnsupportedTextureFormat,
+            else => {},
+        }
+        if (width == 0 or height == 0 or width > self.size.width or height > self.size.height) {
+            return error.InvalidTextureRegion;
+        }
+        const required = @as(usize, bytes_per_row) * @as(usize, height);
+        if (bytes_per_row < minimumUploadRowBytes(self.format, width) or bytes.len < required) return error.InvalidTextureData;
+        // The bridge's getBytes copy is format-agnostic despite its name.
         if (mtl.metal_texture_read_bgra8(self.raw, bytes.ptr, bytes_per_row, width, height) == 0) {
             return error.TextureReadFailed;
         }
@@ -219,6 +246,8 @@ pub const TextureView = struct {
 
 pub const Sampler = struct {
     raw: *mtl.MTLSamplerState,
+    /// Filters and address modes, for the glass pass trace.
+    trace: gpu.SamplerDescriptor = .{},
     testing_live_count: if (test_support.enabled) ?*usize else void = if (test_support.enabled) null else {},
 
     pub fn destroy(self: *Sampler) void {

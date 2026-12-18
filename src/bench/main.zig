@@ -2141,6 +2141,10 @@ pub fn main(init: std.process.Init) !void {
         // Start: #1 10k nodes zero-dirty frame, target < 0.5ms.
         .{ .name = "layout_wrap_1k_incremental", .setup = wrapLayoutSetup, .teardown = wrapLayoutTeardown, .body = wrapIncrementalBody },
         .{ .name = "layout_wrap_1k_full", .setup = wrapLayoutSetup, .teardown = wrapLayoutTeardown, .body = wrapFullBody },
+        // NSH layout baselines (L1 position dirtiness / L2 implicit boundary / L3 text debounce).
+        .{ .name = "nsh_l1_row_grow_1k", .setup = nshL1Setup, .teardown = nshTeardown, .body = nshL1Body },
+        .{ .name = "nsh_l2_fixed_child_leaf_change", .setup = nshL2Setup, .teardown = nshTeardown, .body = nshL2Body },
+        .{ .name = "nsh_l3_text_same_size_swap_1k", .setup = nshL3Setup, .teardown = nshTeardown, .body = nshL3Body },
         .{
             .name = "frame_10k_nodes_zero_dirty_relayout",
             .setup = frameZeroDirty10kSetup,
@@ -2177,6 +2181,9 @@ pub fn main(init: std.process.Init) !void {
             .teardown = frameSelect1kTeardown,
             .body = frameSelect1kBody,
         },
+        // NSH VirtualList baselines (guard for keep-alive checks on the recycle path).
+        .{ .name = "nsh_vlist_scroll_10k", .setup = nshVlistFixedSetup, .teardown = nshVlistTeardown, .body = nshVlistScrollBody, .opts = .{ .inner_iters = nsh_vlist_sweep_frames } },
+        .{ .name = "nsh_vlist_measured_scroll_2k", .setup = nshVlistMeasuredSetup, .teardown = nshVlistTeardown, .body = nshVlistScrollBody, .opts = .{ .inner_iters = nsh_vlist_sweep_frames } },
     };
 
     var json_file: ?std.Io.File = null;
@@ -2231,6 +2238,125 @@ fn wrapFullBody(_: std.mem.Allocator, ctx: *runner.BenchCtx) anyerror!void {
     s.cx.root.?.markLayoutDirty();
     s.cx.layout();
     ctx.blackbox(s.leaf.rectFromWorldOrFallback());
+}
+
+// NSH layout baselines (wall-clock twins of src/ui/core/layout_nsh_metrics_tests.zig L1a / L2a /
+// L3a). Each iteration flips one input between two values and runs one `cx.layout()`.
+const NshLayoutState = struct { cx: *Cx, target: *Node, flip: bool = false };
+
+fn nshFixedBox(cx: *Cx, w: f32, h: f32) !*Node {
+    return zenit.ui_core.box(cx, .{ .width = .{ .px = w }, .height = .{ .px = h } }, .{});
+}
+
+fn nshTeardown(a: std.mem.Allocator, ptr: *anyopaque) void {
+    const s: *NshLayoutState = @ptrCast(@alignCast(ptr));
+    s.cx.deinit();
+    a.destroy(s);
+}
+
+/// L1a: root(column) > fit column of 1000 rows (row of 3 px cells); row 0's first cell's height
+/// toggles 20 <-> 21 so every following row moves by 1px.
+fn nshL1Setup(a: std.mem.Allocator, io: std.Io) anyerror!*anyopaque {
+    const ui_core = zenit.ui_core;
+    const cx = try Cx.init(a, io);
+    errdefer cx.deinit();
+    cx.setViewport(400, 4000);
+    const root = try ui_core.box(cx, .{ .width = .fill(), .height = .fill(), .direction = .column }, .{});
+    cx.root = root;
+    const list = try ui_core.box(cx, .{ .width = .{ .px = 400 }, .height = .{ .fit = .{} }, .direction = .column, .flex_shrink = 0 }, .{});
+    try root.appendChild(a, list);
+    var first: ?*Node = null;
+    for (0..1000) |_| {
+        const row = try ui_core.box(cx, .{ .width = .fill(), .height = .{ .fit = .{} }, .direction = .row }, .{});
+        try list.appendChild(a, row);
+        const cell = try nshFixedBox(cx, 40, 20);
+        try row.appendChild(a, cell);
+        try row.appendChild(a, try nshFixedBox(cx, 120, 16));
+        try row.appendChild(a, try nshFixedBox(cx, 60, 18));
+        if (first == null) first = cell;
+    }
+    cx.layout();
+    cx.layout();
+    const state = try a.create(NshLayoutState);
+    state.* = .{ .cx = cx, .target = first.? };
+    return state;
+}
+fn nshL1Body(_: std.mem.Allocator, ctx: *runner.BenchCtx) anyerror!void {
+    const s: *NshLayoutState = @ptrCast(@alignCast(ctx.state.?));
+    s.flip = !s.flip;
+    s.target.style.height = .{ .px = if (s.flip) 21 else 20 };
+    s.target.markLayoutDirty();
+    s.cx.layout();
+    ctx.blackbox(s.target.rectFromWorldOrFallback());
+}
+
+/// L2a: root(column) > fit column of 200 fixed 300x40 no-shrink cards, 20 px leaves each; one
+/// leaf of card 100 toggles width 10 <-> 12.
+fn nshL2Setup(a: std.mem.Allocator, io: std.Io) anyerror!*anyopaque {
+    const ui_core = zenit.ui_core;
+    const cx = try Cx.init(a, io);
+    errdefer cx.deinit();
+    cx.setViewport(400, 10000);
+    const root = try ui_core.box(cx, .{ .width = .fill(), .height = .fill(), .direction = .column }, .{});
+    cx.root = root;
+    const parent = try ui_core.box(cx, .{ .width = .{ .px = 400 }, .height = .{ .fit = .{} }, .direction = .column, .flex_shrink = 0 }, .{});
+    try root.appendChild(a, parent);
+    var target: ?*Node = null;
+    for (0..200) |c| {
+        const card = try ui_core.box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 40 }, .direction = .row, .flex_shrink = 0 }, .{});
+        try parent.appendChild(a, card);
+        for (0..20) |l| {
+            const leaf = try nshFixedBox(cx, 10, 10);
+            try card.appendChild(a, leaf);
+            if (c == 100 and l == 7) target = leaf;
+        }
+    }
+    cx.layout();
+    cx.layout();
+    const state = try a.create(NshLayoutState);
+    state.* = .{ .cx = cx, .target = target.? };
+    return state;
+}
+fn nshL2Body(_: std.mem.Allocator, ctx: *runner.BenchCtx) anyerror!void {
+    const s: *NshLayoutState = @ptrCast(@alignCast(ctx.state.?));
+    s.flip = !s.flip;
+    s.target.style.width = .{ .px = if (s.flip) 12 else 10 };
+    s.target.markLayoutDirty();
+    s.cx.layout();
+    ctx.blackbox(s.target.rectFromWorldOrFallback());
+}
+
+/// L3a: root(column) > fit column (align start) of 1000 single-line texts; row 500's text toggles
+/// between two strings that differ only in digit order (identical measured size).
+fn nshL3Setup(a: std.mem.Allocator, io: std.Io) anyerror!*anyopaque {
+    const ui_core = zenit.ui_core;
+    const cx = try Cx.init(a, io);
+    errdefer cx.deinit();
+    cx.setViewport(400, 100000);
+    const root = try ui_core.box(cx, .{ .width = .fill(), .height = .fill(), .direction = .column }, .{});
+    cx.root = root;
+    const list = try ui_core.box(cx, .{ .width = .{ .px = 400 }, .height = .{ .fit = .{} }, .direction = .column, .align_items = .start, .flex_shrink = 0 }, .{});
+    try root.appendChild(a, list);
+    var target: ?*Node = null;
+    var buf: [64]u8 = undefined;
+    for (0..1000) |i| {
+        const content = try std.fmt.bufPrint(&buf, "row {d:0>4} value 123456", .{i});
+        const node = try ui_core.text(cx, content, .{});
+        try list.appendChild(a, node);
+        if (i == 500) target = node;
+    }
+    cx.layout();
+    cx.layout();
+    const state = try a.create(NshLayoutState);
+    state.* = .{ .cx = cx, .target = target.? };
+    return state;
+}
+fn nshL3Body(_: std.mem.Allocator, ctx: *runner.BenchCtx) anyerror!void {
+    const s: *NshLayoutState = @ptrCast(@alignCast(ctx.state.?));
+    s.flip = !s.flip;
+    try s.target.setTextContent(s.cx.allocator, if (s.flip) "row 0500 value 654321" else "row 0500 value 123456");
+    s.cx.layout();
+    ctx.blackbox(s.target.rectFromWorldOrFallback());
 }
 
 // Frame-level scenario benches. Unlike micro benches above: full Cx
@@ -2722,7 +2848,7 @@ fn frameScrollSetup(allocator: std.mem.Allocator, io: std.Io) anyerror!*anyopaqu
             .width = .{ .px = 800 },
             .height = .{ .px = 600 },
             .direction = .column,
-            .overflow_hidden = true,
+            .overflow = .hidden,
         },
     );
     cx.linkNodeToWorld(viewport);
@@ -2797,7 +2923,7 @@ fn frameScrollBody(_: std.mem.Allocator, ctx: *runner.BenchCtx) anyerror!void {
     // level auto-marks render dirty.
     state.scroll_offset -= 5.0;
     if (state.scroll_offset < -12000) state.scroll_offset = 0;
-    state.content.setStyle(null, .translate_y, state.scroll_offset);
+    state.content.setStyleInline(state.cx.allocator, .{ .translate_y = state.scroll_offset });
     state.cx.layout();
     _ = state.cx.render();
     ctx.blackbox(state.cx.display_list.count());
@@ -2998,4 +3124,110 @@ fn frameSelect1kBody(_: std.mem.Allocator, ctx: *runner.BenchCtx) anyerror!void 
     st.cx.layout();
     _ = st.cx.render();
     ctx.blackbox(st.state.highlight_index);
+}
+
+// NSH VirtualList scroll baselines. One iteration = one frame (scroll step + layout + render); a
+// sample is a full 400-frame sweep (`inner_iters`), down then back up (ping-pong, no jump), so
+// every frame rebinds rows through the recycle path. Reported median = ns per frame.
+//   nsh_vlist_scroll_10k:         10k rows, fixed 32 px, text label per row.
+//   nsh_vlist_measured_scroll_2k: 2k rows, measure_items (content 20/29/38/47 px, estimate 30).
+// Metric twins: src/ui/components/virtual_list/nsh_metrics_tests.zig.
+const nsh_vlist_sweep_frames: u32 = 400;
+const nsh_vlist_step_px: f32 = 37;
+const nsh_vlist_labels = [_][]const u8{ "alpha row", "beta row", "gamma row", "delta row", "epsilon row", "zeta row", "eta row", "theta row" };
+
+const NshVlistState = struct {
+    cx: *Cx,
+    scope: *zenit.Scope,
+    vl: *zenit.virtual_list_mod.VirtualListState,
+    frame: u32 = 0,
+};
+
+fn nshVlistRow(node: *Node, index: usize, cx: *Cx, measured: bool) void {
+    const vlm = zenit.virtual_list_mod;
+    const h: f32 = if (measured) 20 + @as(f32, @floatFromInt(index % 4)) * 9 else 32;
+    const row = zenit.ui_core.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = h }, .padding = Padding.all(2) }, .{}) catch {
+        _ = vlm.markPoolNodeRenderIncomplete(node);
+        return;
+    };
+    node.appendChild(cx.allocator, row) catch {
+        cx.freeNode(row);
+        _ = vlm.markPoolNodeRenderIncomplete(node);
+        return;
+    };
+    const label = zenit.ui_core.text(cx, nsh_vlist_labels[index % nsh_vlist_labels.len], .{ .font_size = 13 }) catch {
+        _ = vlm.markPoolNodeRenderIncomplete(node);
+        return;
+    };
+    row.appendChild(cx.allocator, label) catch {
+        cx.freeNode(label);
+        _ = vlm.markPoolNodeRenderIncomplete(node);
+    };
+}
+
+fn nshVlistSetup(a: std.mem.Allocator, io: std.Io, measured: bool) anyerror!*anyopaque {
+    const vlm = zenit.virtual_list_mod;
+    const cx = try Cx.init(a, io);
+    errdefer cx.deinit();
+    cx.setViewport(800, 600);
+    const root = try zenit.ui_core.box(cx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
+    cx.root = root;
+    const scope = try zenit.Scope.init(a, null, cx.owner);
+    errdefer scope.dispose();
+    const result = if (measured)
+        try vlm.VirtualList(.{ .item_count = 2000, .measure_items = true, .estimate_item_height = 30, .width = 600, .height = 600, .overscan = 5 }).mount(scope, cx, struct {
+            fn f(node: *Node, index: usize, c: *Cx) void {
+                nshVlistRow(node, index, c, true);
+            }
+        }.f)
+    else
+        try vlm.VirtualList(.{ .item_count = 10_000, .item_height = 32, .width = 600, .height = 600, .overscan = 5 }).mount(scope, cx, struct {
+            fn f(node: *Node, index: usize, c: *Cx) void {
+                nshVlistRow(node, index, c, false);
+            }
+        }.f);
+    try root.appendChild(a, result.container);
+    cx.layout();
+    _ = cx.render();
+
+    const state = try a.create(NshVlistState);
+    state.* = .{ .cx = cx, .scope = scope, .vl = result.state };
+    // Guard against a bench that measures nothing: the down sweep (also the warm-up that measures
+    // the rows in measure_items mode) must move the window deep into the list.
+    const start0 = result.state.prev_start;
+    for (0..nsh_vlist_sweep_frames) |_| nshVlistStep(state);
+    if (result.state.prev_start <= start0 + 100) {
+        std.debug.panic("nsh_vlist: list did not scroll (prev_start {d} -> {d})", .{ start0, result.state.prev_start });
+    }
+    return state;
+}
+
+fn nshVlistFixedSetup(a: std.mem.Allocator, io: std.Io) anyerror!*anyopaque {
+    return nshVlistSetup(a, io, false);
+}
+
+fn nshVlistMeasuredSetup(a: std.mem.Allocator, io: std.Io) anyerror!*anyopaque {
+    return nshVlistSetup(a, io, true);
+}
+
+fn nshVlistTeardown(a: std.mem.Allocator, ptr: *anyopaque) void {
+    const s: *NshVlistState = @ptrCast(@alignCast(ptr));
+    s.scope.dispose();
+    s.cx.deinit();
+    a.destroy(s);
+}
+
+fn nshVlistStep(s: *NshVlistState) void {
+    const period = nsh_vlist_sweep_frames * 2;
+    s.frame = (s.frame + 1) % period;
+    const k = if (s.frame <= nsh_vlist_sweep_frames) s.frame else period - s.frame;
+    zenit.scroll_area_mod.setScrollY(s.vl.scroll_state, s.vl.content_node, @as(f32, @floatFromInt(k)) * nsh_vlist_step_px);
+    s.cx.layout();
+    _ = s.cx.render();
+}
+
+fn nshVlistScrollBody(_: std.mem.Allocator, ctx: *runner.BenchCtx) anyerror!void {
+    const s: *NshVlistState = @ptrCast(@alignCast(ctx.state.?));
+    nshVlistStep(s);
+    ctx.blackbox(s.vl.prev_start);
 }

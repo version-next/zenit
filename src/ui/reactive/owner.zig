@@ -3,7 +3,6 @@ const Allocator = std.mem.Allocator;
 
 const SignalBase = @import("signal_base.zig").SignalBase;
 const EffectBase = @import("effect_base.zig").EffectBase;
-const BatchContext = @import("batch.zig").BatchContext;
 const graph_mod = @import("graph.zig");
 pub const ReactiveGraph = graph_mod.ReactiveGraph;
 
@@ -38,7 +37,7 @@ pub const SignalOwner = struct {
     parent_allocator: Allocator,
 
     /// Thread ID when created (for thread-affinity asserts)
-    thread_id: if (@import("builtin").os.tag == .freestanding) void else std.Thread.Id,
+    thread_id: if (@import("builtin").cpu.arch.isWasm()) void else std.Thread.Id,
 
     /// All Signal list (for cleanup)
     signals: std.ArrayList(*SignalBase),
@@ -46,20 +45,12 @@ pub const SignalOwner = struct {
     /// All Effect list (for cleanup and execution)
     effects: std.ArrayList(*EffectBase),
 
-    /// Batch update context
-    batch_ctx: BatchContext,
-
     /// Currently executing Effect (for dependency tracking)
     current_effect: ?*EffectBase = null,
 
-    // Graph main path.
-    // Each SignalOwner holds one ReactiveGraph as the scheduler.
-    // Signal/Memo/Effect facades register a NodeId in the graph at creation;
-    // set/get/recompute go through the graph (topological order + version stamps + lazy memo).
-    // The old push DFS path (signal.notifyImpl directly calls effect.runWithTracking) is kept
-    // as fallback; when use_graph_path = true, everything goes through the graph.
+    // Graph scheduler: Signal/Memo/Effect facades register a NodeId in the graph at creation;
+    // set/get/recompute/batching go through the graph (topological order + version stamps + lazy memo).
     graph: ReactiveGraph,
-    use_graph_path: bool = true,
 
     /// Debug diagnostic counters (docs/SIGNAL_API_DESIGN.md §4.11). Empty struct in Release.
     debug: DebugCounters = .{},
@@ -140,22 +131,20 @@ pub const SignalOwner = struct {
         owner.* = .{
             .arena = std.heap.ArenaAllocator.init(parent_alloc),
             .parent_allocator = parent_alloc,
-            .thread_id = if (@import("builtin").os.tag == .freestanding) {} else std.Thread.getCurrentId(),
+            .thread_id = if (@import("builtin").cpu.arch.isWasm()) {} else std.Thread.getCurrentId(),
             .signals = .empty,
             .effects = .empty,
-            .batch_ctx = BatchContext.init(parent_alloc),
             .graph = ReactiveGraph.init(parent_alloc),
         };
         errdefer {
             owner.arena.deinit();
             owner.graph.deinit();
-            owner.batch_ctx.deinit();
             parent_alloc.destroy(owner);
         }
         // Pre-allocate tracking stack: untrack pushing sentinel shouldn't fail at runtime (fallback
         // is global disable tracking, which loses deps on first-calculate memo inside untrack). 256
         // = 2x the recursion depth limit of 128, covering one extra untrack nested at every level.
-        try owner.graph.tracking_stack.ensureTotalCapacity(parent_alloc, tracking_stack_reserve);
+        try owner.graph.reserveTrackingCapacity(tracking_stack_reserve);
         return owner;
     }
 
@@ -184,13 +173,10 @@ pub const SignalOwner = struct {
         self.effects.deinit(self.parent_allocator);
         self.signals.deinit(self.parent_allocator);
 
-        // 4. Clean batch context
-        self.batch_ctx.deinit();
-
-        // 5. Clean graph (v0.2-P1)
+        // Clean graph
         self.graph.deinit();
 
-        // 6. Reclaim all memory once (Arena frees all Signal/Effect)
+        // Reclaim all memory once (Arena frees all Signal/Effect)
         self.arena.deinit();
 
         // 7. Free owner itself
@@ -349,21 +335,16 @@ pub const SignalOwner = struct {
     /// once and see the full state after all writes.
     pub fn beginBatch(self: *SignalOwner) void {
         self.assertThread();
-        // BatchContext.begin only counts, won't fail.
-        self.batch_ctx.begin() catch unreachable;
-        // Sync push graph batch_depth; graph.markSignalWritten during batch only propagates not
-        // drains, endBatch drains in topo order.
+        // Push graph batch_depth; graph.markSignalWritten during batch only propagates not
+        // drains, outermost endBatch drains in topo order.
         self.graph.beginBatch();
     }
 
     pub fn endBatch(self: *SignalOwner) void {
         self.assertThread();
-        // Order: graph exits the batch first (triggers topo-order drain); then batch_ctx.end (old
-        // path is dead but its nesting count is kept).
         self.graph.endBatch() catch |err| {
             std.log.err("[reactive.SignalOwner] graph.endBatch failed: {}", .{err});
         };
-        self.batch_ctx.end(self);
         self.drainSettledTasks();
     }
 
@@ -404,7 +385,7 @@ pub const SignalOwner = struct {
 
     /// Thread-affinity assert (active only with runtime_safety enabled)
     pub fn assertThread(self: *SignalOwner) void {
-        if (@import("builtin").os.tag == .freestanding) return;
+        if (@import("builtin").cpu.arch.isWasm()) return;
         if (!std.debug.runtime_safety) return;
         const current = std.Thread.getCurrentId();
         if (self.thread_id != current) {

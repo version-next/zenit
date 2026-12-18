@@ -3,7 +3,7 @@
 //! matrix (DayCellVisual / computeDayCellVisual). Depends on mod.zig's State and date
 //! comparison logic (circular import, Zig lazy analysis allows).
 const control_shell = @import("../control_shell/mod.zig");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const Padding = core.Padding;
@@ -117,7 +117,7 @@ pub fn dayCellBoxStyle(visual: DayCellVisual) core.BoxStyle {
 }
 
 /// Month nav button: transparent at rest, bg_hover under the pointer (eased like every control).
-pub const navButton = @import("../../css.zig").css(.{
+pub const navButton = @import("core").internal.css.css(.{
     .width = 32,
     .height = 32,
     .direction = .row,
@@ -126,7 +126,7 @@ pub const navButton = @import("../../css.zig").css(.{
     .background = .transparent,
     .corner_radius = .control,
     .cursor = .pointer,
-    .transition = @import("../../recipe.zig").transition("background 150ms ease-out"),
+    .transition = @import("core").internal.recipe.transition("background 150ms ease-out"),
     ._hover = .{ .background = .bg_hover },
 });
 
@@ -198,7 +198,7 @@ pub fn footerButtonStyle(_: *const theme.ThemeTokens) core.BoxStyle {
 }
 
 pub fn footerSummaryStyle(_: *const theme.ThemeTokens) core.BoxStyle {
-    return .{ .width = .{ .grow = .{ .min = 0 } }, .overflow_hidden = true };
+    return .{ .width = .{ .grow = .{ .min = 0 } }, .overflow = .hidden };
 }
 
 pub fn triggerForeground(has_value: bool, disabled: bool, t: *const theme.ThemeTokens) Color {

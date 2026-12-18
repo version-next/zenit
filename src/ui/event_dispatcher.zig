@@ -28,7 +28,7 @@ const Node = core.Node;
 const NodeHandle = core.NodeHandle;
 const NodeRegistry = core.NodeRegistry;
 const interaction_semantics = @import("core/interaction_semantics.zig");
-const debug_trace = @import("core/debug_trace.zig");
+const debug_trace = @import("trace").ui_diagnostics;
 
 fn treeHitDebugEnabled() bool {
     return false;
@@ -39,7 +39,7 @@ fn scrollDebugEnabled() bool {
 }
 
 fn devtoolsHitDebugEnabled() bool {
-    const raw = @import("zenit_environment").getNative("ZENIT_DEVTOOLS_HIT_DEBUG") orelse return false;
+    const raw = @import("zenit_environment").getRaw("ZENIT_DEVTOOLS_HIT_DEBUG") orelse return false;
     const value = std.mem.span(raw);
     if (value.len == 0) return true;
     return !std.mem.eql(u8, value, "0");
@@ -54,8 +54,8 @@ fn logDevtoolsNodeSummary(comptime label: []const u8, node: ?*Node) void {
                 label,
                 n.id,
                 @tagName(n.tag),
-                n.meta.ownership.meta.component_name orelse "<none>",
-                n.meta.ownership.meta.test_id orelse "<none>",
+                n.component_name orelse "<none>",
+                n.testId() orelse "<none>",
                 rect.x,
                 rect.y,
                 rect.w,
@@ -83,7 +83,7 @@ fn logSidebarHit(comptime phase: []const u8, x: f32, y: f32, target: ?*Node) voi
                 y,
                 t.id,
                 @tagName(t.tag),
-                t.meta.ownership.meta.test_id orelse "<none>",
+                t.testId() orelse "<none>",
                 t.rectFromWorldOrFallback().x,
                 t.rectFromWorldOrFallback().y,
                 t.rectFromWorldOrFallback().w,
@@ -139,6 +139,33 @@ pub const EventDispatcher = struct {
     scroll_momentum_owner_ptr: ?*Node = null,
     /// Session opened by may_begin (following began belongs same gesture)
     scroll_session_from_may_begin: bool = false,
+    /// Wheel transaction (mouse wheel, phase none): consecutive notches under a stationary pointer
+    /// keep going to the scroll owner the transaction started on, even when another scroll area
+    /// moves under the pointer meanwhile (Chrome "wheel scroll latching"). See `latchedWheelTarget`.
+    wheel_owner: ?NodeHandle = null,
+    wheel_owner_ptr: ?*Node = null,
+    /// The previous notch's route (identities only, never dereferenced) and the owner its routing
+    /// resolved before latching: tells a routing change from motion (`latchedWheelTarget`).
+    wheel_route: ?WheelRouteIds = null,
+    wheel_x: f32 = 0,
+    wheel_y: f32 = 0,
+    wheel_dir: WheelDirection = .none,
+    wheel_last_ns: i128 = 0,
+    /// Gap after which a wheel starts a new transaction (0 = never latch).
+    wheel_latch_ns: i128 = 300 * std.time.ns_per_ms,
+    /// The scroll owner whose momentum moved last and when: a trackpad gesture starting on a
+    /// descendant while it still moves goes to it (UIKit: a decelerating scroll view catches the
+    /// next touch), so a flick does not stop on whatever slid under the pointer.
+    moving_owner: ?NodeHandle = null,
+    moving_owner_ptr: ?*Node = null,
+    moving_last_ns: i128 = 0,
+    /// How long after its last momentum packet an owner still counts as moving.
+    moving_window_ns: i128 = 120 * std.time.ns_per_ms,
+    /// Set when a mouse-wheel notch starts a new wheel transaction (`takeWheelTransactionStarted`).
+    wheel_transaction_started: bool = false,
+    /// The rest of a gesture ended by `cancelScrollGestureDroppingRest` is dropped: its remaining
+    /// phases and its momentum go nowhere, until a new gesture begins (`dropScrollEvent`).
+    scroll_drop_rest: bool = false,
 
     registry: ?*const NodeRegistry = null,
 
@@ -163,6 +190,13 @@ pub const EventDispatcher = struct {
         self.scroll_momentum_owner = null;
         self.scroll_momentum_owner_ptr = null;
         self.scroll_session_from_may_begin = false;
+        self.wheel_owner = null;
+        self.wheel_owner_ptr = null;
+        self.wheel_route = null;
+        self.moving_owner = null;
+        self.moving_owner_ptr = null;
+        self.scroll_drop_rest = false;
+        self.wheel_transaction_started = false;
     }
 
     /// Set pointer capture; subsequent mouse events go directly to this node.
@@ -283,6 +317,18 @@ pub const EventDispatcher = struct {
         }
         if (self.scroll_momentum_owner_ptr) |node| {
             if (isNodeInSubtree(subtree_root, node.id)) self.scroll_momentum_owner_ptr = null;
+        }
+        if (self.wheel_owner) |h| {
+            if (isNodeInSubtree(subtree_root, h.id)) self.wheel_owner = null;
+        }
+        if (self.wheel_owner_ptr) |node| {
+            if (isNodeInSubtree(subtree_root, node.id)) self.wheel_owner_ptr = null;
+        }
+        if (self.moving_owner) |h| {
+            if (isNodeInSubtree(subtree_root, h.id)) self.moving_owner = null;
+        }
+        if (self.moving_owner_ptr) |node| {
+            if (isNodeInSubtree(subtree_root, node.id)) self.moving_owner_ptr = null;
         }
     }
 
@@ -682,6 +728,13 @@ pub const EventDispatcher = struct {
     /// moves under a steady pointer, so hit changes but it is not a new gesture); released on
     /// ended/cancelled; ended transfers owner to momentum. Mouse wheel (.none) is stateless.
     pub fn dispatchScroll(self: *EventDispatcher, scroll: events.ScrollEvent, hit_target: ?*Node) EventResult {
+        return self.dispatchScrollRouted(scroll, hit_target, .{ .leaf = hit_target, .origin = hit_target });
+    }
+
+    /// `dispatchScroll` with the route the hit was resolved from (Cx passes it; the wheel
+    /// transaction uses it to tell content moving under the pointer from a routing change, see
+    /// `latchedWheelTarget`). Without a route the hit stands for both leaf and origin.
+    pub fn dispatchScrollRouted(self: *EventDispatcher, scroll: events.ScrollEvent, hit_target: ?*Node, route: ScrollRoute) EventResult {
         self.dispatch_depth += 1;
         defer self.dispatch_depth -= 1;
         const hit = nearestCompatibleScrollOwner(hit_target, scroll.dx, scroll.dy) orelse hit_target;
@@ -693,13 +746,38 @@ pub const EventDispatcher = struct {
             // Wheel interrupts in-flight momentum.
             self.scroll_momentum_owner = null;
             self.scroll_momentum_owner_ptr = null;
-            const target = hit orelse return .ignored;
+            self.moving_owner = null;
+            self.moving_owner_ptr = null;
+            const target = self.latchedWheelTarget(scroll, hit, route) orelse return .ignored;
             return self.dispatch(.{ .scroll = scroll }, target);
         }
+        self.wheel_owner = null;
+        self.wheel_owner_ptr = null;
 
         switch (scroll.phase) {
             .none => unreachable,
-            .may_begin, .began => self.setScrollSessionOwner(hit),
+            .may_begin => self.setScrollSessionOwner(self.movingAncestorOf(hit) orelse hit),
+            .began => {
+                // `began` after `may_begin` keeps the session (beginScrollEvent did not cancel it)
+                // while the hit is still that owner or inside it — including an owner a moving
+                // ancestor caught at may_begin, however long the fingers rested before moving.
+                // When the gesture starts elsewhere (the routing changed in between, e.g. a layer
+                // opened and contains it: no hit, or a hit outside), the may_begin owner is told
+                // the gesture is not its own, so it does not stay touching.
+                const previous = self.scrollSessionOwner(hit);
+                const keeps = if (previous) |p| if (hit) |h| h == p or h.isDescendantOf(p) else false else false;
+                if (!keeps) {
+                    // Record the new owner first, then notify the old one re-resolved from its
+                    // identity: its handler may free nodes (as in cancelScrollGesture).
+                    const previous_handle = self.scroll_session_owner;
+                    const previous_ptr = if (self.registry == null) previous else null;
+                    self.setScrollSessionOwner(self.movingAncestorOf(hit) orelse hit);
+                    const old = if (self.registry != null) self.resolveHandle(previous_handle) else previous_ptr;
+                    if (old) |o| {
+                        if (o != self.scrollSessionOwner(null)) _ = self.dispatch(.{ .scroll = .{ .x = 0, .y = 0, .dx = 0, .dy = 0, .phase = .cancelled } }, o);
+                    }
+                }
+            },
             .changed => {
                 const current = self.scrollSessionOwner(hit);
                 if (current == null) {
@@ -772,6 +850,92 @@ pub const EventDispatcher = struct {
         return ptr;
     }
 
+    /// Wheel transaction: the target for a mouse-wheel notch. The previous notch's owner keeps it
+    /// while it is alive, the pointer has not moved (2 pt), the dominant direction is unchanged,
+    /// the owner still accepts that axis and the notches are less than `wheel_latch_ns` apart —
+    /// unless the routing itself changed (design note scroll-area-overscroll-and-scrollbar-
+    /// visibility §4.1). A transaction bridges motion (content sliding under a resting pointer); it
+    /// never overrides a routing decision about what is still there. Routing changed when the
+    /// pointer leaf is the same node as the previous notch's and either its wheel-transparency
+    /// flipped, or the route started from the same node and resolved to another owner (a scroll
+    /// role added / removed, an owner's accepted axis changed). A different route origin under the
+    /// same leaf (content sliding under a fixed overlay or transparent strip) is motion.
+    fn latchedWheelTarget(self: *EventDispatcher, scroll: events.ScrollEvent, hit: ?*Node, route: ScrollRoute) ?*Node {
+        const now = @import("zenit_time").monotonicTimestamp(self.io);
+        const dir = WheelDirection.of(scroll.dx, scroll.dy);
+        const ids: WheelRouteIds = .{ .leaf = self.wheelId(route.leaf), .leaf_transparent = route.leaf_wheel_transparent, .origin = self.wheelId(route.origin), .resolved = self.wheelId(hit) };
+        const rerouted = if (self.wheel_route) |last|
+            ids.leaf != null and std.meta.eql(last.leaf, ids.leaf) and
+                (last.leaf_transparent != ids.leaf_transparent or (std.meta.eql(last.origin, ids.origin) and !std.meta.eql(last.resolved, ids.resolved)))
+        else
+            false;
+        const previous = if (rerouted) null else self.wheelTransactionOwner(scroll, hit);
+        const target = previous orelse hit;
+        if (previous == null) self.wheel_transaction_started = true;
+        self.wheel_last_ns = now;
+        self.wheel_x = scroll.x;
+        self.wheel_y = scroll.y;
+        self.wheel_dir = dir;
+        self.wheel_route = ids;
+        if (self.registry) |registry| {
+            self.wheel_owner = if (target) |n| registry.handleFor(n) else null;
+            self.wheel_owner_ptr = null;
+        } else {
+            self.wheel_owner = null;
+            self.wheel_owner_ptr = target;
+        }
+        return target;
+    }
+
+    /// The owner a mouse-wheel notch keeps under the current wheel transaction: alive, accepting the
+    /// notch's axis, pointer within 2 pt, same dominant direction, within `wheel_latch_ns` — the
+    /// transaction conditions apart from the routing check (`latchedWheelTarget` adds that, it needs
+    /// the notch's hit). Null when the notch starts a new transaction. No state changes. `hit` only
+    /// validates a pointer-mode owner (no registry). The window asks before hit testing whether a
+    /// layer now blocks this owner (`cx_input.dispatchScroll`); a candidate that routing would drop
+    /// anyway only ends a transaction that was ending.
+    pub fn wheelTransactionOwner(self: *EventDispatcher, scroll: events.ScrollEvent, hit: ?*Node) ?*Node {
+        if (scroll.isMomentum() or scroll.phase != .none) return null;
+        const now = @import("zenit_time").monotonicTimestamp(self.io);
+        const dir = WheelDirection.of(scroll.dx, scroll.dy);
+        const previous = (if (self.registry != null) self.resolveHandle(self.wheel_owner) else if (self.wheel_owner_ptr) |ptr| (if (hit) |h| (if (nodesShareRoot(ptr, h)) ptr else null) else ptr) else null) orelse return null;
+        const latched = self.wheel_latch_ns > 0 and now - self.wheel_last_ns < self.wheel_latch_ns and dir != .none and dir == self.wheel_dir and
+            @abs(scroll.x - self.wheel_x) <= 2 and @abs(scroll.y - self.wheel_y) <= 2 and scrollOwnerAcceptsGesture(previous, scroll.dx, scroll.dy);
+        return if (latched) previous else null;
+    }
+
+    /// Ends the current wheel transaction: the next notch is hit-tested (its owner became
+    /// unreachable behind a layer, `cx_input.dispatchScroll`).
+    pub fn endWheelTransaction(self: *EventDispatcher) void {
+        self.wheel_owner = null;
+        self.wheel_owner_ptr = null;
+    }
+
+    /// Whether a mouse-wheel notch since the last call started a new wheel transaction (the window
+    /// takes its overlay activation mark then). Clears the flag.
+    pub fn takeWheelTransactionStarted(self: *EventDispatcher) bool {
+        const started = self.wheel_transaction_started;
+        self.wheel_transaction_started = false;
+        return started;
+    }
+
+    /// A node's identity for comparison only: its registry handle (id + generation), or its address
+    /// without a registry. Never dereferenced later.
+    fn wheelId(self: *EventDispatcher, node: ?*Node) ?WheelId {
+        const n = node orelse return null;
+        if (self.registry) |registry| return .{ .handle = registry.handleFor(n) };
+        return .{ .addr = @intFromPtr(n) };
+    }
+
+    /// The owner whose momentum is still moving, when `hit` is inside it (or is it); else null.
+    fn movingAncestorOf(self: *EventDispatcher, hit: ?*Node) ?*Node {
+        const h = hit orelse return null;
+        const owner = (if (self.registry != null) self.resolveHandle(self.moving_owner) else self.moving_owner_ptr) orelse return null;
+        if (@import("zenit_time").monotonicTimestamp(self.io) - self.moving_last_ns >= self.moving_window_ns) return null;
+        if (h != owner and !h.isDescendantOf(owner)) return null;
+        return owner;
+    }
+
     /// Momentum dispatch fixed to gesture owner. Owner cleared by new gesture (or node
     /// destroyed) means momentum broken, discard, do not fallback to hit.
     fn dispatchMomentumScroll(self: *EventDispatcher, scroll: events.ScrollEvent, hit: ?*Node) EventResult {
@@ -789,6 +953,10 @@ pub const EventDispatcher = struct {
         if (scroll.momentum == .ended) {
             self.scroll_momentum_owner = null;
             self.scroll_momentum_owner_ptr = null;
+        } else if (scroll.dx != 0 or scroll.dy != 0) {
+            self.moving_owner = self.scroll_momentum_owner;
+            self.moving_owner_ptr = if (self.registry == null) target else null;
+            self.moving_last_ns = @import("zenit_time").monotonicTimestamp(self.io);
         }
         return self.dispatch(.{ .scroll = scroll }, target);
     }
@@ -820,6 +988,49 @@ pub const EventDispatcher = struct {
         if (momentum_owner) |owner| {
             _ = self.dispatch(.{ .scroll = .{ .x = 0, .y = 0, .dx = 0, .dy = 0, .momentum = .ended } }, owner);
         }
+    }
+
+    /// `cancelScrollGesture`, and the rest of that gesture (remaining phases, momentum) is dropped
+    /// instead of being re-targeted: its owner became unreachable (a modal or a barrier opened over
+    /// it) and the fingers that were scrolling it must not start scrolling something else.
+    pub fn cancelScrollGestureDroppingRest(self: *EventDispatcher) void {
+        self.cancelScrollGesture();
+        self.scroll_drop_rest = true;
+        // The stopped owner no longer counts as moving: a gesture starting now is not caught by it.
+        self.moving_owner = null;
+        self.moving_owner_ptr = null;
+    }
+
+    /// Drops `scroll` if it is part of a gesture whose rest is being dropped (returns true). A new
+    /// gesture (may_begin / began) ends the drop and is not dropped; a mouse wheel (phase none) is
+    /// not part of any gesture: it is not dropped and the drop goes on.
+    pub fn dropScrollEvent(self: *EventDispatcher, scroll: events.ScrollEvent) bool {
+        if (!self.scroll_drop_rest) return false;
+        if (scroll.isMomentum()) return true;
+        switch (scroll.phase) {
+            .none => return false,
+            .may_begin, .began => {
+                self.scroll_drop_rest = false;
+                return false;
+            },
+            .changed, .ended, .cancelled => return true,
+        }
+    }
+
+    /// The owner this event goes to because input latched earlier: the momentum owner for
+    /// momentum, the session owner for changed / ended / cancelled, the wheel transaction's owner
+    /// for a mouse-wheel notch that continues it (`wheelTransactionOwner`). Null for input that is
+    /// hit-tested.
+    pub fn latchedScrollOwner(self: *EventDispatcher, scroll: events.ScrollEvent) ?*Node {
+        if (scroll.isMomentum()) {
+            if (self.registry != null) return self.resolveHandle(self.scroll_momentum_owner);
+            return self.scroll_momentum_owner_ptr;
+        }
+        return switch (scroll.phase) {
+            .changed, .ended, .cancelled => self.scrollSessionOwner(null),
+            .none => self.wheelTransactionOwner(scroll, null),
+            .may_begin, .began => null,
+        };
     }
 
     fn resolveHandle(self: *EventDispatcher, handle: ?NodeHandle) ?*Node {
@@ -979,7 +1190,7 @@ fn resolveDispatchTarget(self: *EventDispatcher, handle: ?NodeHandle, raw: ?*Nod
 }
 
 fn scrollOwnerDirection(node: *Node) ?core.ScrollDirectionHint {
-    const name = node.meta.ownership.meta.component_name orelse return null;
+    const name = node.component_name orelse return null;
     if (std.mem.eql(u8, name, "md.table.viewport")) return .horizontal;
     if (!(std.mem.eql(u8, name, "ScrollArea") or
         std.mem.eql(u8, name, "VirtualList") or
@@ -997,18 +1208,46 @@ fn logScrollHitWithoutScrollArea(hit: ?*Node, x: f32, y: f32) void {
     };
     var p: ?*Node = ht;
     while (p) |n| : (p = n.parent) {
-        if (n.meta.ownership.meta.component_name) |name| {
+        if (n.component_name) |name| {
             if (std.mem.eql(u8, name, "VirtualList") or std.mem.eql(u8, name, "ScrollArea")) return;
         }
     }
     std.debug.print("[scroll-dbg] hit id={d} test_id={s} tag={s} at ({d:.0},{d:.0}): no ScrollArea ancestor\n", .{
         ht.id,
-        ht.meta.ownership.meta.test_id orelse "(none)",
+        ht.testId() orelse "(none)",
         @tagName(ht.tag),
         x,
         y,
     });
 }
+
+/// How a scroll event's hit was resolved (`EventDispatcher.dispatchScrollRouted`).
+pub const ScrollRoute = struct {
+    /// The node under the pointer as hit, before wheel-transparent nodes are looked through.
+    leaf: ?*Node = null,
+    /// Whether `leaf` was wheel-transparent (looked through) for this event.
+    leaf_wheel_transparent: bool = false,
+    /// The node the scroll-owner search started from: the pointer target (after looking through)
+    /// when it has a compatible owner, else the scroll hit.
+    origin: ?*Node = null,
+};
+
+const WheelId = struct { handle: ?NodeHandle = null, addr: usize = 0 };
+const WheelRouteIds = struct { leaf: ?WheelId, leaf_transparent: bool, origin: ?WheelId, resolved: ?WheelId };
+
+/// Dominant direction of a wheel notch (for the wheel transaction).
+const WheelDirection = enum {
+    none,
+    up,
+    down,
+    left,
+    right,
+    fn of(dx: f32, dy: f32) WheelDirection {
+        if (dx == 0 and dy == 0) return .none;
+        if (@abs(dy) >= @abs(dx)) return if (dy > 0) .up else .down;
+        return if (dx > 0) .left else .right;
+    }
+};
 
 fn scrollOwnerAcceptsGesture(node: *Node, dx: f32, dy: f32) bool {
     const dir = scrollOwnerDirection(node) orelse return true;
@@ -1199,6 +1438,12 @@ fn invokeHandler(registry: ?*const NodeRegistry, initial_node: *Node, event: Eve
     // on_event ignored/absent -> fallthrough to event-specific handler.
     switch (event) {
         .key_down => |ke| {
+            // A key routed while the focused text input composes (KeyEvent.composing) belongs to
+            // that input. `on_key_down` cannot see the flag, so ancestors' handlers are skipped:
+            // an Escape that cancels the preedit must not also close the panel around the input,
+            // a Space that picks a candidate must not also activate the row holding it.
+            // `on_event` above still gets the full KeyEvent.
+            if (ke.composing and phase != .target) return .ignored;
             if (node.behavior.events.on_key_down) |kh| {
                 return kh(ke.key, ke.modifiers, node.behavior.events.key_context);
             }
@@ -1760,6 +2005,36 @@ test "EventDispatcher: scroll momentum keeps session owner despite hover target 
     try std.testing.expectEqual(@as(u32, 0), counter.right);
 }
 
+test "EventDispatcher: a wheel transaction yields to a routing change on the same leaf, holds through motion under it (no registry)" {
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    var counts: [2]u32 = .{ 0, 0 };
+    const root = try scrollSessionFixture(ctx, &counts);
+    var dispatcher = EventDispatcher.init(std.testing.allocator, std.testing.io);
+    defer dispatcher.deinit();
+    const left = root.children.items[0];
+    const right = root.children.items[1];
+    const leaf = root; // a node fixed under the pointer (an overlay over both panes)
+    const ev: events.ScrollEvent = .{ .x = 20, .y = 20, .dx = 0, .dy = -8 };
+    // Notch 1: from `left`, to `left`.
+    _ = dispatcher.dispatchScrollRouted(ev, left, .{ .leaf = leaf, .origin = left });
+    try std.testing.expectEqual(@as(u32, 1), counts[0]);
+    // Same leaf, same origin, another owner (the routing for what is there changed): follows it.
+    _ = dispatcher.dispatchScrollRouted(ev, right, .{ .leaf = leaf, .origin = left });
+    try std.testing.expectEqual(@as(u32, 1), counts[1]);
+    // Same leaf, another origin (content slid under the fixed leaf): motion, the transaction holds.
+    _ = dispatcher.dispatchScrollRouted(ev, left, .{ .leaf = leaf, .origin = right });
+    try std.testing.expectEqual(@as(u32, 2), counts[1]);
+    try std.testing.expectEqual(@as(u32, 1), counts[0]);
+    // Same leaf, its wheel-transparency flipped: follows the new route.
+    _ = dispatcher.dispatchScrollRouted(ev, left, .{ .leaf = leaf, .leaf_wheel_transparent = true, .origin = right });
+    try std.testing.expectEqual(@as(u32, 2), counts[0]);
+    // Another leaf (motion under the pointer): the transaction holds.
+    _ = dispatcher.dispatchScrollRouted(ev, right, .{ .leaf = right, .leaf_wheel_transparent = true, .origin = right });
+    try std.testing.expectEqual(@as(u32, 3), counts[0]);
+    try std.testing.expectEqual(@as(u32, 2), counts[1]);
+}
+
 fn scrollSessionFixture(ctx: *core.Cx, counts: *[2]u32) !*Node {
     const root = try core.box(ctx, .{
         .width = .{ .px = 300 },
@@ -2131,7 +2406,7 @@ test "hitTest: overflow_hidden container passthrough" {
     const container = try core.box(ctx, .{
         .width = .{ .px = 600 },
         .height = .{ .px = 400 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     container.behavior.events.on_event = struct {
         fn handler(_: Event, _: ?*anyopaque) EventResult {
@@ -2205,7 +2480,7 @@ test "hitTest: ScrollArea with padding and nested sections" {
     const scroll = try core.box(ctx, .{
         .width = .{ .grow = .{} },
         .height = .{ .px = 844 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .padding = core.Padding.all(32),
         .direction = .column,
     }, .{});
@@ -2335,7 +2610,7 @@ test "hitTestAny: positive z does not escape overflow_hidden ancestor clip" {
     const clipper = try core.box(ctx, .{
         .width = .{ .px = 40 },
         .height = .{ .px = 40 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     try root.appendChild(std.testing.allocator, clipper);
 
@@ -2397,7 +2672,7 @@ test "hitTest: runtime helper matches interaction index for hidden and overlay c
     const clipper = try core.box(ctx, .{
         .width = .{ .px = 40 },
         .height = .{ .px = 40 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     try root.appendChild(allocator, clipper);
 
@@ -2513,6 +2788,58 @@ test "on_key_down: bubbles to parent" {
     const result = dispatcher.dispatchKeyDown(child, .{ .key = .a, .modifiers = .{} });
     try std.testing.expectEqual(EventResult.handled, result);
     try std.testing.expect(parent_key_received);
+}
+
+test "on_key_down: a key routed during an IME composition does not bubble to ancestors' on_key_down" {
+    var dispatcher = EventDispatcher.init(std.testing.allocator, std.testing.io);
+    defer dispatcher.deinit();
+
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    dispatcher.setRegistry(&ctx.node_registry);
+
+    const Seen = struct {
+        var parent_keys: usize = 0;
+        var target_keys: usize = 0;
+        var parent_events: usize = 0;
+        fn parentKey(_: core.KeyCode, _: core.Modifiers, _: ?*anyopaque) EventResult {
+            parent_keys += 1;
+            return .handled;
+        }
+        fn targetKey(_: core.KeyCode, _: core.Modifiers, _: ?*anyopaque) EventResult {
+            target_keys += 1;
+            return .ignored;
+        }
+        fn rootEvent(event: Event, _: ?*anyopaque) EventResult {
+            if (event == .key_down and event.key_down.composing) parent_events += 1;
+            return .ignored;
+        }
+    };
+    Seen.parent_keys = 0;
+    Seen.target_keys = 0;
+    Seen.parent_events = 0;
+
+    const root = try core.box(ctx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } }, .{});
+    ctx.root = root;
+    root.behavior.events.on_event = Seen.rootEvent;
+    const parent_node = try core.box(ctx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } }, .{});
+    parent_node.behavior.events.on_key_down = Seen.parentKey;
+    try root.appendChild(std.testing.allocator, parent_node);
+    const child = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
+    child.behavior.events.on_key_down = Seen.targetKey;
+    try parent_node.appendChild(std.testing.allocator, child);
+    ctx.layout();
+
+    // Composing: the target's own handler runs, the ancestor's flag-less on_key_down does not;
+    // an ancestor's on_event still sees the key with its flag.
+    _ = dispatcher.dispatchKeyDown(child, .{ .key = .escape, .modifiers = .{}, .composing = true });
+    try std.testing.expectEqual(@as(usize, 1), Seen.target_keys);
+    try std.testing.expectEqual(@as(usize, 0), Seen.parent_keys);
+    try std.testing.expectEqual(@as(usize, 1), Seen.parent_events);
+    // Not composing: bubbles as before.
+    const result = dispatcher.dispatchKeyDown(child, .{ .key = .escape, .modifiers = .{} });
+    try std.testing.expectEqual(EventResult.handled, result);
+    try std.testing.expectEqual(@as(usize, 1), Seen.parent_keys);
 }
 
 test "on_event takes priority over on_key_down" {
@@ -2992,9 +3319,9 @@ test "Cx: mouse_up without modifiers stays all-false" {
     try std.testing.expect(!probe.up_modifiers.ctrl);
     try std.testing.expect(!probe.up_modifiers.alt);
 
-    // Pass 4: old handleMouseUp(x, y) still compiles, behavior matches no modifiers.
+    // Pass 4: explicit empty modifiers in handleMouseUpEx matches no modifiers.
     ctx.handleMouseDownEx(50, 50, .left, .{ .shift = true });
-    ctx.handleMouseUp(50, 50);
+    ctx.handleMouseUpEx(50, 50, .left, .{});
     try std.testing.expect(!probe.up_modifiers.shift);
 }
 

@@ -37,8 +37,14 @@ pub const Font = struct {
     pub fn deinit(_: *Font) void {
         @panic("freestanding fonts are unsupported");
     }
+    pub fn familyName(_: *const Font, _: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
+        return null;
+    }
     pub fn pixelSize(_: *const Font) f32 {
         @panic("freestanding fonts are unsupported");
+    }
+    pub fn lineCaretStops(_: *const Font, _: []const u8, _: []const u32, _: []types.LineCaretStop) !types.LineMetrics {
+        return error.Unsupported;
     }
 };
 pub const TextShaper = struct {

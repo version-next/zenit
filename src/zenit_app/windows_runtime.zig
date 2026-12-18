@@ -10,6 +10,7 @@ const text = @import("text");
 const SharedGpu = @import("shared_gpu.zig").SharedGpu;
 const shared_renderer = @import("gpu").is_direct3d;
 const caret_sprite = @import("caret_sprite.zig");
+const wake_deadline = @import("wake_deadline.zig");
 const windows_paint = if (shared_renderer) @import("windows_shared_paint.zig") else @import("windows_paint.zig");
 const dev_control = @import("dev_control/mod.zig");
 const test_harness = @import("test_harness");
@@ -25,7 +26,6 @@ fn isolateOsPointer() bool {
 pub const FontConfig = @import("font_config.zig").FontConfig;
 const FontSelector = @import("render").FontSelector;
 
-pub const TitlebarStyle = @import("window_config.zig").TitlebarStyle;
 pub const WindowConfig = @import("window_config.zig").WindowConfig;
 
 pub const Config = struct {
@@ -177,14 +177,11 @@ pub const App = struct {
         self.win = try platform.Window.initApplication(config.window.width, config.window.height, config.window.title, config.window.owner != null);
         errdefer self.win.deinit();
         if (test_harness.enabled) self.win.setKeyboardIsolated(pointer_isolation.keyboardEnabled());
-        self.chrome = .{ .initial = try chrome_backend.configure(&self.win, @import("window_config.zig").requestedChrome(config.window), config.window.titlebar_height) };
-        try chrome_backend.configureHeader(&self.win, self.chrome.initial, config.window.fullscreen_header, config.window.titlebar_height);
+        self.chrome = .{ .initial = try chrome_backend.configure(&self.win, config.window.chrome) };
+        try chrome_backend.configureHeader(&self.win, self.chrome.initial, config.window.fullscreen_header, config.window.chrome);
         try chrome_backend.setMinimumSize(&self.win, config.window.min_width, config.window.min_height);
         try chrome_backend.setMaximizable(&self.win, config.window.maximizable);
         try chrome_backend.setRestorable(&self.win, config.window.restorable);
-        if (config.window.chrome == null and config.window.titlebar == .custom_inset) {
-            try self.win.setCustomTitlebar(config.window.titlebar_height, config.window.titlebar_drag_right_inset);
-        }
         if (self.chrome.initial.effective_mode != .native and !self.win.setSizeChecked(config.window.width, config.window.height)) return error.WindowResizeFailed;
         self.sdk = try system_sdk.backends.initSystemSdk(allocator, &self.win, self.win.getWindowId());
         errdefer self.sdk.deinit();
@@ -220,6 +217,8 @@ pub const App = struct {
         errdefer self.font_selector.deinitDerivedCache();
         self.cx = try ui.Cx.init(allocator, config.io);
         errdefer self.cx.deinit();
+        // Inbox.notify from any thread sets the pump's wake event.
+        self.cx.setWakeHandler(&platform.Window.postEmptyEvent);
         self.cx.setWindowId(self.win.getWindowId());
         self.cx.setSystemSdk(&self.sdk);
         self.cx.text.setFontSystem(&self.font_system);
@@ -292,19 +291,17 @@ pub const App = struct {
         const chrome_signal = try self.cx.windowChrome();
         chrome_signal.set(self.chromeState());
         self.cx.window_service = .{ .context = self, .perform = chromeAction };
-        if (config.window.chrome != null and self.chrome.initial.effective_mode != .native)
-            chrome_backend.setHitCallback(&self.win, chromeHit, self)
-        else if (config.window.titlebar == .custom_inset) self.win.setTitlebarHitCallback(titlebarHitTest, self);
-        @import("windows_accessibility.zig").install(self.cx, &self.win) catch |err| {
+        if (self.chrome.initial.effective_mode != .native)
+            chrome_backend.setHitCallback(&self.win, chromeHit, self);
+        if (@import("windows_accessibility.zig").install(self.cx, &self.win)) {
+            // Frames skip the a11y projection; the UIA publisher projects
+            // before each snapshot and action (windows_accessibility.zig).
+            self.cx.a11y_on_demand = true;
+        } else |err| {
             std.log.err("Windows accessibility handler: {s}", .{@errorName(err)});
-        };
+        }
         if (dev_control.enabled) try dev_control.attach(self);
         return self;
-    }
-
-    fn titlebarHitTest(context: ?*anyopaque, x: f32, y: f32) callconv(.c) c_int {
-        const self: *App = @ptrCast(@alignCast(context orelse return 0));
-        return if (self.cx.legacyWindowControlAt(x, y)) 1 else 0;
     }
 
     /// Change this window's title after creation (Window menu / taskbar /
@@ -318,6 +315,12 @@ pub const App = struct {
     pub fn appRenderer(self: *App) ?*@import("renderer.zig").AppRenderer {
         if (comptime shared_renderer) return &self.painter.state.renderer;
         return null;
+    }
+
+    /// Wake the run loop from any thread (device SDK callbacks, GPU layer
+    /// streams) so pending work is handled without waiting for a pump timeout.
+    pub fn wakeFromAnyThread() void {
+        platform.Window.postEmptyEvent();
     }
 
     /// Window content size in logical units (same meaning on every runtime).
@@ -350,7 +353,6 @@ pub const App = struct {
         self.prewarm_thread = null;
         chrome_backend.setHitCallback(&self.win, null, null);
         self.cx.window_service = null;
-        self.win.setTitlebarHitCallback(null, null);
         self.win.setRenderCallback(null, null);
         @import("windows_accessibility.zig").detach(&self.win);
         test_harness.unregisterScreenshotWindow(self);
@@ -556,7 +558,7 @@ pub const App = struct {
         }, .{});
         var portal_orphan = true;
         errdefer if (portal_orphan) self.cx.freeDetachedNodeAfterScopeDispose(portal);
-        portal.meta.ownership.meta.component_name = "WindowOverlayPortal";
+        portal.component_name = "WindowOverlayPortal";
         const portal_ext = try portal.style.ensureExtFallible(allocator);
         portal_ext.z_index = ui.Cx.window_portal_z_index;
         portal_ext.hit_behavior = .children_only;
@@ -704,6 +706,8 @@ pub const App = struct {
         self.cx.bindFrameClock();
         // Native paint must not execute queued provider/business mutations.
         if (!self.in_native_callback) {
+            // Frame-first delivery (Inbox callbacks) before this frame's layout.
+            _ = self.cx.deliverInboxes();
             _ = self.cx.drainDeferredWork(self.cx.deferredBudgetUs());
             @import("windows_accessibility.zig").drain(&self.win);
         }
@@ -711,19 +715,29 @@ pub const App = struct {
         // measurement requests one frame so adaptive hooks see it; unfinished
         // readbacks neither block the UI nor force continuous GPU redraws.
         if (self.painter.refreshLuminance(self.cx)) self.cx.needs_redraw = true;
-        var want = !self.idle_skip_frames or self.cx.wantsFrame() or self.win.windowRecordingStatus().active != 0;
+        // External frame sources (custom GPU layers) are polled unconditionally: a
+        // forced frame short-circuits wantsFrame and must not starve a stream.
+        const sources = self.cx.pollFrameSources();
+        var want = sources or !self.idle_skip_frames or self.cx.wantsFrame() or self.win.windowRecordingStatus().active != 0;
         if (comptime caret_sprite.supported) want = self.caretFlipDecide(want);
         if (want) {
             rendered = true;
             defer self.caret_tick_only = false;
+            const submissions_before = if (comptime shared_renderer) self.painter.state.renderer.gpu_submissions else 0;
+            if (comptime shared_renderer) {
+                if (self.in_native_callback or !self.idle_skip_frames)
+                    self.painter.state.renderer.invalidatePresentedPaint();
+            }
             try self.painter.update(self.cx, &self.win);
             if (dev_control.enabled and !self.in_native_callback) dev_control.afterLayout(self);
             // Reveal on the first frame that carries the application's UI.
             // Showing the window paints synchronously before the app mounts
             // its root; that frame is background only and must stay cloaked.
-            // Both painters present every non-empty frame they are given.
-            if (self.cx.root != null and size[0] != 0 and size[1] != 0) self.win.notePresented();
-            self.noteFrameForIdleTrim();
+            const presented = if (comptime shared_renderer) self.painter.state.renderer.last_frame_presented else true;
+            if (presented and self.cx.root != null and size[0] != 0 and size[1] != 0) self.win.notePresented();
+            if (comptime shared_renderer) {
+                if (self.painter.state.renderer.gpu_submissions != submissions_before) self.noteFrameForIdleTrim() else self.maybeTrimIdle();
+            }
         } else self.maybeTrimIdle();
     }
 
@@ -920,7 +934,7 @@ pub const App = struct {
         try self.frame();
         while (!self.should_quit) {
             const timeout = if (self.cx.wantsFrame()) 0 else if (test_harness.enabled or dev_control.active()) @min(self.pump_timeout_ms, 16) else self.pump_timeout_ms;
-            pumpNative(self.maintenanceTimeoutMs(timeout));
+            pumpNative(self.maintenanceTimeoutMs(wake_deadline.capMs(timeout, self.cx.nextWakeDelayNs())));
             self.cx.bindFrameClock();
             if (test_harness.enabled) test_harness.drainCommands();
             const result = try self.sdk.pump(0);
@@ -970,14 +984,20 @@ pub const App = struct {
             .quit => self.should_quit = true,
             .app_reopen => if (self.config.on_reopen) |callback| callback(self),
             .window_close_requested => self.requestClose() catch {},
-            .window_resized, .frame_requested, .system_theme_changed => self.cx.needs_redraw = true,
+            .window_resized, .frame_requested, .system_theme_changed => {
+                if (comptime shared_renderer) self.painter.state.renderer.invalidatePresentedPaint();
+                self.cx.needs_redraw = true;
+            },
             .window_focused => |e| {
+                if (comptime shared_renderer) self.painter.state.renderer.invalidatePresentedPaint();
                 self.cx.needs_redraw = true;
                 // Win32 has no separate key/main distinction: the window looks
                 // active exactly while it is the focused foreground window.
-                // Test-mode runs in the background, so treat it as active unless
-                // the test asks for real activation (inactive baselines).
-                const appears_active = if (test_harness.enabled and !@import("zenit_environment").flag("ZENIT_E2E_REAL_ACTIVATION")) true else e.focused and e.appears_active;
+                // Background E2E runs unfocused, so treat background E2E as active unless
+                // the test asks for real activation (inactive baselines). Attended test-mode
+                // sessions follow real focus.
+                const background_e2e = @import("zenit_environment").flag("ZENIT_E2E_BACKGROUND");
+                const appears_active = if (test_harness.enabled and background_e2e and !@import("zenit_environment").flag("ZENIT_E2E_REAL_ACTIVATION")) true else e.focused and e.appears_active;
                 if (self.cx.window_active != appears_active) {
                     self.cx.window_active = appears_active;
                     // Inactive appearance (caption text, glass tint) is resolved in hooks.
@@ -985,7 +1005,7 @@ pub const App = struct {
                 }
                 if (!e.focused) self.cx.cancelPointerInteractions(.window_blur) else self.cx.replayCursor();
             },
-            .mouse_move => |e| self.cx.handleMouseMoveEx(e.x, e.y, toUiModifiers(e.modifiers)),
+            .mouse_move => |e| self.cx.handlePointerMove(e.x, e.y, toUiModifiers(e.modifiers), e.from_touch),
             .pointer_left => self.cx.handlePointerLeave(),
             .mouse_button => |e| {
                 if (e.cancelled) {
@@ -1311,11 +1331,7 @@ pub const MultiWindowApp = struct {
         var timeout: u32 = std.math.maxInt(u32);
         for (self.windows.items) |app| {
             if (app.cx.wantsFrame()) return 0;
-            if (app.cx.nextWakeDelayNs()) |delay_ns| {
-                const ms = @max(1, (delay_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms);
-                timeout = @min(timeout, @as(u32, @intCast(@min(ms, std.math.maxInt(u32)))));
-            }
-            timeout = app.maintenanceTimeoutMs(timeout);
+            timeout = app.maintenanceTimeoutMs(wake_deadline.capMs(timeout, app.cx.nextWakeDelayNs()));
         }
         if (dev_control.active()) timeout = @min(timeout, 16);
         return timeout;
@@ -1329,6 +1345,9 @@ pub const MultiWindowApp = struct {
                 timeout = 0;
                 break;
             }
+            // Timers, tooltip delays and long presses are due on their own clock: a
+            // pump_timeout_ms larger than the nearest one would run them late.
+            timeout = app.maintenanceTimeoutMs(wake_deadline.capMs(timeout, app.cx.nextWakeDelayNs()));
         }
         if (dev_control.active()) timeout = @min(timeout, 16);
         if (!try self.pump(timeout)) return false;
@@ -1395,7 +1414,10 @@ fn resizeWindowForHarness(width: u32, height: u32) bool {
 }
 
 fn resetTimingForHarness() void {
-    if (g_test_app) |app| app.painter.resetTiming();
+    if (g_test_app) |app| {
+        app.painter.resetTiming();
+        app.cx.work_counters.reset();
+    }
 }
 
 fn frameStatsForHarness() test_harness.FrameStatsSnapshot {
@@ -1428,6 +1450,7 @@ fn frameStatsForHarness() test_harness.FrameStatsSnapshot {
         .compute_passes = if (shared_renderer) app.painter.state.renderer.last_frame_stats.compute_passes else 0,
         .pass_native_us = if (shared_renderer) app.painter.state.renderer.last_frame_stats.pass_native_us else 0,
         .stage_totals = if (shared_renderer) harnessStageTotals(app.painter.state.renderer.stage_totals) else null,
+        .work = app.cx.work_counters.report(),
         .caret_flipping = app.caret_flipping,
         .caret_visible = app.cx.caret_visible,
         .caret_rect_count = @intCast(app.cx.caret_rect_count),

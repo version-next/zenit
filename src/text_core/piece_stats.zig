@@ -27,6 +27,94 @@ pub const TextStats = struct {
     longest_row_chars: u32,
 };
 
+/// UTF-16 code units of `text`, counted per UTF-8 lead byte: every byte that is
+/// not a continuation byte (0x80..0xBF) is one unit, and a 4-byte lead
+/// (0xF0..0xF7) one more (a surrogate pair). Each scalar has exactly one lead,
+/// so counts of adjacent slices add up even when a piece boundary cuts a
+/// scalar in two, which `scan`'s per-scalar walk cannot promise. Equal to the
+/// real UTF-16 length for valid UTF-8; invalid input still maps consistently.
+pub fn utf16Units(text: []const u8) usize {
+    const lanes = 32;
+    const V = @Vector(lanes, u8);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i + lanes <= text.len) : (i += lanes) {
+        const v: V = text[i..][0..lanes].*;
+        const lead = (v & @as(V, @splat(0xC0))) != @as(V, @splat(0x80));
+        const four_byte = (v & @as(V, @splat(0xF8))) == @as(V, @splat(0xF0));
+        // Selecting the lane values avoids a false checked-vector overflow on arm64.
+        const lead_units = @select(u8, lead, @as(V, @splat(1)), @as(V, @splat(0)));
+        const units = @select(u8, four_byte, @as(V, @splat(2)), lead_units);
+        n += @reduce(.Add, @as(@Vector(lanes, u16), units));
+    }
+    while (i < text.len) : (i += 1) n += utf16UnitsOfByte(text[i]);
+    return n;
+}
+
+/// Code points other than `\n` / `\r` (counts UTF-8 lead bytes). Additive across any byte
+/// split, so it can live in the piece tree summary.
+pub fn textChars(text: []const u8) usize {
+    const lanes = 32;
+    const V = @Vector(lanes, u8);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i + lanes <= text.len) : (i += lanes) {
+        const v: V = text[i..][0..lanes].*;
+        const skip = ((v & @as(V, @splat(0xC0))) == @as(V, @splat(0x80))) | (v == @as(V, @splat('\n'))) | (v == @as(V, @splat('\r')));
+        const chars = @select(u8, skip, @as(V, @splat(0)), @as(V, @splat(1)));
+        n += @reduce(.Add, @as(@Vector(lanes, u16), chars));
+    }
+    while (i < text.len) : (i += 1) {
+        const b = text[i];
+        if (b != '\n' and b != '\r' and b & 0xC0 != 0x80) n += 1;
+    }
+    return n;
+}
+
+test "textChars skips line breaks and continuation bytes and is additive" {
+    const text = "aé中😀\r\nz" ++ "x\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\nyx\ny" ++ "😀";
+    try std.testing.expectEqual(@as(usize, 4 + 1 + 40 + 1), textChars(text));
+    for (0..text.len + 1) |cut| {
+        try std.testing.expectEqual(textChars(text), textChars(text[0..cut]) + textChars(text[cut..]));
+    }
+}
+
+pub fn utf16UnitsOfByte(b: u8) usize {
+    if (b & 0xC0 == 0x80) return 0;
+    return if (b >= 0xF0 and b <= 0xF7) 2 else 1;
+}
+
+test "utf16Units counts surrogate pairs and is additive across split scalars" {
+    const text = "aé中😀z" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "😀";
+    try std.testing.expectEqual(@as(usize, 1 + 1 + 1 + 2 + 1 + 40 + 2), utf16Units(text));
+    for (0..text.len + 1) |cut| {
+        try std.testing.expectEqual(utf16Units(text), utf16Units(text[0..cut]) + utf16Units(text[cut..]));
+    }
+}
+
+test "byte counts agree with scalar rules at every vector offset and tail length" {
+    const byte_values = 256;
+    const max_len = 95; // Two 32-byte vectors plus the largest scalar tail.
+    var bytes: [byte_values + max_len - 1]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @truncate(i);
+    std.mem.doNotOptimizeAway(&bytes);
+
+    for (0..byte_values) |offset| {
+        const window = bytes[offset..][0..max_len];
+        var units: usize = 0;
+        var chars: usize = 0;
+        for (0..window.len + 1) |len| {
+            try std.testing.expectEqual(units, utf16Units(window[0..len]));
+            try std.testing.expectEqual(chars, textChars(window[0..len]));
+            if (len == window.len) break;
+            const b = window[len];
+            if (b >= 0x80 and b <= 0xBF) continue;
+            units += if (b >= 0xF0 and b <= 0xF7) @as(usize, 2) else 1;
+            chars += @intFromBool(b != '\r' and b != '\n');
+        }
+    }
+}
+
 /// Single-pass scan: newline_count + first/last/longest_row_chars (O(n), no allocation).
 pub fn scan(text: []const u8) TextStats {
     var newline_count: usize = 0;

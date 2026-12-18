@@ -42,7 +42,8 @@ int zenit_gl_pipeline_create_configured(ZenitGlDevice *d, const ZenitGlShaderCod
         !vertex->length || !fragment->length || vertex->length > INT_MAX || fragment->length > INT_MAX ||
         !state || state->format < 1 || state->format > 4 || state->blend_enabled > 1 ||
         state->source_rgb > 14 || state->destination_rgb > 14 || state->source_alpha > 14 || state->destination_alpha > 14 ||
-        state->rgb_operation > 4 || state->alpha_operation > 4 || count > 64 || (count && !bindings) ||
+        state->rgb_operation > 4 || state->alpha_operation > 4 ||
+        (state->depth_format && state->depth_format != 5) || state->depth_compare > 7 || state->depth_write > 1 || count > 64 || (count && !bindings) ||
         unit_count > 32 || (unit_count && !units))
         return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "pipeline_descriptor", 0);
     int status = zenit_gl_make_current(d, diag); if (status) return status;
@@ -130,6 +131,10 @@ int zenit_gl_pipeline_draw_region(ZenitGlPipeline *p, ZenitGlTexture *target,
         first_instance > INT_MAX || instances > INT_MAX - first_instance)
         return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "draw_descriptor", 0);
     ZenitGlDevice *d = p->device;
+    ZenitGlTexture *depth = region ? region->depth : NULL;
+    if ((p->state.depth_format != 0) != (depth != NULL) ||
+        (depth && (depth->device != d || depth->format != p->state.depth_format || depth->width != target->width || depth->height != target->height)))
+        return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "draw_depth_attachment", 0);
     int status = zenit_gl_make_current(d, diag); if (status) return status;
     float viewport[6] = {0, 0, (float)target->width, (float)target->height, 0, 1};
     uint32_t scissor[4] = {0, 0, target->width, target->height};
@@ -161,7 +166,7 @@ int zenit_gl_pipeline_draw_region(ZenitGlPipeline *p, ZenitGlTexture *target,
                 return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "draw_buffer_range_usage_alignment", 0);
         } else if (b->kind == 1) {
             ZenitGlTexture *texture = b->resource;
-            if (texture->device != d || texture == target) return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "draw_texture_device_feedback", 0);
+            if (texture->device != d || texture == target || texture->format == 5) return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "draw_texture_device_feedback", 0);
         } else {
             ZenitGlSampler *sampler = b->resource;
             if (sampler->device != d) return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "draw_sampler_device", 0);
@@ -171,7 +176,11 @@ int zenit_gl_pipeline_draw_region(ZenitGlPipeline *p, ZenitGlTexture *target,
     d->api.gl_bind_framebuffer(0x8CA9, target->framebuffer); d->api.gl_use_program(p->program);
     d->api.gl_bind_vertex_array(p->vao);
     d->api.gl_disable(0x8DB9); /* framebuffer SRGB: match encoded-color UI blending */
-    d->api.gl_disable(0x0B71); d->api.gl_disable(0x0B90); d->api.gl_disable(0x0B44);
+    if (depth) { /* GL compare functions follow the descriptor's order from GL_NEVER. */
+        d->api.gl_framebuffer_texture_2d(0x8CA9, 0x8D00, 0x0DE1, depth->id, 0);
+        d->api.gl_enable(0x0B71); d->api.gl_depth_func(0x0200 + p->state.depth_compare); d->api.gl_depth_mask((unsigned char)p->state.depth_write);
+    } else d->api.gl_disable(0x0B71);
+    d->api.gl_disable(0x0B90); d->api.gl_disable(0x0B44);
     d->api.gl_disable(0x8C89); d->api.gl_disable(0x0BD0); d->api.gl_disable(0x809D);
     d->api.gl_polygon_mode(0x0408, 0x1B02); d->api.gl_color_mask(1, 1, 1, 1);
     if (p->state.blend_enabled) d->api.gl_enable(0x0BE2); else d->api.gl_disable(0x0BE2);
@@ -200,10 +209,12 @@ int zenit_gl_pipeline_draw_region(ZenitGlPipeline *p, ZenitGlTexture *target,
     }
     if (p->first_instance >= 0) d->api.gl_program_uniform_1i(p->program, p->first_instance, (int)first_instance);
     d->api.gl_draw_arrays_instanced(4, (int)first_vertex, (int)vertices, (int)instances);
+    /* The target's framebuffer is shared with passes that have no depth. */
+    if (depth) d->api.gl_framebuffer_texture_2d(0x8CA9, 0x8D00, 0x0DE1, 0, 0);
     return gl_result(d, diag, "pipeline_draw");
 }
 int zenit_gl_present_texture(ZenitGlDevice *d, ZenitGlTexture *texture, uint32_t width, uint32_t height, ZenitGlDiagnostic *diag) {
-    if (!texture || texture->device != d || (texture->format == 1 || texture->format == 4) || !width || !height || width > INT_MAX || height > INT_MAX)
+    if (!texture || texture->device != d || (texture->format == 1 || texture->format == 4 || texture->format == 5) || !width || !height || width > INT_MAX || height > INT_MAX)
         return fail(diag, ZENIT_GL_INVALID_ARGUMENT, "present_texture_descriptor", 0);
     int status = zenit_gl_make_current(d, diag); if (status) return status;
     status = zenit_gl_resize(d, width, height, diag); if (status) return status;

@@ -18,12 +18,12 @@ fn __yix_Target(__yix_props: TargetProps, scope: *ui.Scope, cx: *ui.Cx) anyerror
     const __yix_view = try ui.view.renderComponentView(scope, cx, .{ }, struct { fn __yix_render(__yix_view_ctx: anytype, __yix_view_scope: *ui.Scope, __yix_view_cx: *ui.Cx, __yix_sink: ui.view.Sink) anyerror!*ui.Node {
     _ = __yix_view_ctx;
     try ui.view.previewCheckSetup(__yix_view_scope, true);
-    try ui.view.emit(__yix_view_scope, __yix_view_cx, __yix_sink, ui.view.templateSite(.{ .module = "examples/devtools_probe/view.yix", .path = "Target", .receiver = "col", .tokens = "col style = @static; ", .literal_text = null, .attributes = &.{ .{ .name = "style", .tokens = "S . root ", .kind = .style, .literal = null }, }, .source = __yix_preview_source, .catalog = __YixStyleCatalog }, .{ }, ui.view.col(.{ .style = S.root, }, .{
-            ui.view.templateSite(.{ .module = "examples/devtools_probe/view.yix", .path = "Target", .receiver = "text", .tokens = "text style = @static; ", .literal_text = "devtools probe target", .attributes = &.{ .{ .name = "style", .tokens = "S . title ", .kind = .style, .literal = null }, } }, .{ }, ui.view.text(.{ .style = S.title, }, ui.view.fmt("devtools probe target", .{ }))),
-            ui.view.templateSite(.{ .module = "examples/devtools_probe/view.yix", .path = "Target", .receiver = "text", .tokens = "text style = @static; ", .literal_text = "smoke 模式下由驱动线程强制重绘/停帧", .attributes = &.{ .{ .name = "style", .tokens = "S . hint ", .kind = .style, .literal = null }, } }, .{ }, ui.view.text(.{ .style = S.hint, }, ui.view.fmt("smoke 模式下由驱动线程强制重绘/停帧", .{ }))),
+    try ui.view.emit(__yix_view_scope, __yix_view_cx, __yix_sink, ui.view.templateSite(.{ .module = "examples/devtools_probe/view.yix", .line = 8, .col = 9, .path = "Target", .receiver = "col", .tokens = "col style = @static; ", .literal_text = null, .attributes = &.{ .{ .name = "style", .tokens = "S . root ", .kind = .style, .literal = null }, }, .source = __yix_preview_source, .catalog = __YixStyleCatalog }, .{ }, ui.view.col(.{ .style = S.root, }, .{
+            ui.view.templateSite(.{ .module = "examples/devtools_probe/view.yix", .line = 9, .col = 13, .path = "Target", .receiver = "text", .tokens = "text style = @static; ", .literal_text = "devtools probe target", .attributes = &.{ .{ .name = "style", .tokens = "S . title ", .kind = .style, .literal = null }, } }, .{ }, ui.view.text(.{ .style = S.title, }, ui.view.fmt("devtools probe target", .{ }))),
+            ui.view.templateSite(.{ .module = "examples/devtools_probe/view.yix", .line = 10, .col = 13, .path = "Target", .receiver = "text", .tokens = "text style = @static; ", .literal_text = "smoke 模式下由驱动线程强制重绘/停帧", .attributes = &.{ .{ .name = "style", .tokens = "S . hint ", .kind = .style, .literal = null }, } }, .{ }, ui.view.text(.{ .style = S.hint, }, ui.view.fmt("smoke 模式下由驱动线程强制重绘/停帧", .{ }))),
         })));
     const __yix_root = __yix_sink.root.?.* orelse return error.ViewEmptyRoot;
-    __yix_root.meta.ownership.meta.component_name = "Target";
+    __yix_root.component_name = "Target";
     return __yix_root;
     } }.__yix_render);
     return __yix_view;

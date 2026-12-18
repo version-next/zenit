@@ -3,13 +3,13 @@
 //! plus theme-computed metrics and cross-dimension geometry (literal Zig: line_height = font_size *
 //! multiplier is arithmetic, read theme).
 //! Structure and states in control_shell.yix; variant enum re-exported from mod.zig.
-const ui = @import("../../ui.zig");
-const core = @import("../../core.zig");
+const ui = @import("../component_ui.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Sizing = core.Sizing;
 const Padding = core.Padding;
 const ConditionalStyle = core.ConditionalStyle;
-const recipe_mod = @import("../../recipe.zig");
+const recipe_mod = @import("core").internal.recipe;
 
 /// Size recipe: outer padding (vertical fractional is optical widget tweak) / radius / gap,
 /// text font-size and line-height, icon size. Size tiers are recipe not theme category;
@@ -26,17 +26,18 @@ recipe SizeRecipe slots(root, content, icon) {
   }
 }
 
-/// LKxqO: finite interaction colors belong to the shared tone recipe.
+/// LKxqO: finite interaction colors belong to the shared tone recipe. primary / secondary / danger
+/// read the button-* role tokens (defaults alias accent*, bg-primary / fg-primary, danger*).
 recipe Tone {
   variant kind = secondary {
     primary {
       background: button-primary-bg; color: button-primary-fg; font-weight: 500; border-overlay: true; border: 0 transparent;
-      :hover { background: accent-hover; }
-      :active { background: accent-pressed; }
+      :hover { background: button-primary-hover; }
+      :active { background: button-primary-pressed; }
       :disabled { background: disabled-bg; color: fg-disabled; }
     }
     secondary {
-      background: bg-primary; color: fg-primary; font-weight: 500; border-overlay: true; border: 1 border; shadow: xs;
+      background: button-secondary-bg; color: button-secondary-fg; font-weight: 500; border-overlay: true; border: 1 border; shadow: xs;
       :hover { background: bg-hover; }
       :active { background: button-pressed-bg; }
       :disabled { background: disabled-bg; color: fg-disabled; }
@@ -48,9 +49,9 @@ recipe Tone {
       :disabled { background: transparent; color: fg-disabled; }
     }
     danger {
-      background: danger; color: fg-inverse; font-weight: 500; border-overlay: true; border: 1 transparent; shadow: xs;
-      :hover { background: danger-hover; }
-      :active { background: danger-pressed; }
+      background: button-danger-bg; color: button-danger-fg; font-weight: 500; border-overlay: true; border: 1 transparent; shadow: xs;
+      :hover { background: button-danger-hover; }
+      :active { background: button-danger-pressed; }
       :disabled { background: disabled-bg; color: fg-disabled; border-color: border; shadow: 0 0 0 transparent; }
     }
     link {
@@ -136,18 +137,20 @@ pub fn metrics(t: *const theme.ThemeTokens, size: ControlSize) ControlMetrics {
 
 /// Root: a row whose hit / clip shapes follow its corner radii (core .auto derivation, per-corner
 /// inside a Group).
-style root { direction: row; align-items: center; }
+style root { align-items: center; }
 
 /// Interaction colors ease like the old animated background (0.15s ease-out = ease_out_quad).
 style fade { transition: background 150ms ease-out, border-color 150ms ease-out; }
 
 /// Padding / radius / gap per size and icon fit (see IconFit).
-style geometry($size: ControlSize, $pill: bool, $icon_only: bool, $leading_icon: bool, $icon_fit: IconFit) {
+style geometry($size: ControlSize, $pill: bool, $icon_only: bool, $leading_icon: bool, $icon_fit: IconFit, $icon_trailing: bool) {
   width: fit; no-cross-stretch: true;
   height: fit;
-  padding: {geometryPadding(t, $size, $icon_only, $leading_icon, $icon_fit)};
+  padding: {mirrored(geometryPadding(t, $size, $icon_only, $leading_icon, $icon_fit), $icon_trailing)};
   corner-radius: {if ($pill) @as(f32, 999) else metrics(t, $size).radius};
   gap: {geometryGap(t, $size, $leading_icon, $icon_fit)};
+  // Trailing icon: the icon slot after the content (the append slot moves to the start).
+  direction: {if ($icon_trailing) core.Direction.row_reverse else core.Direction.row};
 }
 
 /// Cursor follows disabled (before the tone, so a composing control's root style can set it).
@@ -161,10 +164,10 @@ style chrome($embedded: bool) {
 }
 
 /// Slots: line-box minimum heights so empty / short content never collapses the control.
-style icon_slot($size: ControlSize, $icon_only: bool) {
+style icon_slot($size: ControlSize, $icon_only: bool, $icon_fit: IconFit) {
   width: fit; height: fit; align-items: center; justify: center;
-  min-height: {if ($icon_only) metrics(t, $size).icon_size else metrics(t, $size).lineHeightPx()};
-  when $icon_only { min-width: {metrics(t, $size).icon_size}; }
+  min-height: {if ($icon_only) (if ($icon_fit == .glyph) iconOnlyGlyphSize($size) else metrics(t, $size).icon_size) else metrics(t, $size).lineHeightPx()};
+  when $icon_only { min-width: {if ($icon_fit == .glyph) iconOnlyGlyphSize($size) else metrics(t, $size).icon_size}; }
 }
 /// The content slot takes the frame's remaining width and never more: `min-width: 0` opts out of
 /// the CSS automatic minimum, so a long value / label (an Input's unscrolled text, a Select's
@@ -201,6 +204,17 @@ pub fn glyphSize(size: ControlSize) f32 {
     };
 }
 
+/// The icon-only Button glyph of each size tier: fills more of the square frame
+/// while reducing padding so the outer height (20 / 24 / 32 / 40) stays unchanged.
+pub fn iconOnlyGlyphSize(size: ControlSize) f32 {
+    return switch (size) {
+        .xs => 14,
+        .sm => 16,
+        .md => 20,
+        .lg => 24,
+    };
+}
+
 /// Icon-to-label gap: a leading glyph sits closer than the tier's default (LKxqO).
 pub fn geometryGap(t: *const theme.ThemeTokens, size: ControlSize, leading_icon: bool, icon_fit: IconFit) f32 {
     if (icon_fit != .glyph or !leading_icon) return metrics(t, size).gap;
@@ -211,6 +225,11 @@ pub fn geometryGap(t: *const theme.ThemeTokens, size: ControlSize, leading_icon:
     };
 }
 
+/// A trailing icon (row-reverse) takes the leading icon's padding on the other side.
+pub fn mirrored(p: Padding, trailing: bool) Padding {
+    return if (trailing) .{ .top = p.top, .right = p.left, .bottom = p.bottom, .left = p.right } else p;
+}
+
 pub fn geometryPadding(t: *const theme.ThemeTokens, size: ControlSize, icon_only: bool, leading_icon: bool, icon_fit: IconFit) Padding {
     const m = metrics(t, size);
     switch (icon_fit) {
@@ -219,8 +238,11 @@ pub fn geometryPadding(t: *const theme.ThemeTokens, size: ControlSize, icon_only
             if (leading_icon) return .{ .top = m.padding_y, .right = m.padding_h, .bottom = m.padding_y, .left = m.padding_leading_icon };
         },
         .glyph => {
+            if (icon_only) {
+                const glyph = iconOnlyGlyphSize(size);
+                return Padding.all(@max(0, (m.derivedHeight() - glyph) / 2));
+            }
             const glyph = glyphSize(size);
-            if (icon_only) return Padding.all(@max(0, (m.derivedHeight() - glyph) / 2));
             if (leading_icon) {
                 const pad_y = @max(0, (m.derivedHeight() - @max(m.lineHeightPx(), glyph)) / 2);
                 return .{ .top = pad_y, .right = t.tokens.space.space300, .bottom = pad_y, .left = if (size == .lg) t.tokens.space.space200 else 10 };

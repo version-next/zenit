@@ -16,6 +16,7 @@ struct ZenitVkTexture {
     VkImageView view;
     VkImageLayout layout;
     VkFormat format;
+    VkImageAspectFlags aspect;
     uint32_t width, height, texel_size;
 };
 
@@ -91,10 +92,7 @@ int zenit_vk_buffer_write(ZenitVkBuffer *b, uint64_t offset, const uint8_t *byte
     int status = buffer_range(b, offset, bytes, length, diag);
     if (status) return status;
     memcpy((uint8_t *)b->mapped + offset, bytes, length);
-    if (b->coherent) return ZENIT_VK_OK;
-    VkMappedMemoryRange range = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-        .memory = b->memory, .offset = 0, .size = VK_WHOLE_SIZE };
-    return resource_result(diag, "vkFlushMappedMemoryRanges", b->device->FlushMappedMemoryRanges(b->device->device, 1, &range));
+    return zenit_vk_buffer_flush(b, diag);
 }
 int zenit_vk_buffer_read(ZenitVkBuffer *b, uint64_t offset, uint8_t *bytes,
                          size_t length, ZenitVkDiagnostic *diag) {
@@ -109,6 +107,16 @@ int zenit_vk_buffer_read(ZenitVkBuffer *b, uint64_t offset, uint8_t *bytes,
     memcpy(bytes, (uint8_t *)b->mapped + offset, length);
     return ZENIT_VK_OK;
 }
+
+void *zenit_vk_buffer_mapping(ZenitVkBuffer *b) { return b ? b->mapped : NULL; }
+int zenit_vk_buffer_flush(ZenitVkBuffer *b, ZenitVkDiagnostic *diag) {
+    if (!b) return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "buffer flush", VK_SUCCESS);
+    if (b->coherent) return ZENIT_VK_OK;
+    VkMappedMemoryRange range = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = b->memory, .offset = 0, .size = VK_WHOLE_SIZE };
+    return resource_result(diag, "vkFlushMappedMemoryRanges", b->device->FlushMappedMemoryRanges(b->device->device, 1, &range));
+}
+uint64_t zenit_vk_storage_limit(ZenitVkDevice *d) { return d ? d->properties.limits.maxStorageBufferRange : 0; }
 
 static int transfer_begin(ZenitVkDevice *d, VkCommandBuffer *command, ZenitVkDiagnostic *diag) {
     *command = VK_NULL_HANDLE;
@@ -183,19 +191,22 @@ void zenit_vk_texture_destroy(ZenitVkTexture *t) {
 int zenit_vk_texture_create(ZenitVkDevice *d, uint32_t width, uint32_t height,
                             uint32_t format, ZenitVkTexture **out, ZenitVkDiagnostic *diag) {
     if (!d || !out || !width || !height || width > d->properties.limits.maxImageDimension2D ||
-        height > d->properties.limits.maxImageDimension2D || format < 1 || format > 4)
+        height > d->properties.limits.maxImageDimension2D || format < 1 || format > 5)
         return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "texture descriptor", VK_SUCCESS);
     *out = NULL;
     ZenitVkTexture *t = calloc(1, sizeof(*t));
     if (!t) return diagnostic(diag, ZENIT_VK_OUT_OF_MEMORY, "allocate texture owner", VK_ERROR_OUT_OF_HOST_MEMORY);
     t->device = d; t->width = width; t->height = height; t->texel_size = format == 1 ? 1 : format == 4 ? 8 : 4;
-    t->format = format == 1 ? VK_FORMAT_R8_UNORM : format == 2 ? VK_FORMAT_R8G8B8A8_UNORM : format == 4 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM;
+    t->format = format == 1 ? VK_FORMAT_R8_UNORM : format == 2 ? VK_FORMAT_R8G8B8A8_UNORM : format == 4 ? VK_FORMAT_R16G16B16A16_SFLOAT : format == 5 ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM;
+    t->aspect = format == 5 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     ++d->live_resources;
     VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D, .format = t->format, .extent = { width, height, 1 },
         .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = format == 5 ?
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
     VkResult result = d->CreateImage(d->device, &info, NULL, &t->image);
     const char *operation = "vkCreateImage(texture)";
@@ -214,7 +225,7 @@ int zenit_vk_texture_create(ZenitVkDevice *d, uint32_t width, uint32_t height,
     if (result != VK_SUCCESS) goto fail;
     VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = t->image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = t->format,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        .subresourceRange = { t->aspect, 0, 1, 0, 1 } };
     operation = "vkCreateImageView(texture)";
     result = d->CreateImageView(d->device, &view, NULL, &t->view);
     if (result != VK_SUCCESS) goto fail;
@@ -237,7 +248,7 @@ static void texture_barrier(ZenitVkTexture *t, VkCommandBuffer command, VkImageL
 int zenit_vk_texture_transfer(ZenitVkTexture *t, uint32_t x, uint32_t y,
                               uint32_t width, uint32_t height, uint8_t *bytes,
                               size_t length, uint32_t stride, int upload, ZenitVkDiagnostic *diag) {
-    if (!t || !bytes || !width || !height || x > t->width || width > t->width - x ||
+    if (!t || t->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !bytes || !width || !height || x > t->width || width > t->width - x ||
         y > t->height || height > t->height - y || (uint64_t)width * t->texel_size > stride ||
         (uint64_t)stride * height > length || (!upload && t->layout == VK_IMAGE_LAYOUT_UNDEFINED))
         return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "texture transfer region/stride/state", VK_SUCCESS);
@@ -286,7 +297,7 @@ static void transfer_image_barrier(ZenitVkTexture *texture, VkCommandBuffer comm
         .srcAccessMask = texture->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         .dstAccessMask = access, .oldLayout = texture->layout, .newLayout = next,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = texture->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        .image = texture->image, .subresourceRange = { texture->aspect, 0, 1, 0, 1 } };
     texture->device->CmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
 }
@@ -294,21 +305,29 @@ int zenit_vk_texture_clear(ZenitVkTexture *texture, const float rgba[4], ZenitVk
     if (!texture || !rgba) return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "texture clear", VK_SUCCESS);
     for (uint32_t i = 0; i < 4; ++i) if (!isfinite(rgba[i]))
         return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "texture clear color", VK_SUCCESS);
+    if (texture->aspect == VK_IMAGE_ASPECT_DEPTH_BIT && (rgba[0] < 0 || rgba[0] > 1))
+        return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "texture clear depth", VK_SUCCESS);
     VkCommandBuffer command = VK_NULL_HANDLE;
     int status = transfer_begin(texture->device, &command, diag);
     if (status) return status;
     transfer_image_barrier(texture, command, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT);
-    VkClearColorValue color;
-    memcpy(color.float32, rgba, sizeof(color.float32));
-    VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-    texture->device->CmdClearColorImage(command, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+    VkImageSubresourceRange range = { texture->aspect, 0, 1, 0, 1 };
+    if (texture->aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+        VkClearDepthStencilValue depth = { .depth = rgba[0] };
+        texture->device->CmdClearDepthStencilImage(command, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &depth, 1, &range);
+    } else {
+        VkClearColorValue color;
+        memcpy(color.float32, rgba, sizeof(color.float32));
+        texture->device->CmdClearColorImage(command, texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+    }
     status = transfer_finish(texture->device, command, diag);
     if (!status) texture->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     return status;
 }
 int zenit_vk_texture_copy(ZenitVkTexture *src, uint32_t sx, uint32_t sy,
     ZenitVkTexture *dst, uint32_t dx, uint32_t dy, uint32_t width, uint32_t height, ZenitVkDiagnostic *diag) {
-    if (!src || !dst || src->device != dst->device || src->format != dst->format || !width || !height ||
+    if (!src || !dst || src->device != dst->device || src->format != dst->format ||
+        src->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !width || !height ||
         src->layout == VK_IMAGE_LAYOUT_UNDEFINED || sx > src->width || width > src->width - sx ||
         sy > src->height || height > src->height - sy || dx > dst->width || width > dst->width - dx ||
         dy > dst->height || height > dst->height - dy ||

@@ -130,7 +130,7 @@ test "AppRenderer manual getEncoder and beginFrame preserve pool retirement" {
     try std.testing.expectEqual(@as(u32, 0), renderer.offscreen_pool.memorySnapshot(212).live);
 }
 
-test "caret snapshots classify clips and conservatively bound paths transforms and icons" {
+test "caret snapshots classify clips and conservatively bound paths and transforms" {
     const ui = @import("ui");
     const Item = @typeInfo(@TypeOf(@as(*ui.Cx, undefined).lowerForEncoderPaintTable())).pointer.child;
     const Rep = @typeInfo(@typeInfo(@TypeOf(@as(Item, undefined).icon_rep_ptr)).optional.child).pointer.child;
@@ -153,10 +153,47 @@ test "caret snapshots classify clips and conservatively bound paths transforms a
     try std.testing.expect(items[2].drawable and !items[3].drawable);
     try std.testing.expect(items[4].unbounded);
     try std.testing.expect(items[5].bounds[2] >= 24);
-    try std.testing.expect(items[6].unbounded);
 }
 
-test "caret flips past later text whose glyph ink misses the patch, not past glyphs reaching it" {
+test "caret snapshots bound an icon by the quad the icon renderer draws" {
+    // An editor: a title-bar icon painted after a caret on the document's first line. The icon
+    // renderer rasterizes the representation into a mask of the icon's own size and draws one
+    // quad (snapped to the pixel grid, or rotated about its centre); nothing escapes it. The
+    // snapshot must say so, or every caret near the top of a window is refused.
+    const ui = @import("ui");
+    const render = @import("render");
+    const Item = @typeInfo(@TypeOf(@as(*ui.Cx, undefined).lowerForEncoderPaintTable())).pointer.child;
+    const Rep = @typeInfo(@typeInfo(@TypeOf(@as(Item, undefined).icon_rep_ptr)).optional.child).pointer.child;
+    const rep: Rep = .{ .size = 16, .shapes = &.{} };
+    var renderer: AppRenderer = undefined;
+    renderer.allocator = std.testing.allocator;
+    renderer.caret_background_capture = false;
+    renderer.caret_patch_capture = false;
+    const contains = struct {
+        fn f(outer: [4]f32, x0: f32, y0: f32, x1: f32, y1: f32) bool {
+            return outer[0] <= x0 and outer[1] <= y0 and outer[0] + outer[2] >= x1 and outer[1] + outer[3] >= y1;
+        }
+    }.f;
+    const geom: @TypeOf(@as(Item, undefined).geom) = .{ .x = 243.3, .y = 15.6, .w = 18.0, .h = 18.0 };
+    const items = try renderer.caretItems(&[_]Item{
+        .{ .kind = .image, .icon_rep_ptr = &rep, .geom = geom, .icon_snap = true },
+        .{ .kind = .image, .icon_rep_ptr = &rep, .geom = geom, .rotate = 0.7 },
+    });
+    defer std.testing.allocator.free(items);
+    for (items) |item| try std.testing.expect(!item.unbounded);
+    for ([_]f32{ 1, 1.5, 2, 3 }) |scale| {
+        const phys: u32 = @intFromFloat(@round(geom.w * scale));
+        const q = render.IconRenderer.snappedIconRect(geom.x, geom.y, phys, phys, scale);
+        try std.testing.expect(contains(items[0].bounds, q[0], q[1], q[0] + q[2], q[1] + q[3]));
+    }
+    // Rotated about its centre: every corner of the quad stays inside.
+    const cx = geom.x + geom.w / 2;
+    const cy = geom.y + geom.h / 2;
+    const r = @sqrt(geom.w * geom.w + geom.h * geom.h) / 2;
+    try std.testing.expect(contains(items[1].bounds, cx - r, cy - r, cx + r, cy + r));
+}
+
+test "caret flips past later text whose glyph ink misses the patch, replaying glyphs reaching it" {
     // zeditor: a caret on the last visible editor line, then the status bar's 13 px text.
     // Its generic envelope (800, 564, 174, 40.9) covers the caret's native patch; its glyphs
     // (render.text_ink, measured in test-metal "status bar text ...") start below it.
@@ -184,13 +221,11 @@ test "caret flips past later text whose glyph ink misses the patch, not past gly
         defer std.testing.allocator.free(hidden);
         const visible = try renderer.caretItemsInk(&[_]Item{ bg, caret, status }, &.{ null, null, case.ink });
         defer std.testing.allocator.free(visible);
-        if (case.occluded) {
-            try std.testing.expectError(error.CaretOccluded, caret_plan.select(std.testing.allocator, hidden, visible, &rects, &patch));
-        } else {
-            const selected = try caret_plan.select(std.testing.allocator, hidden, visible, &rects, &patch);
-            defer std.testing.allocator.free(selected);
-            try std.testing.expectEqualSlices(bool, &.{ false, true, false }, selected);
-        }
+        const p = try caret_plan.plan(std.testing.allocator, hidden, visible, &rects, &patch);
+        defer p.deinit(std.testing.allocator);
+        // Glyphs reaching the patch are replayed above the caret; the rest stays out.
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.occluded)), p.occluders);
+        try std.testing.expectEqualSlices(bool, &.{ false, true, case.occluded }, p.selected);
     }
 }
 
@@ -263,6 +298,97 @@ test "drawable acquisition retires a completed presentation but preserves an in-
     try renderer.frame(cx, 100, 100, 1);
     try std.testing.expectEqual(count + 1, renderer.frame_count);
     try std.testing.expect(renderer.prev_frame_cmd_buffer != null);
+}
+
+test "unchanged timer frames preserve presentation across idle trim and redraw after change or failure" {
+    // SKIP-REASON: drives the null backend's fake GPU objects; the window
+    // acceptance separately exercises Metal and D3D12 presentation.
+    if (comptime gpu.backend_kind != .null_backend) return error.SkipZigTest;
+    const ui = @import("ui");
+    var device = gpu.Backend.Device{};
+    var queue = gpu.Backend.Queue{};
+    var surface = gpu.Backend.Surface{};
+    var renderer: AppRenderer = undefined;
+    try renderer.init(std.testing.allocator, std.testing.io, &device, &queue, &surface, .{});
+    defer renderer.deinit();
+    renderer.skip_unchanged_frames = true;
+    try surface.configure(std.testing.allocator, &device, .{ .format = gpu.color_format, .width = 100, .height = 100 });
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(100, 100);
+    const root = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .background = ui.Color.rgba(22, 55, 90, 255) }, .{});
+    cx.root = root;
+    const timer = struct {
+        fn fire(context: ?*anyopaque) void {
+            const count: *u32 = @ptrCast(@alignCast(context.?));
+            count.* += 1;
+        }
+    };
+
+    try renderer.frame(cx, 100, 100, 1);
+    try std.testing.expect(renderer.last_frame_presented);
+    try std.testing.expect(renderer.trimIdleResources());
+    var fired: u32 = 0;
+    for (0..20) |_| {
+        _ = try cx.setTimer(0, timer.fire, &fired);
+        try renderer.frame(cx, 100, 100, 1);
+        try std.testing.expect(renderer.last_frame_unchanged and !renderer.last_frame_presented);
+    }
+    try std.testing.expectEqual(@as(u32, 20), fired);
+    try std.testing.expectEqual(@as(u64, 1), renderer.gpu_submissions);
+
+    root.setBackground(ui.Color.rgba(90, 55, 22, 255));
+    try renderer.frame(cx, 100, 100, 1);
+    try std.testing.expectEqual(@as(u64, 2), renderer.gpu_submissions);
+    const fault = struct {
+        fn fail(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    renderer.acquire_fault_hook = .{ .ctx = cx, .should_fail = fault.fail };
+    try std.testing.expectError(error.SurfaceTimeout, renderer.frame(cx, 100, 100, 1));
+    renderer.acquire_fault_hook = null;
+    try renderer.frame(cx, 100, 100, 1);
+    try std.testing.expectEqual(@as(u64, 3), renderer.gpu_submissions);
+
+    renderer.invalidatePresentedPaint();
+    try renderer.frame(cx, 100, 100, 1);
+    try std.testing.expectEqual(@as(u64, 4), renderer.gpu_submissions);
+}
+
+test "unchanged transparent frames skip until the clear color changes" {
+    // SKIP-REASON: checks the real frame decision with the Null backend's GPU counters.
+    if (comptime gpu.backend_kind != .null_backend) return error.SkipZigTest;
+    const ui = @import("ui");
+    var device = gpu.Backend.Device{};
+    var queue = gpu.Backend.Queue{};
+    var surface = gpu.Backend.Surface{};
+    var renderer: AppRenderer = undefined;
+    try renderer.init(std.testing.allocator, std.testing.io, &device, &queue, &surface, .{
+        .clear_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    });
+    defer renderer.deinit();
+    renderer.skip_unchanged_frames = true;
+    try surface.configure(std.testing.allocator, &device, .{ .format = gpu.color_format, .width = 100, .height = 100 });
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.root = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .background = ui.Color.rgba(22, 55, 90, 128) }, .{});
+
+    const ClearColor = @import("renderer.zig").ClearColor;
+    for ([_]ClearColor{
+        .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        .{ .r = 0, .g = 0, .b = 0, .a = 0.5 },
+        .{ .r = 0, .g = 0.25, .b = 0, .a = 0.5 },
+        .{ .r = 0, .g = 0.25, .b = 0, .a = 1 },
+        .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    }, 1..) |clear, submissions| {
+        renderer.config.clear_color = clear;
+        try renderer.frame(cx, 100, 100, 1);
+        try std.testing.expect(renderer.last_frame_presented and !renderer.last_frame_unchanged);
+        try renderer.frame(cx, 100, 100, 1);
+        try std.testing.expect(renderer.last_frame_unchanged and !renderer.last_frame_presented);
+        try std.testing.expectEqual(@as(u64, submissions), renderer.gpu_submissions);
+    }
 }
 
 test "AppRenderer successful new submission restarts stopped maintenance" {

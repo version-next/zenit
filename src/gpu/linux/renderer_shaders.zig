@@ -36,11 +36,12 @@ pub fn For(comptime Driver: type, comptime manifest: type, comptime prefix: []co
         pub const text: []const u8 = token_prefix ++ "text";
         pub const sdf: []const u8 = token_prefix ++ "sdf_primitives";
         pub const glass: []const u8 = token_prefix ++ "glass";
+        pub const point_layer: []const u8 = token_prefix ++ "point_layer";
 
         // Every exported token must select a program in the generated manifest.
         comptime {
             @setEvalBranchQuota(10000);
-            for ([_][]const u8{ blur, composite, path, image, damage_clear, icon, text, sdf, glass }) |token| {
+            for ([_][]const u8{ blur, composite, path, image, damage_clear, icon, text, sdf, glass, point_layer }) |token| {
                 if (!programExists(token[token_prefix.len..])) {
                     @compileError(std.fmt.comptimePrint("Linux GPU shader token '{s}' selects no program of the generated shader manifest", .{token}));
                 }
@@ -87,10 +88,47 @@ pub fn For(comptime Driver: type, comptime manifest: type, comptime prefix: []co
             }
         };
 
+        pub const Entry = manifest.Entry;
+
+        /// Every generated manifest declares its own (structurally equal) types.
+        /// Restate one as this renderer's, at compile time.
+        pub fn adaptEntries(comptime entries: anytype) []const Entry {
+            comptime {
+                @setEvalBranchQuota(100_000);
+                var out: [entries.len]Entry = undefined;
+                for (entries, &out) |source, *entry| entry.* = adapt(Entry, source);
+                const done = out;
+                return &done;
+            }
+        }
+
+        fn adapt(comptime T: type, comptime source: anytype) T {
+            const S = @TypeOf(source);
+            if (S == T) return source;
+            return switch (@typeInfo(T)) {
+                .@"struct" => blk: {
+                    var out: T = undefined;
+                    for (@typeInfo(T).@"struct".field_names) |name| @field(out, name) = adapt(@FieldType(T, name), @field(source, name));
+                    break :blk out;
+                },
+                .@"enum" => @field(T, @tagName(source)),
+                .pointer => |info| blk: {
+                    if (@typeInfo(info.child) != .@"struct") break :blk source;
+                    var out: [source.len]info.child = undefined;
+                    for (source, &out) |item, *slot| slot.* = adapt(info.child, item);
+                    const done = out;
+                    break :blk &done;
+                },
+                else => source,
+            };
+        }
+
         pub const ShaderModule = struct {
             device: *vk.Device,
             /// Manifest's own static program name; `""` once deinited.
             program: []const u8,
+            /// The manifest `program` belongs to: the renderer's, or an app's.
+            entries: []const manifest.Entry = &manifest.entries,
 
             pub fn initFromSource(device: *vk.Device, source: []const u8) !ShaderModule {
                 // Device liveness is checked before the token: a dead device with a
@@ -106,10 +144,18 @@ pub fn For(comptime Driver: type, comptime manifest: type, comptime prefix: []co
                 return error.InvalidShaderProgram;
             }
 
+            /// Module over one program compiled outside the renderer inventory
+            /// (`adaptEntries`). `entries` is static and names a single program.
+            pub fn initFromEntries(device: *vk.Device, entries: []const manifest.Entry) !ShaderModule {
+                if (device.handle == null) return error.InvalidDescriptor;
+                if (entries.len == 0 or entries[0].program.len == 0) return error.InvalidShaderProgram;
+                return .{ .device = device, .program = entries[0].program, .entries = entries };
+            }
+
             pub fn getFunction(self: *const ShaderModule, name: []const u8) !ShaderFunction {
                 if (self.program.len == 0) return error.InvalidShaderProgram;
                 if (self.device.handle == null) return error.InvalidDescriptor;
-                for (manifest.entries) |entry| {
+                for (self.entries) |entry| {
                     if (!std.mem.eql(u8, entry.program, self.program)) continue;
                     if (!std.mem.eql(u8, entry.name, name)) continue;
                     return .{ .device = self.device, .entry = entry };

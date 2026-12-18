@@ -435,6 +435,7 @@ pub extern "c" fn metal_command_buffer_gpu_end_time(buffer: *MTLCommandBuffer) f
 
 /// Non-blocking query: has command buffer reached terminal state (completed/error)?
 pub extern "c" fn metal_command_buffer_is_completed(buffer: *MTLCommandBuffer) bool;
+pub extern "c" fn metal_command_buffer_completed_successfully(buffer: *MTLCommandBuffer) bool;
 
 // Reference Counting
 pub extern "c" fn metal_release(obj: *anyopaque) void;
@@ -716,3 +717,12 @@ pub extern "c" fn metal_render_pipeline_color_attachment_set_write_mask(desc: *M
 pub extern "c" fn metal_command_buffer_copy_texture_region_render(buffer: *MTLCommandBuffer, source: *MTLTexture, sx: u32, sy: u32, width: u32, height: u32, destination: *MTLTexture, dx: u32, dy: u32, clear: c_int) c_int;
 
 pub extern "c" fn metal_device_supports_framebuffer_fetch(device: *MTLDevice) bool;
+
+// Glass pass trace (glass_trace.zig).
+pub extern "c" fn metal_trace_snapshot(command_buffer: *MTLCommandBuffer, texture: *MTLTexture) ?*MTLTexture;
+pub extern "c" fn metal_trace_read(texture: *MTLTexture, out: [*]u8, bytes_per_row: c_uint) c_int;
+pub extern "c" fn metal_trace_write_file(path: [*:0]const u8, bytes: [*]const u8, len: usize) c_int;
+pub extern "c" fn metal_trace_file_exists(path: [*:0]const u8) c_int;
+pub extern "c" fn metal_trace_remove_file(path: [*:0]const u8) void;
+pub extern "c" fn metal_trace_texture_width(texture: *MTLTexture) c_uint;
+pub extern "c" fn metal_trace_texture_height(texture: *MTLTexture) c_uint;

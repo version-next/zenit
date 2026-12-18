@@ -1,7 +1,7 @@
 // GENERATED FILE, do not edit: generated from styles.yss; after editing the source run `zig build gen-yix` (yix-lsp regenerates it on save).
 //! Stack styles: layout entirely from props (gap, alignment, size, padding, background, wrap). View
 //! in stack.yix.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 
 /// Stack: shrinks to content when size not given; background default transparent. VStack / HStack
 /// shared, direction from view (includes reverse).

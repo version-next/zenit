@@ -143,6 +143,7 @@ pub const Sink = struct {
             self.park(cx, node);
             return err;
         };
+        if (self.root) |slot| slot.* = node;
     }
 
     fn park(self: Sink, cx: *Cx, node: *Node) void {
@@ -1963,7 +1964,7 @@ test "For: 与同 parent 的前后兄弟共存，增删重排都不摘兄弟" {
             fn r(_: *Scope, c: *Cx, item: Item, _: usize) anyerror!*Node {
                 const n = try Node.create(c.allocator, c.nextId(), .box, .{ .width = .{ .px = 10 }, .height = .{ .px = 10 } });
                 c.linkNodeToWorld(n);
-                n.meta.ownership.meta.component_name = switch (item.id) {
+                n.component_name = switch (item.id) {
                     1 => "i1",
                     2 => "i2",
                     3 => "i3",
@@ -1989,7 +1990,7 @@ test "For: 与同 parent 的前后兄弟共存，增删重排都不摘兄弟" {
             try std.testing.expectEqual(h, contentAt(p, 0));
             try std.testing.expectEqual(f, contentAt(p, contentCount(p) - 1));
             inline for (want, 0..) |w, i| {
-                try std.testing.expectEqualStrings(w, contentAt(p, i + 1).meta.ownership.meta.component_name.?);
+                try std.testing.expectEqualStrings(w, contentAt(p, i + 1).component_name.?);
             }
         }
     };
@@ -2193,7 +2194,7 @@ test "control flow builds children untracked: reads during mount do not subscrib
     which.set(2); // effect rebuilds: read inside build if tracked, unrelated gains observer.
     try std.testing.expectEqual(@as(u32, 2), Env.builds);
     const gid: @import("reactive/graph.zig").NodeId = @bitCast(Env.unrelated.base.graph_node_raw);
-    try std.testing.expectEqual(@as(usize, 0), ctx.owner.graph.getNode(gid).?.observers.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ctx.owner.graph.nodeObserverCount(gid));
 }
 
 // ----- region positioning: content fixed at call site -----
@@ -2203,14 +2204,14 @@ test "control flow builds children untracked: reads during mount do not subscrib
 // opens/closes. Instead each region has an anchor pair and content inserts at its own end anchor.
 fn testTagged(c: *Cx, name: []const u8) !*Node {
     const n = try testLeaf(c);
-    n.meta.ownership.meta.component_name = name;
+    n.component_name = name;
     return n;
 }
 
 fn expectContentNames(parent: *Node, want: []const []const u8) !void {
     try std.testing.expectEqual(want.len, contentCount(parent));
     for (want, 0..) |w, i| {
-        try std.testing.expectEqualStrings(w, contentAt(parent, i).meta.ownership.meta.component_name.?);
+        try std.testing.expectEqualStrings(w, contentAt(parent, i).component_name.?);
     }
 }
 

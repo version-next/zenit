@@ -4,7 +4,7 @@
 //! state, a color baked into a literal style) fail here.
 const std = @import("std");
 const testing = std.testing;
-const core = @import("../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Cx = core.Cx;
 const Scope = core.Scope;
@@ -42,7 +42,7 @@ fn collect(list: *std.ArrayList(Entry), n: *const Node) !void {
     var i: usize = 0;
     while (cur) |c| : (cur = c.parent) {
         if (i == where.len) break;
-        const name = c.meta.ownership.meta.component_name orelse continue;
+        const name = c.component_name orelse continue;
         where[i] = name;
         i += 1;
     }
@@ -60,7 +60,7 @@ fn snapshot(cx: *Cx, root: *const Node) !std.ArrayList(Entry) {
 }
 
 fn settle(cx: *Cx) void {
-    const render_engine = @import("../core/render_engine/mod.zig");
+    const render_engine = @import("core").internal.render_engine;
     for (0..40) |_| {
         render_engine.current_frame_time_ms += 16.0;
         render_engine.current_frame_dt_ms = 16.0;
@@ -161,4 +161,112 @@ test "theme switch: Tabs (underline and pill)" {
             return tabs.Tabs(.{ .items = &its, .active = "one", .variant = .pill }).mount(scope, cx);
         }
     }.m);
+    try expectThemeSwitchMatchesFreshMount("Tabs floating_pill", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            const its = [_]tabs.TabItem{ .{ .id = "one", .label = "One" }, .{ .id = "two", .label = "Two", .badge = 2, .badge_tone = .danger } };
+            return tabs.Tabs(.{ .items = &its, .active = "one", .variant = .floating_pill, .size = .sm }).mount(scope, cx);
+        }
+    }.m);
+}
+
+const input = @import("input/mod.zig");
+
+test "theme switch: Input (value, placeholder, label / helper)" {
+    try expectThemeSwitchMatchesFreshMount("Input value", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            return (try input.Input(.{ .value = "hello", .label_text = "Name", .helper = "Shown to others", .width = 200 }).mountResult(scope, cx)).node;
+        }
+    }.m);
+    try expectThemeSwitchMatchesFreshMount("Input placeholder", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            return (try input.Input(.{ .placeholder = "Search", .width = 200 }).mountResult(scope, cx)).node;
+        }
+    }.m);
+    try expectThemeSwitchMatchesFreshMount("Input error", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            return (try input.Input(.{ .value = "x", .error_msg = "Required", .width = 200 }).mountResult(scope, cx)).node;
+        }
+    }.m);
+}
+
+test "theme switch: Textarea (value, label / helper, error, placeholder)" {
+    try expectThemeSwitchMatchesFreshMount("Textarea value", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            return (try input.Textarea(.{ .value = "line one\nline two", .label_text = "Notes", .helper = "Markdown", .width = 240 }).mountResult(scope, cx)).wrapper;
+        }
+    }.m);
+    try expectThemeSwitchMatchesFreshMount("Textarea error", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            return (try input.Textarea(.{ .value = "x", .error_msg = "Too short", .width = 240 }).mountResult(scope, cx)).wrapper;
+        }
+    }.m);
+    try expectThemeSwitchMatchesFreshMount("Textarea placeholder", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            return (try input.Textarea(.{ .placeholder = "Notes", .width = 240 }).mountResult(scope, cx)).wrapper;
+        }
+    }.m);
+}
+
+const modal = @import("modal/mod.zig");
+const sheet = @import("sheet/mod.zig");
+
+/// Modal / Sheet portal their barrier: the component tree itself is a placeholder; the barrier
+/// and panel are compared through the portal root.
+fn placeholder(cx: *Cx) !*Node {
+    return core.box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 10 } }, .{});
+}
+
+test "theme switch: Modal barrier and dialog (closed and open)" {
+    try expectThemeSwitchMatchesFreshMount("Modal closed", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            _ = try modal.Modal(.{ .title = "Settings" }).mount(scope, cx);
+            return placeholder(cx);
+        }
+    }.m);
+    try expectThemeSwitchMatchesFreshMount("Modal open", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            _ = try modal.Modal(.{ .title = "Settings", .open = true }).mount(scope, cx);
+            return placeholder(cx);
+        }
+    }.m);
+}
+
+test "theme switch: Sheet barrier and panel (closed and open, each side)" {
+    try expectThemeSwitchMatchesFreshMount("Sheet closed", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+            _ = try sheet.Sheet(.{}).mount(scope, cx);
+            return placeholder(cx);
+        }
+    }.m);
+    inline for (.{ .left, .right, .top, .bottom }) |side| {
+        try expectThemeSwitchMatchesFreshMount("Sheet open " ++ @tagName(side), struct {
+            fn m(scope: *Scope, cx: *Cx) anyerror!*Node {
+                _ = try sheet.Sheet(.{ .side = side, .open = true }).mount(scope, cx);
+                return placeholder(cx);
+            }
+        }.m);
+    }
+}
+
+test "theme switch: an explicit Modal / Sheet overlay_color stays fixed" {
+    const fixed = Color.rgba(10, 20, 30, 100);
+    inline for (.{ false, true }) |is_sheet| {
+        const cx = try Cx.init(testing.allocator, std.testing.io);
+        defer cx.deinit();
+        cx.setViewport(800, 600);
+        cx.setTheme(&theme.light);
+        const root = try core.box(cx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
+        cx.root = root;
+        const scope = try Scope.init(testing.allocator, null, cx.owner);
+        defer scope.dispose();
+        const barrier = if (is_sheet)
+            (try sheet.Sheet(.{ .overlay_color = fixed, .open = true }).mount(scope, cx)).overlay
+        else
+            (try modal.Modal(.{ .overlay_color = fixed, .open = true }).mount(scope, cx)).overlay;
+        settle(cx);
+        try testing.expectEqual(fixed, barrier.getBackground());
+        cx.setTheme(&theme.dark);
+        settle(cx);
+        try testing.expectEqual(fixed, barrier.getBackground());
+    }
 }

@@ -29,14 +29,14 @@ fn persistCount(_: *ui.Scope, node: *ui.Node, key: []const u8) !void {
     try app.dev_control.persist(key, 1, ctx, Persist.encode, Persist.decode);
     ctx.registered = true;
 }
-const body = .{ .style = .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .padding = 16, .background = ui.Color.hex(0xffffff), .text_color = ui.Color.hex(0x202020), .font_size = 20 } };
+const body = .{ .style = .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .padding = 16, .background = ui.arb.hex(0xffffff), .text_color = ui.arb.hex(0x202020), .font_size = ui.arb.px(20) } };
 fn mountA(cx: *ui.Cx, scope: *ui.Scope) !*ui.Node {
     const root = try ui.view.render(scope, cx, ui.view.col(body, .{ Probe(.{ .start = 7 }), Remount.Parent(.{}), Regions.Regions(.{}), Regions.Slots(.{}), Regions.Moves(.{}), Regions.Branchless(.{}) }));
     try persistCount(scope, root.children.items[0], "lp4.count.a");
     try persistCount(scope, root.children.items[1], "lp4.r3.parent");
     // External host alias: child-only L2 root changes must stay in this portal.
     // App.mount owns cx.root and the window portal; keep that host root intact.
-    try ui.view.mount(scope, cx, root, .{ui.view.portal(Regions.Row(.{ .id = "lp5.portal.value", .button = "lp5.portal.button" }))});
+    try ui.view.mountScoped(scope, cx, root, .{ui.view.portal(Regions.Row(.{ .id = "lp5.portal.value", .button = "lp5.portal.button" }))});
     return root;
 }
 fn mountB(cx: *ui.Cx, scope: *ui.Scope) !*ui.Node {

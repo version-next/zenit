@@ -18,8 +18,28 @@ extern fn macos_free_image_data(data: [*]u8) void;
 /// Image Shader source (single source of truth)
 const image_shader_source: []const u8 = @import("shader_sources.zig").image;
 
+/// Scoped per-flush alpha feather mask for offscreen opacity-layer composites.
+/// Coordinates and widths are in composite-quad-local logical pixels (ImageRenderer)
+/// or physical pixels (BlendComposite). Zero rect/strength disables masking.
+pub const EdgeFadeParams = struct {
+    rect: [4]f32 = .{ 0, 0, 0, 0 },
+    width: [4]f32 = .{ 0, 0, 0, 0 },
+    clear: [4]f32 = .{ 0, 0, 0, 0 },
+    strength: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Genie mesh cells only: xy = cq.uv.xy, zw = (cq.w / du, cq.h / dv) to recover undeformed quad coords.
+    uv_map: [4]f32 = .{ 0, 0, 0, 0 },
+
+    pub fn isActive(self: EdgeFadeParams) bool {
+        if (!(self.rect[2] > 0 and self.rect[3] > 0)) return false;
+        for (0..4) |i| {
+            if (self.strength[i] > 0 and (self.width[i] > 0 or self.clear[i] > 0)) return true;
+        }
+        return false;
+    }
+};
+
 /// Uniforms struct, same as SDF renderer
-const Uniforms = extern struct {
+pub const Uniforms = extern struct {
     viewport_size: [2]f32,
     scale_factor: f32,
     clip_shape_kind: u32 = 0,
@@ -32,6 +52,13 @@ const Uniforms = extern struct {
     _clip_pad: u32 = 0,
     clip_polygon_end_points: [MAX_CLIP_POLYGON_CONTOURS]u32 = @as([MAX_CLIP_POLYGON_CONTOURS]u32, @splat(0)),
     clip_polygon_points: [MAX_CLIP_POLYGON_POINTS][2]f32 = @as([MAX_CLIP_POLYGON_POINTS][2]f32, @splat(.{ 0, 0 })),
+    /// Scoped per-flush edge-fade mask (logical px in composite-quad-local space; zero = disabled).
+    /// Placed before `clip2` so byte offsets match identically on Metal, D3D12, and OpenGL/Vulkan.
+    edge_fade_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_width: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_clear: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_strength: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_uv_map: [4]f32 = .{ 0, 0, 0, 0 },
     /// Second shape clip (shape_clip_pair.zig); zero-sized off Metal.
     clip2: shape_clip_pair.Field = shape_clip_pair.none,
 };
@@ -44,6 +71,11 @@ comptime {
     std.debug.assert(@offsetOf(Uniforms, "clip_fill_rule") == 48);
     std.debug.assert(@offsetOf(Uniforms, "clip_polygon_end_points") == 64);
     std.debug.assert(@offsetOf(Uniforms, "clip_polygon_points") == 96);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_rect") == 352);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_width") == 368);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_clear") == 384);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_strength") == 400);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_uv_map") == 416);
 }
 
 /// Image instance data, aligned with image.metal ImageInstanceData
@@ -86,6 +118,9 @@ const TextureSlot = struct {
     width: u32,
     height: u32,
     mip_level_count: u32,
+    /// Advances on every in-place stream upload; retained surfaces and damage
+    /// fingerprints hash it because the paint item itself does not change.
+    content_revision: u64 = 0,
     atlas_page_index: u16 = 0,
     sampling_max: [2]f32 = .{ 0, 0 },
     uv_rect: [4]f32 = .{ 0, 0, 1, 1 },
@@ -137,6 +172,9 @@ const TextureKind = enum {
     stream,
     atlas_region,
     external,
+    /// Persistent handle onto a caller-owned texture that the caller may
+    /// re-point (custom GPU layer render targets that resize). Not owned.
+    borrowed,
 };
 
 /// Metal Image Renderer. Accumulated counters per pipeline (process-level
@@ -144,6 +182,8 @@ const TextureKind = enum {
 /// N draw calls + N texture binds; these verify batch/atlas optimizations work.
 pub var image_draw_calls: u64 = 0;
 pub var image_instances_drawn: u64 = 0;
+/// Mesh cells drawn (genie composites; process-wide, cumulative).
+pub var image_mesh_cells: u64 = 0;
 pub var image_texture_binds: u64 = 0;
 
 /// Texture memory snapshot (app-side LRU eviction budget avoids shadow drift).
@@ -407,6 +447,28 @@ pub const ImageTextureStore = struct {
         if (slot.kind == .external) self.unloadTexture(id);
     }
 
+    /// Persistent (cross-frame) handle onto a caller-owned texture. Unlike
+    /// `registerTextureBinding` the id stays valid until `unloadTexture`, so a
+    /// UI node can keep it in its ImageProps. The caller keeps the texture alive
+    /// while the id is registered and re-points it with `rebindBorrowedTexture`.
+    pub fn registerBorrowedTexture(self: *ImageTextureStore, binding: gpu.Backend.TextureBinding, width: u32, height: u32) !TextureId {
+        const id = try self.allocateTextureSlot();
+        self.slotPtr(id).texture = .{ .kind = .borrowed, .binding = binding, .width = width, .height = height, .mip_level_count = 1 };
+        self.texture_count = @max(self.texture_count, id + 1);
+        return self.handle(id);
+    }
+
+    /// Re-point a borrowed handle (render target resized/recreated).
+    pub fn rebindBorrowedTexture(self: *ImageTextureStore, id: TextureId, binding: gpu.Backend.TextureBinding, width: u32, height: u32) !void {
+        const slot = self.resolveTextureSlot(id) orelse return error.InvalidTexture;
+        if (slot.kind != .borrowed) return error.TextureNotWritable;
+        const entry = &self.slotPtr(id & SLOT_MASK).texture.?;
+        entry.binding = binding;
+        entry.width = width;
+        entry.height = height;
+        entry.sampling_max = .{ 0, 0 };
+    }
+
     pub fn createStreamTexture(self: *ImageTextureStore, width: u32, height: u32) !TextureId {
         _ = try pixelLength(width, height);
         if (!self.hasMemoryRoom(textureByteLength(width, height, 1))) return error.TextureMemoryBudgetExceeded;
@@ -434,6 +496,9 @@ pub const ImageTextureStore = struct {
         if (rgba.len != expected) return error.InvalidPixelData;
         var texture = slot.owned_texture.?;
         try texture.writeRegion(0, 0, 0, slot.width, slot.height, rgba, slot.width * 4);
+        const stored = &self.slotPtr(id & SLOT_MASK).texture.?;
+        stored.content_revision +%= 1;
+        if (stored.content_revision == 0) stored.content_revision = 1;
     }
 
     /// Resident RGBA8 texel bytes, including exact mip dimensions and atlas pages.
@@ -469,7 +534,7 @@ pub const ImageTextureStore = struct {
     /// Persistent texture slots ([0, EXTERNAL_SLOT_BASE));
     /// slots with exhausted generation are skipped.
     fn allocateTextureSlot(self: *ImageTextureStore) !u32 {
-        for (self.persistent.items, 0..) |entry, index| {
+        for (self.persistent.items, 0..) |*entry, index| {
             if (entry.texture == null and entry.generation <= MAX_GENERATION) return @intCast(index);
         }
         if (self.persistent.items.len >= EXTERNAL_SLOT_BASE) return error.TooManyTextures;
@@ -480,7 +545,9 @@ pub const ImageTextureStore = struct {
     /// external (frame-borrowed) slots: [EXTERNAL_SLOT_BASE, MAX_TEXTURES);
     /// generation wraps.
     fn allocateExternalSlot(self: *ImageTextureStore) !u32 {
-        for (self.external, EXTERNAL_SLOT_BASE..) |entry, index| {
+        // Iterate through a pointer: `for (self.external)` copies the 64 KiB array onto the
+        // stack (inlined into the per-command encoder path, it inflated dispatchCommand's frame).
+        for (&self.external, EXTERNAL_SLOT_BASE..) |*entry, index| {
             if (entry.texture == null) return @intCast(index);
         }
         return error.TooManyTextures;
@@ -601,6 +668,7 @@ pub const ImageRenderer = struct {
     clip_polygon_end_points: [MAX_CLIP_POLYGON_CONTOURS]u32 = @as([MAX_CLIP_POLYGON_CONTOURS]u32, @splat(0)),
     clip_polygon_points: [MAX_CLIP_POLYGON_POINTS][2]f32 = @as([MAX_CLIP_POLYGON_POINTS][2]f32, @splat(.{ 0, 0 })),
     current_rect_clip: [4]f32 = .{ 0, 0, -1, -1 },
+    edge_fade: EdgeFadeParams = .{},
     instance_high_water_mark: usize = 0,
     /// flush offset: multiple flushes in same frame append,
     /// not overwrite previous draw call data
@@ -627,6 +695,7 @@ pub const ImageRenderer = struct {
         @memset(&self.clip_polygon_end_points, 0);
         @memset(&self.clip_polygon_points, .{ 0, 0 });
         self.current_rect_clip = .{ 0, 0, -1, -1 };
+        self.edge_fade = .{};
         self.instance_high_water_mark = 0;
         self.buffer_write_offset = 0;
 
@@ -752,6 +821,14 @@ pub const ImageRenderer = struct {
 
     pub fn unregisterTextureBinding(self: *ImageRenderer, id: TextureId) void {
         self.texture_store.unregisterTextureBinding(id);
+    }
+
+    pub fn registerBorrowedTexture(self: *ImageRenderer, binding: gpu.Backend.TextureBinding, width: u32, height: u32) !TextureId {
+        return self.texture_store.registerBorrowedTexture(binding, width, height);
+    }
+
+    pub fn rebindBorrowedTexture(self: *ImageRenderer, id: TextureId, binding: gpu.Backend.TextureBinding, width: u32, height: u32) !void {
+        return self.texture_store.rebindBorrowedTexture(id, binding, width, height);
     }
 
     pub fn unloadTexture(self: *ImageRenderer, id: TextureId) void {
@@ -967,6 +1044,36 @@ pub const ImageRenderer = struct {
         self.instance_textures.appendAssumeCapacity(.{ .binding = slot.binding, .view = slot.binding.createView() });
     }
 
+    /// One cell of a warped texture mesh (Metal only: image.metal reads the four corners when
+    /// `sampling[3]` is 1). Corners TL, TR, BL, BR in logical target coordinates; `uv` is the
+    /// cell's texel rect (u0, v0, u1, v1). The two triangles interpolate the texture affinely,
+    /// and neighbouring cells share their corners exactly, so a grid of cells has no seams.
+    pub fn addImageMeshCell(
+        self: *ImageRenderer,
+        texture_id: TextureId,
+        corners: [4][2]f32,
+        uv: [4]f32,
+        opacity: f32,
+        source_premultiplied: bool,
+    ) !void {
+        const slot = self.resolveTextureSlot(texture_id) orelse return error.UnknownTexture;
+        try self.instances.ensureUnusedCapacity(self.allocator, 1);
+        try self.instance_textures.ensureUnusedCapacity(self.allocator, 1);
+        self.instances.appendAssumeCapacity(.{
+            .rect = .{ corners[0][0], corners[0][1], corners[1][0], corners[1][1] },
+            .uv_rect = composeUvRect(slot.uv_rect, uv),
+            .tint_color = .{ 1, 1, 1, 1 },
+            .transform_linear = .{ corners[2][0], corners[2][1], corners[3][0], corners[3][1] },
+            .corner_radii = .{ 0, 0, 0, 0 },
+            .opacity = opacity,
+            .source_premultiplied = if (source_premultiplied) 1 else 0,
+            .sampling = .{ slot.sampling_max[0], slot.sampling_max[1], 0, 1 },
+            .rect_clip = self.current_rect_clip,
+        });
+        self.instance_textures.appendAssumeCapacity(.{ .binding = slot.binding, .view = slot.binding.createView() });
+        image_mesh_cells += 1;
+    }
+
     fn affineTranslation(x: f32, y: f32) [6]f32 {
         return .{ 1, 0, 0, 1, x, y };
     }
@@ -1026,6 +1133,11 @@ pub const ImageRenderer = struct {
             .clip_contour_count = self.clip_contour_count,
             .clip_polygon_end_points = self.clip_polygon_end_points,
             .clip_polygon_points = self.clip_polygon_points,
+            .edge_fade_rect = self.edge_fade.rect,
+            .edge_fade_width = self.edge_fade.width,
+            .edge_fade_clear = self.edge_fade.clear,
+            .edge_fade_strength = self.edge_fade.strength,
+            .edge_fade_uv_map = self.edge_fade.uv_map,
         };
         const uniform_data = try uniform_buffer.getMappedRange(uniform_byte_offset, @sizeOf(Uniforms));
         @memcpy(uniform_data, std.mem.asBytes(&uniforms));
@@ -1079,6 +1191,16 @@ pub const ImageRenderer = struct {
         }
     }
 
+    /// Set scoped per-flush edge-fade mask for offscreen opacity-layer composites.
+    pub fn setEdgeFade(self: *ImageRenderer, params: EdgeFadeParams) void {
+        self.edge_fade = params;
+    }
+
+    /// Clear scoped edge-fade mask immediately after the opacity-layer composite flush.
+    pub fn clearEdgeFade(self: *ImageRenderer) void {
+        self.edge_fade = .{};
+    }
+
     /// Flush
     pub fn flush(self: *ImageRenderer, render_pass: *gpu.Backend.RenderPass) !void {
         try self.render(render_pass);
@@ -1096,6 +1218,20 @@ pub const ImageRenderer = struct {
             if (shared.device != self.device or shared.namespace != SHARED_TEXTURE_BIT) return error.InvalidTextureStore;
         }
         self.shared_texture_store = store;
+    }
+
+    /// Content revision of a texture's pixels. Immutable textures report 0 and
+    /// stream textures advance on every upload. External bindings can change
+    /// without notifying this store, so they (and unknown handles) report null:
+    /// enclosing retained surfaces must not reuse their pixels.
+    pub fn textureContentRevision(self: *const ImageRenderer, id: TextureId) ?u64 {
+        const slot = self.resolveTextureSlot(id) orelse return null;
+        return switch (slot.kind) {
+            .standalone, .atlas_region => 0,
+            .stream => slot.content_revision,
+            // The owner renders into borrowed textures without telling this store.
+            .external, .borrowed => null,
+        };
     }
 
     fn resolveTextureSlot(self: *const ImageRenderer, id: TextureId) ?TextureSlot {
@@ -1514,4 +1650,27 @@ test "resident texture bytes include exact thin and odd mip levels" {
     try t.expectEqual(@as(u64, 60 + 8 + 4), textureByteLength(5, 3, calcMipLevelCount(5, 3)));
     try t.expectEqual(@as(u64, 22369620), textureByteLength(2048, 2048, calcMipLevelCount(2048, 2048)));
     try t.expectEqual(@as(u64, 16), textureByteLength(2, 2, 1));
+}
+
+test "borrowed textures are persistent handles that follow a resized target" {
+    var device: gpu.Backend.Device = undefined;
+    const store = try std.testing.allocator.create(ImageTextureStore);
+    defer std.testing.allocator.destroy(store);
+    store.init(std.testing.allocator, &device, false);
+    defer store.deinit();
+    const small = gpu.Backend.TextureBinding.testBinding(21, 4, 4);
+    const id = try store.registerBorrowedTexture(small, 4, 4);
+    // Survives a frame boundary (unlike registerTextureBinding's external slots).
+    try std.testing.expectEqual([2]u32{ 4, 4 }, store.getTextureSize(id).?);
+    const big = gpu.Backend.TextureBinding.testBinding(22, 640, 480);
+    try store.rebindBorrowedTexture(id, big, 640, 480);
+    try std.testing.expectEqual([2]u32{ 640, 480 }, store.getTextureSize(id).?);
+    // Only borrowed slots can be re-pointed.
+    const ext = try store.registerTextureBinding(small, 4, 4);
+    try std.testing.expectError(error.TextureNotWritable, store.rebindBorrowedTexture(ext, big, 640, 480));
+    store.unregisterTextureBinding(ext);
+    // Unloading never destroys the caller-owned texture (no owned_texture), and the id dies.
+    store.unloadTexture(id);
+    try std.testing.expect(store.getTextureSize(id) == null);
+    try std.testing.expectError(error.InvalidTexture, store.rebindBorrowedTexture(id, big, 640, 480));
 }

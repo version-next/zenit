@@ -122,6 +122,9 @@ const ButtonViews = struct {
     fn loadingBySize(ss: ButtonSizeSpec) ButtonEl {
         return W.Button(.{ .label = "Loading", .variant = .primary, .size = ss.s, .loading = true });
     }
+    fn chevronBySize(ss: ButtonSizeSpec) ButtonEl {
+        return W.Button(.{ .label = ss.t, .variant = .secondary, .size = ss.s, .icon_asset = icons.star, .chevron = true });
+    }
 };
 
 pub fn buildButton(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
@@ -165,6 +168,19 @@ pub fn buildButton(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             W.Button(.{ .label = "Loading", .loading = true }),
             W.Button(.{ .icon_only = true, .icon_asset = icons.x_close, .loading = true, .variant = .secondary }),
         }),
+
+        // -- dropdown chevron after the label (composer tool row: ghost sm, icon +
+        //    label + chevron; icon-only + chevron; trailing glyph keeps the chevron last) --
+        label("Chevron (tool row)"),
+        v.row(.{ .style = S.line(2) }, .{
+            v.attrs(.{ .test_id = "story.button.chevron.permission" }, W.Button(.{ .label = "Ask first", .variant = .ghost, .size = .sm, .icon_asset = ui.icons.shield, .chevron = true })),
+            v.attrs(.{ .test_id = "story.button.chevron.run_mode" }, W.Button(.{ .label = "Run locally", .variant = .ghost, .size = .sm, .icon_asset = ui.icons.terminal, .chevron = true })),
+            v.attrs(.{ .test_id = "story.button.chevron.model" }, W.Button(.{ .label = "Model", .variant = .ghost, .size = .sm, .icon_asset = ui.icons.sparkles, .chevron = true })),
+            W.Button(.{ .variant = .ghost, .size = .sm, .icon_only = true, .icon_asset = ui.icons.sparkles, .a11y_label = "Model", .chevron = true }),
+            W.Button(.{ .label = "Open", .variant = .ghost, .size = .sm, .icon_asset = icons.star, .icon_position = .trailing, .chevron = true }),
+            W.Button(.{ .label = "Disabled", .variant = .ghost, .size = .sm, .icon_asset = ui.icons.shield, .chevron = true, .disabled = true }),
+        }),
+        v.row(.{ .style = S.line(10) }, v.list(&button_sizes, B.chevronBySize)),
 
         // -- block (block-level, width fill) --
         label("Block (full width)"),
@@ -256,7 +272,7 @@ pub fn buildSlider(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
 
     return v.render(scope, cx, v.col(.{ .style = S.stack(16) }, .{
         label("0–100, value 40"),
-        v.attrs(.{ .test_id = "story.slider.basic" }, W.Slider(.{
+        v.attrs(.{ .test_id = "story.slider.basic", .parts = .{ .track = "story.slider.track" } }, W.Slider(.{
             .label_text = "Basic slider",
             .min = 0,
             .max = 100,
@@ -265,10 +281,9 @@ pub fn buildSlider(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             .show_value = true,
             .haptic_feedback = feedback,
             .haptic_pattern = state.pattern,
-            .test_id = "story.slider.track",
         })),
         label("0–10 step 1, value 5"),
-        v.attrs(.{ .test_id = "story.slider.stepped" }, W.Slider(.{
+        v.attrs(.{ .test_id = "story.slider.stepped", .parts = .{ .track = "story.slider.stepped.track" } }, W.Slider(.{
             .label_text = "Stepped slider",
             .min = 0,
             .max = 10,
@@ -278,10 +293,9 @@ pub fn buildSlider(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             .show_value = true,
             .haptic_feedback = feedback,
             .haptic_pattern = state.pattern,
-            .test_id = "story.slider.stepped.track",
         })),
         label("Continuous (step 0): no feedback"),
-        W.Slider(.{
+        v.attrs(.{ .parts = .{ .track = "story.slider.continuous.track" } }, W.Slider(.{
             .label_text = "Continuous slider",
             .min = 0,
             .max = 10,
@@ -291,8 +305,7 @@ pub fn buildSlider(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             .show_value = true,
             .haptic_feedback = feedback,
             .haptic_pattern = state.pattern,
-            .test_id = "story.slider.continuous.track",
-        }),
+        })),
         label("Disabled"),
         W.Slider(.{ .label_text = "Disabled slider", .value = 30, .width = 320, .disabled = true }),
         label("Haptic feedback (opt in): the sliders above snap with a trackpad tick"),
@@ -371,6 +384,14 @@ const radio_plan_options = [_]ui.widgets.checkbox.RadioOption{
     .{ .value = "lifetime", .label = "Lifetime", .disabled = true },
 };
 
+/// Assistant question panel: options with a second line (RadioOption.description).
+const radio_question_options = [_]ui.widgets.checkbox.RadioOption{
+    .{ .value = "nginx", .label = "nginx", .description = "Check the config before restarting: nginx -t" },
+    .{ .value = "apache", .label = "apache", .description = "apachectl configtest, then a graceful restart" },
+    .{ .value = "skip", .label = "Skip the restart" },
+    .{ .value = "later", .label = "Restart tonight", .description = "Outside the maintenance window", .disabled = true },
+};
+
 pub fn buildRadio(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const selected = try scope.createSignal(?[]const u8, "x");
     return v.render(scope, cx, v.col(.{ .style = S.stack(16) }, .{
@@ -383,6 +404,10 @@ pub fn buildRadio(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         v.attrs(.{ .test_id = "story.radio.group" }, W.RadioGroup(.{ .options = &radio_options, .value = selected })),
         label("Horizontal, one option disabled"),
         v.attrs(.{ .test_id = "story.radio.plan" }, W.RadioGroup(.{ .options = &radio_plan_options, .value = @as(?[]const u8, "monthly"), .horizontal = true })),
+        label("With descriptions (AI question panel)"),
+        v.col(.{ .style = S.fixedWidth(280) }, .{
+            v.attrs(.{ .test_id = "story.radio.question" }, W.RadioGroup(.{ .options = &radio_question_options, .value = @as(?[]const u8, "nginx") })),
+        }),
         label("Whole group disabled"),
         W.RadioGroup(.{ .options = &radio_plan_options, .value = @as(?[]const u8, "yearly"), .horizontal = true, .disabled = true }),
         v.text(.{ .style = S.storyLabel, .test_id = "story.radio.status" }, v.fmt("selected → {s}", .{ui.map(selected, RadioStory.word)})),
@@ -459,6 +484,14 @@ pub fn buildCard(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     // Select: two cards' selected from same signal, tap writes signal
     const plan = try scope.createSignal(CardPickStory.Plan, .basic);
     return v.render(scope, cx, v.col(.{ .style = S.stack(12) }, .{
+        // Bubble: a user's chat turn (bg-active, no border, radius panel, 8 12), right-aligned.
+        v.attrs(.{ .test_id = "story.card.bubble" }, v.with(W.Card(.{ .variant = .outlined, .width = 420 }), .{
+            v.row(.{ .style = S.bubbleRow }, .{
+                v.with(W.Card(.{ .variant = .bubble, .width = 300 }), .{
+                    v.text(.{ .style = S.bubbleText }, "看下 compute-bmc-01 的 SEL，确认最近一次断电的原因，整理成表格。"),
+                }),
+            }),
+        })),
         // -- Variants --
         label("Variants (default / outlined / elevated)"),
         W.Card(.{ .title = "Default", .subtitle = "with subtitle", .variant = .default, .width = 320 }),
@@ -617,6 +650,17 @@ pub fn buildChip(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const f_urgent = try scope.createSignal(bool, false);
     const folder = try scope.createSignal(bool, true);
     return v.render(scope, cx, v.col(.{ .style = S.stack(12) }, .{
+        // Attachment spec: 44 tiles (thumbnail / type icon) and rows (icon, name, size, remove).
+        v.attrs(.{ .test_id = "story.chip.attachments" }, v.with(W.Card(.{ .variant = .outlined, .width = 420 }), .{
+            v.row(.{ .style = S.attachmentBar }, .{
+                W.AttachmentChip(.{ .label = "dmesg.png", .icon_asset = ui.icons.image, .tile = true, .removable = false }),
+                W.AttachmentChip(.{ .label = "checker.png", .thumbnail = g_blend_checker_texture, .icon_asset = ui.icons.image, .tile = true }),
+                v.col(.{ .style = S.attachmentFiles }, .{
+                    W.AttachmentChip(.{ .label = "syslog.1", .detail = "48 KB", .icon_asset = ui.icons.file_text }),
+                    W.AttachmentChip(.{ .label = "web-01:/var/log/nginx/error.log", .detail = "Remote", .icon_asset = ui.icons.server }),
+                }),
+            }),
+        })),
         label("Filter chips (readonly = false: click toggles)"),
         v.row(.{ .style = S.line(8) }, .{
             v.attrs(.{ .test_id = "story.chip.open" }, W.Chip(.{ .label = "Open", .readonly = false, .selected = f_open, .on_click = ui.on.toggle(f_open) })),
@@ -736,6 +780,22 @@ pub fn buildAlert(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const a_warn = try scope.createSignal(bool, true);
     const restore = try ui.on.bind(scope, ResetPair{ .a = a_info, .b = a_ok, .c = a_warn }, ResetPair.run);
     return v.render(scope, cx, v.col(.{ .style = S.stack(12) }, .{
+        // Recovery: actions slot (native sm buttons) + folded details.
+        v.attrs(.{ .test_id = "story.alert.recovery" }, v.with(W.Card(.{ .variant = .outlined, .width = 420 }), .{
+            v.with(W.Alert(.{
+                .variant = .@"error",
+                .title = "Request failed · 429 Too Many Requests",
+                .message = "Cooling down, retry in 12 s. Question and attachments are kept · retry 1/3",
+                .details_toggle_test_id = "story.alert.recovery.toggle",
+            }), .{}).slots(.{
+                .actions = .{
+                    W.Button(.{ .label = "Retry reply only · 12s", .size = .sm }),
+                    W.Button(.{ .label = "Edit question", .variant = .secondary, .size = .sm }),
+                    W.Button(.{ .label = "New plan", .variant = .secondary, .size = .sm }),
+                },
+                .details = v.text(.{ .style = S.alertDetails }, "POST /v1/messages → 429\nretry-after: 12\nx-request-id: req_01HZX…"),
+            }),
+        })),
         v.show(a_info, .{v.attrs(.{ .test_id = "story.alert.info" }, W.Alert(.{ .variant = .info, .title = "A new version is ready", .message = "Update when you’re ready. Your workspace will be restored.", .action_label = "View update", .action_icon_asset = ui.icons.arrow_up_right, .closable = true, .on_close = ui.on.set(a_info, false) }))}),
         v.show(a_ok, .{v.attrs(.{ .test_id = "story.alert.success" }, W.Alert(.{ .variant = .success, .title = "All changes saved", .message = "Your project is up to date across your devices.", .closable = true, .on_close = ui.on.set(a_ok, false) }))}),
         v.show(a_warn, .{v.attrs(.{ .test_id = "story.alert.warning" }, W.Alert(.{ .variant = .warning, .title = "You’re working offline", .message = "Changes stay on this device until you reconnect.", .action_label = "Retry connection", .action_icon_asset = ui.icons.rotate_cw, .closable = true, .on_close = ui.on.set(a_warn, false) }))}),
@@ -755,6 +815,8 @@ pub fn buildAlert(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
 
 // -- Notification (design § 16 in-app global alert) --
 pub const buildNotification = @import("notification_story.zig").build;
+pub const buildAnchorTransition = @import("anchor_transition_story.zig").build;
+pub const buildGenie = @import("genie_story.zig").build;
 pub const buildPaintReplay = @import("paint_replay_story.zig").build;
 
 // ── Timeline ──
@@ -806,7 +868,7 @@ fn glassBackdrop(cx: *ui.Cx, height: f32) !*ui.Node {
         .justify = .center,
         .gap = 18,
         .position = .relative,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const ext = try n.style.ensureExtFallible(a);
     ext.corner_radius = ui.CornerRadius.uniform(24);
@@ -890,9 +952,7 @@ fn glassIconSlot(cx: *ui.Cx, asset: ui.SvgAsset, color: ui.Color) !*ui.Node {
         .align_items = .center,
         .justify = .center,
     }, .{});
-    var icon_style = ui.Style{};
-    icon_style.width = .{ .px = 17 };
-    icon_style.height = .{ .px = 17 };
+    const icon_style: ui.BoxStyle = .{ .width = .{ .px = 17 }, .height = .{ .px = 17 } };
     try slot.appendChild(cx.allocator, try ui.iconTint(cx, asset, color, icon_style));
     return slot;
 }
@@ -1000,9 +1060,7 @@ pub fn buildGlassBox(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         const tabbar = try W.GlassShape(.{ .height = 48, .padding = ui.Padding.symmetric(0, 8), .interactive = true }).mountIn(group, scope, cx);
         inline for (.{ "Today", "Library", "Radio" }, .{ icons.calendar, icons.folder_open, icons.scan }) |txt, asset| {
             const item = try ui.box(cx, .{ .direction = .row, .gap = 6, .align_items = .center, .padding = .{ .left = 10, .right = 10, .top = 0, .bottom = 0 } }, .{});
-            var icon_style = ui.Style{};
-            icon_style.width = .{ .px = 15 };
-            icon_style.height = .{ .px = 15 };
+            const icon_style: ui.BoxStyle = .{ .width = .{ .px = 15 }, .height = .{ .px = 15 } };
             try item.appendChild(a, try ui.iconTint(cx, asset, ink, icon_style));
             try item.appendChild(a, try glassLabel(cx, txt, 550, ink));
             try glassRowBody(tabbar).appendChild(a, item);
@@ -1022,9 +1080,9 @@ pub fn buildGlassBox(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         const group = try W.GlassGroup(.{ .spacing = 0, .gap = 14 }).mountWithState(scope, cx);
         const plain = try W.GlassShape(.{ .height = 40, .padding = ui.Padding.symmetric(0, 16), .press_feedback = .glass_button }).mountIn(group, scope, cx);
         try glassRowBody(plain).appendChild(a, try glassLabel(cx, "Continue", 600, ink));
-        plain.node.meta.ownership.meta.test_id = "story.glassbox.glassbutton";
+        plain.node.setTestId("story.glassbox.glassbutton");
         const prominent = try W.GlassShape(.{ .height = 40, .padding = ui.Padding.symmetric(0, 16), .press_feedback = .glass_button, .tint_color = ui.Color.rgba(0, 122, 255, 255) }).mountIn(group, scope, cx);
-        prominent.node.meta.ownership.meta.test_id = "story.glassbox.prominent";
+        prominent.node.setTestId("story.glassbox.prominent");
         try glassRowBody(prominent).appendChild(a, try glassLabel(cx, "Get", 650, ui.Color.WHITE));
         const orange = try W.GlassShape(.{ .height = 40, .padding = ui.Padding.symmetric(0, 16), .press_feedback = .glass_button, .tint_color = ui.Color.rgba(255, 149, 0, 255) }).mountIn(group, scope, cx);
         try glassRowBody(orange).appendChild(a, try glassLabel(cx, "Tinted", 650, ui.Color.WHITE));
@@ -1049,7 +1107,7 @@ pub fn buildGlassBox(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         try regular.body.appendChild(a, try ui.text(cx, "Functional layer content.", body_style));
         const inter = try W.GlassShape(.{ .title = "Interactive", .subtitle = "hover / press me", .shape = card_shape, .width = card_w, .interactive = true }).mountIn(group, scope, cx);
         try inter.body.appendChild(a, try ui.text(cx, "Glass responds to touch.", body_style));
-        inter.node.meta.ownership.meta.test_id = "story.glassbox.interactive";
+        inter.node.setTestId("story.glassbox.interactive");
         const off = try W.GlassShape(.{ .title = "Identity", .subtitle = "isEnabled: false", .shape = card_shape, .width = card_w, .enabled = false }).mountIn(group, scope, cx);
         try off.body.appendChild(a, try ui.text(cx, "No material, content only.", body_style));
         try row_box.appendChild(a, group.container);
@@ -1085,10 +1143,8 @@ pub fn buildGlassBox(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         anchor.body.style.justify = .center;
         try anchor.body.appendChild(a, try glassLabel(cx, "Anchor", 600, ink));
         const drag = try W.GlassShape(.{ .height = 56, .padding = ui.Padding.symmetric(0, 22) }).mountIn(group, scope, cx);
-        drag.node.meta.ownership.meta.test_id = "story.glassbox.drag";
-        var icon_style = ui.Style{};
-        icon_style.width = .{ .px = 18 };
-        icon_style.height = .{ .px = 18 };
+        drag.node.setTestId("story.glassbox.drag");
+        const icon_style: ui.BoxStyle = .{ .width = .{ .px = 18 }, .height = .{ .px = 18 } };
         try glassRowBody(drag).appendChild(a, try ui.iconTint(cx, icons.mark, ink, icon_style));
         try glassRowBody(drag).appendChild(a, try glassLabel(cx, "Drag me", 650, ink));
         try attachGlassDrag(scope, cx, drag.node);
@@ -1205,7 +1261,7 @@ pub fn buildGlassLab(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     companion.body.style.justify = .center;
     try companion.body.appendChild(a, try glassLabel(cx, "Companion", 600, ink));
     const main = try W.GlassShape(.{ .width = 180, .height = 56, .padding = ui.Padding.all(0), .interactive = true }).mountIn(group, scope, cx);
-    main.node.meta.ownership.meta.test_id = "story.glasslab.drag";
+    main.node.setTestId("story.glasslab.drag");
     main.body.style.align_items = .center;
     main.body.style.justify = .center;
     try main.body.appendChild(a, try glassLabel(cx, "Drag me", 650, ink));
@@ -1288,7 +1344,7 @@ pub fn buildGlassEdge(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const portal = cx.popover_portal_root orelse return c;
 
     const overlay = try edgeLayer(cx);
-    overlay.meta.ownership.meta.test_id = "story.glassedge.overlay";
+    overlay.setTestId("story.glassedge.overlay");
 
     // Wallpaper: the content area right of the sidebar, below the header, out to the window's
     // right and bottom edges
@@ -1296,8 +1352,8 @@ pub fn buildGlassEdge(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     try wall_layer.appendChild(a, try ui.box(cx, .{ .width = .{ .px = edge_sidebar_w }, .height = .{ .grow = .{} } }, .{}));
     const wall_col = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .direction = .column }, .{});
     try wall_col.appendChild(a, try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = edge_wallpaper_top } }, .{}));
-    const wall = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .position = .relative, .overflow_hidden = true }, .{});
-    wall.meta.ownership.meta.test_id = "story.glassedge.wallpaper";
+    const wall = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .position = .relative, .overflow = .hidden }, .{});
+    wall.setTestId("story.glassedge.wallpaper");
     (try wall.style.ensureExtFallible(a)).multi_gradient = ui.MultiGradient.fromSlice(&[_]ui.GradientStop{
         .{ .color = ui.Color.rgba(255, 196, 120, 255), .position = 0.0 },
         .{ .color = ui.Color.rgba(255, 128, 150, 255), .position = 0.35 },
@@ -1324,7 +1380,7 @@ pub fn buildGlassEdge(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const right_m = try W.GlassBox(.{ .width = edge_inspector_w, .height = 1, .corner_radius = 16, .padding = ui.Padding.all(20), .body_gap = 10 }).mountWithState(scope, cx);
     const right = right_m.box;
     right.style.height = .{ .grow = .{} };
-    right.meta.ownership.meta.test_id = "story.glassedge.right";
+    right.setTestId("story.glassedge.right");
     try right_m.body.appendChild(a, try ui.text(cx, "Inspector", .{ .font_size = 17, .font_weight = 600, .color = ink }));
     inline for (.{ "Fill", "Stroke", "Shadow", "Blur" }) |name| {
         try right_m.body.appendChild(a, try ui.text(cx, name, .{ .font_size = 13, .color = ink }));
@@ -1338,7 +1394,7 @@ pub fn buildGlassEdge(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const bar_col = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .direction = .column, .justify = .end, .align_items = .center }, .{});
     const bar_m = try W.GlassBox(.{ .width = 320, .height = 60, .corner_radius = 20, .padding = ui.Padding.all(0) }).mountWithState(scope, cx);
     const bar = bar_m.box;
-    bar.meta.ownership.meta.test_id = "story.glassedge.bottom";
+    bar.setTestId("story.glassedge.bottom");
     bar_m.body.style.align_items = .center;
     bar_m.body.style.justify = .center;
     try bar_m.body.appendChild(a, try ui.text(cx, "Edge to edge", .{ .font_size = 15, .font_weight = 600, .color = ink }));
@@ -1379,7 +1435,7 @@ pub fn buildGlassGroup(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
 
     const bd_single = try glassBackdrop(cx, 128);
     const single = try ui.box(cx, .{ .direction = .row, .gap = 12, .align_items = .center }, .{});
-    single.meta.ownership.meta.test_id = "story.glassgroup.single";
+    single.setTestId("story.glassgroup.single");
     try single.appendChild(a, try W.GlassBox(.{ .title = "Back", .width = 120, .height = 44, .shape = .capsule, .padding = ui.Padding.symmetric(6, 18) }).mount(scope, cx));
     try single.appendChild(a, try W.GlassBox(.{ .width = 44, .height = 44, .shape = .circle, .padding = ui.Padding.all(0) }).mount(scope, cx));
     try single.appendChild(a, try W.GlassBox(.{ .title = "Share", .width = 150, .height = 44, .shape = .capsule, .tint_color = ui.Color.rgba(0, 122, 255, 255), .padding = ui.Padding.symmetric(6, 18) }).mount(scope, cx));
@@ -1393,7 +1449,7 @@ pub fn buildGlassGroup(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     // Same container shares member 0 blur bank: clear and regular separate groups (each own
     // GlassEffectContainer)
     const group_row = try ui.box(cx, .{ .direction = .row, .gap = 12, .align_items = .center }, .{});
-    group_row.meta.ownership.meta.test_id = "story.glassgroup.group";
+    group_row.setTestId("story.glassgroup.group");
     const group = try W.GlassGroup(.{ .spacing = 0, .gap = 12 }).mountWithState(scope, cx);
     _ = try W.GlassShape(.{ .title = "Back", .width = 120, .height = 44, .shape = .capsule, .padding = ui.Padding.symmetric(6, 18) }).mountIn(group, scope, cx);
     _ = try W.GlassShape(.{ .width = 44, .height = 44, .shape = .circle, .padding = ui.Padding.all(0) }).mountIn(group, scope, cx);
@@ -1432,7 +1488,7 @@ pub fn buildGlassMerge(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             .background = ui.Color.rgba(128, 128, 128, 255),
         }, .{});
         const group = try W.GlassGroup(.{ .spacing = cs[0], .gap = cs[1], .merge = .always }).mountWithState(scope, cx);
-        group.container.meta.ownership.meta.test_id = std.fmt.comptimePrint("story.glassmerge.s{d}.g{d}", .{ cs[0], cs[1] });
+        group.container.setTestId(std.fmt.comptimePrint("story.glassmerge.s{d}.g{d}", .{ cs[0], cs[1] }));
         _ = try W.GlassShape(.{ .width = 120, .height = 44, .shape = .capsule, .padding = ui.Padding.all(0) }).mountIn(group, scope, cx);
         _ = try W.GlassShape(.{ .width = 120, .height = 44, .shape = .capsule, .padding = ui.Padding.all(0) }).mountIn(group, scope, cx);
         try bd.appendChild(a, group.container);
@@ -1476,7 +1532,7 @@ fn glassTintStage(scope: *ui.Scope, cx: *ui.Cx, gray: u8, test_id: []const u8) !
 fn glassTintStageCases(scope: *ui.Scope, cx: *ui.Cx, gray: u8, test_id: []const u8, cases: anytype) !*ui.Node {
     const a = cx.allocator;
     const stage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 480 }, .position = .relative, .background = ui.Color.rgba(gray, gray, gray, 255) }, .{});
-    stage.meta.ownership.meta.test_id = test_id;
+    stage.setTestId(test_id);
     for (cases, 0..) |tc, i| {
         const ccx: f32 = if (i % 2 == 0) 165 else 475;
         const ccy: f32 = 48 + 96 * @as(f32, @floatFromInt(i / 2));
@@ -1505,7 +1561,7 @@ fn glassTintBackdropGrid(scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
     const tints = [_]?ui.Color{ sys_orange, sys_blue, sys_red, sys_green, null };
     const backs = [_]ui.Color{ ui.Color.rgba(255, 255, 255, 255), ui.Color.rgba(128, 128, 128, 255), ui.Color.rgba(0, 0, 0, 255), sys_blue, sys_orange };
     const grid = try ui.box(cx, .{ .direction = .column, .width = .{ .px = 800 }, .height = .{ .px = 560 } }, .{});
-    grid.meta.ownership.meta.test_id = "story.glasstint.backdrops";
+    grid.setTestId("story.glasstint.backdrops");
     for (tints) |t| {
         const grid_row = try ui.box(cx, .{ .direction = .row, .height = .{ .px = 112 } }, .{});
         for (backs) |b| {
@@ -1560,7 +1616,7 @@ pub fn buildGlassUnion(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const a = cx.allocator;
     const c = try col(cx, 12);
     const stage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 480 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255) }, .{});
-    stage.meta.ownership.meta.test_id = "story.glassunion.stage";
+    stage.setTestId("story.glassunion.stage");
     // {x, -, w, h, dy}: x in-row position (HStack layout), dy vertical offset from row center
     try glassUnionRow(scope, cx, stage, 60, 20, &.{ .{ 0, 0, 80, 80, 0 }, .{ 100, 0, 80, 80, 0 }, .{ 200, 0, 80, 80, 0 }, .{ 300, 0, 80, 80, 0 } }, &.{ "1", "1", "2", "2" });
     try glassUnionRow(scope, cx, stage, 150, 20, &.{ .{ 0, 0, 100, 44, 0 }, .{ 140, 0, 100, 44, 0 }, .{ 280, 0, 100, 44, 0 } }, &.{ "u1", "u1", "u1" });
@@ -1591,8 +1647,8 @@ pub fn buildBlendLab(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     _ = scope;
     const a = cx.allocator;
     const c = try col(cx, 12);
-    const stage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 760 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .overflow_hidden = true }, .{});
-    stage.meta.ownership.meta.test_id = "story.blendlab.stage";
+    const stage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 760 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .overflow = .hidden }, .{});
+    stage.setTestId("story.blendlab.stage");
     const white = ui.Color.rgba(255, 255, 255, 255);
     const gray = ui.Color.rgba(128, 128, 128, 255);
     const black = ui.Color.rgba(0, 0, 0, 255);
@@ -1705,16 +1761,16 @@ fn buildExtStripes(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
 pub fn buildGlassExtension(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const a = cx.allocator;
     const c = try col(cx, 12);
-    const stage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 480 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .overflow_hidden = true }, .{});
-    stage.meta.ownership.meta.test_id = "story.glassextension.stage";
+    const stage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 480 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .overflow = .hidden }, .{});
+    stage.setTestId("story.glassextension.stage");
     const ext = try W.BackgroundExtension(scope, cx, .{ .width = 320, .height = 200, .leading = 150 }, buildExtStripes);
     ext.style.position = .absolute;
     (try ext.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 40 }, .top = .{ .px = 140 } };
     try stage.appendChild(a, ext);
     try c.appendChild(a, stage);
     // both sides: leading and trailing extensions mirror the content outward on each edge
-    const stage2 = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 240 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .overflow_hidden = true }, .{});
-    stage2.meta.ownership.meta.test_id = "story.glassextension.both";
+    const stage2 = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 240 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .overflow = .hidden }, .{});
+    stage2.setTestId("story.glassextension.both");
     const ext2 = try W.BackgroundExtension(scope, cx, .{ .width = 320, .height = 160, .leading = 120, .trailing = 120 }, buildExtStripes);
     ext2.style.position = .absolute;
     (try ext2.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 40 }, .top = .{ .px = 40 } };
@@ -1734,7 +1790,7 @@ pub fn buildGlassConcentric(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const a = cx.allocator;
     const c = try col(cx, 12);
     const stage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 640 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255) }, .{});
-    stage.meta.ownership.meta.test_id = "story.glassconcentric.stage";
+    stage.setTestId("story.glassconcentric.stage");
     const pads = [_]f32{ 6, 12, 24, 36 };
     const asym = [_][2]f32{ .{ 6, 18 }, .{ 18, 6 }, .{ 12, 12 } };
     for (0..4) |r| {
@@ -1772,6 +1828,72 @@ pub fn buildGlassConcentric(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     return c;
 }
 
+// -- JoinedSurface: rounded rectangles joined into one surface (src/ui/joined.zig).
+// Folder tabs: W.Tabs draws no slider (indicator .none) and publishes the selected tab
+// (active_node); a W.JoinedSurface under the tabs and the panel joins the selected tab to the
+// panel: concave joins shrink as the tab nears the panel edge (straight line when flush),
+// corners are concentric with the card (16 - 6 = 10), and switching morphs the outline.
+// "Slow x10" stretches the morph to watch it. Below: a three-row selection as one surface.
+const joined_items = [_]W.tabs.TabItem{
+    .{ .id = "overview", .label = "Overview", .test_id = "story.joined.tab.overview" },
+    .{ .id = "activity", .label = "Activity", .test_id = "story.joined.tab.activity" },
+    .{ .id = "members", .label = "Members", .test_id = "story.joined.tab.members" },
+    .{ .id = "files", .label = "Files", .test_id = "story.joined.tab.files" },
+};
+
+const JoinedStory = struct {
+    cx: *ui.Cx,
+    surface: *W.joined_surface.Surface,
+    panel: W.joined_surface.Target,
+    active: *ui.Signal(?ui.hit.NodeHandle),
+    slow: *ui.Signal(bool),
+
+    fn sync(self: *JoinedStory) void {
+        const tab: W.joined_surface.Target = if (self.active.get()) |h| .{ .node = h } else .none;
+        self.surface.setMembers(&.{ .{ .target = tab, .radii = @splat(10) }, .{ .target = self.panel, .radii = @splat(10) } }) catch |err| std.log.err("joined story: {}", .{err});
+    }
+    fn pace(self: *JoinedStory) void {
+        self.surface.setMotion(.{ .duration_s = if (self.slow.get()) 2.5 else null });
+    }
+};
+
+pub fn buildJoinedSurface(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
+    const a = cx.allocator;
+    const page = try col(cx, 12);
+    const active = try scope.createSignal(?ui.hit.NodeHandle, null);
+    const slow = try scope.createSignal(bool, false);
+    const card = try v.render(scope, cx, v.box(.{ .style = S.joinedCard, .test_id = "story.joined.card" }, {}));
+    const plate = try v.render(scope, cx, v.box(.{ .style = S.joinedPlate, .test_id = "story.joined.surface" }, {}));
+    try card.appendChild(a, plate);
+    const surface = try W.joined_surface.attach(scope, cx, plate, .{ .join_radius = 10 });
+    const tabs = try W.Tabs(.{ .items = &joined_items, .variant = .underline, .indicator = .none, .active_node = active }).mount(scope, cx);
+    try card.appendChild(a, tabs);
+    const panel = try v.render(scope, cx, v.col(.{ .style = S.joinedPanel, .test_id = "story.joined.panel" }, .{
+        label("The selected tab and this panel are one surface: one outline, one continuous border."),
+        label("Select the first tab: flush with the panel edge, the join becomes a straight line."),
+    }));
+    try card.appendChild(a, panel);
+    const story = try scope.createState(JoinedStory, .{ .cx = cx, .surface = surface, .panel = try W.joined_surface.targetOf(cx, panel), .active = active, .slow = slow });
+    try scope.createEffect(story, JoinedStory.sync);
+    try scope.createEffect(story, JoinedStory.pace);
+    try page.appendChild(a, try v.render(scope, cx, v.attrs(.{ .test_id = "story.joined.slow" }, W.Switch(.{ .label = "Slow x10", .checked = slow }))));
+    try page.appendChild(a, card);
+
+    // A selection over three lines of different lengths, as one surface.
+    try page.appendChild(a, try v.render(scope, cx, label("Selection rows (radius 4, join 4)")));
+    const stage = try v.render(scope, cx, v.box(.{ .style = S.joinedSelectionStage }, {}));
+    const selection = try v.render(scope, cx, v.box(.{ .style = S.joinedSelection, .test_id = "story.joined.selection" }, {}));
+    try stage.appendChild(a, selection);
+    const rows = try W.joined_surface.attach(scope, cx, selection, .{ .join_radius = 4 });
+    try rows.setMembers(&.{
+        .{ .target = .{ .rect = .{ .x = 180, .y = 10, .w = 360, .h = 24 } }, .radii = @splat(4) },
+        .{ .target = .{ .rect = .{ .x = 20, .y = 34, .w = 520, .h = 24 } }, .radii = @splat(4) },
+        .{ .target = .{ .rect = .{ .x = 20, .y = 58, .w = 240, .h = 24 } }, .radii = @splat(4) },
+    });
+    try page.appendChild(a, stage);
+    return page;
+}
+
 // -- GlassAppKit: NSGlassEffectView parameters (native_appkit_glass_params.swift /
 // native_tint_alpha.swift). Striped stage 720x330: rows 1-2 = tintColor alpha 0 / .25 / .5 /
 // .75 / 1 (regular red, clear blue); row 3 = default cornerRadius 8 and a capsule, each with a magenta
@@ -1780,8 +1902,8 @@ pub fn buildGlassAppKit(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const a = cx.allocator;
     const c = try col(cx, 12);
     try c.appendChild(a, try labelNode(cx, "NSGlassEffectView parity: tintColor alpha = tint amount (rows 1-2); default cornerRadius 8; content clipped to the glass shape (row 3)"));
-    const stage = try ui.box(cx, .{ .width = .{ .px = 720 }, .height = .{ .px = 330 }, .position = .relative, .background = ui.Color.WHITE, .overflow_hidden = true }, .{});
-    stage.meta.ownership.meta.test_id = "story.glassappkit.stage";
+    const stage = try ui.box(cx, .{ .width = .{ .px = 720 }, .height = .{ .px = 330 }, .position = .relative, .background = ui.Color.WHITE, .overflow = .hidden }, .{});
+    stage.setTestId("story.glassappkit.stage");
     const stripes = [_]ui.Color{ ui.Color.rgba(255, 59, 48, 255), ui.Color.rgba(0, 122, 255, 255), ui.Color.BLACK, ui.Color.rgba(255, 204, 0, 255), ui.Color.rgba(52, 199, 89, 255) };
     var x: f32 = 0;
     var i: usize = 0;
@@ -1804,7 +1926,7 @@ pub fn buildGlassAppKit(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             const g = try W.GlassBox(.{ .width = 120, .height = 60, .corner_radius = 12, .glass_style = if (tint_row == 0) W.glass_box.GlassEffectStyle.regular else .clear, .tint_color = tint, .padding = ui.Padding.all(0), .body_gap = 0 }).mount(scope, cx);
             g.style.position = .absolute;
             (try g.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 20 + 140 * @as(f32, @floatFromInt(col_i)) }, .top = .{ .px = 20 + 100 * @as(f32, @floatFromInt(tint_row)) } };
-            g.meta.ownership.meta.test_id = tint_ids[tint_row][col_i];
+            g.setTestId(tint_ids[tint_row][col_i]);
             try stage.appendChild(a, g);
         }
     }
@@ -1815,7 +1937,7 @@ pub fn buildGlassAppKit(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         const mounted = try W.GlassBox(.{ .width = 120, .height = 60, .shape = shape, .padding = ui.Padding.all(0), .body_gap = 0 }).mountWithState(scope, cx);
         mounted.box.style.position = .absolute;
         (try mounted.box.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 20 + 140 * @as(f32, @floatFromInt(k)) }, .top = .{ .px = 230 } };
-        mounted.box.meta.ownership.meta.test_id = if (k == 0) "story.glassappkit.clip.default" else "story.glassappkit.clip.capsule";
+        mounted.box.setTestId(if (k == 0) "story.glassappkit.clip.default" else "story.glassappkit.clip.capsule");
         const over = try ui.box(cx, .{ .width = .{ .px = 24 }, .height = .{ .px = 24 }, .position = .absolute, .background = ui.Color.rgba(255, 0, 255, 255) }, .{});
         (try over.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 106 }, .top = .{ .px = 46 } };
         try mounted.body.appendChild(a, over);
@@ -1833,8 +1955,8 @@ pub fn buildGlassIdiom(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const a = cx.allocator;
     const c = try col(cx, 12);
     try c.appendChild(a, try labelNode(cx, "GlassIdiom: row 1 macOS, row 2 iOS (iOS regular is clearer, more saturated; compact glass is blurrier and casts a stronger shadow)"));
-    const stage = try ui.box(cx, .{ .width = .{ .px = 720 }, .height = .{ .px = 320 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .overflow_hidden = true }, .{});
-    stage.meta.ownership.meta.test_id = "story.glassidiom.stage";
+    const stage = try ui.box(cx, .{ .width = .{ .px = 720 }, .height = .{ .px = 320 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .overflow = .hidden }, .{});
+    stage.setTestId("story.glassidiom.stage");
     const bars = [_]ui.Color{ ui.Color.rgba(255, 0, 0, 255), ui.Color.rgba(0, 255, 0, 255), ui.Color.rgba(0, 0, 255, 255), ui.Color.rgba(255, 255, 0, 255), ui.Color.WHITE, ui.Color.BLACK };
     var x: f32 = 0;
     var i: usize = 0;
@@ -1862,7 +1984,7 @@ pub fn buildGlassIdiom(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             const g = try W.GlassBox(.{ .width = cell.w, .height = cell.h, .corner_radius = cell.h / 4, .idiom = idiom, .padding = ui.Padding.all(0), .body_gap = 0 }).mount(scope, cx);
             g.style.position = .absolute;
             (try g.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = cell.x }, .top = .{ .px = cell.y } };
-            g.meta.ownership.meta.test_id = ids[idiom_row][k];
+            g.setTestId(ids[idiom_row][k]);
             try stage.appendChild(a, g);
         }
     }
@@ -1879,7 +2001,7 @@ fn iosStrip(cx: *ui.Cx, h: f32, test_id: []const u8) !*ui.Node {
 
 fn iosStripOn(cx: *ui.Cx, h: f32, test_id: []const u8, bg: ui.Color) !*ui.Node {
     const s = try ui.box(cx, .{ .width = .{ .px = 402 }, .height = .{ .px = h }, .background = bg, .direction = .column }, .{});
-    s.meta.ownership.meta.test_id = test_id;
+    s.setTestId(test_id);
     return s;
 }
 
@@ -1968,7 +2090,7 @@ pub fn buildGlassIosBars(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     try c.appendChild(a, try labelNode(cx, "Light page (white, system light): the same bars over the common app background"));
     const page = try ui.box(cx, .{ .direction = .column, .padding = ui.Padding.all(16), .background = ui.Color.rgba(255, 255, 255, 255), .border_width = 1, .border_color = ui.Color.rgba(220, 220, 216, 255) }, .{});
     (try page.style.ensureExtFallible(a)).corner_radius = ui.CornerRadius.uniform(14);
-    page.meta.ownership.meta.test_id = "story.iosbars.white.page";
+    page.setTestId("story.iosbars.white.page");
     try page.appendChild(a, try iosBarsSet(scope, cx, "story.iosbars.white", ui.Color.rgba(255, 255, 255, 255)));
     try c.appendChild(a, page);
     return c;
@@ -2057,7 +2179,7 @@ pub fn buildGlassControls(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const a = cx.allocator;
     const c = try col(cx, 12);
     const stage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 240 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255) }, .{});
-    stage.meta.ownership.meta.test_id = "story.glasscontrols.stage";
+    stage.setTestId("story.glasscontrols.stage");
     const slider = try W.GlassSlider(.{ .width = 240, .test_id = "story.glasscontrols.slider" }).mount(scope, cx);
     slider.wrapper.style.position = .absolute;
     (try slider.wrapper.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 200 }, .top = .{ .px = 70 } };
@@ -2079,7 +2201,7 @@ pub fn buildGlassControlsIos(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const c = try col(cx, 12);
     try c.appendChild(a, try labelNode(cx, "iOS slider & switch (idiom .ios): press and hold a knob — it lifts into the Liquid Glass magnifier"));
     const stage = try ui.box(cx, .{ .width = .{ .px = 402 }, .height = .{ .px = 240 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255) }, .{});
-    stage.meta.ownership.meta.test_id = "story.glasscontrolsios.stage";
+    stage.setTestId("story.glasscontrolsios.stage");
     const on = try W.GlassToggle(.{ .on = true, .idiom = .ios, .test_id = "story.glasscontrolsios.on" }).mount(scope, cx);
     const off = try W.GlassToggle(.{ .idiom = .ios, .test_id = "story.glasscontrolsios.off" }).mount(scope, cx);
     const slider = try W.GlassSlider(.{ .width = 300, .idiom = .ios, .test_id = "story.glasscontrolsios.slider" }).mount(scope, cx);
@@ -2133,7 +2255,7 @@ pub fn buildGlassToolbar(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const view_dark = try scope.createSignal(usize, 0);
     const st = try cx.bindState(GlassToolbarStory, .{ .cx = cx, .last = last });
     const status = try ui.textFmt(cx, scope, "last: {s} · view: {d} · dark view: {d}", .{ last, view, view_dark }, .{ .font_size = 13, .color = light.tokens.color.fg_secondary });
-    status.meta.ownership.meta.test_id = "story.glasstoolbar.status";
+    status.setTestId("story.glasstoolbar.status");
     // Light: titlebar 241 (native aqua); Dark: 31 (native darkAqua)
     try c.appendChild(a, try glassToolbarStage(scope, cx, st, view, ui.Color.rgba(241, 241, 241, 255), 52, "story.glasstoolbar."));
     // Dark stage taller: glass bg brightness from blur chain deepest layer (sample > capsule),
@@ -2141,7 +2263,7 @@ pub fn buildGlassToolbar(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     // capsule won't flip dark; native titlebar outside also dark window content
     try c.appendChild(a, try glassToolbarStage(scope, cx, st, view_dark, ui.Color.rgba(31, 31, 31, 255), 140, "story.glasstoolbar.dark."));
     const inactive = try W.Button(.{ .label = "Simulate inactive window", .on_click = cx.on(GlassToolbarStory, st, GlassToolbarStory.toggleInactive) }).mount(scope, cx);
-    inactive.meta.ownership.meta.test_id = "story.glasstoolbar.inactive";
+    inactive.setTestId("story.glasstoolbar.inactive");
     // the callbacks' result, under the stages
     const foot = try row(cx, 16);
     foot.style.align_items = .center;
@@ -2161,7 +2283,7 @@ fn glassToolbarStage(scope: *ui.Scope, cx: *ui.Cx, st: *GlassToolbarStory, view:
         .padding = .{ .left = 20, .right = 20 },
         .background = bg,
     }, .{});
-    stage.meta.ownership.meta.test_id = prefix ++ "stage";
+    stage.setTestId(prefix ++ "stage");
     const TB = W.glass_toolbar;
     const groups = [_]TB.ToolbarGroup{
         .{ .buttons = &[_]TB.ToolbarButton{
@@ -2224,19 +2346,19 @@ pub fn buildGlassAdapt(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const a = cx.allocator;
     const c = try col(cx, 12);
     const status = try ui.text(cx, "bar: light · panel: light", .{ .font_size = 13, .color = light.tokens.color.fg_secondary });
-    status.meta.ownership.meta.test_id = "story.glassadapt.status";
+    status.setTestId("story.glassadapt.status");
     try c.appendChild(a, status);
 
     const W_: f32 = 640;
     const H_: f32 = 420;
-    const stage = try ui.box(cx, .{ .width = .{ .px = W_ }, .height = .{ .px = H_ }, .position = .relative, .overflow_hidden = true }, .{});
+    const stage = try ui.box(cx, .{ .width = .{ .px = W_ }, .height = .{ .px = H_ }, .position = .relative, .overflow = .hidden }, .{});
     (try stage.style.ensureExtFallible(a)).corner_radius = ui.CornerRadius.uniform(16);
-    stage.meta.ownership.meta.test_id = "story.glassadapt.stage";
+    stage.setTestId("story.glassadapt.stage");
 
     // Content: white -> black section, each paired with contrast text (glass has something
     // refract / blur)
     const sa = try W.ScrollArea(.{ .width = W_, .height = H_, .direction = .vertical }).mount(scope, cx);
-    sa.container.meta.ownership.meta.test_id = "story.glassadapt.scroll";
+    sa.container.setTestId("story.glassadapt.scroll");
     const levels = [_]u8{ 255, 236, 200, 150, 100, 60, 30, 0 };
     for (levels) |lv| {
         const band = try ui.box(cx, .{
@@ -2281,11 +2403,11 @@ pub fn buildGlassAdapt(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     try panel.body.appendChild(a, try ui.text(cx, "Material still adapts: the backdrop shows through, the shadow and rim follow.", .{ .font_size = 13, .color = cx.tokens.tokens.color.fg_primary, .wrap = .word_break }));
     panel.box.style.position = .absolute;
     (try panel.box.style.ensureExtFallible(a)).inset = .{ .right = .{ .px = 20 }, .bottom = .{ .px = 20 } };
-    panel.box.meta.ownership.meta.test_id = "story.glassadapt.panel";
+    panel.box.setTestId("story.glassadapt.panel");
     try stage.appendChild(a, panel.box);
     try c.appendChild(a, stage);
 
-    const st = try cx.bindState(GlassAdaptStory, .{ .cx = cx, .bar = tb.runtime.items.items[0].glass, .panel = panel.state, .status = status });
+    const st = try cx.bindState(GlassAdaptStory, .{ .cx = cx, .bar = tb.runtime.items.items[0].glass.?, .panel = panel.state, .status = status });
     status.behavior.events.event_context = @ptrCast(st);
     status.addBeforeRender(GlassAdaptStory.refresh);
     return c;
@@ -2304,7 +2426,7 @@ pub fn buildGlassPopover(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const a = cx.allocator;
     const c = try col(cx, 12);
     const stage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 480 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .padding = .{ .left = 127, .top = 108 } }, .{});
-    stage.meta.ownership.meta.test_id = "story.glasspopover.stage";
+    stage.setTestId("story.glasspopover.stage");
     const pop = try W.Popover(.{
         .position = .top,
         .trigger = .click,
@@ -2313,13 +2435,13 @@ pub fn buildGlassPopover(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         .exit_transition = .glass_popover,
         .flip = false,
     }).mount(scope, cx);
-    pop.chrome.meta.ownership.meta.test_id = "story.glasspopover.panel";
+    pop.chrome.setTestId("story.glasspopover.panel");
     {
         const panel = pop.chrome;
         panel.setBackground(ui.Color.rgba(0, 0, 0, 0));
         panel.style.border = .{ .overlay = true, .width = 0, .color = ui.Color.rgba(0, 0, 0, 0), .radius = 0 };
         panel.style.padding = ui.Padding.all(0);
-        panel.style.overflow_hidden = false;
+        panel.style.overflow = .visible;
         const ext = panel.style.ensureExtPanic(a);
         ext.clearShadows();
         ext.clip_shape = .none;
@@ -2341,7 +2463,7 @@ pub fn buildGlassPopover(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     btn.body.style.align_items = .center;
     btn.body.style.justify = .center;
     try btn.body.appendChild(a, try glassLabel(cx, "Details", 400, ui.Color.rgba(0, 0, 0, 255)));
-    btn.box.meta.ownership.meta.test_id = "story.glasspopover.button";
+    btn.box.setTestId("story.glasspopover.button");
     try pop.trigger.appendChild(a, btn.box);
     try stage.appendChild(a, pop.wrapper);
     try c.appendChild(a, stage);
@@ -2353,7 +2475,7 @@ pub fn buildGlassPopover(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     // (Transition.menu_fade); trigger button stays pressed while the menu is open.
     try c.appendChild(a, try labelNode(cx, "Menu: appears at once (no scale, no fade-in), fades out on dismiss; the trigger stays pressed while open"));
     const mstage = try ui.box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 480 }, .position = .relative, .background = ui.Color.rgba(128, 128, 128, 255), .padding = .{ .left = 108.25, .top = 108 } }, .{});
-    mstage.meta.ownership.meta.test_id = "story.glassmenu.stage";
+    mstage.setTestId("story.glassmenu.stage");
     const menu = try W.Popover(.{
         .position = .bottom_start,
         .trigger = .click,
@@ -2362,13 +2484,13 @@ pub fn buildGlassPopover(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         .exit_transition = .menu_fade,
         .flip = false,
     }).mount(scope, cx);
-    menu.chrome.meta.ownership.meta.test_id = "story.glassmenu.panel";
+    menu.chrome.setTestId("story.glassmenu.panel");
     {
         const panel = menu.chrome;
         panel.setBackground(ui.Color.rgba(0, 0, 0, 0));
         panel.style.border = .{ .overlay = true, .width = 0, .color = ui.Color.rgba(0, 0, 0, 0), .radius = 0 };
         panel.style.padding = ui.Padding.all(0);
-        panel.style.overflow_hidden = false;
+        panel.style.overflow = .visible;
         const ext = panel.style.ensureExtPanic(a);
         ext.clearShadows();
         ext.clip_shape = .none;
@@ -2389,11 +2511,9 @@ pub fn buildGlassPopover(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     mbtn.body.style.justify = .center;
     mbtn.body.style.gap = 6;
     try mbtn.body.appendChild(a, try glassLabel(cx, "Actions", 400, ui.Color.rgba(0, 0, 0, 255)));
-    var chev = ui.Style{};
-    chev.width = .{ .px = 10 };
-    chev.height = .{ .px = 10 };
+    const chev: ui.BoxStyle = .{ .width = .{ .px = 10 }, .height = .{ .px = 10 } };
     try mbtn.body.appendChild(a, try ui.iconTint(cx, ui.assets.common.chevron_down, ui.Color.rgba(0, 0, 0, 255), chev));
-    mbtn.box.meta.ownership.meta.test_id = "story.glassmenu.button";
+    mbtn.box.setTestId("story.glassmenu.button");
     try trig.appendChild(a, mbtn.box);
     try menu.trigger.appendChild(a, trig);
     // Button stays pressed while menu open (effect on Popover scope)
@@ -2498,7 +2618,7 @@ fn glassSplitMember(scope: *ui.Scope, cx: *ui.Cx, group: ui.widgets.glass_group.
     const e = try W.GlassShape(.{ .width = rect[2], .height = rect[3], .shape = shape, .padding = ui.Padding.all(0) }).mountIn(group, scope, cx);
     e.node.style.position = .absolute;
     (try e.node.style.ensureExtFallible(cx.allocator)).inset = .{ .left = .{ .px = rect[0] }, .top = .{ .px = rect[1] } };
-    e.node.meta.ownership.meta.test_id = test_id;
+    e.node.setTestId(test_id);
     return e;
 }
 pub fn buildGlassSplit(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
@@ -2509,7 +2629,7 @@ pub fn buildGlassSplit(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
 
     try c.appendChild(a, try labelNode(cx, "Toolbar expands into three capsules (Apple glassEffectID pattern: container spacing 24 = stack spacing, withAnimation)"));
     const stage1 = try glassSplitStage(cx, 140);
-    stage1.meta.ownership.meta.test_id = "story.glasssplit.stage1";
+    stage1.setTestId("story.glasssplit.stage1");
     const g1 = try W.GlassGroup(.{ .spacing = 24, .merge = .transitions, .width = 450, .height = 44 }).mountWithState(scope, cx);
     g1.container.style.position = .absolute;
     (try g1.container.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 95 }, .top = .{ .px = 48 } };
@@ -2524,7 +2644,7 @@ pub fn buildGlassSplit(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
 
     try c.appendChild(a, try labelNode(cx, "Card collapses into three floating bars (300x146 card -> 150x40 bars)"));
     const stage2 = try glassSplitStage(cx, 200);
-    stage2.meta.ownership.meta.test_id = "story.glasssplit.stage2";
+    stage2.setTestId("story.glasssplit.stage2");
     const g2 = try W.GlassGroup(.{ .spacing = 40, .merge = .transitions, .width = 480, .height = 170 }).mountWithState(scope, cx);
     g2.container.style.position = .absolute;
     (try g2.container.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 80 }, .top = .{ .px = 15 } };
@@ -2539,13 +2659,13 @@ pub fn buildGlassSplit(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
 
     const st = try cx.bindState(GlassSplitStory, .{ .cx = cx, .g1 = g1, .g2 = g2, .bars = bars, .cards = cards });
     const b1 = try W.Button(.{ .label = "Split toolbar", .on_click = cx.on(GlassSplitStory, st, GlassSplitStory.toggleBars) }).mount(scope, cx);
-    b1.meta.ownership.meta.test_id = "story.glasssplit.splitbtn";
+    b1.setTestId("story.glasssplit.splitbtn");
     try controls.appendChild(a, b1);
     const b2 = try W.Button(.{ .label = "Expand card", .on_click = cx.on(GlassSplitStory, st, GlassSplitStory.toggleCard) }).mount(scope, cx);
-    b2.meta.ownership.meta.test_id = "story.glasssplit.cardbtn";
+    b2.setTestId("story.glasssplit.cardbtn");
     try controls.appendChild(a, b2);
     const b3 = try W.Button(.{ .label = "Slow ×16", .on_click = cx.on(GlassSplitStory, st, GlassSplitStory.toggleSlow) }).mount(scope, cx);
-    b3.meta.ownership.meta.test_id = "story.glasssplit.slowbtn";
+    b3.setTestId("story.glasssplit.slowbtn");
     try controls.appendChild(a, b3);
     return c;
 }
@@ -2607,12 +2727,12 @@ pub fn buildGlassIslands(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             // window (96 at 37% white lifts sharp black to ~160, blur ~190, can't catch regression)
             .background = ui.Color.rgba(255, 255, 255, 40),
             .border = .{ .overlay = true, .width = 1, .color = ui.Color.rgba(255, 255, 255, 140), .radius = 12 },
-            .overflow_hidden = true,
+            .overflow = .hidden,
         }, .{});
         const ext = try island.style.ensureExtFallible(a);
         ext.corner_radius = ui.CornerRadius.uniform(12);
         ext.glass = .{ .backdrop_blur = 24, .glass_intensity = 0 };
-        island.meta.ownership.meta.test_id = "story.glassislands." ++ name;
+        island.setTestId("story.glassislands." ++ name);
 
         try island.appendChild(a, try ui.text(cx, "Island " ++ name, .{
             .font_size = 15,
@@ -2627,7 +2747,7 @@ pub fn buildGlassIslands(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             .background = ui.Color.rgba(24, 28, 40, 255),
         }, .{});
         (try slab.style.ensureExtFallible(a)).corner_radius = ui.CornerRadius.uniform(8);
-        slab.meta.ownership.meta.test_id = "story.glassislands." ++ name ++ ".slab";
+        slab.setTestId("story.glassislands." ++ name ++ ".slab");
         try island.appendChild(a, slab);
         try island.appendChild(a, try ui.text(cx, "content below the slab", .{
             .font_size = 12,
@@ -2692,181 +2812,143 @@ pub fn buildStack(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     }));
 }
 
-// -- Layout / Box Model --
-//
-// Not a decoration demo but a visual spec page for the layout engine. Fixed sizes and stable
-// test_id let manual screenshots and Harness geometry asserts share one tree, covering the CSS
-// padding-box absolute containing block, Flex/Grid out-of-flow, size modes, margin/gap and
-// overflow.
+// -- Layout / Box Model (Pencil P2hzl) --
+// The diagrams use real layout and preserve the Harness anchors for the geometry checks.
 const layout_col = struct {
-    const surface = ui.Color.rgba(248, 250, 252, 255);
-    const line = ui.Color.rgba(148, 163, 184, 255);
-    const padding = ui.Color.rgba(254, 243, 199, 255);
-    const content = ui.Color.rgba(219, 234, 254, 255);
-    const flow = ui.Color.rgba(37, 99, 235, 255);
-    const flow_alt = ui.Color.rgba(14, 116, 144, 255);
-    const absolute = ui.Color.rgba(225, 29, 72, 255);
-    const stretch = ui.Color.rgba(22, 163, 74, 210);
-    const guide = ui.Color.rgba(100, 116, 139, 150);
-    const ink_on_color = ui.Color.rgba(255, 255, 255, 255);
-    const violet = ui.Color.rgba(124, 58, 237, 255);
+    const surface = ui.arb.hex(0xF8F9FB);
+    const line = ui.arb.hex(0xE8EBF0);
+    const content = ui.arb.hex(0xEAEDFD);
+    const content_border = ui.arb.hex(0xB5BEF5);
+    const neutral = ui.arb.hex(0xEFEFF1);
+    const danger = ui.arb.hex(0xFEF2F2);
+    const guide = ui.arb.hex(0xD4D4D8);
+    const accent_ink = ui.arb.hex(0x3F4BBC);
+    const neutral_ink = ui.arb.hex(0x5C5C64);
+    const danger_ink = ui.arb.hex(0xDC2626);
 };
 
 const LayoutS = struct {
-    fn page(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .gap = 22, .width = .{ .px = 720 } };
+    const page = ui.css(.{ .width = .fill, .max_width = 960, .align_self = .stretch, .gap = 32 });
+    const header = ui.css(.{ .width = .fill, .gap = 8 });
+    const eyebrow = ui.css(.{ .font_size = .xs, .font_weight = 600, .color = .accent });
+    const title = ui.css(.{ .font_size = .xxxl, .font_weight = 600, .color = .fg_primary, .width = .fill, .wrap = .word_break });
+    const intro = ui.css(.{ .font_size = .md, .color = .fg_secondary, .width = .fill, .wrap = .word_break });
+    const section = ui.css(.{
+        .width = .fill,
+        .gap = 16,
+        .padding = .{ .top = 24 },
+        .border_top_width = 1,
+        .border_color = .border,
+    });
+    const sectionTitle = ui.css(.{ .font_size = .lg, .font_weight = 600, .color = .fg_primary, .width = .fill, .wrap = .word_break });
+    const sectionDetail = ui.css(.{ .font_size = .sm, .color = .fg_secondary, .width = .fill, .wrap = .word_break });
+    const footnote = ui.css(.{ .font_size = .xs, .color = .fg_tertiary, .width = .fill, .wrap = .word_break });
+    const samples = ui.css(.{ .width = .fill, .gap = 16, .flex_wrap = .wrap, .align_items = .start });
+    const sample = ui.css(.{ .width = .{ .grow = .{ .min = 280 } }, .flex_basis = 280, .gap = 8 });
+    const compactSample = ui.css(.{ .width = .{ .grow = .{ .min = 160 } }, .flex_basis = 160, .gap = 8 });
+    const grow = ui.css(.{ .width = .fill });
+    const fit = ui.css(.{ .width = .fit });
+    const listSplit = ui.css(.{ .width = .fill, .gap = 32, .flex_wrap = .wrap, .align_items = .start });
+    const listViewport = ui.css(.{ .width = .{ .grow = .{ .min = 280, .max = 460 } }, .flex_basis = 400 });
+    const listFrame = ui.css(.{ .width = .fill, .background = .bg_primary, .border_overlay = true, .border_width = 1, .border_color = .border, .corner_radius = 4 });
+    const listSteps = ui.css(.{ .width = .{ .grow = .{ .min = 240 } }, .flex_basis = 240, .gap = 16 });
+    const listStep = ui.css(.{ .width = .fill, .gap = 12, .align_items = .start });
+    const stepText = ui.css(.{ .width = .fill, .min_width = 0, .gap = 2 });
+    const stepTitle = ui.css(.{ .font_size = .md, .font_weight = 600, .color = .fg_primary });
+    const listIndexBox = ui.css(.{ .width = 20, .flex_shrink = 0 });
+    const listTextBox = ui.css(.{ .width = .fill, .min_width = 0 });
+    const listText = ui.css(.{ .font_size = .md, .line_height = 1.45, .color = .fg_primary, .wrap = .word_break });
+    const listHighlight = ui.css(.{ .color = .accent });
+    const listRow = ui.css(.{ .width = .fill, .gap = 12, .padding = .{ .x = 12, .y = 8 }, .border_overlay = true, .border_bottom_width = 1, .border_color = .border });
+    const listSelected = ui.css(.{ .background = .selection_bg });
+
+    fn listIndex(t: *const ui.theme.Values) ui.TextStyle {
+        return .{ .font_size = t.tokens.font_size.xs, .color = t.tokens.color.fg_tertiary, .use_monospace_font = true };
     }
-    fn coverage(_: *const ui.theme.Values) ui.BoxStyle {
+
+    fn arena(height: f32, padding: Padding) ui.BoxStyle {
         return .{
-            .width = .{ .px = 700 },
-            .gap = 4,
-            .padding = Padding.all(14),
-            .background = layout_col.surface,
-            .border = .{ .overlay = true, .width = 1, .color = layout_col.line, .radius = 8 },
-        };
-    }
-    fn coverageTitle(t: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 13, .font_weight = 700, .color = t.tokens.color.fg_primary };
-    }
-    fn sectionTitle(t: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 15, .font_weight = 700, .color = t.tokens.color.fg_primary };
-    }
-    fn sectionDetail(t: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 12, .color = t.tokens.color.fg_secondary };
-    }
-    fn badgeText(_: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 11, .font_weight = 650, .color = layout_col.ink_on_color };
-    }
-    fn arena(width: f32, height: f32, padding: Padding) ui.BoxStyle {
-        return .{
-            .width = .{ .px = width },
-            .height = .{ .px = height },
+            .width = .{ .grow = .{} },
+            .height = .fixed(height),
+            .flex_shrink = 0,
             .position = .relative,
             .padding = padding,
-            .background = layout_col.padding,
-            .border = .{ .overlay = true, .width = 1, .color = layout_col.line, .radius = 8 },
-            .overflow_hidden = true,
+            .background = layout_col.surface,
+            .border = .{ .overlay = true, .width = 1, .color = layout_col.line, .radius = 6 },
         };
     }
     fn contentGuide(_: *const ui.theme.Values) ui.BoxStyle {
         return .{
-            .position = .absolute,
             .width = .{ .grow = .{} },
             .height = .{ .grow = .{} },
             .justify = .center,
             .align_items = .center,
             .background = layout_col.content,
-            .border = .{ .overlay = true, .width = 1, .color = ui.Color.rgba(96, 165, 250, 255), .radius = 4 },
+            .border = .{ .overlay = true, .width = 1, .color = layout_col.content_border, .radius = 4 },
         };
     }
-    fn contentGuideText(_: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 12, .font_weight = 650, .color = ui.Color.rgba(30, 64, 175, 255) };
-    }
-    fn vguide(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .position = .absolute, .width = .{ .px = 1 }, .height = .{ .grow = .{} }, .background = layout_col.guide };
-    }
-    fn hguide(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .position = .absolute, .width = .{ .grow = .{} }, .height = .{ .px = 1 }, .background = layout_col.guide };
-    }
-    fn stretchChild(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{
-            .position = .absolute,
-            .width = .{ .grow = .{} },
-            .height = .{ .grow = .{} },
-            .justify = .center,
-            .align_items = .center,
-            .background = layout_col.stretch,
-            .border = .{ .radius = 5 },
-        };
-    }
-    fn stretchText(_: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 12, .font_weight = 650, .color = layout_col.ink_on_color };
-    }
+    const guideText = ui.css(.{ .font_size = .xs, .color = layout_col.accent_ink });
+    const vguide = ui.BoxStyle{
+        .position = .absolute,
+        .inset = .{ .left = .{ .percent = 25 }, .top = .{ .px = 0 }, .bottom = .{ .px = 0 } },
+        .width = .fixed(1),
+        .height = .{ .grow = .{} },
+        .background = layout_col.guide,
+    };
+    const hguide = ui.BoxStyle{
+        .position = .absolute,
+        .inset = .{ .top = .{ .percent = 50 }, .left = .{ .px = 0 }, .right = .{ .px = 0 } },
+        .height = .fixed(1),
+        .width = .{ .grow = .{} },
+        .background = layout_col.guide,
+    };
+
     fn flexParent(_: *const ui.theme.Values) ui.BoxStyle {
-        var s = arena(342, 170, Padding.all(20));
+        var s = arena(110, Padding.all(20));
         s.gap = 12;
         s.align_items = .center;
         return s;
     }
     fn sizingParent(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{
-            .width = .{ .px = 700 },
-            .height = .{ .px = 100 },
-            .align_items = .center,
-            .gap = 10,
-            .padding = Padding.all(20),
-            .background = layout_col.content,
-            .border = .{ .overlay = true, .width = 1, .color = layout_col.line, .radius = 8 },
-        };
+        var s = arena(100, Padding.all(20));
+        s.align_items = .center;
+        s.gap = 10;
+        return s;
     }
-    fn grow(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .width = .{ .grow = .{} } };
-    }
-    fn absolute(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .position = .absolute };
-    }
-    /// Absolute position + four-edge offset
     fn absAt(inset: ui.Inset) ui.BoxStyle {
         return .{ .position = .absolute, .inset = inset };
     }
-    /// Offset only (position from same-group style)
-    fn at(inset: ui.Inset) ui.BoxStyle {
-        return .{ .inset = inset };
-    }
-    fn fit(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .width = .{ .fit = .{} } };
-    }
-    /// flex.grow badge: grow + right margin 10 (rest edge stay 0)
-    fn growMarginRight(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .width = .{ .grow = .{} }, .margin = .{ .right = 10 } };
-    }
 };
 
-const LayoutBadge = struct { txt: []const u8, w: f32, h: f32, bg: ui.Color };
+const LayoutBadge = struct {
+    txt: []const u8,
+    w: f32,
+    h: f32,
+    tone: enum { neutral, accent, danger },
+};
 
-/// Color block badge (fixed size + center white text): component form, outer layer via
-/// attrs stack position and test_id.
 fn layoutBadgeView(p: LayoutBadge, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
+    const bg, const ink = switch (p.tone) {
+        .neutral => .{ layout_col.neutral, layout_col.neutral_ink },
+        .accent => .{ layout_col.content, layout_col.accent_ink },
+        .danger => .{ layout_col.danger, layout_col.danger_ink },
+    };
     return v.render(scope, cx, v.box(.{ .style = ui.BoxStyle{
-        .width = .{ .px = p.w },
-        .height = .{ .px = p.h },
+        .width = .fixed(p.w),
+        .height = .fixed(p.h),
         .justify = .center,
         .align_items = .center,
-        .background = p.bg,
-        .border = .{ .radius = 5 },
-    } }, v.text(.{ .style = LayoutS.badgeText }, p.txt)));
+        .background = bg,
+        .border = .{ .overlay = true, .radius = 4, .width = if (p.tone == .accent) 1 else 0, .color = layout_col.content_border },
+    } }, v.text(.{ .style = .{ .font_size = ui.arb.px(11), .color = ink } }, p.txt)));
 }
 
-fn layoutBadge(txt: []const u8, w: f32, h: f32, bg: ui.Color) v.ComponentOf(layoutBadgeView) {
-    return v.component(layoutBadgeView, LayoutBadge{ .txt = txt, .w = w, .h = h, .bg = bg });
-}
-
-const LayoutSection = struct { title: []const u8, detail: []const u8 };
-
-fn layoutSectionView(p: LayoutSection, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
-    return v.render(scope, cx, v.col(.{ .style = S.stack(3) }, .{
-        v.text(.{ .style = LayoutS.sectionTitle }, p.title),
-        v.text(.{ .style = LayoutS.sectionDetail }, p.detail),
-    }));
-}
-
-fn layoutSection(title: []const u8, detail: []const u8) v.ComponentOf(layoutSectionView) {
-    return v.component(layoutSectionView, LayoutSection{ .title = title, .detail = detail });
-}
-
-fn layoutGridPanel(_: *const ui.theme.Values) ui.BoxStyle {
-    return .{
-        .width = .{ .px = 342 },
-        .height = .{ .px = 170 },
-        .padding = Padding.all(20),
-        .background = layout_col.padding,
-        .border = .{ .overlay = true, .width = 1, .color = layout_col.line, .radius = 8 },
-        .align_items = .center,
-    };
+fn layoutBadge(txt: []const u8, w: f32, h: f32, tone: @FieldType(LayoutBadge, "tone")) v.ComponentOf(layoutBadgeView) {
+    return v.component(layoutBadgeView, .{ .txt = txt, .w = w, .h = h, .tone = tone });
 }
 
 const layout_grid_columns = [_]ui.GridTrackSize{ .{ .px = 70 }, .{ .fr = 1 }, .{ .fr = 2 } };
-const layout_grid_rows = [_]ui.GridTrackSize{.{ .px = 52 }};
+const layout_grid_rows = [_]ui.GridTrackSize{.{ .px = 50 }};
 
 const JustifySpec = struct { justify: ui.JustifyContent, name: []const u8 };
 const layout_justify = [_]JustifySpec{
@@ -2876,10 +2958,10 @@ const layout_justify = [_]JustifySpec{
 };
 
 fn justifySampleView(spec: JustifySpec, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
-    return v.render(scope, cx, v.col(.{ .style = S.stack(5) }, .{
+    return v.render(scope, cx, v.col(.{ .style = LayoutS.compactSample }, .{
         label(spec.name),
         v.row(.{ .style = ui.BoxStyle{
-            .width = .{ .px = 220 },
+            .width = .{ .grow = .{} },
             .height = .{ .px = 92 },
             .justify = spec.justify,
             .align_items = .center,
@@ -2888,8 +2970,8 @@ fn justifySampleView(spec: JustifySpec, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node 
             .background = layout_col.content,
             .border = .{ .overlay = true, .width = 1, .color = layout_col.line, .radius = 8 },
         } }, .{
-            layoutBadge("1", 36, 30, layout_col.flow),
-            layoutBadge("2", 36, 30, layout_col.flow_alt),
+            layoutBadge("1", 36, 30, .neutral),
+            layoutBadge("2", 36, 30, .accent),
         }),
     }));
 }
@@ -2905,17 +2987,18 @@ const layout_overflow = [_]OverflowSpec{
 };
 
 fn overflowSampleView(spec: OverflowSpec, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
-    return v.render(scope, cx, v.col(.{ .style = S.stack(5) }, .{
+    return v.render(scope, cx, v.col(.{ .style = LayoutS.sample }, .{
         label(spec.name),
         v.box(.{ .style = ui.BoxStyle{
-            .width = .{ .px = 342 },
+            .width = .{ .grow = .{} },
+            .margin = .{ .right = 38 },
             .height = .{ .px = 110 },
             .position = .relative,
             .padding = Padding.all(12),
             .background = layout_col.surface,
             .border = .{ .overlay = true, .width = 1, .color = layout_col.line, .radius = 8 },
-            .overflow_hidden = spec.clipped,
-        } }, v.attrs(.{ .style = LayoutS.absAt(.{ .left = .{ .px = 280 }, .top = .{ .px = 55 } }) }, layoutBadge("100 × 60", 100, 60, layout_col.absolute))),
+            .overflow = if (spec.clipped) .hidden else .visible,
+        } }, v.attrs(.{ .style = LayoutS.absAt(.{ .right = .{ .px = -38 }, .top = .{ .px = 55 } }) }, layoutBadge("100 × 60", 100, 60, .danger))),
     }));
 }
 
@@ -2923,95 +3006,207 @@ fn overflowSample(spec: OverflowSpec) v.ComponentOf(overflowSampleView) {
     return v.component(overflowSampleView, spec);
 }
 
+const layout_list_copy = [_][]const u8{
+    "Short",
+    "A medium line of explanatory text that wraps onto two rows.",
+    "Very short",
+    "This row is clearly longer: the hard part of a dynamic-height virtual list is that a row only knows its height after it has taken part in layout, yet virtual scrolling wants every row's position before painting.",
+    "Medium: wrapping makes this one taller.",
+    "One line",
+    "Short",
+};
+
+fn layoutListRow(index: usize, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
+    const id: ?[]const u8 = switch (index) {
+        0 => "story.layoutbox.list.short",
+        3 => "story.layoutbox.list.long",
+        4 => "story.layoutbox.list.after-long",
+        else => null,
+    };
+    return v.render(scope, cx, v.row(.{ .test_id = id, .style = .{ LayoutS.listRow, v.when(index == 3, LayoutS.listSelected) } }, .{
+        v.text(.{ .box = LayoutS.listIndexBox, .style = LayoutS.listIndex }, v.fmt("#{d}", .{index})),
+        v.text(.{ .box = LayoutS.listTextBox, .style = .{ LayoutS.listText, v.when(index == 3, LayoutS.listHighlight) } }, layout_list_copy[index % layout_list_copy.len]),
+    }));
+}
+
+fn layoutListLabel(index: usize, buf: []u8, _: ?*anyopaque) []const u8 {
+    return std.fmt.bufPrint(buf, "#{d} {s}", .{ index, layout_list_copy[index % layout_list_copy.len] }) catch "";
+}
+
+const LayoutListResize = struct {
+    cx: *ui.Cx,
+    list: *W.virtual_list.VirtualListState,
+    width: f32 = 0,
+    remeasure: bool = false,
+
+    fn afterLayout(ctx: *anyopaque, _: u8, last_round: bool) ui.AfterLayoutResult {
+        const self: *LayoutListResize = @ptrCast(@alignCast(ctx));
+        if (self.remeasure) {
+            self.remeasure = false;
+            self.list.updateVisibleItems();
+            return .done;
+        }
+        const width = self.list.container_node.rectFromWorldOrFallback().w;
+        if (width <= 0 or width == self.width) return .done;
+        if (self.width == 0) {
+            self.width = width;
+            return .done;
+        }
+        if (last_round) {
+            self.cx.needs_redraw = true;
+            return .done;
+        }
+        // Previously measured slots have fixed heights. Give the wrapped text
+        // a fresh fit pass before recording heights at the new width.
+        self.width = width;
+        self.remeasure = true;
+        W.virtual_list.invalidateAllMeasurements(self.list);
+        for (self.list.content_node.children.items) |slot| slot.markLayoutDirty();
+        return .needs_layout;
+    }
+
+    fn detach(self: *LayoutListResize) void {
+        self.cx.removeAfterLayoutHook(self);
+    }
+};
+
+fn mountLayoutList(scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
+    const result = try W.VirtualList(.{
+        .item_count = 200,
+        .measure_items = true,
+        .estimate_item_height = 32,
+        .height = 300,
+        .item_label_fn = layoutListLabel,
+    }).mountScoped(scope, cx, null, struct {
+        fn row(node: *ui.Node, index: usize, row_scope: *ui.Scope, row_cx: *ui.Cx, _: ?*anyopaque) void {
+            v.renderInto(row_scope, row_cx, node, layoutListRow, {}, .{index}, "Box model virtual list row") catch {
+                _ = W.virtual_list.markPoolNodeRenderIncomplete(node);
+            };
+        }
+    }.row);
+    errdefer cx.freeNode(result.container);
+    const list_scope = result.state.scope;
+    const resize = try list_scope.createState(LayoutListResize, .{ .cx = cx, .list = result.state });
+    try list_scope.onCleanup(LayoutListResize, resize, LayoutListResize.detach);
+    try cx.addAfterLayoutHook(resize, LayoutListResize.afterLayout);
+    return result.container;
+}
+
+const LayoutListStep = struct { number: []const u8, title: []const u8, detail: []const u8 };
+const layout_list_steps = [_]LayoutListStep{
+    .{ .number = "1", .title = "Estimate", .detail = "Unmeasured rows reserve estimated_height (32) so the scroll extent exists before first paint." },
+    .{ .number = "2", .title = "Measure", .detail = "Visible rows lay out; the hook records their real height in the same frame (layout → hook → layout)." },
+    .{ .number = "3", .title = "Back-fill", .detail = "Offsets after a changed row shift; total extent updates without a second frame." },
+    .{ .number = "4", .title = "Anchor", .detail = "The first visible row keeps its screen position as scroll_y absorbs the height change above it." },
+};
+
+fn layoutListStep(p: LayoutListStep) v.ComponentOf(layoutListStepView) {
+    return v.component(layoutListStepView, p);
+}
+
+fn layoutListStepView(p: LayoutListStep, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
+    return v.render(scope, cx, v.row(.{ .style = LayoutS.listStep }, .{
+        v.box(.{ .style = ui.css(.{ .width = 20, .height = 20, .background = layout_col.content, .corner_radius = 10, .align_items = .center, .justify = .center }) }, v.text(.{ .style = LayoutS.guideText }, p.number)),
+        v.col(.{ .style = LayoutS.stepText }, .{
+            v.text(.{ .style = LayoutS.stepTitle }, p.title),
+            v.text(.{ .style = LayoutS.sectionDetail }, p.detail),
+        }),
+    }));
+}
+
 pub fn buildLayoutBoxModel(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const L = LayoutS;
     return v.render(scope, cx, v.col(.{ .style = L.page }, .{
-        // Coverage matrix written at page top, screenshot itself serves manual acceptance
-        // checklist.
-        v.col(.{ .style = L.coverage }, .{
-            v.text(.{ .style = L.coverageTitle }, "Coverage matrix"),
-            label("padding / border / content · px / fit / percent / grow · margin / gap"),
-            label("row / justify / align · Grid px + fr · absolute inset / percent / stretch · overflow clip"),
+        v.col(.{ .style = L.header }, .{
+            v.text(.{ .style = L.eyebrow }, "08B / LAYOUT · SUPPLEMENT"),
+            v.text(.{ .style = L.title }, "Box model · dynamic lists · scrolling"),
+            v.text(.{ .style = L.intro }, "The padding-box contract, percentage and stretch insets, flex vs grid tracks, measured variable-height rows and native scroll boundaries."),
         }),
-
-        // 1) CSS padding-box anatomy. Parent 700x180, asymmetric padding L32/R44/T28/B20.
-        // Absolute right:0/bottom:0 must touch padding edge (Zenit border paint-only, so edge
-        // matches local rect edge).
-        layoutSection("1. Padding-box anatomy + absolute edges", "amber = padding box · blue = content box · red = right:0 / bottom:0 · navy = content edge"),
-        v.box(.{ .style = L.arena(700, 180, .{ .left = 32, .right = 44, .top = 28, .bottom = 20 }), .test_id = "story.layoutbox.absolute.parent" }, .{
-            v.box(.{ .style = .{ L.contentGuide, L.at(.{ .left = .{ .px = 32 }, .right = .{ .px = 44 }, .top = .{ .px = 28 }, .bottom = .{ .px = 20 } }) }, .test_id = "story.layoutbox.absolute.content-guide" }, v.text(.{ .style = L.contentGuideText }, "content 624 × 132")),
-            v.attrs(.{ .test_id = "story.layoutbox.absolute.origin", .style = L.absAt(.{ .left = .{ .px = 0 }, .top = .{ .px = 0 } }) }, layoutBadge("0,0", 38, 26, layout_col.stretch)),
-            v.attrs(.{ .test_id = "story.layoutbox.absolute.outer-edge", .style = L.absAt(.{ .right = .{ .px = 0 }, .bottom = .{ .px = 0 } }) }, layoutBadge("edge", 44, 30, layout_col.absolute)),
-            v.attrs(.{ .test_id = "story.layoutbox.absolute.content-edge", .style = L.absAt(.{ .right = .{ .px = 44 }, .bottom = .{ .px = 20 } }) }, layoutBadge("content", 58, 30, layout_col.flow)),
-        }),
-        label("Expected: content=(32,28 624×132), red right/bottom gap=0, navy right gap=44 bottom gap=20"),
-
-        // 2) Percentage resolution and double-sided grow stretch.
-        layoutSection("2. Percentage inset + double-sided stretch", "Percentages resolve against the full padding box; left+right/top+bottom constrain grow size."),
-        v.row(.{ .style = S.line(16) }, .{
-            v.col(.{ .style = S.stack(6) }, .{
-                label("left:25% · top:50% → (85.5, 75)"),
-                v.box(.{ .style = L.arena(342, 150, Padding.all(20)), .test_id = "story.layoutbox.percent.parent" }, .{
-                    v.box(.{ .style = .{ L.vguide, L.at(.{ .left = .{ .px = 85.5 } }) } }, {}),
-                    v.box(.{ .style = .{ L.hguide, L.at(.{ .top = .{ .px = 75 } }) } }, {}),
-                    v.attrs(.{ .test_id = "story.layoutbox.percent.marker", .style = L.absAt(.{ .left = .{ .percent = 25 }, .top = .{ .percent = 50 } }) }, layoutBadge("25/50", 52, 28, layout_col.absolute)),
+        v.col(.{ .style = L.section }, .{
+            v.text(.{ .style = L.sectionTitle }, "Layout / Box model"),
+            v.text(.{ .style = L.sectionDetail }, "padding / border / content · px / fit / percent / grow · gap · justify / align · grid px + fr · absolute inset · overflow clip"),
+            v.text(.{ .style = L.sectionDetail }, "1 · Padding-box anatomy + absolute edges · stage = padding box · tinted = content box · absolute children resolve against the padding box"),
+            v.col(.{ .style = L.arena(180, Padding.symmetric(28, 32)), .test_id = "story.layoutbox.absolute.parent" }, .{
+                v.box(.{ .style = L.contentGuide, .test_id = "story.layoutbox.absolute.content-guide" }, v.text(.{ .style = L.guideText }, "content box · padding 28 / 32")),
+                v.attrs(.{ .test_id = "story.layoutbox.absolute.origin", .style = L.absAt(.{ .left = .{ .px = 0 }, .top = .{ .px = 0 } }) }, layoutBadge("0,0", 38, 20, .accent)),
+                v.attrs(.{ .test_id = "story.layoutbox.absolute.outer-edge", .style = L.absAt(.{ .right = .{ .px = 0 }, .bottom = .{ .px = 0 } }) }, layoutBadge("right:0 · bottom:0", 112, 20, .accent)),
+                v.attrs(.{ .test_id = "story.layoutbox.absolute.content-edge", .style = L.absAt(.{ .right = .{ .px = 32 }, .bottom = .{ .px = 28 } }) }, layoutBadge("content edge", 82, 20, .neutral)),
+            }),
+            v.row(.{ .style = L.samples }, .{
+                v.col(.{ .style = L.sample }, .{
+                    v.text(.{ .style = L.sectionDetail }, "2 · left 25% · top 50%"),
+                    v.box(.{ .style = L.arena(150, Padding.all(20)), .test_id = "story.layoutbox.percent.parent" }, .{
+                        v.box(.{ .style = L.vguide }, {}),
+                        v.box(.{ .style = L.hguide }, {}),
+                        v.box(.{
+                            .test_id = "story.layoutbox.percent.marker",
+                            .style = .{ L.absAt(.{ .left = .{ .percent = 25 }, .top = .{ .percent = 50 } }), ui.css(.{ .padding = .{ .top = 6, .left = 6 } }) },
+                        }, layoutBadge("25 / 50", 63, 20, .accent)),
+                    }),
+                }),
+                v.col(.{ .style = L.sample }, .{
+                    v.text(.{ .style = L.sectionDetail }, "L14 / R22 / T18 / B12 + grow"),
+                    v.box(.{ .style = L.arena(150, Padding.all(20)), .test_id = "story.layoutbox.stretch.parent" }, v.box(.{
+                        .style = .{ L.contentGuide, L.absAt(.{ .left = .{ .px = 14 }, .right = .{ .px = 22 }, .top = .{ .px = 18 }, .bottom = .{ .px = 12 } }) },
+                        .test_id = "story.layoutbox.stretch.child",
+                    }, v.text(.{ .style = L.guideText }, "grow fills the inset"))),
                 }),
             }),
-            v.col(.{ .style = S.stack(6) }, .{
-                label("L14 / R22 / T18 / B12 + grow"),
-                v.box(.{ .style = L.arena(342, 150, .{ .left = 26, .right = 12, .top = 10, .bottom = 22 }), .test_id = "story.layoutbox.stretch.parent" }, v.box(.{ .style = .{ L.stretchChild, L.at(.{ .left = .{ .px = 14 }, .right = .{ .px = 22 }, .top = .{ .px = 18 }, .bottom = .{ .px = 12 } }) }, .test_id = "story.layoutbox.stretch.child" }, v.text(.{ .style = L.stretchText }, "306 × 120"))),
-            }),
-        }),
-
-        // 3) Flex and Grid both keep absolute children out of normal placement,
-        // while using the same padding-box containing block for inset resolution.
-        layoutSection("3. Flex vs Grid: in-flow content and out-of-flow absolute", "Flow items start at padding.left; the red absolute marker consumes no gap, track, or flex space."),
-        v.row(.{ .style = S.line(16) }, .{
-            v.col(.{ .style = S.stack(6) }, .{
-                label("Flex row · padding 20 · gap 12 · margins on B"),
-                v.row(.{ .style = L.flexParent, .test_id = "story.layoutbox.flex.parent" }, .{
-                    v.attrs(.{ .test_id = "story.layoutbox.flex.a" }, layoutBadge("A 64", 64, 56, layout_col.flow)),
-                    v.attrs(.{ .test_id = "story.layoutbox.flex.b", .style = .{ .margin = .{ .left = 8, .right = 6, .top = 0, .bottom = 0 } } }, layoutBadge("B +m", 64, 56, layout_col.flow_alt)),
-                    v.attrs(.{ .test_id = "story.layoutbox.flex.grow", .style = L.growMarginRight }, layoutBadge("grow", 10, 56, layout_col.violet)),
-                    v.attrs(.{ .test_id = "story.layoutbox.flex.absolute", .style = L.absAt(.{ .right = .{ .px = 0 }, .top = .{ .px = 0 } }) }, layoutBadge("abs", 34, 34, layout_col.absolute)),
+            v.row(.{ .style = L.samples }, .{
+                v.col(.{ .style = L.sample }, .{
+                    v.text(.{ .style = L.sectionDetail }, "3 · Flex row · padding 20 · gap 12 · margin on B"),
+                    v.row(.{ .style = L.flexParent, .test_id = "story.layoutbox.flex.parent" }, .{
+                        v.attrs(.{ .test_id = "story.layoutbox.flex.a" }, layoutBadge("A 64", 64, 50, .neutral)),
+                        v.attrs(.{ .test_id = "story.layoutbox.flex.b", .style = .{ .margin = .{ .left = 8, .right = 8 } } }, layoutBadge("B +m", 64, 50, .accent)),
+                        v.attrs(.{ .test_id = "story.layoutbox.flex.grow", .style = L.grow }, layoutBadge("grow", 10, 50, .neutral)),
+                        v.attrs(.{ .test_id = "story.layoutbox.flex.absolute", .style = L.absAt(.{ .right = .{ .px = 6 }, .top = .{ .px = 6 } }) }, layoutBadge("abs", 36, 20, .danger)),
+                    }),
+                }),
+                v.col(.{ .style = L.sample }, .{
+                    v.text(.{ .style = L.sectionDetail }, "Grid · 70px / 1fr / 2fr · gap 8"),
+                    v.grid(.{
+                        .columns = &layout_grid_columns,
+                        .rows = &layout_grid_rows,
+                        .column_gap = 8,
+                        .style = L.arena(110, Padding.symmetric(30, 20)),
+                        .test_id = "story.layoutbox.grid.parent",
+                    }, .{
+                        v.attrs(.{ .test_id = "story.layoutbox.grid.a", .style = L.grow }, layoutBadge("70px", 10, 50, .neutral)),
+                        v.attrs(.{ .test_id = "story.layoutbox.grid.b", .style = L.grow }, layoutBadge("1fr", 10, 50, .accent)),
+                        v.attrs(.{ .test_id = "story.layoutbox.grid.c", .style = L.grow }, layoutBadge("2fr", 10, 50, .accent)),
+                        v.attrs(.{ .test_id = "story.layoutbox.grid.absolute", .style = L.absAt(.{ .right = .{ .px = 0 }, .bottom = .{ .px = 0 } }) }, layoutBadge("abs", 36, 20, .danger)),
+                    }),
                 }),
             }),
-            v.col(.{ .style = S.stack(6) }, .{
-                label("Grid · 70px / 1fr / 2fr · gap 8"),
-                v.grid(.{
-                    .columns = &layout_grid_columns,
-                    .rows = &layout_grid_rows,
-                    .column_gap = 8,
-                    .style = layoutGridPanel,
-                    .test_id = "story.layoutbox.grid.parent",
-                }, .{
-                    v.attrs(.{ .test_id = "story.layoutbox.grid.a", .style = LayoutS.grow }, layoutBadge("70px", 10, 52, layout_col.flow)),
-                    v.attrs(.{ .test_id = "story.layoutbox.grid.b", .style = LayoutS.grow }, layoutBadge("1fr", 10, 52, layout_col.flow_alt)),
-                    v.attrs(.{ .test_id = "story.layoutbox.grid.c", .style = LayoutS.grow }, layoutBadge("2fr", 10, 52, layout_col.violet)),
-                    v.attrs(.{ .test_id = "story.layoutbox.grid.absolute", .style = LayoutS.absAt(.{ .right = .{ .px = 0 }, .bottom = .{ .px = 0 } }) }, layoutBadge("abs", 34, 34, layout_col.absolute)),
-                }),
+            v.text(.{ .style = L.footnote }, "Absolute children consume no gap, track or flex space; in-flow items start at padding.left."),
+        }),
+        v.col(.{ .style = L.section }, .{
+            v.text(.{ .style = L.sectionTitle }, "VirtualList · dynamic height"),
+            v.text(.{ .style = L.sectionDetail }, "measure_items: rows start at an estimate, real height is written back after layout, and scroll position is compensated to keep the reading line in place."),
+            v.row(.{ .style = L.listSplit }, .{
+                v.box(.{ .style = L.listViewport }, v.attrs(.{ .style = L.listFrame, .test_id = "story.layoutbox.list" }, v.component(mountLayoutList, {}))),
+                v.col(.{ .style = L.listSteps }, v.list(&layout_list_steps, layoutListStep)),
             }),
         }),
-
-        // 4) Sizing modes share the parent's content width, while the parent still
-        // owns padding. This row makes px/percent/fit/grow contributions visible.
-        layoutSection("4. Sizing modes inside one Flex row", "Parent 700 wide, padding 20 → content 660. The 20% item is 132 wide; grow receives the remainder."),
-        v.row(.{ .style = L.sizingParent, .test_id = "story.layoutbox.sizing.parent" }, .{
-            v.attrs(.{ .test_id = "story.layoutbox.sizing.px" }, layoutBadge("px 80", 80, 44, layout_col.flow)),
-            v.attrs(.{ .test_id = "story.layoutbox.sizing.percent", .style = .{ .width = .{ .percent = 20 } } }, layoutBadge("20%", 10, 44, layout_col.flow_alt)),
-            v.attrs(.{ .test_id = "story.layoutbox.sizing.fit", .style = L.fit }, layoutBadge("fit content", 10, 44, layout_col.violet)),
-            v.attrs(.{ .test_id = "story.layoutbox.sizing.grow", .style = L.grow }, layoutBadge("grow", 10, 44, layout_col.stretch)),
+        v.col(.{ .style = L.section }, .{
+            v.text(.{ .style = L.sectionTitle }, "Scrolling · wheel, trackpad, nested"),
+            v.text(.{ .style = L.sectionDetail }, "Logical-point deltas · sideways scroll on a horizontal rail · nested lists scroll inner first, then hand off to the parent at the edge · readout shows what the platform delivers"),
+            v.component(@import("scrolling_story.zig").buildSupplement, {}),
         }),
-
-        // 5) Main-axis distribution and cross-axis alignment. Each sample uses the
-        // same content width, so start/center/end drift is immediately visible.
-        layoutSection("5. Flex distribution: justify + align + gap", "Three identical 220×92 parents; only justify changes. Cross axis stays centered."),
-        v.row(.{ .style = S.line(16) }, v.list(&layout_justify, justifySample)),
-
-        // 6) Overflow is part of the box model contract. Same overflowing absolute
-        // child in both arenas; only the left parent clips at its padding-box edge.
-        layoutSection("6. Overflow clipping", "The rose block starts at (280,55), size 100×60. Left clips; right remains visible."),
-        v.row(.{ .style = S.line(16) }, v.list(&layout_overflow, overflowSample)),
+        v.col(.{ .style = L.section }, .{
+            v.text(.{ .style = L.sectionTitle }, "More box-model examples"),
+            v.text(.{ .style = L.sectionDetail }, "Sizing modes · the percentage uses the content width and grow receives the remainder."),
+            v.row(.{ .style = L.sizingParent, .test_id = "story.layoutbox.sizing.parent" }, .{
+                v.attrs(.{ .test_id = "story.layoutbox.sizing.px" }, layoutBadge("px 80", 80, 44, .neutral)),
+                v.attrs(.{ .test_id = "story.layoutbox.sizing.percent", .style = .{ .width = .{ .percent = 20 } } }, layoutBadge("20%", 10, 44, .accent)),
+                v.attrs(.{ .test_id = "story.layoutbox.sizing.fit", .style = L.fit }, layoutBadge("fit content", 10, 44, .neutral)),
+                v.attrs(.{ .test_id = "story.layoutbox.sizing.grow", .style = L.grow }, layoutBadge("grow", 10, 44, .accent)),
+            }),
+            v.text(.{ .style = L.sectionDetail }, "Flex distribution · change justify while keeping cross-axis alignment centered."),
+            v.row(.{ .style = L.samples }, v.list(&layout_justify, justifySample)),
+            v.text(.{ .style = L.sectionDetail }, "Overflow clipping · the same absolute child is clipped on the left and visible on the right."),
+            v.row(.{ .style = L.samples }, v.list(&layout_overflow, overflowSample)),
+        }),
     }));
 }
 
@@ -3109,6 +3304,49 @@ fn accordionModeItem(title: []const u8, expanded: anytype) @TypeOf(v.with(W.Acco
     return v.with(W.AccordionItem(.{ .title = title, .expanded = expanded }), v.text(accordion_body_props, @as([]const u8, "Panel body content.")));
 }
 
+// ── Disclosure ──
+const StepRowSpec = struct { icon: ui.SvgAsset, title: []const u8, args: []const u8, time: []const u8, failed: bool = false, rejected: bool = false };
+const disclosure_steps = [_]StepRowSpec{
+    .{ .icon = ui.icons.check, .title = "Read screen", .args = "1280×1024", .time = "0.4s" },
+    .{ .icon = ui.icons.check, .title = "Type keys", .args = "ipmitool sel list", .time = "1.9s" },
+    .{ .icon = ui.icons.circle_x, .title = "Read file", .args = "/var/log/pdu.log", .time = "0.2s", .failed = true },
+    .{ .icon = ui.icons.ban, .title = "Run command", .args = "sudo cat /var/log/pdu.log", .time = "—", .rejected = true },
+};
+
+fn stepRowNode(spec: StepRowSpec, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
+    return v.render(scope, cx, v.row(.{ .style = S.stepRow }, .{
+        v.icon(.{ .style = S.stepIcon, .tint = v.tintBy(spec.failed, S.stepIconTint) }, spec.icon),
+        v.text(.{ .style = v.styleBy(spec.failed, S.stepTitle) }, spec.title),
+        v.text(.{ .style = S.stepArgs }, spec.args),
+        v.spacer(),
+        if (spec.rejected) W.Tag(.{ .label = "Rejected", .size = .sm }) else null,
+        v.text(.{ .style = S.stepArgs }, spec.time),
+    }));
+}
+
+pub fn buildDisclosure(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
+    const open = try scope.createSignal(bool, true);
+    return v.render(scope, cx, v.col(.{ .style = S.stack(12) }, .{
+        v.attrs(.{ .test_id = "story.disclosure.card" }, v.with(W.Card(.{ .variant = .outlined, .width = 420 }), .{
+            v.col(.{ .style = S.disclosureStack }, .{
+                W.Disclosure(.{ .title = "Thinking", .icon_asset = ui.icons.brain, .trailing = "6s", .trigger_test_id = "story.disclosure.thinking" }),
+                v.with(W.Disclosure(.{
+                    .open = open,
+                    .title = "Read PDU log",
+                    .icon_asset = ui.icons.circle_alert,
+                    .icon_tone = .danger,
+                    .detail = "· 4 steps · 1 failed · 1 rejected",
+                    .detail_tone = .danger,
+                    .trailing = "9.4s",
+                    .trigger_test_id = "story.disclosure.steps",
+                    .content_test_id = "story.disclosure.steps.rail",
+                }), .{ v.component(stepRowNode, disclosure_steps[0]), v.component(stepRowNode, disclosure_steps[1]), v.component(stepRowNode, disclosure_steps[2]), v.component(stepRowNode, disclosure_steps[3]) }),
+                W.Disclosure(.{ .title = "Check power supplies", .icon_asset = ui.icons.check, .detail = "· 2 steps", .trailing = "3.1s" }),
+            }),
+        })),
+    }));
+}
+
 pub fn buildAccordion(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     var open: [3]*ui.Signal(bool) = undefined;
     for (&open, 0..) |*sig, i| sig.* = try scope.createSignal(bool, i == 0);
@@ -3176,6 +3414,27 @@ const menu_items = [_]W.MenuItem{
     .{ .id = "del", .label = "Delete", .danger = true },
 };
 
+const nested_menu_items = [_]W.MenuItem{
+    .{ .id = "export", .label = "Export as", .children = &.{
+        .{ .id = "pdf", .label = "PDF" },
+        .{ .id = "markdown", .label = "Markdown" },
+        .{ .id = "html", .label = "HTML" },
+    } },
+    .{ .id = "share", .label = "Share" },
+    .{ .id = "print", .label = "Print", .shortcut = "⌘P", .selected = true },
+};
+
+const mode_menu_items = [_]W.MenuItem{
+    .{ .kind = .header, .label = "Permissions" },
+    .{ .id = "confirm", .label = "Confirm first", .description = "Reads run automatically, the rest by policy", .icon_asset = ui.icons.hand, .selected = true },
+    .{ .id = "auto", .label = "Run automatically", .description = "Everything allowed runs without asking", .icon_asset = ui.icons.shield_check },
+    .{ .kind = .separator },
+    .{ .id = "attach", .label = "Attach existing PTY", .icon_asset = ui.icons.square_terminal, .tag = "Interactive" },
+    .{ .id = "new", .label = "New PTY", .icon_asset = ui.icons.square_plus, .tag = "Interactive" },
+    .{ .kind = .separator },
+    .{ .id = "revoke", .label = "Revoke session-list grant", .icon_asset = ui.icons.unlink, .danger = true },
+};
+
 pub fn buildMenu(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     // Selected item writes signal, status line from it (static items + string copied by menu;
     // callback id valid only this call, so store owned-text signal)
@@ -3201,6 +3460,11 @@ pub fn buildMenu(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
                 .on_click = ui.on.call(story, MenuStory.openAnother),
             })),
         }),
+        v.attrs(.{ .test_id = "story.menu.nested" }, v.with(W.Menu(.{ .items = &nested_menu_items, .on_select = ui.on.assign(picked) }), .{})
+            .trigger(W.Button(.{ .label = "Export", .variant = .secondary }))),
+        // Rows with a description line and a right-hand Tag, under a group heading.
+        v.attrs(.{ .test_id = "story.menu.mode" }, v.with(W.Menu(.{ .items = &mode_menu_items, .on_select = ui.on.assign(picked), .width = 280, .panel_test_id = "story.menu.mode.panel" }), .{})
+            .trigger(W.Button(.{ .label = "Run mode ▾", .variant = .secondary }))),
         v.text(.{ .style = S.storyLabel, .test_id = "story.menu.status" }, v.fmt("picked → {s}", .{picked})),
         v.text(.{ .style = S.storyLabel, .test_id = "story.menu.copies" }, v.fmt("Copy on_click × {d}", .{copies})),
     }));
@@ -3405,7 +3669,7 @@ pub fn buildDatePicker(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
 }
 
 pub fn buildDateTimePicker(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
-    return v.render(scope, cx, W.date_picker.DateTimePicker(.{ .open = true, .datetime_value = @as(?W.date_picker.DateTime, .{ .date = .{ .year = 2026, .month = 10, .day = 16 }, .time = .{ .hour = 14, .minute = 30 } }) }));
+    return v.render(scope, cx, W.DateTimePicker(.{ .open = true, .value = @as(?W.DateTime, .{ .date = .{ .year = 2026, .month = 10, .day = 16 }, .time = .{ .hour = 14, .minute = 30 } }) }));
 }
 
 // ── DateRangePicker ──
@@ -3502,7 +3766,7 @@ const PopS = struct {
             .height = .{ .px = 80 },
             .background = t.tokens.color.bg_secondary,
             .border = .{ .overlay = true, .radius = 10, .width = 1, .color = t.tokens.color.border },
-            .overflow_hidden = true,
+            .overflow = .hidden,
             .clip_shape = .{ .rounded_rect = 10 },
             .shadows = ui.ShadowList.of(&.{
                 .{ .color = ui.Color.rgba(0, 0, 0, 40), .blur = 12, .offset_y = 4 },
@@ -3547,7 +3811,7 @@ fn blockChrome(_: *const ui.theme.Values) ui.BoxStyle {
         .height = .{ .fit = .{} },
         .background = ui.Color.rgba(255, 255, 255, 255),
         .border = .{ .overlay = true, .radius = 10, .width = 1, .color = ui.Color.rgba(224, 224, 228, 255) },
-        .overflow_hidden = false,
+        .overflow = .visible,
         .z_index = 82, // Same as downstream editor floats: overrides popover-assigned z-layer
         .shadows = ui.ShadowList.of(&.{
             .{ .color = ui.Color.rgba(0, 0, 0, 15), .blur = 3, .offset_y = 1 },
@@ -3601,7 +3865,10 @@ pub fn buildPopover(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             v.text(.{ .style = PopS.title }, "Popover content"),
             v.text(.{ .style = PopS.caption }, "Contextual content"),
         }))
-            .trigger(W.Button(.{ .label = "Toggle Popover" })),
+            .trigger(W.Button(.{ .label = "Toggle Popover" })).parts(.{
+            .trigger = "story.popover.basic.trigger",
+            .chrome = "story.popover.basic.panel",
+        }),
 
         // -- Other positions + hover trigger --
         label("Positions (top / right) + hover trigger"),
@@ -3678,21 +3945,73 @@ const zx_yellow = ui.Color.rgba(250, 204, 21, 255);
 const zx_teal = ui.Color.rgba(20, 150, 140, 255);
 
 const ZxS = struct {
-    fn arena(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .width = .{ .px = 220 }, .height = .{ .px = 110 }, .position = .relative };
+    const page = ui.css(.{ .width = .fill, .max_width = 960, .align_self = .stretch, .gap = .space800 });
+    const header = ui.css(.{ .width = .fill, .gap = .space200 });
+    const eyebrow = ui.css(.{ .font_size = .xs, .font_weight = 600, .color = .accent });
+    const title = ui.css(.{ .font_size = .xxxl, .font_weight = 600, .color = .fg_primary });
+    const intro = ui.css(.{ .font_size = .md, .color = .fg_secondary, .width = .fill, .wrap = .word_break });
+    const section = ui.css(.{
+        .width = .fill,
+        .gap = .space400,
+        .padding = .{ .top = .space600 },
+        .border_top_width = 1,
+        .border_color = .border,
+    });
+    const heading = ui.css(.{ .font_size = .xl, .font_weight = 600, .color = .fg_primary, .width = .fill, .wrap = .word_break });
+    const caption = ui.css(.{ .font_size = .sm, .color = .fg_secondary, .width = .fill, .wrap = .word_break });
+    const split = ui.css(.{ .width = .fill, .gap = .space600, .flex_wrap = .wrap, .align_items = .center });
+    const notes = ui.css(.{ .width = .{ .grow = .{ .min = 220 } }, .flex_basis = 220, .gap = .space400 });
+    const noteTitle = ui.css(.{ .font_size = .sm, .font_weight = 600, .color = .fg_primary, .width = .fill, .wrap = .word_break });
+    const note = ui.css(.{ .width = .fill, .min_width = 0, .gap = .space100 });
+    const tierDescription = ui.css(.{ .font_size = .xs, .color = .fg_secondary, .width = .fill, .wrap = .word_break });
+    const tierNumber = ui.css(.{ .width = 42, .font_size = .xs, .color = .fg_secondary });
+    const tierName = ui.css(.{ .font_size = .md, .font_weight = 600, .color = .fg_primary });
+    const tierRow = ui.css(.{ .width = .fill, .gap = .space300, .align_items = .center, .padding = .{ .x = .space300, .y = .space200 } });
+    const chip = ui.css(.{ .font_size = .xs, .font_weight = 600, .color = .fg_inverse });
+    const ladder = ui.css(.{
+        .width = 292,
+        .background = .bg_primary,
+        .border_width = 1,
+        .border_color = .border,
+        .corner_radius = .control,
+    });
+
+    fn tierFill(active: bool, t: *const ui.theme.Values) ui.BoxStyle {
+        return .{ .background = if (active) t.tokens.color.selection_bg else t.tokens.color.transparent };
     }
-    fn stage(_: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .width = .{ .px = 420 }, .height = .{ .px = 150 }, .position = .relative };
+
+    fn specimen(t: *const ui.theme.Values, height: f32) ui.BoxStyle {
+        return .{
+            .width = .{ .grow = .{ .min = 320, .max = 560 } },
+            .flex_basis = 320,
+            .height = .fixed(height),
+            .position = .relative,
+            .background = t.tokens.color.bg_tertiary,
+            .border = .{ .overlay = true, .width = 1, .color = t.tokens.color.border, .radius = t.tokens.radius.control },
+        };
+    }
+    fn arena(t: *const ui.theme.Values) ui.BoxStyle {
+        return specimen(t, 148);
+    }
+    fn stage(t: *const ui.theme.Values) ui.BoxStyle {
+        return specimen(t, 150);
+    }
+    fn dialogStage(t: *const ui.theme.Values) ui.BoxStyle {
+        var style = specimen(t, 200);
+        style.justify = .center;
+        style.padding = Padding.all(t.tokens.space.space600);
+        style.gap = t.tokens.space.space300;
+        return style;
     }
     fn clipbox(_: *const ui.theme.Values) ui.BoxStyle {
         return .{
             .position = .absolute,
             .gap = 16,
-            .width = .{ .px = 420 },
+            .width = .pct(100),
             .height = .{ .px = 64 },
             .padding = Padding.all(12),
             .background = ui.Color.rgba(229, 231, 235, 255),
-            .overflow_hidden = true,
+            .overflow = .hidden,
             .inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 } },
         };
     }
@@ -3701,7 +4020,7 @@ const ZxS = struct {
             .position = .absolute,
             .align_items = .center,
             .justify = .center,
-            .width = .{ .px = 420 },
+            .width = .pct(100),
             .height = .{ .px = 100 },
             .background = zx_orange,
             // top=48 < clipbox height 64: overlaps with clipbox bottom edge
@@ -3722,24 +4041,67 @@ const ZxS = struct {
     }
 };
 
-const ZxSibling = struct { color: ui.Color, z: i16, off: f32 };
+const ZxSibling = struct { color: ui.Color, z: i16, off: f32, label: []const u8 };
 const zx_siblings = [_]ZxSibling{
-    .{ .color = zx_red, .z = 3, .off = 0 }, // DOM first + z highest -> must be topmost
-    .{ .color = zx_green, .z = 2, .off = 30 },
-    .{ .color = zx_blue, .z = 1, .off = 60 },
+    .{ .color = zx_red, .z = 3, .off = 0, .label = "A · declared 1st · z 3" }, // DOM first + z highest -> must be topmost
+    .{ .color = zx_green, .z = 2, .off = 30, .label = "B · declared 2nd · z 2" },
+    .{ .color = zx_blue, .z = 1, .off = 60, .label = "C · declared 3rd · z 1" },
 };
 
 const ZxBoxProps = struct { style: ui.BoxStyle };
 
-fn zxSibling(s: ZxSibling) v.Box(ZxBoxProps, void, null) {
+const zx_chip_props = .{ .style = ZxS.chip };
+
+fn zxSibling(s: ZxSibling) v.Box(ZxBoxProps, v.Text(@TypeOf(zx_chip_props), []const u8), null) {
     return v.box(ZxBoxProps{ .style = .{
         .position = .absolute,
         .width = .{ .px = 130 },
         .height = .{ .px = 80 },
+        .align_items = .end,
+        .justify = .end,
+        .padding = Padding.symmetric(4, 8),
+        .corner_radius = 6,
         .background = s.color,
         .z_index = s.z,
-        .inset = .{ .left = .{ .px = s.off }, .top = .{ .px = s.off / 3 } },
-    } }, {});
+        .inset = .{ .left = .{ .px = s.off + 16 }, .top = .{ .px = s.off * 0.6 + 16 } },
+    } }, v.text(zx_chip_props, s.label));
+}
+
+const zx_note_props = .{ .style = ZxS.note };
+const zx_note_title_props = .{ .style = ZxS.noteTitle };
+const zx_note_detail_props = .{ .style = ZxS.caption };
+
+fn zxNote(title: []const u8, detail: []const u8) @TypeOf(v.col(zx_note_props, .{
+    v.text(zx_note_title_props, @as([]const u8, "")),
+    v.text(zx_note_detail_props, @as([]const u8, "")),
+})) {
+    return v.col(zx_note_props, .{
+        v.text(zx_note_title_props, title),
+        v.text(zx_note_detail_props, detail),
+    });
+}
+
+const ZxTier = struct { z: []const u8, name: []const u8, detail: []const u8, active: bool = false };
+const zx_tiers = [_]ZxTier{
+    .{ .z = "3000", .name = "tooltip", .detail = "Tooltip" },
+    .{ .z = "2000", .name = "toast", .detail = "Notifications and toast messages" },
+    .{ .z = "1000", .name = "dialog", .detail = "Modal, Sheet, nested dialogs", .active = true },
+    .{ .z = "100", .name = "overlay", .detail = "Popover, Menu, Select, ComboBox, DatePicker" },
+    .{ .z = "—", .name = "content", .detail = "Normal flow and sibling z_index" },
+};
+
+fn zxTier(tier: ZxTier) v.ComponentOf(zxTierRow) {
+    return v.component(zxTierRow, tier);
+}
+
+fn zxTierRow(tier: ZxTier, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
+    return v.render(scope, cx, v.row(.{ .style = .{ ZxS.tierRow, v.styleBy(tier.active, ZxS.tierFill) } }, .{
+        v.text(.{ .style = ZxS.tierNumber }, tier.z),
+        v.col(.{ .style = ZxS.note }, .{
+            v.text(.{ .style = ZxS.tierName }, tier.name),
+            v.text(.{ .style = ZxS.tierDescription }, tier.detail),
+        }),
+    }));
 }
 
 const ZxSlabProps = struct { style: ui.BoxStyle, test_id: []const u8 };
@@ -3751,37 +4113,61 @@ fn zxSlab(w: f32, h: f32, color: ui.Color, test_id: []const u8) v.Box(ZxSlabProp
 pub fn buildZIndex(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const vis = try scope.createSignal(bool, false);
     const vis2 = try scope.createSignal(bool, false);
-    return v.render(scope, cx, v.col(.{ .style = S.stack(16) }, .{
-        // -- A. Sibling z_index sorting --
-        label("Sibling z-index (DOM order reversed, z must win)"),
-        v.box(.{ .style = ZxS.arena, .test_id = "story.zindex.siblings" }, v.list(&zx_siblings, zxSibling)),
-
-        // -- B. overflow container + popover/tooltip + obstacles --
-        // The stage uses absolute positioning to place obstacles above the clipbox bottom (top=48 <
-        // clipbox height 64), ensuring short bubbles like tooltip (drawn from trigger bottom
-        // + offset, ~24px high) still overlap obstacles; otherwise the assertion tests empty air.
-        label("Overflow container: popover & tooltip must escape clip and cover the obstacle"),
-        v.box(.{ .style = ZxS.stage }, .{
-            v.row(.{ .style = ZxS.clipbox, .test_id = "story.zindex.clipbox" }, .{
-                v.with(W.Popover(.{ .position = .bottom_start, .trigger = .click }), zxSlab(180, 90, zx_indigo, "story.zindex.pop.slab"))
-                    .trigger(W.Button(.{ .label = "Pop", .variant = .secondary }))
-                    .parts(.{ .trigger = "story.zindex.pop.trigger" }),
-                v.with(W.Tooltip(.{ .text = "Tooltip above everything", .position = .bottom }), .{})
-                    .trigger(W.Button(.{ .label = "Tip", .variant = .secondary }))
-                    .parts(.{ .trigger = "story.zindex.tip.trigger", .content = "story.zindex.tip.content" }),
-            }),
-            // Obstacles: DOM after clipbox sibling (no z naturally paints above float layer),
-            // absolute positioned top=48 overlapping clipbox bottom. Contains rotate 45 degree
-            // transform node, regression target for transform z-layer penetration.
-            v.row(.{ .style = ZxS.obstacle, .test_id = "story.zindex.obstacle" }, v.box(.{ .style = ZxS.diamond, .test_id = "story.zindex.diamond" }, {})),
+    return v.render(scope, cx, v.col(.{ .style = ZxS.page }, .{
+        v.col(.{ .style = ZxS.header }, .{
+            v.text(.{ .style = ZxS.eyebrow }, "06B / OVERLAYS · SUPPLEMENT"),
+            v.text(.{ .style = ZxS.title }, "Layering · ZIndex"),
+            v.text(.{ .style = ZxS.intro }, "z_index orders siblings. Floating layers portal out of clipped parents into a StackTier. Each nested dialog adds its own scrim."),
         }),
-
-        // C. complex layout + triple-nest: modal(dialog) -> body complex col-layout with tooltip +
-        //    popover(inherits over dialog) -> popover opens second modal (over popover). tier chain
-        //    full verify: dialog 1000 < inherit popover < second dialog < tooltip 3000.
-        v.attrs(.{ .test_id = "story.zindex.modal.open" }, W.Button(.{ .label = "Open Nested Modal", .on_click = ui.on.set(vis, true) })),
-        v.with(W.Modal(.{ .title = "Nested tiers", .width = 440, .open = vis }), .{
-            v.text(pop_text_props, "Popover from inside a modal must stack above the dialog."),
+        v.col(.{ .style = ZxS.section }, .{
+            v.text(.{ .style = ZxS.heading }, "Sibling z-index"),
+            v.text(.{ .style = ZxS.caption }, "Higher z paints above lower z. The card declared last sits underneath because it has the lowest z."),
+            v.row(.{ .style = ZxS.split }, .{
+                v.box(.{ .style = ZxS.arena, .test_id = "story.zindex.siblings" }, v.list(&zx_siblings, zxSibling)),
+                v.col(.{ .style = ZxS.notes }, .{
+                    zxNote("z_index has sibling semantics only", "Equal z keeps declaration order. A child stays in its parent’s stacking order relative to the parent’s siblings."),
+                    zxNote("Lift it with a portal instead", "Floating content mounts at the window root, where a StackTier decides the paint order."),
+                }),
+            }),
+        }),
+        v.col(.{ .style = ZxS.section }, .{
+            v.text(.{ .style = ZxS.heading }, "Escaping a clipped container"),
+            v.text(.{ .style = ZxS.caption }, "Popover and Tooltip leave the overflow-hidden toolbar and paint over the sibling below without being cut."),
+            v.row(.{ .style = ZxS.split }, .{
+                v.box(.{ .style = ZxS.stage }, .{
+                    v.row(.{ .style = ZxS.clipbox, .test_id = "story.zindex.clipbox" }, .{
+                        v.with(W.Popover(.{ .position = .bottom_start, .trigger = .click }), zxSlab(180, 90, zx_indigo, "story.zindex.pop.slab"))
+                            .trigger(W.Button(.{ .label = "Pop", .variant = .secondary }))
+                            .parts(.{ .trigger = "story.zindex.pop.trigger" }),
+                        v.with(W.Tooltip(.{ .text = "Tooltip above everything", .position = .bottom }), .{})
+                            .trigger(W.Button(.{ .label = "Tip", .variant = .secondary }))
+                            .parts(.{ .trigger = "story.zindex.tip.trigger", .content = "story.zindex.tip.content" }),
+                        v.text(.{ .style = ZxS.caption }, "Overflow clip edge ↓"),
+                    }),
+                    // The obstacle overlaps the toolbar and includes a rotated child.
+                    v.row(.{ .style = ZxS.obstacle, .test_id = "story.zindex.obstacle" }, v.box(.{ .style = ZxS.diamond, .test_id = "story.zindex.diamond" }, {})),
+                }),
+                v.col(.{ .style = ZxS.notes }, .{
+                    zxNote("Portal", "Floating content mounts at the window root, beyond the parent’s clip and radius."),
+                    zxNote("StackTier", "Base order rises from content to overlay, dialog, toast and tooltip. Nested popovers can rise above the layer that owns their trigger."),
+                    zxNote("Anchor", "Position still follows the trigger rect. Painting and hit-testing move to the portal."),
+                }),
+            }),
+        }),
+        v.col(.{ .style = ZxS.section }, .{
+            v.text(.{ .style = ZxS.heading }, "StackTier ladder · nested modal"),
+            v.text(.{ .style = ZxS.caption }, "A modal opened from another modal stacks above it with its own scrim. Escape dismisses the frontmost open layer first."),
+            v.row(.{ .style = ZxS.split }, .{
+                v.col(.{ .style = ZxS.ladder }, v.list(&zx_tiers, zxTier)),
+                v.col(.{ .style = ZxS.dialogStage }, .{
+                    v.text(.{ .style = ZxS.tierName }, "Project settings"),
+                    v.text(.{ .style = ZxS.caption }, "Changes apply to every member of the workspace."),
+                    v.attrs(.{ .test_id = "story.zindex.modal.open" }, W.Button(.{ .label = "Open nested modals", .on_click = ui.on.set(vis, true) })),
+                }),
+            }),
+        }),
+        v.with(W.Modal(.{ .title = "Project settings", .width = 440, .open = vis }), .{
+            v.text(.{ .style = ZxS.intro }, "Changes apply to every member of the workspace."),
             // Complex layout: two-column nested cards, each internally nested column, float
             // triggers buried in deep hierarchy, verify z inheritance independent of "trigger is
             // dialog body direct child".
@@ -3798,7 +4184,7 @@ pub fn buildZIndex(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
                     // Column B: popover inside modal, second modal opened from popover content
                     v.col(.{ .style = S.stack(8) }, v.with(W.Popover(.{ .position = .bottom_start, .trigger = .click }), v.col(.{ .style = ZxS.popBody }, .{
                         zxSlab(160, 70, zx_indigo, "story.zindex.modal.pop.slab"),
-                        v.attrs(.{ .test_id = "story.zindex.modal2.open" }, W.Button(.{ .label = "Open Modal 2", .on_click = ui.on.set(vis2, true) })),
+                        v.attrs(.{ .test_id = "story.zindex.modal2.open" }, W.Button(.{ .label = "Discard changes…", .on_click = ui.on.set(vis2, true) })),
                     })).trigger(W.Button(.{ .label = "Pop in modal", .variant = .secondary }))
                         .parts(.{ .trigger = "story.zindex.modal.pop.trigger" })),
                 }),
@@ -3808,8 +4194,10 @@ pub fn buildZIndex(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         // sequence increments + trigger nesting inheritance double-ensures). Mount order
         // unchanged from prior version: first modal and its popover mount before second
         // modal.
-        v.with(W.Modal(.{ .title = "Second modal", .width = 300, .open = vis2 }), zxSlab(200, 80, zx_teal, "story.zindex.modal2.slab"))
-            .parts(.{ .dialog = "story.zindex.modal2.dialog" }),
+        v.with(W.Modal(.{ .title = "Discard changes?", .width = 300, .open = vis2 }), v.col(.{ .style = S.stack(12) }, .{
+            v.text(.{ .style = ZxS.intro }, "Escape dismisses this dialog first."),
+            zxSlab(200, 80, zx_teal, "story.zindex.modal2.slab"),
+        })).parts(.{ .dialog = "story.zindex.modal2.dialog" }),
     }));
 }
 
@@ -3836,7 +4224,34 @@ pub fn buildMarkdown(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
         \\
         \\Read the [guide](https://example.com/guide).
     ;
-    return v.render(scope, cx, v.box(.{ .style = demoWidth(420) }, .{W.Markdown(.{ .text = md, .options = .{ .base_font_size = 13 } })}));
+    // Opt-in blocks: borderless code with header (language / wrap / copy) and a max height,
+    // and a GFM table with horizontal rules only (the AI chat transcript look).
+    const chat =
+        \\| Time | Sensor | Event |
+        \\|---|---|---|
+        \\| 09/10 01:42:07 | PSU 2 | AC lost |
+        \\| 09/10 01:42:09 | System | Power off |
+        \\| 09/10 01:47:31 | System | Power on |
+        \\
+        \\```bash
+        \\#!/usr/bin/env bash
+        \\set -euo pipefail
+        \\for host in $(cat hosts.txt); do
+        \\  ssh -o ConnectTimeout=5 "$host" 'df -hP / | awk "NR==2 {print \$5}"' | sed "s/^/$host /"
+        \\done
+        \\```
+    ;
+    return v.render(scope, cx, v.col(.{ .style = S.stack(16) }, .{
+        v.box(.{ .style = demoWidth(420) }, .{W.Markdown(.{ .text = md, .options = .{ .base_font_size = 13 } })}),
+        // On a theme-following surface (the storybook page itself stays light).
+        v.attrs(.{ .test_id = "story.markdown.chat" }, v.with(W.Card(.{ .variant = .outlined, .width = 420 }), .{W.Markdown(.{ .text = chat, .options = .{
+            .base_font_size = 13,
+            .code_font_size = 12,
+            .code_line_height = 1.55,
+            .table = .rules,
+            .code_block = .{ .frame = .borderless, .header = true, .max_height = 320, .wrap = false },
+        } })})),
+    }));
 }
 
 // ── Input ──
@@ -3882,9 +4297,76 @@ pub fn buildInput(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     }));
 }
 
+// ── Input · Overflow ──
+// Values wider than the field in every structure the Input has (plain, sizes, leading icon,
+// append, readonly, error, password, CJK, long placeholder): the left/right overflow fades,
+// the text inset next to adornments and the caret-at-end padding all change geometry here.
+// Interaction states (caret at end / home / mid) are in e2e/web-parity-states.json.
+const LONG_EN = "The quick brown fox jumps over the lazy dog while the overflowing value keeps going";
+const LONG_CJK = "敏捷的棕色狐狸跳过了懒狗，溢出的内容继续向右延伸直到看不见为止";
+
+pub fn buildInputOverflow(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
+    const icons = ui.assets.common;
+    return v.render(scope, cx, v.col(.{ .style = S.stack(12) }, .{
+        label("Long value at rest"),
+        v.attrs(.{ .test_id = "story.inputov.md", .parts = .{ .input_container = "story.inputov.md.input" } }, W.Input(.{ .label_text = "Medium", .value = LONG_EN, .width = 320 })),
+        v.attrs(.{ .test_id = "story.inputov.sm", .parts = .{ .input_container = "story.inputov.sm.input" } }, W.Input(.{ .size = .sm, .value = LONG_EN, .width = 320 })),
+        v.attrs(.{ .test_id = "story.inputov.lg", .parts = .{ .input_container = "story.inputov.lg.input" } }, W.Input(.{ .size = .lg, .value = LONG_EN, .width = 320 })),
+        label("Next to adornments"),
+        v.attrs(.{ .test_id = "story.inputov.icon", .parts = .{ .input_container = "story.inputov.icon.input" } }, W.Input(.{ .label_text = "Search", .leading_icon_asset = icons.search, .value = LONG_EN, .width = 320 })),
+        v.attrs(.{ .test_id = "story.inputov.append", .parts = .{ .input_container = "story.inputov.append.input" } }, W.Input(.{ .label_text = "Website", .append_text = ".com", .value = LONG_EN, .width = 320 })),
+        label("States"),
+        v.attrs(.{ .test_id = "story.inputov.readonly", .parts = .{ .input_container = "story.inputov.readonly.input" } }, W.Input(.{ .label_text = "Readonly", .readonly = true, .value = LONG_EN, .width = 320 })),
+        v.attrs(.{ .test_id = "story.inputov.error", .parts = .{ .input_container = "story.inputov.error.input" } }, W.Input(.{ .label_text = "With error", .error_msg = "This field is invalid", .value = LONG_EN, .width = 320 })),
+        v.attrs(.{ .test_id = "story.inputov.password", .parts = .{ .input_container = "story.inputov.password.input" } }, W.Input(.{ .label_text = "Password", .input_type = .password, .value = LONG_EN, .width = 320 })),
+        label("CJK and placeholder"),
+        v.attrs(.{ .test_id = "story.inputov.cjk", .parts = .{ .input_container = "story.inputov.cjk.input" } }, W.Input(.{ .label_text = "中文", .value = LONG_CJK, .width = 320 })),
+        v.attrs(.{ .test_id = "story.inputov.placeholder", .parts = .{ .input_container = "story.inputov.placeholder.input" } }, W.Input(.{ .label_text = "Long placeholder", .placeholder = LONG_EN, .width = 320 })),
+    }));
+}
+
+// ── Textarea · Overflow ──
+// Values taller than `rows` (top/bottom overflow fades, scroll), a single unbroken word, CJK
+// wrapping, readonly and the smallest size.
+const LONG_PARA =
+    \\Line one of a value that is taller than the field.
+    \\Line two keeps going so the list has to scroll.
+    \\Line three wraps because it is long enough to reach the right edge of the field and continue.
+    \\Line four.
+    \\Line five.
+    \\Line six is the last one.
+;
+const LONG_WORD = "Supercalifragilisticexpialidocious_and_an_unbroken_identifier_that_cannot_wrap_at_a_space";
+const CJK_PARA = "多行文本在中文里没有空格可以断行，浏览器和原生都必须按字符换行。这一段足够长，可以换好几行，并且超过三行的高度，从而出现上下的渐隐。";
+
+pub fn buildTextareaOverflow(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
+    return v.render(scope, cx, v.col(.{ .style = S.stack(12) }, .{
+        v.attrs(.{ .test_id = "story.textareaov.long" }, W.Textarea(.{ .label_text = "Taller than rows", .value = LONG_PARA, .rows = 3, .width = 420 })),
+        v.attrs(.{ .test_id = "story.textareaov.word" }, W.Textarea(.{ .label_text = "Unbroken word", .value = LONG_WORD, .rows = 2, .width = 420 })),
+        v.attrs(.{ .test_id = "story.textareaov.cjk" }, W.Textarea(.{ .label_text = "CJK", .value = CJK_PARA, .rows = 2, .width = 420 })),
+        v.attrs(.{ .test_id = "story.textareaov.readonly" }, W.Textarea(.{ .label_text = "Readonly", .value = LONG_PARA, .readonly = true, .rows = 2, .width = 420 })),
+        v.attrs(.{ .test_id = "story.textareaov.error" }, W.Textarea(.{ .label_text = "With error", .value = LONG_PARA, .error_msg = "Please shorten", .rows = 2, .width = 420 })),
+        v.attrs(.{ .test_id = "story.textareaov.xs" }, W.Textarea(.{ .size = .xs, .value = LONG_PARA, .rows = 2, .width = 320 })),
+    }));
+}
+
 // ── Textarea ──
 pub fn buildTextarea(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     return v.render(scope, cx, v.col(.{ .style = S.stack(12) }, .{
+        label("Compound field: header (attachments) + text + footer (tool row), one focus"),
+        v.attrs(.{ .test_id = "story.textarea.composer" }, v.with(W.Card(.{ .variant = .outlined, .width = 420 }), .{
+            v.attrs(.{ .parts = .{ .input = "story.textarea.composer.input" } }, v.with(W.Textarea(.{ .value = "再结合这两个日志一起分析。", .placeholder = "Ask anything", .auto_rows = .{ .min = 1, .max = 6 } }), .{}).slots(.{
+                .header = W.Chip(.{ .label = "syslog.1", .closable = true }),
+                .footer = v.row(.{ .style = S.composerTools }, .{
+                    W.Button(.{ .variant = .ghost, .size = .sm, .icon_only = true, .icon_asset = ui.icons.paperclip, .a11y_label = "Attach" }),
+                    W.Button(.{ .variant = .ghost, .size = .sm, .icon_only = true, .icon_asset = ui.icons.hand, .a11y_label = "Permissions" }),
+                    W.Button(.{ .variant = .ghost, .size = .sm, .label = "Auto", .icon_asset = ui.icons.wand_sparkles }),
+                    v.spacer(),
+                    W.Button(.{ .variant = .ghost, .size = .sm, .label = "sonnet-4 · low" }),
+                    W.Button(.{ .variant = .primary, .size = .sm, .icon_only = true, .icon_asset = ui.icons.arrow_up, .a11y_label = "Send" }),
+                }),
+            })),
+        })),
         v.attrs(.{ .test_id = "story.textarea.box" }, W.Textarea(.{ .label_text = "Notes", .placeholder = "Write something…", .rows = 5, .width = 420 })),
         W.Textarea(.{ .label_text = "With helper", .placeholder = "Bio", .helper = "Max 500 characters", .rows = 3, .width = 420 }),
         W.Textarea(.{ .label_text = "With error", .value = "too short", .error_msg = "Please write more", .rows = 3, .width = 420 }),
@@ -4026,7 +4508,7 @@ fn groupRow(scope: *ui.Scope, cx: *ui.Cx, orientation: W.group.GroupOrientation,
     const g = try W.Group(.{ .orientation = orientation }).mount(scope, cx);
     for (labels, 0..) |l, i| {
         const b = try W.Button(.{ .label = l, .variant = .secondary }).mount(scope, cx);
-        if (i == 0) b.meta.ownership.meta.test_id = prefix ++ ".first";
+        if (i == 0) b.setTestId(prefix ++ ".first");
         const pos: W.group.GroupItemPosition = if (labels.len == 1) .only else if (i == 0) .first else if (i == labels.len - 1) .last else .between;
         try W.addGroupItem(g.container, a, b, pos, cx.tokens.tokens.radius.control);
     }
@@ -4038,11 +4520,11 @@ pub fn buildGroup(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const c = try col(cx, 12);
     try c.appendChild(a, try storyLabelNode(cx, "Horizontal button group"));
     const h = try groupRow(scope, cx, .horizontal, &.{ "Day", "Week", "Month", "Year" }, "story.group.h");
-    h.meta.ownership.meta.test_id = "story.group.h";
+    h.setTestId("story.group.h");
     try c.appendChild(a, h);
     try c.appendChild(a, try storyLabelNode(cx, "Input with an attached action"));
     const g = try W.Group(.{}).mount(scope, cx);
-    g.container.meta.ownership.meta.test_id = "story.group.input";
+    g.container.setTestId("story.group.input");
     const input = try W.Input(.{ .value = "zenit.dev/docs", .width = 220, .leading_icon_asset = ui.assets.common.link }).mountResult(scope, cx);
     try W.addGroupItem(g.container, a, input.node, .first, cx.tokens.tokens.radius.control);
     const copy = try W.Button(.{ .label = "Copy", .variant = .secondary }).mount(scope, cx);
@@ -4214,16 +4696,16 @@ pub fn buildForm(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const form = try F.create(scope, .{}, .{ .trigger = .on_blur, .on_submit = ui.on.call(story, DemoFormStory.submitted) });
     const c = try col(cx, 12);
     const name = try Field.inputField(.name, .{ .label_text = "Name", .required = true, .width = 320 }, .{ .placeholder = "Full name", .width = 320 }, form, scope, cx);
-    name.meta.ownership.meta.test_id = "story.form.name";
+    name.setTestId("story.form.name");
     try c.appendChild(a, name);
     const email = try Field.inputField(.email, .{ .label_text = "Email", .required = true, .helper = "We never share it.", .width = 320 }, .{ .input_type = .email, .placeholder = "you@example.com", .width = 320 }, form, scope, cx);
-    email.meta.ownership.meta.test_id = "story.form.email";
+    email.setTestId("story.form.email");
     try c.appendChild(a, email);
     const submit = try W.Button(.{ .label = "Submit", .variant = .primary, .on_click = form.submitHandler() }).mount(scope, cx);
-    submit.meta.ownership.meta.test_id = "story.form.submit";
+    submit.setTestId("story.form.submit");
     try c.appendChild(a, submit);
     const status = try ui.textFmt(cx, scope, "{s}", .{story.status}, .{ .font_size = 12, .color = light.tokens.color.fg_secondary });
-    status.meta.ownership.meta.test_id = "story.form.status";
+    status.setTestId("story.form.status");
     try c.appendChild(a, status);
     return c;
 }
@@ -4645,7 +5127,7 @@ pub fn buildGlassMotion(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const gm = try W.GlassShape(.{ .title = "Morph", .width = 150, .height = 84, .id = "morph", .transition = .matched_geometry }).mountIn(morph_group, scope, cx);
     gm.node.style.position = .absolute;
     (try gm.node.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 12 }, .top = .{ .px = 12 } };
-    gm.node.meta.ownership.meta.test_id = "story.glassmotion.morph";
+    gm.node.setTestId("story.glassmotion.morph");
     try morph_stage.appendChild(a, morph_group.container);
     try c.appendChild(a, morph_stage);
 
@@ -4664,10 +5146,10 @@ pub fn buildGlassMotion(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const bar_group = try W.GlassGroup(.{ .spacing = 0, .width = 420, .height = 44, .scroll_edge = .{ .scroll = sa.state, .edge = .top, .fade_width = 28 } }).mountWithState(scope, cx);
     bar_group.container.style.position = .absolute;
     (try bar_group.container.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 } };
-    bar_group.container.meta.ownership.meta.test_id = "story.glassmotion.bar";
+    bar_group.container.setTestId("story.glassmotion.bar");
     const bar = try W.GlassShape(.{ .width = 420, .height = 44, .padding = ui.Padding.symmetric(8, 12) }).mountIn(bar_group, scope, cx);
     const toolbar_label = try ui.text(cx, "Floating glass toolbar", .{ .font_size = 13, .font_weight = 600, .color = cx.tokens.tokens.color.fg_primary });
-    toolbar_label.meta.ownership.meta.test_id = "story.glassmotion.label";
+    toolbar_label.setTestId("story.glassmotion.label");
     try bar.body.appendChild(a, toolbar_label);
     try se_stage.appendChild(a, bar_group.container);
     try c.appendChild(a, se_stage);
@@ -4678,19 +5160,19 @@ pub fn buildGlassMotion(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const mat_stage = try glassBackdrop(cx, 140);
     const mat_group = try W.GlassGroup(.{ .spacing = 0 }).mountWithState(scope, cx);
     const mat = try W.GlassShape(.{ .title = "Materialize", .width = 200, .height = 56, .shape = .capsule, .padding = ui.Padding.symmetric(8, 18), .transition = .materialize }).mountIn(mat_group, scope, cx);
-    mat.node.meta.ownership.meta.test_id = "story.glassmotion.materialize";
+    mat.node.setTestId("story.glassmotion.materialize");
     try mat_stage.appendChild(a, mat_group.container);
     try c.appendChild(a, mat_stage);
 
     const st = try cx.bindState(GlassMotionStory, .{ .glass = gm.state, .materialize = mat.state, .scroll = sa.state, .content = sa.content });
     const morph_btn = try W.Button(.{ .label = "Morph", .on_click = cx.on(GlassMotionStory, st, GlassMotionStory.morph) }).mount(scope, cx);
-    morph_btn.meta.ownership.meta.test_id = "story.glassmotion.morphbtn";
+    morph_btn.setTestId("story.glassmotion.morphbtn");
     try controls.appendChild(a, morph_btn);
     const scroll_btn = try W.Button(.{ .label = "Scroll +80", .on_click = cx.on(GlassMotionStory, st, GlassMotionStory.scrollDown) }).mount(scope, cx);
-    scroll_btn.meta.ownership.meta.test_id = "story.glassmotion.scrollbtn";
+    scroll_btn.setTestId("story.glassmotion.scrollbtn");
     try controls.appendChild(a, scroll_btn);
     const toggle_btn = try W.Button(.{ .label = "Toggle glass", .on_click = cx.on(GlassMotionStory, st, GlassMotionStory.toggleMaterialize) }).mount(scope, cx);
-    toggle_btn.meta.ownership.meta.test_id = "story.glassmotion.toggle";
+    toggle_btn.setTestId("story.glassmotion.toggle");
     try controls.appendChild(a, toggle_btn);
     return c;
 }
@@ -4726,7 +5208,7 @@ fn chromeCanvas(cx: *ui.Cx, w: f32, h: f32, dark: bool) !*ui.Node {
         .height = .{ .px = h },
         .background = if (dark) chrome_col.canvas_dark else chrome_col.canvas,
         .position = .relative,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
 
     // Fine grid (canvas stipple feel)
@@ -4793,20 +5275,20 @@ const GlassChromeStory = struct {
 /// more). Back returns stage, enter scroll area.
 fn chromeScene(scope: *ui.Scope, cx: *ui.Cx, width: f32, height: f32, dark: bool, comptime prefix: []const u8) !struct { stage: *ui.Node, sa: ui.widgets.scroll_area.ScrollAreaResult } {
     const a = cx.allocator;
-    const stage = try ui.box(cx, .{ .width = .{ .px = width }, .height = .{ .px = height }, .position = .relative, .overflow_hidden = true }, .{});
+    const stage = try ui.box(cx, .{ .width = .{ .px = width }, .height = .{ .px = height }, .position = .relative, .overflow = .hidden }, .{});
     (try stage.style.ensureExtFallible(a)).corner_radius = ui.CornerRadius.uniform(10);
-    stage.meta.ownership.meta.test_id = prefix ++ "stage";
+    stage.setTestId(prefix ++ "stage");
 
     // Content top padding = titlebar height 52: NSScrollView in fullSizeContentView window
     // auto-adds contentInsets.top (native_titlebar_scroll.swift reads 52) -- at rest
     // content under toolbar, scrolling enters titlebar edge
     const sa = try W.ScrollArea(.{ .width = width, .height = height, .direction = .vertical, .padding = .{ .top = 52 }, .background = if (dark) chrome_col.canvas_dark else chrome_col.canvas }).mount(scope, cx);
     for (0..3) |_| try sa.content.appendChild(a, try chromeCanvas(cx, width, 260, dark));
-    sa.content.meta.ownership.meta.test_id = prefix ++ "canvas";
+    sa.content.setTestId(prefix ++ "canvas");
     try stage.appendChild(a, sa.container);
 
     const edge = try W.glass_toolbar.titlebarEdge(cx, .{ .width = width, .dark = dark });
-    edge.meta.ownership.meta.test_id = prefix ++ "edge";
+    edge.setTestId(prefix ++ "edge");
     try stage.appendChild(a, edge);
 
     // 52 pt titlebar contains 36 pt toolbar vertically centered (distance-top 8)
@@ -4830,7 +5312,7 @@ fn chromeScene(scope: *ui.Scope, cx: *ui.Cx, width: f32, height: f32, dark: bool
     const title = try ui.text(cx, "Board", .{ .font_size = 15, .font_weight = 700, .color = if (dark) ui.Color.rgba(255, 255, 255, 230) else ui.Color.rgba(0, 0, 0, 217) });
     title.style.position = .absolute;
     (try title.style.ensureExtFallible(a)).inset = .{ .left = .{ .px = 12 + 37.5 + 12 }, .top = .{ .px = 16 } };
-    title.meta.ownership.meta.test_id = prefix ++ "title";
+    title.setTestId(prefix ++ "title");
     try stage.appendChild(a, title);
     return .{ .stage = stage, .sa = sa };
 }
@@ -4846,10 +5328,10 @@ pub fn buildGlassChrome(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
     const st = try cx.bindState(GlassChromeStory, .{ .scroll = light_scene.sa.state, .content = light_scene.sa.content });
     const controls = try ui.box(cx, .{ .direction = .row, .gap = 10 }, .{});
     const down = try W.Button(.{ .label = "Scroll +90", .on_click = cx.on(GlassChromeStory, st, GlassChromeStory.scrollDown) }).mount(scope, cx);
-    down.meta.ownership.meta.test_id = "story.glasschrome.scrolldown";
+    down.setTestId("story.glasschrome.scrolldown");
     try controls.appendChild(a, down);
     const up = try W.Button(.{ .label = "Scroll −90", .on_click = cx.on(GlassChromeStory, st, GlassChromeStory.scrollUp) }).mount(scope, cx);
-    up.meta.ownership.meta.test_id = "story.glasschrome.scrollup";
+    up.setTestId("story.glasschrome.scrollup");
     try controls.appendChild(a, up);
     try c.appendChild(a, controls);
 
@@ -5297,8 +5779,12 @@ const TextJitterS = struct {
     }
     /// Constant style (applied once at mount): hook overwrites glass.backdrop_blur every
     /// frame, cannot be overridden by theme replay.
+    // Glass over the whole wrap: all four insets 0 (padding box). Without insets the static
+    // position starts at the content edge (inside the 12px padding) while grow still sizes to
+    // the padding box, so the glass sat 12px off and overflowed right/bottom.
     const overlay: ui.BoxStyle = .{
         .position = .absolute,
+        .inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 }, .right = .{ .px = 0 }, .bottom = .{ .px = 0 } },
         .width = .{ .grow = .{} },
         .height = .{ .grow = .{} },
         .glass = .{ .backdrop_blur = 12, .glass_intensity = 0 },
@@ -5797,7 +6283,7 @@ pub fn buildCleanup(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
 // budget. e2e asserts region pixels non-blank + app alive.
 const HeavyTextS = struct {
     fn stack(t: *const ui.theme.Values) ui.BoxStyle {
-        return .{ .width = .{ .px = 980 }, .height = .{ .px = 520 }, .overflow_hidden = true, .background = t.tokens.color.bg_base };
+        return .{ .width = .{ .px = 980 }, .height = .{ .px = 520 }, .overflow = .hidden, .background = t.tokens.color.bg_base };
     }
     fn layer(_: *const ui.theme.Values) ui.BoxStyle {
         return .{ .position = .absolute, .width = .{ .px = 980 } };
@@ -6102,5 +6588,7 @@ pub const buildViewDsl = @import("view_dsl_story.zig").build;
 pub const buildComponentWall = @import("component_wall.zig").build;
 pub const buildControls = @import("controls/mod.zig").build;
 pub const buildCornerClip = @import("corner_clip/mod.zig").build;
+pub const buildEdgeEffect = @import("edge_effect/mod.zig").build;
 pub const buildPopoverText = @import("popover_text/mod.zig").build;
+pub const buildTextMotion = @import("text_motion/mod.zig").build;
 pub const buildCjkWeights = @import("cjk_weights/mod.zig").build;

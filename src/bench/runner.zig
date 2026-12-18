@@ -75,14 +75,22 @@ pub fn run(
 
     var results = std.ArrayList(BenchResult).empty;
     defer results.deinit(allocator);
+    // A failed case must fail the run. Swallowing it used to drop the case from both the table
+    // and the JSON, and the comparator only walked current's names, so a bench that started
+    // erroring silently left the regression gate (and its baseline coverage) green.
+    var failures = std.ArrayList(BenchFailure).empty;
+    defer failures.deinit(allocator);
+    var matched: usize = 0;
 
     for (cases) |case| {
         if (filter) |f| {
             if (std.mem.indexOf(u8, case.name, f) == null) continue;
         }
+        matched += 1;
         const r = runCase(allocator, io, case) catch |err| {
             try w.print("{s:<48} ERROR: {s}\n", .{ case.name, @errorName(err) });
             try w.flush();
+            try failures.append(allocator, .{ .name = case.name, .err = err });
             continue;
         };
         try w.print("{s:<48} {d:>14.1} {d:>14.1} {d:>14.1}\n", .{
@@ -119,10 +127,36 @@ pub fn run(
                 .{ r.name, r.median_ns_per_iter, r.p95_ns_per_iter, r.min_ns_per_iter, r.mean_ns_per_iter, r.samples, r.iters_per_sample, if (i + 1 == results.items.len) "" else "," },
             );
         }
+        // Failed cases stay visible in the JSON so a consumer that ignores the exit status
+        // (or reads a stale run) still refuses it; see scripts/check_bench_regression.sh.
+        try jw.writeAll("  ],\n  \"failures\": [\n");
+        for (failures.items, 0..) |failure, i| {
+            try jw.print(
+                "    {{\"name\":\"{s}\",\"error\":\"{s}\"}}{s}\n",
+                .{ failure.name, @errorName(failure.err), if (i + 1 == failures.items.len) "" else "," },
+            );
+        }
         try jw.writeAll("  ]\n}\n");
         try jw.flush();
     }
+
+    if (matched == 0) {
+        try w.print("no bench case matched filter \"{s}\"\n", .{filter orelse ""});
+        try w.flush();
+        return error.NoBenchCaseMatched;
+    }
+    if (failures.items.len != 0) {
+        try w.print("\n{d} bench case(s) failed:\n", .{failures.items.len});
+        for (failures.items) |f| try w.print("  {s}: {s}\n", .{ f.name, @errorName(f.err) });
+        try w.flush();
+        return error.BenchCaseFailed;
+    }
 }
+
+const BenchFailure = struct {
+    name: []const u8,
+    err: anyerror,
+};
 
 fn runCase(allocator: std.mem.Allocator, io: std.Io, case: BenchCase) !BenchResult {
     const state: ?*anyopaque = if (case.setup) |s| try s(allocator, io) else null;

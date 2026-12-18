@@ -20,13 +20,13 @@
 /// On scroll, cells reposition via absolute margin; no node rebuild, no allocation.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Node = core.Node;
 const NodeHandle = core.NodeHandle;
 const Cx = core.Cx;
 const box = core.box;
-const Scope = @import("../../reactive.zig").Scope;
+const Scope = @import("core").internal.reactive.Scope;
 const scroll_area = @import("../scroll_area/mod.zig");
 
 const state_mod = @import("state.zig");
@@ -58,13 +58,13 @@ fn appendPoolNodes(cx: *Cx, content: *Node, nodes: []*Node, comp_name: []const u
             .width = .{ .px = 0 },
             .height = .{ .px = 0 },
             .position = .absolute,
-            .overflow_hidden = true,
+            .overflow = .hidden,
         }, .{});
         // append fails: this cell_node orphaned (mounted ones owned by
         // content, tree teardown cleans). Editor table render sweep measured:
         // largest of 101 total leaks here.
         errdefer cx.freeNode(cell_node);
-        cell_node.meta.ownership.meta.component_name = comp_name;
+        cell_node.component_name = comp_name;
         try content.appendChild(cx.allocator, cell_node);
         // Attach before writing to pool array (prepare-then-publish):
         // failure leaves dangling pointer in nodes[i], later detachGridBindings
@@ -76,7 +76,7 @@ fn appendPoolNodes(cx: *Cx, content: *Node, nodes: []*Node, comp_name: []const u
 /// Create virtualized Grid: `W.Grid(.{ .row_count = n, .col_count = m,
 /// ... }).mount(scope, cx)`, returns root + state handle.
 pub fn Grid(props: anytype) GridBuilder {
-    return .{ .props = @import("../../reactive.zig").props.coerce(GridProps, props) };
+    return .{ .props = @import("core").internal.reactive.props.coerce(GridProps, props) };
 }
 
 pub const GridBuilder = struct {
@@ -167,13 +167,17 @@ fn mountImpl(props: GridProps, cell_render: state_mod.CellRender, scope: *Scope,
             .direction = p.scroll_direction,
             .content_width = content_w,
             .content_height = content_h,
+            .overscroll_y = p.overscroll_y,
+            .overscroll_x = p.overscroll_x,
+            .scrollbars = p.scrollbars,
+            .scrollbar_gutter = p.scrollbar_gutter,
         }))));
         // root is returned Grid subtree root, no one owns until success. Below:
         // ScrollArea, four cell pools (thousands each), registerResource, onCleanup;
         // any failure orphans whole. Editor table render sweep measured: most of
         // 99 leaks from here, appendPoolNodes 1207 just visible (cells mounted below).
         errdefer cx.freeNode(root);
-        root.meta.ownership.meta.component_name = "Grid";
+        root.component_name = "Grid";
         // Scope lifetime is bound to the root node (like ScrollArea).
         //
         // Without this: when a caller does freeNode/clearChildren on the Grid subtree, my_scope is
@@ -186,9 +190,9 @@ fn mountImpl(props: GridProps, cell_render: state_mod.CellRender, scope: *Scope,
         // valid, detach runs) and the parent dispose skips it via the disposed flag.
         try core.bindScopeToNode(my_scope, root);
 
-        sa.container.meta.ownership.meta.component_name = "Grid.ScrollArea";
+        sa.container.component_name = "Grid.ScrollArea";
 
-        sa.content.meta.ownership.meta.component_name = "Grid.Content";
+        sa.content.component_name = "Grid.Content";
         sa.content.style.width = .{ .px = content_w };
         sa.content.style.height = .{ .px = content_h };
         sa.content.style.flex_shrink = 0;
@@ -594,9 +598,9 @@ fn growScrollablePool(state: *GridState, needed: usize) !void {
             .width = .{ .px = 0 },
             .height = .{ .px = 0 },
             .position = .absolute,
-            .overflow_hidden = true,
+            .overflow = .hidden,
         }, .{});
-        cell.meta.ownership.meta.component_name = "Grid.Cell";
+        cell.component_name = "Grid.Cell";
         try state.content.appendChild(state.cx.allocator, cell);
         new_nodes[i] = cell;
     }
@@ -704,7 +708,7 @@ fn configureCell(state: *GridState, node: *Node, row: usize, col: usize) void {
     node.style.height = .{ .px = h };
     node.style.position = .absolute;
     node.style.margin = .{ .left = x, .top = y, .right = 0, .bottom = 0 };
-    node.style.overflow_hidden = true;
+    node.style.overflow = .hidden;
 
     // Clear old content
     clearNodeChildren(node, state.cx);
@@ -719,7 +723,7 @@ fn hideCell(node: *Node, cx: *Cx) void {
     node.style.height = .{ .px = 0 };
     node.style.translate_x = 0;
     node.style.translate_y = 0;
-    node.style.overflow_hidden = true;
+    node.style.overflow = .hidden;
     clearNodeChildren(node, cx);
     node.setText(null);
 }

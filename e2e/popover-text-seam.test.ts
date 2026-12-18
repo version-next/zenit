@@ -9,7 +9,7 @@
 /// What the model cannot explain, the rms residual over the settled text in gray levels, is the
 /// score.
 ///
-/// Measured (2x displays): a static texture leaves only 8-bit rounding, <= 0.16 gray on macOS
+/// The model lives in static-texture-model.ts. Measured (2x displays): a static texture leaves only 8-bit rounding, <= 0.16 gray on macOS
 /// (Metal) and on Windows 11 (D3D12, Intel Arc), at every scale. A text raster that switches mode
 /// or re-snaps glyphs leaves 6-15 gray for the whole animation, growing towards rest.
 ///
@@ -21,6 +21,7 @@
 import { mkdirSync } from "node:fs";
 import { clickTestId, key, mouseMove, query, request, screenshot, sleep, tree, waitForServerReady } from "./client";
 import { decodePng } from "./png";
+import { fit, inkBox, load, type Img, type Region } from "./static-texture-model";
 import { appendLog, assert, getSessionDir, run, test } from "./runner";
 
 const STEP = 1000 / 60;
@@ -28,8 +29,6 @@ const STEP = 1000 / 60;
 const MAX_RMS_GRAY = Number(process.env.SEAM_MAX_RMS_GRAY ?? "1.5");
 
 interface Rect { x: number; y: number; w: number; h: number }
-interface Img { w: number; h: number; a: Float64Array }
-interface Region { x0: number; y0: number; x1: number; y1: number }
 
 async function advance(ms: number): Promise<void> {
   const r: any = await request("POST", "/clock/advance", { ms });
@@ -37,91 +36,12 @@ async function advance(ms: number): Promise<void> {
   for (let i = 0; i < 2000 && ((await request("GET", "/stats")) as any).clock_budget_ms > 0; i++) await sleep(5);
 }
 
-function load(path: string): Img {
-  const png = decodePng(path);
-  const a = new Float64Array(png.width * png.height);
-  for (let i = 0; i < a.length; i++) {
-    const j = i * png.channels;
-    a[i] = 0.299 * png.pixels[j] + 0.587 * png.pixels[j + 1] + 0.114 * png.pixels[j + 2];
-  }
-  return { w: png.width, h: png.height, a };
-}
-
-function sample(img: Img, x: number, y: number): number {
-  const cx = Math.min(Math.max(x, 0), img.w - 1.001), cy = Math.min(Math.max(y, 0), img.h - 1.001);
-  const x0 = Math.floor(cx), y0 = Math.floor(cy), fx = cx - x0, fy = cy - y0;
-  const i = y0 * img.w + x0;
-  const top = img.a[i] * (1 - fx) + img.a[i + 1] * fx;
-  const bot = img.a[i + img.w] * (1 - fx) + img.a[i + img.w + 1] * fx;
-  return top * (1 - fy) + bot * fy;
-}
-
-function medianIn(img: Img, r: Region): number {
-  const v: number[] = [];
-  for (let y = r.y0; y < r.y1; y += 2) for (let x = r.x0; x < r.x1; x += 2) v.push(img.a[y * img.w + x]);
-  v.sort((p, q) => p - q);
-  return v[v.length >> 1];
-}
-
 /// Bounding box of the settled text inside the panel interior, padded by `pad` device px: the
 /// model is fitted where the text is, away from the border, corners and shadow.
 function textBox(settled: Img, interior: Region, pad: number): Region {
-  const bg = medianIn(settled, interior);
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (let y = interior.y0; y < interior.y1; y++) for (let x = interior.x0; x < interior.x1; x++) {
-    if (bg - settled.a[y * settled.w + x] < 60) continue;
-    x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + 1); y1 = Math.max(y1, y + 1);
-  }
-  assert(Number.isFinite(x0), "no settled text inside the panel");
-  return { x0: x0 - pad, y0: y0 - pad, x1: x1 + pad, y1: y1 + pad };
-}
-
-/// Forward model over frame region r: frame(X) = alpha * settled((X - b) / k) + c, alpha and c in
-/// closed form. Returns the rms residual in gray levels.
-function explain(frame: Img, settled: Img, r: Region, p: number[]) {
-  const [k, bx, by] = p;
-  let n = 0, ss = 0, sf = 0, sss = 0, ssf = 0, sff = 0;
-  for (let y = r.y0; y < r.y1; y++) for (let x = r.x0; x < r.x1; x++) {
-    const s = sample(settled, (x - bx) / k, (y - by) / k), f = frame.a[y * frame.w + x];
-    n++; ss += s; sf += f; sss += s * s; ssf += s * f; sff += f * f;
-  }
-  const vs = sss - ss * ss / n, cv = ssf - ss * sf / n, vf = sff - sf * sf / n;
-  const alpha = vs > 0 ? cv / vs : 0;
-  const sse = Math.max(0, vf - alpha * cv);
-  return { sse, alpha, rms: Math.sqrt(sse / n) };
-}
-
-function nelderMead(f: (p: number[]) => number, x0: number[], steps: number[], iters = 400): number[] {
-  const n = x0.length;
-  let simplex = [x0.slice(), ...steps.map((s, i) => { const p = x0.slice(); p[i] += s; return p; })];
-  let vals = simplex.map(f);
-  for (let it = 0; it < iters; it++) {
-    const order = vals.map((_, i) => i).sort((a, b) => vals[a] - vals[b]);
-    simplex = order.map((i) => simplex[i]); vals = order.map((i) => vals[i]);
-    const c = new Array(n).fill(0);
-    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) c[j] += simplex[i][j] / n;
-    const at = (t: number) => c.map((cj, j) => cj + t * (simplex[n][j] - cj));
-    const xr = at(-1), fr = f(xr);
-    if (fr < vals[0]) {
-      const xe = at(-2), fe = f(xe);
-      if (fe < fr) { simplex[n] = xe; vals[n] = fe; } else { simplex[n] = xr; vals[n] = fr; }
-    } else if (fr < vals[n - 1]) {
-      simplex[n] = xr; vals[n] = fr;
-    } else {
-      const xc = at(0.5), fc = f(xc);
-      if (fc < vals[n]) { simplex[n] = xc; vals[n] = fc; }
-      else for (let i = 1; i <= n; i++) { simplex[i] = simplex[i].map((v, j) => simplex[0][j] + 0.5 * (v - simplex[0][j])); vals[i] = f(simplex[i]); }
-    }
-    if (Math.abs(vals[n] - vals[0]) <= 1e-10 * Math.max(1, Math.abs(vals[0]))) break;
-  }
-  return simplex[vals.indexOf(Math.min(...vals))];
-}
-
-function fit(frame: Img, settled: Img, r: Region, init: number[]) {
-  const cost = (q: number[]) => explain(frame, settled, r, q).sse;
-  const coarse = nelderMead(cost, init, [0.004, 1.5, 1.5]);
-  const fine = nelderMead(cost, coarse, [0.0005, 0.2, 0.2]);
-  return { p: fine, ...explain(frame, settled, r, fine) };
+  const box = inkBox(settled, interior, pad);
+  assert(box !== null, "no settled text inside the panel");
+  return box!;
 }
 
 async function openAndMeasure(name: string, dir: string, scale: number) {

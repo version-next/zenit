@@ -46,6 +46,77 @@ test "utf8PrefixLength never splits a scalar" {
     try std.testing.expectEqual(@as(usize, 5), utf8PrefixLength("a€b", 8));
 }
 
+const FolderPicker = *const fn (?[*:0]const u8, [*]u8, c_int) callconv(.c) c_int;
+
+/// `default_path` is an optional initial directory. Invalid hints (relative,
+/// non-UTF-8, embedded NUL or too long) fall back to AppKit's normal location
+/// instead of failing the dialog.
+fn runFolderDialog(default_path: []const u8, path_buffer: []u8, picker: FolderPicker) SdkError!?[]const u8 {
+    if (path_buffer.len == 0 or path_buffer.len > std.math.maxInt(c_int)) return SdkError.BufferTooSmall;
+    // This stack buffer remains live during the synchronous runModal.
+    var initial: [4096]u8 = undefined;
+    var initial_z: ?[*:0]const u8 = null;
+    if (default_path.len > 0 and default_path.len < initial.len and std.fs.path.isAbsolute(default_path) and
+        std.unicode.utf8ValidateSlice(default_path) and std.mem.indexOfScalar(u8, default_path, 0) == null)
+    {
+        @memcpy(initial[0..default_path.len], default_path);
+        initial[default_path.len] = 0;
+        initial_z = @ptrCast(&initial);
+    }
+    const len = picker(initial_z, path_buffer.ptr, @intCast(path_buffer.len));
+    if (len < 0 or @as(usize, @intCast(len)) > path_buffer.len) return SdkError.BackendFailure;
+    if (len == 0) return null;
+    return path_buffer[0..@intCast(len)];
+}
+
+test "folder dialog passes a terminated directory and cancellation does not write a selection" {
+    const Picker = struct {
+        var initial_matches = false;
+        var cancel = true;
+        fn pick(initial: ?[*:0]const u8, output: [*]u8, capacity: c_int) callconv(.c) c_int {
+            initial_matches = if (initial) |path| std.mem.eql(u8, std.mem.span(path), "/Users/user/Downloads/测试 文件") else false;
+            if (cancel) return 0;
+            const selected = "/tmp/actually-selected";
+            if (capacity <= selected.len) return -1;
+            @memcpy(output[0..selected.len], selected);
+            output[selected.len] = 0;
+            return selected.len;
+        }
+    };
+    var output: [64]u8 = @splat(0xA5);
+    try std.testing.expectEqual(@as(?[]const u8, null), try runFolderDialog("/Users/user/Downloads/测试 文件", &output, Picker.pick));
+    try std.testing.expect(Picker.initial_matches);
+    try std.testing.expectEqualSlices(u8, &@as([64]u8, @splat(0xA5)), &output);
+    Picker.cancel = false;
+    try std.testing.expectEqualStrings("/tmp/actually-selected", (try runFolderDialog("/Users/user/Downloads/测试 文件", &output, Picker.pick)).?);
+    try std.testing.expect(Picker.initial_matches);
+}
+
+test "folder dialog ignores invalid hints and preserves native error and capacity checks" {
+    const Picker = struct {
+        var has_initial = false;
+        var result: c_int = 0;
+        fn pick(initial: ?[*:0]const u8, _: [*]u8, _: c_int) callconv(.c) c_int {
+            has_initial = initial != null;
+            return result;
+        }
+    };
+    var output: [16]u8 = @splat(0xA5);
+    for ([_][]const u8{ "", "relative/directory", "/tmp/has\x00suffix", "/tmp/\xff" }) |hint| {
+        try std.testing.expectEqual(@as(?[]const u8, null), try runFolderDialog(hint, &output, Picker.pick));
+        try std.testing.expect(!Picker.has_initial);
+    }
+    var too_long: [4096]u8 = @splat('a');
+    too_long[0] = '/';
+    try std.testing.expectEqual(@as(?[]const u8, null), try runFolderDialog(&too_long, &output, Picker.pick));
+    try std.testing.expect(!Picker.has_initial);
+    Picker.result = -1;
+    try std.testing.expectError(error.BackendFailure, runFolderDialog("/tmp", &output, Picker.pick));
+    Picker.result = 17;
+    try std.testing.expectError(error.BackendFailure, runFolderDialog("/tmp", &output, Picker.pick));
+    try std.testing.expectError(error.BufferTooSmall, runFolderDialog("/tmp", &.{}, Picker.pick));
+}
+
 extern fn macos_perform_haptic_feedback(pattern: c_int) c_int;
 extern fn macos_clipboard_set_text(text: [*]const u8, len: c_int) c_int;
 extern fn macos_clipboard_get_text(buffer: [*]u8, buffer_size: c_int) c_int;
@@ -59,7 +130,7 @@ extern fn macos_clipboard_read_image(index: u32, out_width: *u32, out_height: *u
 extern fn macos_clipboard_set_image_png(bytes: [*]const u8, len: usize) c_int;
 extern fn macos_clipboard_read_image_bytes(index: u32, out_len: *usize, uti_buf: ?[*]u8, uti_buf_len: usize) ?[*]u8;
 extern fn macos_free_image_data(data: [*]u8) void;
-extern fn macos_pick_folder(path_buffer: [*]u8, buffer_size: c_int) c_int;
+extern fn macos_pick_folder_at(default_directory: ?[*:0]const u8, path_buffer: [*]u8, buffer_size: c_int) c_int;
 extern fn macos_open_file_panel(path_buffer: [*]u8, buffer_size: c_int) c_int;
 extern fn macos_save_panel(suggested_name: ?[*:0]const u8, default_directory: ?[*:0]const u8, path_buffer: [*]u8, buffer_size: c_int) c_int;
 extern fn macos_accessibility_announce(window_ptr: *anyopaque, text: [*]const u8, len: c_int) c_int;
@@ -136,8 +207,10 @@ extern fn macos_set_custom_cursor(
 ) void;
 
 const GlobalEventSource = struct {
+    // Consumed once: a deferred (confirming) quit must not be re-published
+    // by every following pump while its window keeps receiving input.
     fn appShouldQuit(_: *@This()) bool {
-        return Window.appShouldQuit();
+        return Window.consumeAppShouldQuit();
     }
     fn consumeAppBecameActive(_: *@This()) bool {
         return Window.consumeAppBecameActive();
@@ -648,6 +721,8 @@ pub const MacOSBackend = struct {
     native_collection_pending: bool = false,
     post_collection_pending: bool = false,
     global_collection_pending: bool = false,
+    /// A consumed native quit request not yet published (survives an OOM retry).
+    pending_app_quit: bool = false,
     pending_app_activation: bool = false,
     /// A consumed native reopen not yet published (survives an OOM retry like activation).
     pending_app_reopen: bool = false,
@@ -832,8 +907,10 @@ pub const MacOSBackend = struct {
     }
 
     fn collectGlobalEvents(self: *MacOSBackend, queue: *events.EventQueue, source: anytype) SdkError!backend.PumpResult {
-        if (source.appShouldQuit()) {
+        self.pending_app_quit = source.appShouldQuit() or self.pending_app_quit;
+        if (self.pending_app_quit) {
             try queue.push(.{ .quit = {} });
+            self.pending_app_quit = false;
             self.global_collection_pending = false;
             return .{ .should_continue = false, .requested_redraw = false };
         }
@@ -1267,10 +1344,11 @@ pub const MacOSBackend = struct {
         _ = ctx;
         if (path_buffer.len == 0) return SdkError.BufferTooSmall;
         if (path_buffer.len > std.math.maxInt(c_int)) return SdkError.BufferTooSmall;
+        if (request.kind == .pick_folder) return runFolderDialog(request.default_path, path_buffer, macos_pick_folder_at);
 
         const len: c_int = switch (request.kind) {
             .open_file => macos_open_file_panel(path_buffer.ptr, @intCast(path_buffer.len)),
-            .pick_folder => macos_pick_folder(path_buffer.ptr, @intCast(path_buffer.len)),
+            .pick_folder => unreachable,
             .save_file => blk: {
                 // C side needs NUL-terminated string; default_path too long treated as no default
                 var dir_buf: [1024]u8 = undefined;
@@ -1824,8 +1902,11 @@ test "global phase retries partial menu delivery and preserves activation and th
 test "quit OOM retries without confirming application exit and unregister discards scoped commands" {
     const t = std.testing;
     const Source = struct {
-        fn appShouldQuit(_: *@This()) bool {
-            return true;
+        quit_requested: bool = true,
+        fn appShouldQuit(self: *@This()) bool {
+            const requested = self.quit_requested;
+            self.quit_requested = false;
+            return requested;
         }
         fn consumeAppBecameActive(_: *@This()) bool {
             unreachable;
@@ -1847,9 +1928,12 @@ test "quit OOM retries without confirming application exit and unregister discar
     defer queue.deinit();
     try t.expect((try state.resumeGlobalCollection(&queue, &source)) == null);
     try t.expect(state.global_collection_pending and queue.items().len == 0);
+    // The native request was consumed; only the backend retains it.
+    try t.expect(state.pending_app_quit and !source.quit_requested);
     failing.fail_index = std.math.maxInt(usize);
     const result = (try state.resumeGlobalCollection(&queue, &source)).?;
     try t.expect(!result.should_continue and !state.global_collection_pending);
+    try t.expect(!state.pending_app_quit);
     try t.expectEqual(@as(usize, 1), queue.items().len);
     try t.expect(queue.items()[0] == .quit);
     const Discard = struct {

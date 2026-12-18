@@ -15,7 +15,7 @@ const cx_frame = @import("cx_frame.zig");
 const cx_bulk_quads = @import("cx_bulk_quads.zig");
 const PartialInteractionRoots = cx_runtime_index.PartialInteractionRoots;
 const AfterLayoutOutcome = struct { ran_layout: bool = false, interaction_dirty: bool = false };
-const text_core_module = @import("text_core");
+const text_primitives = @import("text_primitives");
 const AfterLayoutFn = core.AfterLayoutFn;
 const ComputedRect = core.ComputedRect;
 const LayoutContext = layout_engine.LayoutContext;
@@ -94,10 +94,42 @@ pub fn render(self: *Cx) []const display_list_mod.DisplayItem {
     // timer callbacks run first: nodes they mark dirty must catch this frame (not skip zero-dirty
     // path).
     self.fireDueTimers();
+    // A scheduled redraw that has come due is satisfied by this frame too. Left in place it
+    // would keep its expired slot (scheduleRedrawAfterNs keeps only the earliest), and a
+    // before-render hook rescheduling its next deadline in this very frame (a caret's next
+    // phase) would be dropped: hosts render without wantsFrame when input forces a frame.
+    _ = processScheduledRedraw(self);
+    // Timer/event requests made before the paint pass are satisfied by this
+    // frame. Keep requests raised by before-render hooks below: those can
+    // describe an animation's next frame. Carrying the timer's unconditional
+    // request past this point paints an unchanged trailing frame after edits.
+    const requested_frame = self.needs_redraw;
+    self.needs_redraw = false;
+    // An explicit request is a frame of its own even when the clock could not
+    // advance for it (raised after advanceFrameClock found the scene idle, or a
+    // host rendering without layout()). Without this the before-render tick
+    // dedup treats it as a repaint of the already ticked frame: before-render
+    // and after-layout hooks polling external state never run and the request
+    // paints nothing new. The clock stood still, so the re-tick is at zero dt.
+    if (requested_frame and self.before_render_frame == self.frame_count and
+        std.math.approxEqAbs(f64, self.before_render_time_ms, self.frame_time_ms, 0.0001))
+    {
+        self.before_render_frame = null;
+        self.frame_dt_ms = 0;
+        self.frame_dt_seconds = 0;
+    }
     // overlay exit done restore focus to control opened it.
     // WARNING: **ahead of zero-dirty fast-path**: after close overlay often exactly zero-dirty,
     // place after it'd early-return skip, focus never restore.
     cx_node_lifetime.drainOverlayFocusRestore(self);
+    // Declarative focus (autoFocus / focusRequest / focusRestore) waiting for its target: same
+    // placement reason; after the overlay restore so a closing overlay's transition supersedes it.
+    self.focus_targets.settle(self);
+    // Then the active focus scope's pending entry (an opened panel waiting for its first control
+    // or its named initial focus; also settled after every focus-order rebuild).
+    self.focus_manager.settleScopeEntry();
+    // Then focus a trapping panel lost to a released node goes back into it (FocusManager).
+    self.focus_manager.settleTrapRefocus();
     // Hover under a stationary pointer follows the committed scene (the geometry on screen):
     // scroll, layout or mount changes since hover was last resolved re-hit the pointer once.
     // Ahead of the zero-dirty fast path (a scene committed at event time still re-resolves) and
@@ -111,6 +143,7 @@ pub fn render(self: *Cx) []const display_list_mod.DisplayItem {
     if (self.root != null) {
         const time_unchanged = self.frame_time_ms == self.last_render_frame_time_ms;
         if (self.last_render_valid and
+            !requested_frame and
             time_unchanged and
             // The bulk rect layer is resubmitted every frame by the host and zenit does no
             // cross-frame diff,
@@ -147,10 +180,14 @@ pub fn render(self: *Cx) []const display_list_mod.DisplayItem {
     // `frame_arena_spike_keep` is kept instead of pinning the spike for the
     // window's lifetime. The arena may only shrink here, at the start of a
     // render: the previous display list can still point into it.
-    _ = self.frame_arena.reset(if (self.frame_arena.queryCapacity() > frame_arena_retain_limit)
+    // An idle trim (Cx.trimIdleRenderCapacity) applies its limit here too.
+    _ = self.frame_arena.reset(if (self.idle_scratch_limit) |limit|
+        .{ .retain_with_limit = limit }
+    else if (self.frame_arena.queryCapacity() > frame_arena_retain_limit)
         .{ .retain_with_limit = frame_arena_spike_keep }
     else
         .retain_capacity);
+    self.idle_scratch_limit = null;
     self.perf.resetFrame();
     const render_cpu_start = @import("zenit_time").threadCpuTimestamp(self.io);
     defer self.perf.render_cpu_us = @intCast(@max(@import("zenit_time").threadCpuTimestamp(self.io) - render_cpu_start, 0) / 1000);
@@ -274,6 +311,25 @@ pub fn render(self: *Cx) []const display_list_mod.DisplayItem {
             .visual_line_context = self,
             .visual_line_fn = &renderVisualLine,
         };
+        // Undeclared before_render hook subtrees: turn every unmarked raw change since the last
+        // paint into dirty bits, then let the paint pass trust what it verified (raw_shadow.zig).
+        const raw_shadow = @import("render_engine/raw_shadow.zig");
+        const hook_verify_saved: raw_shadow.Current = raw_shadow.current;
+        {
+            const verify_start = @import("zenit_time").threadCpuTimestamp(self.io);
+            const result = raw_shadow.verifyFrame(&self.hook_verify, self.world_id, &self.world, self.allocator, r);
+            const c = result.counters;
+            raw_shadow.current = result.current;
+            self.perf.hook_verify_us = @intCast(@max(@import("zenit_time").threadCpuTimestamp(self.io) - verify_start, 0) / 1000);
+            self.perf.hook_verify_nodes = c.nodes;
+            self.perf.hook_verify_diffs = c.diffs;
+            self.perf.hook_verify_unverifiable = c.unverifiable;
+            self.perf.hook_verify_skipped_cap = c.skipped_cap;
+            self.perf.hook_verify_skipped_backoff = c.skipped_backoff;
+            self.perf.hook_verify_hooks = c.verified_hooks;
+        }
+        // This Cx's verification counts only during its own paint (and the reference pass).
+        defer raw_shadow.current = hook_verify_saved;
         const render_node_start = inner_timer.read();
         // main_paint is cleared and fully re-lowered from the display list below.
         render_ctx.paint_pass_lowering = false;
@@ -281,6 +337,12 @@ pub fn render(self: *Cx) []const display_list_mod.DisplayItem {
             std.debug.print("[ui] renderNode error: {}\n", .{err});
         };
         self.perf.render_node_us = (inner_timer.read() - render_node_start) / 1000;
+        // Adaptive backoff of the hook verification (raw_shadow.zig backoff_ratio): what this
+        // verified frame's paint reused against what the pass compared.
+        if (raw_shadow.current.seq != 0) {
+            const pf = self.perf;
+            raw_shadow.notePaintReuse(&self.hook_verify, pf.hook_verify_nodes, @as(u64, pf.own_payload_cache_hit_count) + pf.subtree_payload_splice_count + pf.rn_memo_replay_nodes + pf.render_cache_hit);
+        }
         self.perf.ri_render_node_k = instrLap(trace_instr, &ri);
         if (verifyIncrementalEnabled()) verifyIncrementalAgainstFull(self, &render_ctx, r);
 
@@ -326,7 +388,15 @@ pub fn render(self: *Cx) []const display_list_mod.DisplayItem {
         render_ctx.paint_pass_lowering = true;
         self.sprites.beginLowering();
         if (self.sprites.hasSources()) render_ctx.sprite_probe = &self.sprites;
+        if (comptime @import("zenit_environment").web_host) {
+            self.lowering.main_paint_nodes.clearRetainingCapacity();
+            self.lowering.web_lowered.clearRetainingCapacity();
+            render_ctx.lowered_nodes = &self.lowering.main_paint_nodes;
+            render_ctx.capture_lowered = &self.lowering.web_lowered;
+        }
         lowering_mod.appendAllDisplayItemsToRenderList(&render_ctx) catch @panic("OOM: lower display list into main render list");
+        render_ctx.lowered_nodes = null;
+        render_ctx.capture_lowered = null;
         render_ctx.sprite_probe = null;
         if (self.sprites.hasSources()) {
             if (self.sprites.afterLowering(self.allocator, .{
@@ -424,6 +494,10 @@ pub fn render(self: *Cx) []const display_list_mod.DisplayItem {
             std.log.warn("paint invariant: node {d} emitted an identical fill_rect / stroke_rect twice in frame {d} (cache replay double emission?)", .{ r.first_node, self.frame_count });
         }
     }
+    // Demo 4: E2EE ASCII Sweep overlay pass (runs over rendered text/icon items, before inspector)
+    if (self.ascii_sweep.renderOverlay(self, self.frame_time_ms)) {
+        self.needs_redraw = true;
+    }
     self.inspector.renderOverlay(self);
     // Final layer: automation cursor must enter real render target to appear in
     // screenshots/recording.
@@ -436,6 +510,7 @@ pub fn render(self: *Cx) []const display_list_mod.DisplayItem {
     // frame-stable (cleared only at paint pass start), no snapshot needed.
     self.last_render_valid = true;
     self.last_render_frame_time_ms = self.frame_time_ms;
+    @import("cx_hover.zig").acknowledgeUnchanged(self);
     return self.display_list.items.items;
 }
 
@@ -452,12 +527,14 @@ pub fn isTreeFullyClean(self: *const Cx, root: *Node) bool {
         !root.frame_state.state_bits.dirty.core.subtree_render and
         !root.frame_state.state_bits.dirty.pipeline.composite and
         !root.frame_state.state_bits.dirty.pipeline.subtree_composite and
+        !root.frame_state.state_bits.dirty.pipeline.transform and
         !root.frame_state.state_bits.dirty.runtime.dirty and
         !root.frame_state.state_bits.dirty.runtime.subtree_dirty and
         !root.frame_state.state_bits.dirty.pipeline.order and
         !root.frame_state.state_bits.dirty.pipeline.subtree_order and
         !root.frame_state.state_bits.dirty.pipeline.interaction and
         !root.frame_state.state_bits.dirty.pipeline.subtree_interaction and
+        !root.frame_state.state_bits.dirty.hit.subtree_translation and
         !cx_runtime_index.subtreeHasLooseInteractionDirty(self, root);
 }
 
@@ -496,6 +573,7 @@ pub fn processScheduledRedraw(self: *Cx) bool {
 /// interaction, structure) is still committed before the query either way.
 pub fn ensureHitTestSceneFresh(self: *Cx) void {
     if (self.tick_depth > 0 or self.draining_deferred_frees) return;
+    self.attachPendingPortal() catch {};
     _ = self.processScheduledRedraw();
     if (!self.hasPendingSceneWork()) return;
     self.input_perf.in_hit_refresh_dirty += 1;
@@ -521,7 +599,7 @@ fn hitIndexWorkPending(self: *Cx) bool {
     const r = self.root orelse return false;
     const d = r.frame_state.state_bits.dirty;
     return d.core.layout or d.core.subtree_layout or d.runtime.subtree_dirty or
-        d.pipeline.subtree_order or d.pipeline.subtree_interaction or
+        d.pipeline.subtree_order or d.pipeline.subtree_interaction or d.hit.subtree_translation or
         cx_runtime_index.subtreeHasLooseInteractionDirty(self, r);
 }
 
@@ -569,6 +647,16 @@ fn forceTickAndRebuildForHitTestEx(self: *Cx, run_tick: bool) void {
     // animations
     // advance but render stalls, causing hit test to use old frame time and lag visible position.
     if (run_tick) {
+        // An idle window's frame clock stays at its last active frame while the host entry that
+        // got here bound the event clock (bindEventClock). Give that clock back after the tick:
+        // handlers running after the refresh stamp transitions with the event's time, not a
+        // frame time a whole idle stretch old that the next frame would find long finished.
+        // For the same reason the tick keeps starts this event already stamped (ahead of the
+        // frozen clock) instead of re-anchoring them to it.
+        const event_clock = render_engine.saveFrameClock();
+        defer render_engine.restoreFrameClock(event_clock);
+        render_engine.current_tick_anchors_future_starts = false;
+        defer render_engine.current_tick_anchors_future_starts = true;
         render_engine.setFrameClock(.{
             .io = self.io,
             .time_ms = self.frame_time_ms,
@@ -610,8 +698,9 @@ fn forceTickAndRebuildForHitTestEx(self: *Cx, run_tick: bool) void {
     }
     self.input_perf.in_hit_refresh_layout_us += stage_timer.lap() / 1000;
     defer self.input_perf.in_hit_refresh_index_us += stage_timer.lap() / 1000;
+    const translation_fallback = cx_runtime_index.commitPendingTranslations(self, &partial_interaction_roots);
     const has_layout_dirty = had_initial_layout_dirty or had_post_tick_layout_dirty;
-    const has_interaction_dirty = had_initial_interaction_dirty or had_post_tick_interaction_dirty;
+    const has_interaction_dirty = had_initial_interaction_dirty or had_post_tick_interaction_dirty or translation_fallback;
     // OOM not swallowed (see rebuildRuntimeIndexesIfCurrentRootDirty).
     if (current_root.frame_state.state_bits.dirty.runtime.subtree_dirty) {
         if (hitSceneDebugEnabled()) std.debug.print("[hit-scene] rebuild=runtime\n", .{});
@@ -651,6 +740,7 @@ fn runAfterLayoutHooks(self: *Cx, partial: *PartialInteractionRoots) AfterLayout
     var round: u8 = 0;
     while (round < max_after_layout_rounds) : (round += 1) {
         const last_round = round + 1 == max_after_layout_rounds;
+        @import("trace").work_counters.bump(.after_layout_rounds);
         var again = false;
         // Same gate as before_render: freeNode in callbacks deferred until end of round.
         self.tick_depth += 1;
@@ -770,8 +860,11 @@ fn ensureBeforeRenderTicked(self: *Cx) void {
         }
         self.perf.br_post_layout_us = br_timer.lap() / 1000;
         const after_layout = runAfterLayoutHooks(self, &partial_interaction_roots);
+        // Translate-only moves go to the index in place; the ones it cannot move are interaction
+        // work below.
+        const translation_fallback = cx_runtime_index.commitPendingTranslations(self, &partial_interaction_roots);
         const has_layout_dirty = had_initial_layout_dirty or had_post_tick_layout_dirty or after_layout.ran_layout;
-        const has_interaction_dirty = had_initial_interaction_dirty or had_post_tick_interaction_dirty or after_layout.interaction_dirty;
+        const has_interaction_dirty = had_initial_interaction_dirty or had_post_tick_interaction_dirty or after_layout.interaction_dirty or translation_fallback;
         // OOM not swallowed (see rebuildRuntimeIndexesIfCurrentRootDirty).
         if (current_root.frame_state.state_bits.dirty.runtime.subtree_dirty) {
             cx_runtime_index.rebuildRuntimeIndexesWithRoots(self, partial_interaction_roots) catch @panic("OOM: rebuildRuntimeIndexes (before-render tick)");
@@ -781,13 +874,16 @@ fn ensureBeforeRenderTicked(self: *Cx) void {
             cx_runtime_index.rebuildInteractionIndexWithPartialRoots(self, partial_interaction_roots) catch @panic("OOM: rebuildInteractionIndex (before-render tick)");
         }
         self.perf.br_index_us = br_timer.lap() / 1000;
+        // A pending scope entry whose target the tick showed or enabled without an order change
+        // (indexes are whole here).
+        self.focus_manager.settleScopeEntry();
     }
     self.before_render_frame = self.frame_count;
     self.before_render_time_ms = self.frame_time_ms;
     noteSceneTicked(self);
 }
 
-fn renderVisualLine(context: *anyopaque, content: []const u8, font_size: f32, font_weight: u16, italic: bool, family: u16, mono: bool, symbols: bool) ?text_core_module.VisualLine {
+fn renderVisualLine(context: *anyopaque, content: []const u8, font_size: f32, font_weight: u16, italic: bool, family: u16, mono: bool, symbols: bool) ?text_primitives.VisualLine {
     const self: *Cx = @ptrCast(@alignCast(context));
     return self.text.visualLine(.{
         .text = content,
@@ -881,11 +977,11 @@ fn verifyIncrementalAgainstFull(self: *Cx, render_ctx: *render_engine.RenderCont
         if (find(root, retained_diff.first_node)) |n| {
             var parent_comp: []const u8 = "-";
             var cur = n.parent;
-            while (cur) |p| : (cur = p.parent) if (p.meta.ownership.meta.component_name) |c| {
+            while (cur) |p| : (cur = p.parent) if (p.component_name) |c| {
                 parent_comp = c;
                 break;
             };
-            std.debug.print("[incremental-verify]   node {d}: tag={s} component={s} in={s} test_id={s} draw={} icon={} image={}\n", .{ n.id, @tagName(n.tag), n.meta.ownership.meta.component_name orelse "-", parent_comp, n.meta.ownership.meta.test_id orelse "-", n.meta.per_frame.custom_hooks.draw != null, n.getIcon() != null, n.getImage() != null });
+            std.debug.print("[incremental-verify]   node {d}: tag={s} component={s} in={s} test_id={s} draw={} icon={} image={}\n", .{ n.id, @tagName(n.tag), n.component_name orelse "-", parent_comp, n.testId() orelse "-", n.meta.per_frame.custom_hooks.draw != null, n.getIcon() != null, n.getImage() != null });
         }
     }
     if (retained_diff.mismatches > 0) {

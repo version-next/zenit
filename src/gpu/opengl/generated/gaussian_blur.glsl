@@ -15,17 +15,17 @@ layout(location = 0) out vec4 _entryPointOutput;
 
 void main()
 {
-    vec2 _201 = _34.gaussian_direction * _34.gaussian_texel_size;
-    uint _203 = min(floatBitsToUint(_34.gaussian_packed[96].y), 384u);
-    vec4 _300 = vec4(0.0);
-    _300 = textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(input_uv, _34.gaussian_valid_uv.xy, _34.gaussian_valid_uv.zw), 0.0) * _34.gaussian_packed[0u].x;
-    for (uint _299 = 1u; _299 <= _203; )
+    vec2 _204 = _34.gaussian_direction * _34.gaussian_texel_size;
+    uint _206 = min(floatBitsToUint(_34.gaussian_packed[96].y), 384u);
+    vec4 _303 = vec4(0.0);
+    _303 = textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(input_uv, _34.gaussian_valid_uv.xy, _34.gaussian_valid_uv.zw), 0.0) * _34.gaussian_packed[0u].x;
+    for (uint _302 = 1u; _302 <= _206; )
     {
-        vec2 _220 = _201 * float(_299);
-        _300 += ((textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(input_uv + _220, _34.gaussian_valid_uv.xy, _34.gaussian_valid_uv.zw), 0.0) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(input_uv - _220, _34.gaussian_valid_uv.xy, _34.gaussian_valid_uv.zw), 0.0)) * _34.gaussian_packed[_299 >> uint(2)][_299 & 3u]);
-        _299++;
+        vec2 _223 = _204 * float(_302);
+        _303 += ((textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(input_uv + _223, _34.gaussian_valid_uv.xy, _34.gaussian_valid_uv.zw), 0.0) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(input_uv - _223, _34.gaussian_valid_uv.xy, _34.gaussian_valid_uv.zw), 0.0)) * _34.gaussian_packed[_302 >> uint(2)][_302 & 3u]);
+        _302++;
         continue;
     }
-    _entryPointOutput = _300;
+    _entryPointOutput = _303;
 }
 

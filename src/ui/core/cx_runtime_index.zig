@@ -16,7 +16,7 @@ pub fn hitTraceEnabled() bool {
 pub fn traceNode(tag: []const u8, node: *const Node) void {
     if (!hitTraceEnabled()) return;
     const d = node.frame_state.state_bits.dirty;
-    std.debug.print("[hit-scene] {s} node={d} test_id={s} children={d} layout={} interaction={} runtime={} order={}\n", .{ tag, node.id, node.meta.ownership.meta.test_id orelse "-", node.children.items.len, d.core.layout, d.pipeline.interaction, d.runtime.dirty, d.pipeline.order });
+    std.debug.print("[hit-scene] {s} node={d} test_id={s} children={d} layout={} interaction={} runtime={} order={}\n", .{ tag, node.id, node.testId() orelse "-", node.children.items.len, d.core.layout, d.pipeline.interaction, d.runtime.dirty, d.pipeline.order });
 }
 
 fn rebuildInteractionIndex(self: *Cx) !void {
@@ -24,7 +24,12 @@ fn rebuildInteractionIndex(self: *Cx) !void {
     self.perf.interaction_full_rebuild_count += 1;
     self.input_perf.in_hit_full_rebuilds += 1;
     try self.interaction_index.rebuild(self.root, &self.node_registry);
-    if (self.root) |root| clearInteractionDirtyRecursive(self, root);
+    if (self.root) |root| {
+        clearInteractionDirtyRecursive(self, root);
+        // The index was just built from every current rect and translate: no placement change
+        // is left to reconcile, whichever path asked for the full rebuild.
+        dropPendingPlacement(root);
+    }
 }
 
 pub fn collectPartialInteractionRoots(self: *Cx, node: *Node, roots: *PartialInteractionRoots) void {
@@ -89,16 +94,78 @@ fn isHitBlockRoot(node: *const Node) bool {
     return isHitLayerNode(parent);
 }
 
-/// Roots covering a node whose own layout or hit semantics changed.
+/// The root covering a node whose own layout or hit semantics changed: the node itself. What the
+/// change does to other nodes (siblings pushed by a resize, fit ancestors resized, a parent that
+/// re-centers its child) reaches the index as their own placement change: every rect layout
+/// writes differently is marked (node_dirty.markLayoutPlacementDirty) and reconciled by the same
+/// commit, so no root has to guess how far a change propagates.
 fn addRootsForDirtyNode(self: *Cx, node: *Node, roots: *PartialInteractionRoots) void {
-    if (isHitBlockRoot(node)) {
-        // The block itself, and (in flow) the layer node for its reflowed siblings: that build
-        // rebuilds only the blocks that moved or resized.
-        roots.add(self, node);
-        if (node.style.position != .absolute) roots.add(self, node.parent.?);
-        return;
+    roots.add(self, node);
+}
+
+/// Commit pending placement changes to the hit index: translate writes
+/// (node_dirty.markTranslationDirty) and every rect a layout pass changed
+/// (node_dirty.markLayoutPlacementDirty). Each moved node's stored geometry is moved in place
+/// (HitRuntime.translateSubtree), so a frame that only moves nodes makes no partial root and no
+/// full rebuild; a node whose placement ended where the index holds it costs one comparison.
+/// Runs after the commit's layout passes (the moved geometry reads this frame's rects) and before
+/// its partial / full rebuild
+/// (that rebuild then overwrites whatever moved inside the subtrees it covers). A node the index
+/// cannot move exactly takes the interaction path it would have taken before: it is marked
+/// interaction-dirty and its partial roots are added to `roots` (unregistered subtrees are the
+/// runtime rebuild's roots). Returns whether any node fell back: the caller then has interaction
+/// work to commit. Cost: the subtree_translation paths plus the moved subtrees.
+pub fn commitPendingTranslations(self: *Cx, roots: *PartialInteractionRoots) bool {
+    const root = self.root orelse return false;
+    if (!root.frame_state.state_bits.dirty.hit.subtree_translation) return false;
+    var fell_back = false;
+    // Nothing indexed yet: the coming full rebuild reads every current rect.
+    if (self.node_registry.entries.count() == 0) {
+        dropPendingPlacement(root);
+        return false;
     }
-    roots.add(self, partialInteractionRootForLayoutNode(node));
+    commitTranslationsRecursive(self, root, roots, &fell_back);
+    return fell_back;
+}
+
+/// Clear pending placement marks below `node` without reconciling them: the subtree is about to be
+/// indexed from its current geometry anyway.
+fn dropPendingPlacement(node: *Node) void {
+    const hit = &node.frame_state.state_bits.dirty.hit;
+    if (!hit.subtree_translation) return;
+    hit.subtree_translation = false;
+    hit.translation = false;
+    for (node.children.items) |child| dropPendingPlacement(child);
+}
+
+fn commitTranslationsRecursive(self: *Cx, node: *Node, roots: *PartialInteractionRoots, fell_back: *bool) void {
+    const hit = &node.frame_state.state_bits.dirty.hit;
+    if (!hit.subtree_translation) return;
+    // A structurally changed subtree is a root of the runtime rebuild of this commit
+    // (collectRuntimeDirtyRoots): it is indexed from its current geometry, nothing stored in it
+    // is reconciled (its new nodes have nothing stored at all).
+    if (node.frame_state.state_bits.dirty.runtime.dirty) return dropPendingPlacement(node);
+    hit.subtree_translation = false;
+    if (hit.translation) {
+        hit.translation = false;
+        switch (self.interaction_index.translateSubtree(node)) {
+            .moved, .unchanged => {},
+            .fallback => {
+                traceNode("translation-fallback", node);
+                node.markInteractionDirty();
+                if (!node.frame_state.state_bits.dirty.runtime.dirty) addRootsForDirtyNode(self, node, roots);
+                fell_back.* = true;
+            },
+            .failed => {
+                self.interaction_index.fallback_reason = "translation_oom";
+                node.markInteractionDirty();
+                roots.overflow = true;
+                roots.len = 0;
+                fell_back.* = true;
+            },
+        }
+    }
+    for (node.children.items) |child| commitTranslationsRecursive(self, child, roots, fell_back);
 }
 
 pub fn collectPartialInteractionRootsWithFallback(self: *Cx, node: *Node, roots: *PartialInteractionRoots) void {
@@ -124,7 +191,26 @@ pub fn rebuildInteractionIndexWithPartialRoots(self: *Cx, roots: PartialInteract
         return;
     }
 
-    for (roots.items[0..roots.len]) |handle| {
+    // Deepest roots first. Roots never cover one another except across a hit layer: a layer
+    // node's build keeps every child block whose inputs are unchanged (blockReusable), so a block
+    // root rebuilt before its layer is reused by it, while the other order builds that block
+    // twice.
+    var ordered = roots;
+    var depths: [ordered.items.len]u32 = undefined;
+    for (ordered.items[0..ordered.len], depths[0..ordered.len]) |handle, *depth| {
+        depth.* = 0;
+        var cur = if (self.node_registry.resolve(handle, null)) |n| n.parent else null;
+        while (cur) |n| : (cur = n.parent) depth.* += 1;
+    }
+    for (1..ordered.len) |i| {
+        var j = i;
+        while (j > 0 and depths[j - 1] < depths[j]) : (j -= 1) {
+            std.mem.swap(NodeHandle, &ordered.items[j - 1], &ordered.items[j]);
+            std.mem.swap(u32, &depths[j - 1], &depths[j]);
+        }
+    }
+
+    for (ordered.items[0..ordered.len]) |handle| {
         const node = self.node_registry.resolve(handle, null) orelse {
             self.interaction_index.fallback_reason = "root_unresolved";
             try rebuildInteractionIndex(self);
@@ -149,21 +235,14 @@ pub fn rebuildInteractionIndexWithPartialRoots(self: *Cx, roots: PartialInteract
     // ancestor's subtree flag still true, triggering invalid full rebuild next frame.
     if (self.root) |root| {
         clearStaleSubtreeInteractionDirty(self, root);
+        // Layout may leave hit geometry outside the bubbled partial roots.
+        // Consume that residual work too, or every idle host tick sees it.
+        if (subtreeHasLooseInteractionDirty(self, root)) {
+            self.interaction_index.fallback_reason = "loose_residual";
+            try rebuildInteractionIndex(self);
+        }
     }
     // After partial rebuild, rebuild spatial grid.
-}
-
-fn partialInteractionRootForLayoutNode(node: *Node) *Node {
-    // An in-flow child size change (e.g., Accordion content expand) **relayouts the
-    // parent** and shifts **all following siblings**. Rebuilding only the changed
-    // node's subtree leaves shifted siblings' hit areas at old positions, so hit-test
-    // uses the old layout. Hence the rebuild root is raised to the **parent**, covering
-    // all reflowed siblings. Only for in-flow: absolute/out-of-flow size changes don't
-    // affect sibling layout, so raising would waste coverage. No parent (root) -> self.
-    if (node.style.position != .absolute) {
-        if (node.parent) |parent| return parent;
-    }
-    return node;
 }
 
 /// The loose bits (pipeline.interaction / hit.geometry / hit.semantics) don't
@@ -236,6 +315,8 @@ pub fn rebuildRuntimeIndexesWithRoots(self: *Cx, layout_roots: PartialInteractio
         self.focus_manager.finalizeFocusOrder();
         reconcileFocusedAfterRuntimeRebuild(self);
         try rebuildInteractionIndexWithPartialRoots(self, partial_interaction_roots);
+        // After the indexes are whole: focus callbacks run against a consistent window.
+        self.focus_manager.settleScopeEntry();
     }
 }
 
@@ -244,6 +325,8 @@ pub fn rebuildRuntimeIndexesForTest(self: *Cx) !void {
 }
 
 fn rebuildRuntimeStateRecursive(self: *Cx, node: *Node) !void {
+    const loose = node.frame_state.state_bits.dirty;
+    if (loose.pipeline.interaction or loose.hit.geometry or loose.hit.semantics) @import("node_dirty.zig").bumpLooseInteractionGen();
     node.frame_state.state_bits.dirty.runtime.dirty = false;
     node.frame_state.state_bits.dirty.runtime.subtree_dirty = false;
     node.frame_state.state_bits.dirty.runtime.full_rebuild = false;
@@ -255,7 +338,6 @@ fn rebuildRuntimeStateRecursive(self: *Cx, node: *Node) !void {
     node.frame_state.state_bits.dirty.hit.geometry = false;
     node.frame_state.state_bits.dirty.hit.semantics = false;
     node.frame_state.state_bits.dirty.hit.structure = false;
-    @import("node_dirty.zig").bumpLooseInteractionGen();
     const generation = try self.node_registry.trackGeneration(node);
     try self.node_registry.entries.put(node.id, .{ .ptr = node, .generation = generation });
     try self.focus_manager.appendFocusableUnsorted(node);
@@ -272,6 +354,7 @@ pub fn fullRebuildRuntimeIndexes(self: *Cx, root: *Node) !void {
     self.focus_manager.finalizeFocusOrder();
     reconcileFocusedAfterRuntimeRebuild(self);
     try rebuildInteractionIndex(self);
+    self.focus_manager.settleScopeEntry();
 }
 
 fn rebuildDirtyRuntimeSubtrees(self: *Cx, node: *Node) !void {
@@ -314,11 +397,10 @@ fn collectRuntimeDirtyRoots(self: *Cx, node: *Node, roots: *PartialInteractionRo
         traceNode("runtime-dirty", node);
         if (isHitBlockRoot(node)) {
             // A child of a hit layer is numbered in a block of its own (siblings keep theirs), so
-            // it is its own root; the layer node covers siblings it may have pushed. The node may
-            // be new: name it by the identity its registration below will carry.
+            // it is its own root; siblings it pushed carry their own placement change. The node
+            // may be new: name it by the identity its registration below will carry.
             const generation = try self.node_registry.trackGeneration(node);
             roots.addHandle(self, node, .{ .id = node.id, .generation = generation });
-            if (node.style.position != .absolute) roots.add(self, node.parent.?);
             return;
         }
         // A newly registered/reparented node has no authoritative global
@@ -375,6 +457,8 @@ fn rebuildOrderIndexesOnly(self: *Cx, rebuilt: *PartialInteractionRoots) !bool {
         try rebuildInteractionIndex(self);
     }
     clearOrderDirtyRecursive(self, root);
+    // After the indexes are whole: focus callbacks run against a consistent window.
+    self.focus_manager.settleScopeEntry();
     return partial_ok;
 }
 
@@ -387,7 +471,8 @@ fn clearOrderDirtyRecursive(self: *Cx, node: *Node) void {
 }
 
 fn clearInteractionDirtyRecursive(self: *Cx, node: *Node) void {
-    @import("node_dirty.zig").bumpLooseInteractionGen();
+    const loose = node.frame_state.state_bits.dirty;
+    if (loose.pipeline.interaction or loose.hit.geometry or loose.hit.semantics) @import("node_dirty.zig").bumpLooseInteractionGen();
     node.frame_state.state_bits.dirty.pipeline.interaction = false;
     node.frame_state.state_bits.dirty.pipeline.subtree_interaction = false;
     node.frame_state.state_bits.dirty.hit.geometry = false;
@@ -517,6 +602,7 @@ fn reconcileFocusedAfterRuntimeRebuild(self: *Cx) void {
                 // clearFocus goes through setFocusWithReason -> on_focus_settled already
                 // flushed native gate; no need to repeat.
                 self.focus_manager.clearFocus();
+                self.focus_manager.refocusActiveTrapScope();
                 self.focused_node = null;
                 self.focused_handle = null;
                 return;

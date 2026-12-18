@@ -1,5 +1,5 @@
 // Windows counterpart of src/render/shaders/blur.metal (hand port).
-// ported-from-metal-sha256: f30f5c5519d3e0a9080415596db451cef8eadfbb51317b677ce6708197adb2b5
+// ported-from-metal-sha256: c1f631be2e4a4192b8f92aaadf44c9b5bca7265b755fe7100cd1a1b98358b011
 // tools/metal_to_hlsl.py --check fails when blur.metal changes; port the change
 // here and update the hash above after auditing backend-specific additions.
 // The audited Metal suffix adds only *_bank attachmentless fragment variants
@@ -15,6 +15,7 @@
 // zenit-entry: fragment gaussian_decode
 // zenit-entry: fragment gaussian_filter_gamma
 // zenit-entry: fragment gaussian_downsample_gamma
+// zenit-entry: fragment gaussian_variable_gamma
 //
 // Every entry binds its own uniform layout at b0 (an entry references exactly
 // one of the cbuffers below, so each compiled entry reflects a single b0).
@@ -46,6 +47,18 @@ cbuffer GaussianAreaUniforms : register(b0, space0) {
     float2 area_output_size;
     float area_input_gamma;
     float3 area_padding;
+};
+
+// backdrop_blur.zig VariableGaussianUniforms (112 bytes; flags.x: blur.metal).
+cbuffer VariableGaussianUniforms : register(b0, space0) {
+    float2 vgauss_texel_size;
+    float2 vgauss_direction;
+    float4 vgauss_valid_uv;
+    float4 vgauss_node_uv;
+    float4 vgauss_stop_pos;
+    float4 vgauss_stop_str;
+    float4 vgauss_params;
+    float4 vgauss_flags;
 };
 
 Texture2D<float4> source_texture : register(t0, space1);
@@ -176,4 +189,56 @@ float4 kawase_upsample(KawaseVertexOutput input) : SV_Target {
     sum += tap(clamp(uv + float2(-hp.x,  hp.y), lo, hi)) * 2.0;
     sum += tap(clamp(uv + float2( hp.x,  hp.y), lo, hi)) * 2.0;
     return sum / 12.0;
+}
+
+// Progressive (variable-radius) separable Gaussian: sigma follows the BlurGradient profile
+// along its axis (blur.metal gaussian_variable_gamma).
+float variable_gaussian_sigma(float2 uv) {
+    float2 n = (uv - vgauss_node_uv.xy) / max(vgauss_node_uv.zw - vgauss_node_uv.xy, float2(1e-6, 1e-6));
+    int dir = int(vgauss_params.y + 0.5);
+    float t = clamp(dir == 1 ? n.y : (dir == 2 ? 1.0 - n.y : (dir == 3 ? n.x : 1.0 - n.x)), 0.0, 1.0);
+    int count = clamp(int(vgauss_params.z + 0.5), 2, 4);
+    float prof = vgauss_stop_str[0];
+    for (int i = 0; i < count - 1; i++) {
+        float p0 = vgauss_stop_pos[i];
+        float p1 = max(vgauss_stop_pos[i + 1], p0 + 1e-4);
+        if (t >= p0) prof = lerp(vgauss_stop_str[i], vgauss_stop_str[i + 1], smoothstep(p0, p1, t));
+    }
+    return vgauss_params.x * saturate(prof) * saturate(vgauss_params.w);
+}
+
+float4 gaussian_variable_gamma(KawaseVertexOutput input) : SV_Target {
+    float2 lo = vgauss_valid_uv.xy;
+    float2 hi = vgauss_valid_uv.zw;
+    float sigma = variable_gaussian_sigma(input.uv);
+    float4 center = tap(clamp(input.uv, lo, hi));
+    if (sigma < 0.25) return center;
+    float2 step_uv = vgauss_direction * vgauss_texel_size;
+    float inv = -0.5 / (sigma * sigma);
+    int radius = min(int(ceil(3.0 * sigma)), 192);
+    float4 sum = center;
+    float norm = 1.0;
+    if (vgauss_flags.x > 0.5) {
+        float2 nlo = lo - 0.25 * vgauss_texel_size;
+        float2 nhi = hi + 0.25 * vgauss_texel_size;
+        for (int k = 1; k <= radius; k++) {
+            float wk = exp(float(k * k) * inv);
+            float2 a = input.uv + step_uv * float(k);
+            float2 b = input.uv - step_uv * float(k);
+            float wa = all(a >= nlo && a <= nhi) ? wk : 0.0;
+            float wb = all(b >= nlo && b <= nhi) ? wk : 0.0;
+            sum += wa * tap(a) + wb * tap(b);
+            norm += wa + wb;
+        }
+        return sum / norm;
+    }
+    for (int i = 1; i <= radius; i += 2) {
+        float w0 = exp(float(i * i) * inv);
+        float w1 = i < radius ? exp(float((i + 1) * (i + 1)) * inv) : 0.0;
+        float w = w0 + w1;
+        float2 offset = step_uv * (float(i) + w1 / max(w, 1e-20));
+        sum += w * (tap(clamp(input.uv + offset, lo, hi)) + tap(clamp(input.uv - offset, lo, hi)));
+        norm += 2.0 * w;
+    }
+    return sum / norm;
 }

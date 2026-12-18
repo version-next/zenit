@@ -19,6 +19,8 @@ pub const MacOSWindow = struct {
     extern fn macos_is_dark_mode() c_int;
     extern fn macos_create_window(width: c_int, height: c_int, title: [*:0]const u8) ?*anyopaque;
     extern fn macos_create_window_borderless(width: c_int, height: c_int, title: [*:0]const u8) ?*anyopaque;
+    extern fn macos_create_panel(width: c_int, height: c_int, title: [*:0]const u8) ?*anyopaque;
+    extern fn macos_is_panel(window_ptr: *anyopaque) c_int;
     extern fn macos_activate_window(window_ptr: *anyopaque) void;
     extern fn macos_restore_key_window(window_ptr: *anyopaque) void;
 
@@ -64,12 +66,14 @@ pub const MacOSWindow = struct {
     extern fn macos_set_accepts_mouse_while_inactive(window_ptr: *anyopaque, accepts: c_int) void;
     extern fn macos_should_render_window(window_ptr: *anyopaque) c_int;
     extern fn macos_get_titlebar_height(window_ptr: *anyopaque) f32;
+    extern fn macos_test_post_mouse(window_ptr: *anyopaque, kind: c_int, x: f32, y: f32, click_count: c_int) c_int;
+    extern fn macos_test_titlebar_presses(window_ptr: *anyopaque) u64;
+    extern fn macos_test_window_frame(window_ptr: *anyopaque, out: *[4]f32) void;
     extern fn macos_perform_window_drag(window_ptr: *anyopaque) void;
     extern fn macos_set_traffic_lights_inset(window_ptr: *anyopaque, inset_x: f32, inset_y: f32) void;
-    extern fn macos_set_titlebar_drag_height(window_ptr: *anyopaque, height: f32) void;
+    extern fn macos_traffic_lights_button_height(window_ptr: *anyopaque) f32;
+    extern fn macos_set_traffic_lights_layout(window_ptr: *anyopaque, center_x: f32, center_y: f32, diameter: f32) void;
     extern fn macos_set_window_title(window_ptr: *anyopaque, title: [*:0]const u8) void;
-    extern fn macos_set_titlebar_hit_callback(window_ptr: *anyopaque, cb: ?*const fn (?*anyopaque, f32, f32) callconv(.c) c_int, ctx: ?*anyopaque) void;
-    extern fn macos_set_titlebar_drag_right_inset(window_ptr: *anyopaque, inset: f32) void;
     extern fn macos_destroy_window(window_ptr: *anyopaque) void;
     extern fn macos_begin_window_close(window_ptr: *anyopaque) c_int;
     extern fn macos_window_close_completed(window_ptr: *anyopaque) c_int;
@@ -82,6 +86,7 @@ pub const MacOSWindow = struct {
     extern fn macos_pump_app_events() void;
     extern fn macos_pump_app_events_timeout(timeout_ms: c_uint) void;
     extern fn macos_should_quit() c_int;
+    extern fn macos_consume_should_quit() c_int;
     extern fn macos_consume_app_became_active() c_int;
     extern fn macos_consume_app_reopen() c_int;
     extern fn macos_set_app_reopen_handled(handled: c_int) void;
@@ -98,6 +103,7 @@ pub const MacOSWindow = struct {
     extern fn macos_get_display_tick(window_ptr: *anyopaque) u64;
     extern fn macos_get_presentation_clock(window_ptr: *anyopaque, times: *[3]f64) u64;
     extern fn macos_post_empty_event() void;
+    extern fn macos_wake_on_signal(signo: c_int) void;
     extern fn macos_window_recording_start(window_id: u32, path: [*:0]const u8, fps: u32, width: u32, height: u32, out: *WindowRecordingState) c_int;
     extern fn macos_window_recording_append(window_id: u32, texture: *anyopaque) c_int;
     extern fn macos_window_recording_status(window_id: u32, out: *WindowRecordingState) c_int;
@@ -144,26 +150,33 @@ pub const MacOSWindow = struct {
     }
 
     pub fn init(width: u32, height: u32, title: [:0]const u8) !MacOSWindow {
-        return initInternal(width, height, title, false);
+        return initInternal(width, height, title, .standard);
     }
 
-    fn initInternal(width: u32, height: u32, title: [:0]const u8, borderless: bool) !MacOSWindow {
+    pub fn initPanel(width: u32, height: u32, title: [:0]const u8) !MacOSWindow {
+        return initInternal(width, height, title, .panel);
+    }
+
+    const WindowKind = enum { standard, borderless, panel };
+
+    fn initInternal(width: u32, height: u32, title: [:0]const u8, kind: WindowKind) !MacOSWindow {
         if (!app_initialized) {
             macos_init_app();
             app_initialized = true;
         }
 
-        const window_ptr = (if (borderless)
-            macos_create_window_borderless(@intCast(width), @intCast(height), title.ptr)
-        else
-            macos_create_window(@intCast(width), @intCast(height), title.ptr)) orelse return error.WindowCreationFailed;
+        const window_ptr = switch (kind) {
+            .standard => macos_create_window(@intCast(width), @intCast(height), title.ptr),
+            .borderless => macos_create_window_borderless(@intCast(width), @intCast(height), title.ptr),
+            .panel => macos_create_panel(@intCast(width), @intCast(height), title.ptr),
+        } orelse return error.WindowCreationFailed;
 
         const view_ptr = macos_get_metal_view(window_ptr) orelse {
             macos_destroy_window(window_ptr);
             return error.NoMetalView;
         };
 
-        std.log.info("[MacOSWindow] Native window created: {d}x{d} borderless={any}", .{ width, height, borderless });
+        std.log.info("[MacOSWindow] Native window created: {d}x{d} kind={s}", .{ width, height, @tagName(kind) });
 
         return MacOSWindow{
             .window_ptr = window_ptr,
@@ -171,6 +184,10 @@ pub const MacOSWindow = struct {
             .width = width,
             .height = height,
         };
+    }
+
+    pub fn isPanel(self: *const MacOSWindow) bool {
+        return macos_is_panel(self.window_ptr) != 0;
     }
 
     pub fn deinit(self: *MacOSWindow) void {
@@ -232,6 +249,12 @@ pub const MacOSWindow = struct {
         macos_post_empty_event();
     }
 
+    /// Main thread, once per signal: wake the pump whenever `signo` arrives, so a handler that
+    /// only sets a flag is seen without input (the loop has no idle poll).
+    pub fn wakeOnSignal(signo: c_int) void {
+        macos_wake_on_signal(signo);
+    }
+
     pub fn pollEvents(self: *MacOSWindow) bool {
         const should_continue = macos_poll_events(self.window_ptr);
 
@@ -257,8 +280,8 @@ pub const MacOSWindow = struct {
     /// Set window size (content size, same coordinate system as getSize). Window center unchanged.
     pub fn setSize(self: *MacOSWindow, width: u32, height: u32) void {
         macos_set_window_size(self.window_ptr, @intCast(width), @intCast(height));
-        self.width = width;
-        self.height = height;
+        // The native size may differ (minimum size); cache what AppKit applied.
+        _ = self.getSize();
     }
 
     /// Get DPI scale factor (Retina: 2.0, normal: 1.0)
@@ -676,12 +699,23 @@ pub const MacOSWindow = struct {
         macos_activate_window(self.window_ptr);
     }
 
+    extern fn macos_hide_window(window_ptr: *anyopaque) void;
+    /// Hide without closing the window or releasing its state. `activate()`
+    /// presents it again. A Dock reopen with no visible window restores
+    /// windows hidden this way, unless some App registered `on_reopen`
+    /// (which then owns the reopen). Main-thread only; a closing window is
+    /// left unchanged.
+    pub fn hide(self: *MacOSWindow) void {
+        macos_hide_window(self.window_ptr);
+    }
+
     /// Close completion may restore an unclaimed key window, never desktop activation.
     pub fn restoreFocus(self: *MacOSWindow) void {
         macos_restore_key_window(self.window_ptr);
     }
 
     extern fn macos_add_child_window(parent_ptr: *anyopaque, child_ptr: *anyopaque) void;
+    extern fn macos_set_child_window_modal(parent_ptr: *anyopaque, child_ptr: *anyopaque, modal: c_int) void;
     extern fn macos_remove_child_window(parent_ptr: *anyopaque, child_ptr: *anyopaque) void;
     extern fn macos_get_centering_geometry(child_ptr: *anyopaque, parent_ptr: *anyopaque, host_x: *f64, host_y: *f64, host_w: *f64, host_h: *f64, panel_w: *f64, panel_h: *f64, vis_x: *f64, vis_y: *f64, vis_w: *f64, vis_h: *f64) c_int;
     extern fn macos_window_geometry(window_ptr: *anyopaque, screen: u64, out: *[9]f64) c_int;
@@ -707,6 +741,10 @@ pub const MacOSWindow = struct {
 
     pub fn clearOwner(self: *MacOSWindow, owner: *MacOSWindow) void {
         macos_remove_child_window(owner.window_ptr, self.window_ptr);
+    }
+
+    pub fn setOwnerModal(self: *MacOSWindow, owner: *MacOSWindow, modal: bool) void {
+        macos_set_child_window_modal(owner.window_ptr, self.window_ptr, @intFromBool(modal));
     }
 
     /// Centre on `owner` (see owned_window.centerOnOwner). Must run after the
@@ -918,6 +956,25 @@ pub const MacOSWindow = struct {
         return macos_get_titlebar_height(self.window_ptr);
     }
 
+    pub const TestMouse = enum(c_int) { down = 0, up = 1, dragged = 2 };
+    /// Test support: post a left-button NSEvent at client (x, y) to this application's own
+    /// queue; the next pump routes it like a physical click (title-bar policy included). No
+    /// global event is posted and the physical pointer does not move.
+    pub fn postMouseForTesting(self: *MacOSWindow, kind: TestMouse, x: f32, y: f32, click_count: u8) bool {
+        return macos_test_post_mouse(self.window_ptr, @backingInt(kind), x, y, @max(1, click_count)) == 1;
+    }
+    /// Test support: presses the native title-bar policy claimed (window drag or double-click
+    /// action) instead of delivering them to the client.
+    pub fn titlebarPressesForTesting(self: *MacOSWindow) u64 {
+        return macos_test_titlebar_presses(self.window_ptr);
+    }
+    /// Test support: window frame in screen coordinates (origin bottom-left): x, y, w, h.
+    pub fn frameForTesting(self: *MacOSWindow) [4]f32 {
+        var out: [4]f32 = @splat(0);
+        macos_test_window_frame(self.window_ptr, &out);
+        return out;
+    }
+
     /// Begin window drag (call in custom TitleBar mouseDown)
     pub fn performWindowDrag(self: *MacOSWindow) void {
         macos_perform_window_drag(self.window_ptr);
@@ -925,35 +982,36 @@ pub const MacOSWindow = struct {
 
     /// Set traffic-light button positions in custom titlebar. inset_x: left margin of first button,
     /// inset_y: distance from window top to button center
+    /// Native height of the traffic-light buttons (logical px), before any diameter
+    /// override. The frame tracks the OS artwork: 14 on macOS 27, where the circle fills
+    /// it, and 16 on macOS 26, where the circle is drawn above the frame's midpoint.
+    /// Hosts that align the lights with their own controls use it to place the drawn
+    /// circle rather than the frame. null when the window has no standard buttons.
+    pub fn trafficLightsButtonHeight(self: *MacOSWindow) ?f32 {
+        const h = macos_traffic_lights_button_height(self.window_ptr);
+        return if (std.math.isFinite(h) and h > 0) h else null;
+    }
+
     pub fn setTrafficLightsInset(self: *MacOSWindow, inset_x: f32, inset_y: f32) void {
         macos_set_traffic_lights_inset(self.window_ptr, inset_x, inset_y);
     }
 
-    /// Set custom titlebar drag area height (logical pixels from window top). When > 0, mouseDown
-    /// in area
-    /// auto-triggers window drag. Hit-driven drag: mouseDown in drag band first asks callback if
-    /// point hits
-    /// interactive control (nonzero = yes, event routes normally no window drag). Pass null to
-    /// clear,
-    /// fall back to pure-rect model.
-    pub fn setTitlebarHitCallback(self: *MacOSWindow, cb: ?*const fn (?*anyopaque, f32, f32) callconv(.c) c_int, ctx: ?*anyopaque) void {
-        macos_set_titlebar_hit_callback(self.window_ptr, cb, ctx);
+    /// Place the traffic-light buttons by the first button's center (logical px from the
+    /// window's top-left); buttons keep AppKit's 20px center spacing. `diameter` overrides
+    /// the button size; null keeps the native size, which is the same placement as
+    /// `setTrafficLightsInset(center_x - native_width / 2, center_y)`. Like the inset, the
+    /// layout is reapplied after AppKit relayout (resize, appearance, fullscreen exit).
+    /// Non-finite or non-positive values are ignored.
+    pub fn setTrafficLightsLayout(self: *MacOSWindow, center_x: f32, center_y: f32, diameter: ?f32) void {
+        if (!std.math.isFinite(center_x) or !std.math.isFinite(center_y)) return;
+        const d = diameter orelse 0;
+        if (diameter != null and !(std.math.isFinite(d) and d > 0)) return;
+        macos_set_traffic_lights_layout(self.window_ptr, center_x, center_y, d);
     }
 
     /// Change the window title after creation.
     pub fn setTitle(self: *MacOSWindow, title: [:0]const u8) void {
         macos_set_window_title(self.window_ptr, title.ptr);
-    }
-
-    pub fn setTitlebarDragHeight(self: *MacOSWindow, height: f32) void {
-        macos_set_titlebar_drag_height(self.window_ptr, height);
-    }
-
-    /// Set titlebar right exclusion width (logical pixels). Lets titlebar right action buttons
-    /// receive click
-    /// without window drag intercepting.
-    pub fn setTitlebarDragRightInset(self: *MacOSWindow, inset: f32) void {
-        macos_set_titlebar_drag_right_inset(self.window_ptr, inset);
     }
 
     /// Get macOS openFile event pending path (Finder double-click / open -a). Returned slice points
@@ -991,6 +1049,23 @@ pub const MacOSWindow = struct {
         macos_pump_app_events_timeout(timeout_ms);
     }
 
+    /// C-ABI filter: `ns_event` is a borrowed `NSEvent *`; return non-zero to consume it.
+    pub const NativeEventFilter = *const fn (ctx: ?*anyopaque, ns_event: ?*anyopaque) callconv(.c) c_int;
+    extern fn macos_add_native_event_filter(filter: NativeEventFilter, ctx: ?*anyopaque) c_int;
+    extern fn macos_remove_native_event_filter(filter: NativeEventFilter, ctx: ?*anyopaque) void;
+
+    /// Let the application see each dequeued AppKit event (zenit wake events excepted) before
+    /// the pump routes it to a zenit window; a consumed event never reaches zenit. Main thread
+    /// only. Returns false when the fixed table is full. See native/macos/zenit_native_event_filter.h.
+    pub fn addNativeEventFilter(filter: NativeEventFilter, ctx: ?*anyopaque) bool {
+        return macos_add_native_event_filter(filter, ctx) != 0;
+    }
+
+    /// Unregister a filter added with `addNativeEventFilter`; safe from inside the filter.
+    pub fn removeNativeEventFilter(filter: NativeEventFilter, ctx: ?*anyopaque) void {
+        macos_remove_native_event_filter(filter, ctx);
+    }
+
     /// Check global exit flag (Cmd+Q or terminate:)
     pub fn appShouldQuit() bool {
         return macos_should_quit() != 0;
@@ -1000,6 +1075,13 @@ pub const MacOSWindow = struct {
     /// Withdraw a pending user quit request after the application vetoed it.
     pub fn cancelAppQuit() void {
         macos_cancel_app_quit();
+    }
+
+    /// Consume the application quit request (Cmd+Q, menu Quit, terminate):
+    /// true once per request. The application may then defer quitting for
+    /// confirmation while later pumps keep delivering its input.
+    pub fn consumeAppShouldQuit() bool {
+        return macos_consume_should_quit() != 0;
     }
 
     /// Consume "app became foreground" flag: returns true and resets internally (one true per

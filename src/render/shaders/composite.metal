@@ -18,6 +18,10 @@ struct BlendUniforms {
     float4 clip_shape_radii; // kind 1: TL, TR, BR, BL (destination physical px)
     float4 warp;           // lens warp (physical px): x across the rounded ends, y across the long edges (+ = toward the centre), z fade start, w fade width
     float4 src_uv_origin;  // xy = src UV of the quad's origin (grid-aligned rounded layers)
+    float4 edge_fade_rect;     // owner border/viewport rect in layer-local physical px (w/h <= 0 = disabled)
+    float4 edge_fade_width;    // top, right, bottom, left feather width (physical px)
+    float4 edge_fade_clear;    // top, right, bottom, left transparent hold (physical px)
+    float4 edge_fade_strength; // top, right, bottom, left mask strength [0, 1]
     float4 clip2_rect;     // second shape clip (kind in clip_shape.y), destination physical px
     float4 clip2_radii;
 };
@@ -109,6 +113,32 @@ float zb_rounded_rect_mask(float2 point, float2 size, float4 radii) {
     return clamp(0.5 - distance, 0.0, 1.0);
 }
 
+float zb_edge_fade_ramp(float d, float clear_px, float fade_px, float strength) {
+    if (strength <= 0.0 || (fade_px <= 0.0 && clear_px <= 0.0)) return 1.0;
+    float ramp;
+    if (d <= clear_px) {
+        ramp = 0.0;
+    } else if (fade_px <= 0.0) {
+        ramp = 1.0;
+    } else {
+        float t = clamp((d - clear_px) / max(fade_px, 1e-4), 0.0, 1.0);
+        ramp = t * t * (3.0 - 2.0 * t);
+    }
+    return 1.0 - strength * (1.0 - ramp);
+}
+
+float zb_edge_fade_coverage(float2 local, constant BlendUniforms& u) {
+    if (u.edge_fade_rect.z <= 0.0 || u.edge_fade_rect.w <= 0.0) return 1.0;
+    float d_top    = local.y - u.edge_fade_rect.y;
+    float d_right  = (u.edge_fade_rect.x + u.edge_fade_rect.z) - local.x;
+    float d_bottom = (u.edge_fade_rect.y + u.edge_fade_rect.w) - local.y;
+    float d_left   = local.x - u.edge_fade_rect.x;
+    return zb_edge_fade_ramp(d_top,    u.edge_fade_clear.x, u.edge_fade_width.x, u.edge_fade_strength.x)
+         * zb_edge_fade_ramp(d_right,  u.edge_fade_clear.y, u.edge_fade_width.y, u.edge_fade_strength.y)
+         * zb_edge_fade_ramp(d_bottom, u.edge_fade_clear.z, u.edge_fade_width.z, u.edge_fade_strength.z)
+         * zb_edge_fade_ramp(d_left,   u.edge_fade_clear.w, u.edge_fade_width.w, u.edge_fade_strength.w);
+}
+
 fragment float4 blend_fragment_main(
     VOut in [[stage_in]],
     texture2d<float> source_texture [[texture(0)]],
@@ -129,6 +159,12 @@ fragment float4 blend_fragment_main(
                           uniforms.inv.y * fragment_pixel.x + uniforms.inv.w * fragment_pixel.y) + uniforms.inv_offset;
     if (local.x < 0.0 || local.y < 0.0 ||
         local.x >= uniforms.rect_size.x || local.y >= uniforms.rect_size.y) {
+        return destination_premul;
+    }
+
+    // Evaluate feather mask at the output position BEFORE content warp moves sample_local.
+    float edge_cov = zb_edge_fade_coverage(local, uniforms);
+    if (edge_cov <= 0.0) {
         return destination_premul;
     }
 
@@ -175,7 +211,7 @@ fragment float4 blend_fragment_main(
         default:  blended = source.rgb; break;
     }
 
-    float source_alpha = source.a * uniforms.params.x;
+    float source_alpha = source.a * uniforms.params.x * edge_cov;
     float result_alpha = source_alpha + destination.a * (1.0 - source_alpha);
     float3 result_rgb = float3(0.0);
     if (result_alpha >= 0.0001) {

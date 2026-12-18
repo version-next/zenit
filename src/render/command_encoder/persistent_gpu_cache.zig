@@ -124,6 +124,9 @@ pub const PersistentGpuCache = struct {
     blur_upsample_pipeline: ?gpu.Backend.RenderPipeline = null,
     gaussian_pipeline: ?gpu.Backend.RenderPipeline = null,
     gaussian_gamma_pipeline: ?gpu.Backend.RenderPipeline = null,
+    /// Progressive (variable-radius) edge blur; null on backends without the entry (the edge then
+    /// falls back to the BlurGradient crossfade).
+    gaussian_variable_pipeline: ?gpu.Backend.RenderPipeline = null,
     gaussian_encode_pipeline: ?gpu.Backend.RenderPipeline = null,
     gaussian_box_gamma_pipeline: ?gpu.Backend.RenderPipeline = null,
     gaussian_downsample_pipeline: ?gpu.Backend.RenderPipeline = null,
@@ -238,6 +241,8 @@ pub const PersistentGpuCache = struct {
         self.gaussian_pipeline = null;
         if (self.gaussian_gamma_pipeline) |*p| p.deinit();
         self.gaussian_gamma_pipeline = null;
+        if (self.gaussian_variable_pipeline) |*p| p.deinit();
+        self.gaussian_variable_pipeline = null;
         if (self.gaussian_encode_pipeline) |*p| p.deinit();
         self.gaussian_encode_pipeline = null;
         if (self.gaussian_box_gamma_pipeline) |*p| p.deinit();

@@ -3,8 +3,10 @@
 // zenit-entry: vertex sdf_region_vertex_main
 // zenit-entry: vertex sdf_vertex_main
 // zenit-entry: vertex sdf_shadow_ring_vertex_main
+// zenit-entry: vertex sdf_shadow_gradient_vertex_main
 // zenit-entry: vertex sdf_dual_shadow_vertex_main
 // zenit-entry: fragment sdf_shadow_ring_fragment_main
+// zenit-entry: fragment sdf_shadow_gradient_fragment_main
 // zenit-entry: fragment sdf_dual_shadow_fragment_main
 // zenit-entry: fragment sdf_linear_x_fragment_main
 // zenit-entry: fragment sdf_linear_y_fragment_main
@@ -659,6 +661,23 @@ VertexOutput sdf_shadow_ring_vertex_main(uint vertex_id : SV_VertexID, uint inst
     return o;
 }
 
+// One ordered instance stream for borderless linear gradients and shadow
+// rings. Keep the original four ring quads; a fill uses its original six
+// vertices and makes the remaining triangles degenerate.
+VertexOutput sdf_shadow_gradient_vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
+    InstanceData inst = instances[instance_id + first_instance];
+    bool ring = inst.fill_color.a == 0.0 && inst.shadow_color.a > 0.0;
+    VertexOutput o = sdf_vertex_impl(ring ? vertex_id : vertex_id % 6u, instance_id, ring);
+    if (ring) {
+        o.solid_fill = inst.shadow_color;
+        o.solid_border = float4(inst.shadow_blur, inst.noise_scale, 0, 0);
+        o.solid_shape = (1u << 31u) | (inst.packed_flags & (1u << 28u));
+    } else if (vertex_id >= 6u) {
+        o.position = float4(0, 0, 0, 1);
+    }
+    return o;
+}
+
 // Match the original quad and interpolation, but fetch both shadows once per
 // vertex. Dedicated flat varyings remove structured-buffer loads per pixel.
 VertexOutput sdf_dual_shadow_vertex_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
@@ -1084,6 +1103,25 @@ float4 sdf_shadow_ring_fragment_main(VertexOutput input) : SV_Target {
     inst.shadow_offset_x = input.solid_metrics.y;
     inst.shadow_offset_y = input.solid_metrics.z;
     inst.packed_flags = input.solid_shape & (1u << 28u);
+    return sdf_fragment_impl(input, inst, false, false, false);
+}
+
+float4 sdf_shadow_gradient_fragment_main(VertexOutput input) : SV_Target {
+    InstanceData inst = (InstanceData)0;
+    if ((input.solid_shape & (1u << 31u)) != 0u) {
+        inst.shadow_color = input.solid_fill;
+        inst.shadow_blur = input.solid_border.x;
+        inst.noise_scale = input.solid_border.y;
+        inst.corner_radii = input.solid_radii;
+        inst.shadow_offset_x = input.solid_metrics.y;
+        inst.shadow_offset_y = input.solid_metrics.z;
+        inst.packed_flags = input.solid_shape & (1u << 28u);
+    } else {
+        inst = instances[input.instance_id];
+        inst.shape_type = 0u;
+        inst.packed_flags &= 3u;
+        inst.shadow_color.a = 0.0;
+    }
     return sdf_fragment_impl(input, inst, false, false, false);
 }
 // CPU guarantees a rectangle with two outer shadows and no other material.

@@ -192,7 +192,15 @@ def edit(t, version):
 
 t1 = ftext.replace('<W.Button label="Save" />', '<W.Button label="Save" v />', 1)
 edit(t1, 2)
-got = labels_at(t1, 'label="Save" v', len('label="Save" v'))
+# Built-in props come from ZLS go-to-definition on W.Button. With a cold build cache
+# (every fresh CI runner) ZLS is still configuring and answers no definition for a
+# moment, so the first request returns no items; retry the same assertion within a bound.
+deadline = time.monotonic() + 30
+while True:
+    got = labels_at(t1, 'label="Save" v', len('label="Save" v'))
+    if got or time.monotonic() >= deadline:
+        break
+    time.sleep(0.2)
 check("attribute completion lists props of a built-in component (camelCase, minus ones already written)", {"variant", "onClick", "disabled"} <= got and "label" not in got, str(sorted(got))[:200])
 
 t2 = ftext.replace('<Card2 title="a" />', '<Card2 title="a" c />', 1)
@@ -238,7 +246,7 @@ def yhover(t, needle, delta, uri=YURI):
     c = h["contents"]
     return c["value"] if isinstance(c, dict) else json.dumps(c)
 
-got = ylabels(ytext, "corner-radius: 6", len("corner-r"))
+got = ylabels(ytext, "corner-radius: panel", len("corner-r"))
 check(".yss property completion lists style properties", {"corner-radius", "direction", "background", "transition"} <= got and "bg-primary" not in got, str(sorted(got))[:200])
 got = ylabels(ytext, "background: bg-primary", len("background: bg-"))
 check(".yss color value completion lists color tokens", {"bg-primary", "bg-hover", "transparent", "mix", "rgba", "rgb"} <= got and "column" not in got, str(sorted(got))[:200])
@@ -250,7 +258,7 @@ got = ylabels(ytext, "!selected & kind in", 3)
 check(".yss when completion lists dimensions", {"selected", "hoverable", "kind"} <= got, str(sorted(got))[:200])
 got = ylabels(ytext, "in (default, elevated)", 5)
 check(".yss when completion lists the variant's options", {"default", "outlined", "elevated"} <= got, str(sorted(got))[:200])
-hv = yhover(ytext, "corner-radius: 6", 3)
+hv = yhover(ytext, "corner-radius: panel", 3)
 check(".yss hover on a property shows its type and token category", "corner-radius" in hv and "radius token" in hv, hv[:200])
 hv = yhover(ytext, "bg-primary;", 3)
 check(".yss hover on a token shows light and dark values", "color token" in hv and "light `#" in hv and "dark `#" in hv, hv[:200])
@@ -268,7 +276,7 @@ TAG = ROOT / "src/ui/components/tag/styles.yss"
 TURI = TAG.as_uri()
 ttext = TAG.read_text()
 notify("textDocument/didOpen", {"textDocument": {"uri": TURI, "languageId": "yss", "version": 1, "text": ttext}})
-d = request("textDocument/definition", {"textDocument": {"uri": TURI}, "position": pos_of(ttext, "tone(accent)", 1)})
+d = request("textDocument/definition", {"textDocument": {"uri": TURI}, "position": pos_of(ttext, "tone(accent,", 1)})
 d = d if isinstance(d, list) else [d] if d else []
 check(".yss definition of a mixin call jumps to the mixin", any(x["uri"] == TURI and x["range"]["start"]["line"] == ttext[:ttext.index("mixin tone")].count("\n") for x in d), json.dumps(d)[:200])
 # `@import("styles.yss")` symbols in .yix: jump lands in .yss source file, not generated
@@ -298,7 +306,7 @@ got = ylabels(extext, "font-size: counterValue", len("font-size: c"), EXURI)
 check(".yss under examples completes tokens from examples/theme.json", "counterValue" in got and "xxl" in got, str(sorted(got))[:200])
 hv = yhover(extext, "counterValue", 3, EXURI)
 check(".yss hover shows the token value from examples/theme.json", "light `18`" in hv, hv[:200])
-got = ylabels(ytext, "font-size: 14", len("font-size: "))
+got = ylabels(ytext, "font-size: md", len("font-size: "))
 check(".yss under src/ui uses the default design system (no example-only tokens)", "counterValue" not in got and "md" in got, str(sorted(got))[:200])
 
 # ---- On save write twin back to disk (don't touch if compile fails; save again to restore) ----
@@ -329,7 +337,9 @@ finally:
 # ---- On save build: Zig errors in twin mapped back to .yix line; errors in library code mapped via
 # component-frame in reference chain ----
 twin_text = FTWIN.read_text()
-g = twin_text.index('"Save"')
+# The attribute value as the builder call receives it (`.label = "Save"`); the template site
+# metadata before it also quotes the literal, but no compile error points there.
+g = twin_text.index('.label = "Save"') + len(".label = ")
 gl = twin_text.count("\n", 0, g) + 1
 gc = g - (twin_text.rfind("\n", 0, g) + 1) + 1
 twin_rel = FTWIN.relative_to(ROOT)

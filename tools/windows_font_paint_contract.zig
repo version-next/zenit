@@ -46,7 +46,7 @@ pub fn run(io: std.Io) !void {
     const before = Window.liveWindowCount();
     const foreground = GetForegroundWindow();
     const allocator = std.heap.page_allocator;
-    const temp = try @import("zenit_environment").getOwned(allocator, "TEMP");
+    const temp = try @import("zenit_environment").getSystemOwned(allocator, "TEMP");
     defer allocator.free(temp);
     const path = try std.fmt.allocPrintSentinel(allocator, "{s}\\zenit-font-paint-{x}.bmp", .{ temp, randomId(io) }, 0);
     defer allocator.free(path);

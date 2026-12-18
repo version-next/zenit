@@ -16,18 +16,57 @@ const a11y_router_mod = @import("../a11y/nsaccessibility_router.zig");
 const a11y_tree_mod = @import("../a11y/tree.zig");
 const core_types = @import("types.zig");
 
+/// Frame-end projection policy. `a11y_on_demand` hosts skip the projection
+/// while no assistive client can read the tree; every reader projects first.
+pub const ProjectionPolicy = enum {
+    /// Project now (bare Cx, platforms whose bridges read the tree each frame,
+    /// or a macOS process that has already seen a client).
+    eager,
+    /// macOS: defer until the first NSAccessibility query (ProjectionDemand).
+    defer_until_query,
+    /// Windows: defer; the UIA publisher (zenit_app/windows_accessibility.zig)
+    /// projects before it publishes a snapshot (client activity, event
+    /// subscriptions, first-client demand) and before it runs an action.
+    defer_until_publish,
+};
+
+pub fn projectionPolicy(os: @import("std").Target.Os.Tag, on_demand: bool, macos_clients_seen: bool) ProjectionPolicy {
+    if (!on_demand) return .eager;
+    return switch (os) {
+        .macos => if (macos_clients_seen) .eager else .defer_until_query,
+        .windows => .defer_until_publish,
+        else => .eager,
+    };
+}
+
 pub fn syncOrDeferA11yProjection(self: *Cx, root: *Node) void {
-    if (!self.a11y_on_demand or builtin.os.tag != .macos or a11y_macos_bridge_mod.clientsSeen()) {
-        syncA11yTreeFromInteractions(self, root);
-        return;
+    const clients_seen = builtin.os.tag == .macos and a11y_macos_bridge_mod.clientsSeen();
+    switch (projectionPolicy(builtin.os.tag, self.a11y_on_demand, clients_seen)) {
+        .eager => syncA11yTreeFromInteractions(self, root),
+        .defer_until_query => {
+            self.a11y_projection_stale = true;
+            // Stay registered so the first query reaches this window and projects it.
+            registerA11yContext(self);
+            a11y_macos_bridge_mod.setProjectionDemand(cx_platform.a11yWindowKey(self), .{
+                .ctx = self,
+                .project = &cxA11yProjectOnDemand,
+            });
+        },
+        .defer_until_publish => {
+            self.a11y_projection_stale = true;
+            // Keep the window's context registered so the zenit_a11y_* action
+            // entry points route to this Cx (they project before acting).
+            registerA11yContext(self);
+        },
     }
-    self.a11y_projection_stale = true;
-    // Stay registered so the first query reaches this window and projects it.
-    registerA11yContext(self);
-    a11y_macos_bridge_mod.setProjectionDemand(cx_platform.a11yWindowKey(self), .{
-        .ctx = self,
-        .project = &cxA11yProjectOnDemand,
-    });
+}
+
+/// Project now if a frame deferred projection. Readers of
+/// `accessibility_tree` outside the frame-end step call this first.
+pub fn projectA11yIfStale(self: *Cx) void {
+    if (!self.a11y_projection_stale) return;
+    const root = self.root orelse return;
+    syncA11yTreeFromInteractions(self, root);
 }
 
 fn cxA11yProjectOnDemand(ctx: *anyopaque) void {
@@ -40,6 +79,7 @@ fn cxA11yProjectOnDemand(ctx: *anyopaque) void {
 pub fn syncA11yTreeFromInteractions(self: *Cx, root: *Node) void {
     // Cleared first: the push flush below can call back into the bridge.
     self.a11y_projection_stale = false;
+    self.a11y_projection_count +%= 1;
     self.a11y_label_buf.clearRetainingCapacity(self.allocator);
     self.accessibility_tree.beginProjection();
     var sibling_counter: u32 = 0;
@@ -345,7 +385,7 @@ fn buildTextClip(self: *Cx, node: *Node, viewport: ?core.ComputedRect) !TextClip
     while (ancestor) |current| : (ancestor = current.parent) {
         var node_clip: ?core.ComputedRect = null;
         var node_quad: ?[4]polygon_geometry.Point = null;
-        if (current.style.overflow_hidden) {
+        if (current.style.clipsOverflow()) {
             const shape = @import("interaction_semantics.zig").nodeClipShape(current);
             if (shape == .rect or (shape == .rounded_rect and shape.rounded_rect <= 0) or (shape == .rounded_corners and @max(@max(shape.rounded_corners[0], shape.rounded_corners[1]), @max(shape.rounded_corners[2], shape.rounded_corners[3])) <= 0)) {
                 const local = current.rectFromWorldOrFallback();
@@ -801,10 +841,10 @@ test "a11yTextGeometry intersects nested paint rectangles borders and external c
     var fixture: Fixture = .{};
     const cx = try Cx.init(t.allocator, t.io);
     defer cx.deinit();
-    const root = try core.box(cx, .{ .overflow_hidden = true }, .{});
+    const root = try core.box(cx, .{ .overflow = .hidden }, .{});
     cx.root = root;
     root.setLayoutRect(.{ .x = 10, .y = 20, .w = 100, .h = 100 });
-    const parent = try core.box(cx, .{ .overflow_hidden = true, .border = .{ .width = 2, .color = core.Color.WHITE } }, .{});
+    const parent = try core.box(cx, .{ .overflow = .hidden, .border = .{ .width = 2, .color = core.Color.WHITE } }, .{});
     try root.appendChild(t.allocator, parent);
     parent.setLayoutRect(.{ .x = 5, .y = 5, .w = 30, .h = 30 });
     const node = try core.box(cx, .{}, .{});

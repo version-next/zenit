@@ -48,7 +48,19 @@ fi
 # clocks, native environment access, and the native calendar-time C header.
 # `zenit_corner_radii` (src/corner_radii.zig, std-only): the corner-radius normalisation the
 # renderer and hit testing share, so a shape hits exactly where it is drawn.
-ALLOWED_UI_IMPORTS_REGEX='^@import\("(std|builtin|root|ui_core|system_sdk|icon_ir|zenit_icons|zenit_system_icons|text_core|text|trace|i18n|svg|svg_safety|zenit_style_values|zenit_theme_provider|zenit_reflection|zenit_time|zenit_corner_radii|zenit_environment|calendar_time)"\)$'
+# src/ui is several framework modules, not one (see the module graph in build.zig): `ui` is the
+# facade, `core` the node/layout/render core, `ui_libs` the components, `devtools` the opt-in
+# inspector, `icons` the icon package, `text_primitives` / `zenit_piece_tree` the two halves of
+# text_core (UI code takes primitives without the document store). Test roots under src/ui import
+# them by name; tools/check_core_graph.zig guards what `core` itself may import.
+# `zenit_genie_warp` (src/genie_warp.zig, std-only): the genie mesh geometry that anchor motion
+# computes and the renderer draws.
+ALLOWED_UI_IMPORTS_REGEX='^@import\("(std|builtin|root|ui_core|ui|core|ui_libs|devtools|icons|text_primitives|zenit_piece_tree|system_sdk|icon_ir|zenit_icons|zenit_system_icons|text_core|text|trace|i18n|svg|svg_safety|zenit_style_values|zenit_theme_provider|zenit_reflection|zenit_time|zenit_corner_radii|zenit_genie_warp|zenit_environment|calendar_time)"\)$'
+# src/ui/web/ is the wasm host side of the web runtime: it drives the native encoder on the record
+# GPU backend (docs/WEB_GLASS_DESIGN.md), so it may also import `gpu` and `render`. No other
+# src/ui file may.
+WEB_HOST_DIR='src/ui/web/'
+WEB_HOST_EXTRA_IMPORTS_REGEX='^@import\("(gpu|render)"\)$'
 
 # Forbidden modules — must NEVER appear in `zig build hello-button --verbose -M*`.
 # Categories of out-of-scope code (see docs/UI_OSS_BOUNDARY.md):
@@ -92,8 +104,22 @@ if [ ! -d src/ui ]; then
   red "  ✗ src/ui source directory missing"
   exit 1
 fi
-import_lines=$(grep -rh '@import("' src/ui/ --include='*.zig')
+import_lines=$(grep -rh '@import("' src/ui/ --include='*.zig' --exclude-dir=web)
 scan_status=$?
+if [ "$scan_status" -le 1 ] && [ -d "$WEB_HOST_DIR" ]; then
+  web_lines=$(grep -rh '@import("' "$WEB_HOST_DIR" --include='*.zig')
+  web_status=$?
+  if [ "$web_status" -gt 1 ]; then
+    scan_status=$web_status
+  else
+    web_lines=$(printf '%s\n' "$web_lines" | while IFS= read -r line; do
+      imp=$(printf '%s' "$line" | grep -oE '@import\("[^"]+"\)' | head -1)
+      [[ -n "$imp" && "$imp" =~ $WEB_HOST_EXTRA_IMPORTS_REGEX ]] && continue
+      printf '%s\n' "$line"
+    done)
+    import_lines=$(printf '%s\n%s' "$import_lines" "$web_lines")
+  fi
+fi
 if [ "$scan_status" -gt 1 ]; then
   red "  ✗ could not inspect src/ui imports"
   exit 1
@@ -125,6 +151,16 @@ else
       yellow "        $line"
     done
   done
+  failures=$((failures + 1))
+fi
+
+# The package allowlist is include-only: a packaged Zig file that imports an
+# unlisted repository file builds here and breaks for tarball consumers.
+if package_imports="$(python3 scripts/check_package_imports.py "$REPO_ROOT" 2>&1)"; then
+  green "  ✓ $package_imports"
+else
+  red "  ✗ packaged Zig files import files outside build.zig.zon .paths:"
+  echo "$package_imports" | while read -r line; do red "      $line"; done
   failures=$((failures + 1))
 fi
 

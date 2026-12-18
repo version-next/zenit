@@ -282,7 +282,7 @@ pub fn cacheOwnPayloadCommands(
 pub fn dropCachesForUnrenderedClean(self: *Node) void {
     const d = self.frame_state.state_bits.dirty;
     if (!(d.core.render or d.core.subtree_render or d.core.layout or d.core.subtree_layout or
-        d.pipeline.composite or d.pipeline.subtree_composite)) return;
+        d.pipeline.composite or d.pipeline.subtree_composite or d.pipeline.transform)) return;
     invalidateSubtreePayloadCache(self);
     invalidateOwnPayloadCache(self);
     invalidateRenderCache(self);
@@ -347,7 +347,7 @@ pub fn getOrComputeTextHashes(self: *Node, t: *const TextProps) TextHashSnapshot
         cache.spans_ptr = spans_ptr;
         cache.spans_len = t.spans.len;
         cache.content_hash = if (t.content.len > 0)
-            std.hash.Wyhash.hash(0, t.content)
+            @import("trace").work_counters.hashText(0, t.content)
         else
             0;
         cache.spans_hash = if (t.spans.len > 0)

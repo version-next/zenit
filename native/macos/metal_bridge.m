@@ -1,3 +1,4 @@
+#include "automation_environment.h"
 #include <pthread.h>
 /// Metal C API Bridge
 ///
@@ -87,7 +88,7 @@ _Bool metal_pass_timer_enabled(void) {
     static _Atomic(int) cached = -1;
     int enabled = atomic_load_explicit(&cached, memory_order_acquire);
     if (enabled >= 0) return enabled != 0;
-    const char *value = getenv("ZENIT_GPU_PASS_TIMING");
+    const char *value = zenitAutomationEnvironment("ZENIT_GPU_PASS_TIMING");
     enabled = value && strcmp(value, "1") == 0;
     atomic_store_explicit(&cached, enabled, memory_order_release);
     return enabled != 0;
@@ -179,7 +180,7 @@ _Bool metal_glass_clock_trace_enabled(void) {
     static _Atomic(int) cached = -1;
     const int enabled = atomic_load_explicit(&cached, memory_order_acquire);
     if (enabled >= 0) return enabled != 0;
-    const char *value = getenv("ZENIT_GLASS_CLOCK_TRACE");
+    const char *value = zenitAutomationEnvironment("ZENIT_GLASS_CLOCK_TRACE");
     const int initial = value && strcmp(value, "1") == 0;
     // The process environment is configured before launch. Concurrent first
     // readers can publish the same value; callbacks subsequently only load it.
@@ -320,7 +321,7 @@ static NSMapTable *g_inventory; // weak resource -> NSValue(call site)
 
 int metal_inventory_enabled(void) {
     static int enabled = -1;
-    if (enabled < 0) enabled = getenv("ZENIT_GPU_INVENTORY") != NULL;
+    if (enabled < 0) enabled = zenitAutomationEnvironment("ZENIT_GPU_INVENTORY") != NULL;
     return enabled;
 }
 
@@ -748,7 +749,7 @@ void* metal_command_queue_command_buffer(void* queue) {
 /// @param buffer MTLCommandBuffer
 static char *memoryMetalFrameLogPath;
 static void initializeMemoryMetalFrameLogPath(void) {
-    const char *value=getenv("ZENIT_MEMORY_METAL_FRAME_LOG");
+    const char *value=zenitAutomationEnvironment("ZENIT_MEMORY_METAL_FRAME_LOG");
     if(value) memoryMetalFrameLogPath=strdup(value); // Owned process-lifetime diagnostic option.
 }
 static const char *zenitMemoryMetalFrameLogPath(void) {
@@ -905,7 +906,7 @@ void objc_autoreleasepool_pop(void* pool) {
 void metal_layer_purge_drawables(void* layer) {
     CAMetalLayer* l = (__bridge CAMetalLayer*)layer;
     CGSize size = l.drawableSize;
-    if (getenv("ZENIT_DEBUG_DRAWABLES")) fprintf(stderr, "[drawable] t=%.3f layer=%p purge\n", CACurrentMediaTime(), layer);
+    if (zenitAutomationEnvironment("ZENIT_DEBUG_DRAWABLES")) fprintf(stderr, "[drawable] t=%.3f layer=%p purge\n", CACurrentMediaTime(), layer);
     if (size.width <= 1 || size.height <= 1) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -1000,7 +1001,7 @@ static CFStringRef zenitAXServerMode(void) {
 static BOOL zenitAXFrameServiceEnabled(void) {
     static int enabled = -1;
     if (enabled < 0) {
-        const char *v = getenv("ZENIT_AX_FRAME_SERVICE");
+        const char *v = zenitAutomationEnvironment("ZENIT_AX_FRAME_SERVICE");
         enabled = (v && v[0] == '0') ? 0 : 1;
     }
     return enabled == 1;
@@ -1031,7 +1032,7 @@ static void zenitDebugDrawableDelay(void) {
     static _Atomic int ms = -1;
     int value = atomic_load(&ms);
     if (value < 0) {
-        const char *v = getenv("ZENIT_DEBUG_DRAWABLE_DELAY_MS");
+        const char *v = zenitAutomationEnvironment("ZENIT_DEBUG_DRAWABLE_DELAY_MS");
         value = v ? atoi(v) : 0;
         atomic_store(&ms, value);
     }
@@ -1042,7 +1043,7 @@ static void zenitDebugDrawableDelay(void) {
 /// so the layer pool's real size and turnover can be read from the log.
 static void zenitDebugDrawableLog(id<CAMetalDrawable> drawable) {
     static int enabled = -1;
-    if (enabled < 0) enabled = getenv("ZENIT_DEBUG_DRAWABLES") != NULL;
+    if (enabled < 0) enabled = zenitAutomationEnvironment("ZENIT_DEBUG_DRAWABLES") != NULL;
     if (!enabled || !drawable) return;
     fprintf(stderr, "[drawable] t=%.3f layer=%p surface=%p max=%lu\n", CACurrentMediaTime(), (__bridge void *)drawable.layer,
             (void *)drawable.texture.iosurface, (unsigned long)drawable.layer.maximumDrawableCount);
@@ -1898,6 +1899,10 @@ bool metal_command_buffer_is_completed(void* buffer) {
            status == MTLCommandBufferStatusError;
 }
 
+bool metal_command_buffer_completed_successfully(void* buffer) {
+    return buffer && ((__bridge id<MTLCommandBuffer>)buffer).status == MTLCommandBufferStatusCompleted;
+}
+
 // Test-mode GPU ownership probe. No production path calls these helpers.
 // The watchdog bounds a failed test's queue stall; probes must verify value is
 // still zero before releasing it themselves, otherwise the probe is invalid.
@@ -1937,3 +1942,63 @@ _Bool metal_device_supports_framebuffer_fetch(void *device) {
 
 // CPU damage patches (src/render/cpu_flat.zig).
 #include "cpu_flat.inc"
+
+// ============================================================================
+// Glass pass trace (src/gpu/metal/glass_trace.zig, docs/WEB_GLASS_DESIGN.md P0)
+// ============================================================================
+
+/// Copy `texture` into a new CPU-readable (shared) texture of the same size and
+/// format, encoded on `command_buffer` at this point of its command stream.
+/// Returns +1 owned MTLTexture, or NULL.
+void* metal_trace_snapshot(void* command_buffer, void* texture) {
+    @autoreleasepool {
+        if (!command_buffer || !texture) return NULL;
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+        id<MTLTexture> src = (__bridge id<MTLTexture>)texture;
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                                                    width:src.width
+                                                                                   height:src.height
+                                                                                mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> dst = [src.device newTextureWithDescriptor:d];
+        if (!dst) return NULL;
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return NULL;
+        [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(src.width, src.height, 1)
+                    toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        return (__bridge_retained void*)dst;
+    }
+}
+
+/// Raw bytes of a shared texture (any format): bytes_per_row = width * texel size.
+int metal_trace_read(void* texture, uint8_t* out, unsigned int bytes_per_row) {
+    @autoreleasepool {
+        if (!texture || !out) return 0;
+        id<MTLTexture> t = (__bridge id<MTLTexture>)texture;
+        [t getBytes:out bytesPerRow:bytes_per_row fromRegion:MTLRegionMake2D(0, 0, t.width, t.height) mipmapLevel:0];
+        return 1;
+    }
+}
+
+int metal_trace_write_file(const char* path, const uint8_t* bytes, size_t len) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t n = len ? fwrite(bytes, 1, len, f) : 0;
+    fclose(f);
+    return n == len;
+}
+
+int metal_trace_file_exists(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+void metal_trace_remove_file(const char* path) { remove(path); }
+
+unsigned int metal_trace_texture_width(void* texture) { return texture ? (unsigned int)((__bridge id<MTLTexture>)texture).width : 0; }
+unsigned int metal_trace_texture_height(void* texture) { return texture ? (unsigned int)((__bridge id<MTLTexture>)texture).height : 0; }

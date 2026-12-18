@@ -4,7 +4,7 @@ import {spawnSync} from 'node:child_process';
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const hyphen = s => s.replaceAll('_', '-');
 const align = s => s === 'first_baseline' ? 'first baseline' : ['start','end'].includes(s) ? `flex-${s}` : hyphen(s);
-const fields = new Set(('width height direction justify align_items align_content gap padding margin flex flex_shrink flex_basis flex_wrap align_self no_cross_stretch margin_auto_mask position inset sticky_insets min_width max_width min_height max_height aspect_ratio display overflow overflow_hidden layout_isolation translate_x translate_y border grid grid_placement').split(' '));
+const fields = new Set(('width height direction justify align_items align_content gap padding margin flex flex_shrink flex_basis flex_wrap align_self no_cross_stretch margin_auto_mask position inset sticky_insets min_width max_width min_height max_height aspect_ratio display overflow layout_isolation translate_x translate_y border grid grid_placement').split(' '));
 const sides = ['top','right','bottom','left'];
 const defaults = {width:{fit:{}},height:{fit:{}},direction:'column',align_items:'stretch'};
 export function parseSuite(value) {
@@ -99,7 +99,7 @@ export function styleCSS(input = {}, parent = null, text = null) {
     if (typeof inset === 'number') css[side] = `${inset}px`;
     else if (inset && typeof inset === 'object') css[side] = 'px' in inset ? `${inset.px}px` : `${inset.percent}%`;
   }
-  css.overflow = s.overflow_hidden ? 'hidden' : s.overflow ?? 'visible';
+  css.overflow = s.overflow ?? 'visible';
   if (s.aspect_ratio) css['aspect-ratio'] = s.aspect_ratio;
   if (s.translate_x || s.translate_y) css.transform = `translate(${s.translate_x ?? 0}px,${s.translate_y ?? 0}px)`;
   if (s.layout_isolation) css.contain = 'layout';
@@ -134,7 +134,8 @@ export function styleCSS(input = {}, parent = null, text = null) {
     css['word-break'] = text.word_break && text.word_break !== 'normal' ? hyphen(text.word_break) : text.wrap === 'break_all' ? 'break-all' : text.wrap === 'keep_all' ? 'keep-all' : 'normal';
     if (['ellipsis','ellipsis_smart'].includes(text.text_overflow)) { css['text-overflow'] = 'ellipsis'; css.overflow = 'hidden'; }
     if (text.fade_right > 0) css['mask-image'] = `linear-gradient(to right,black calc(100% - ${text.fade_right}px),transparent)`;
-    if (text.max_lines) { css.display = '-webkit-box'; css['-webkit-box-orient'] = 'vertical'; css['-webkit-line-clamp'] = text.max_lines; css.overflow = 'hidden'; }
+    // max_lines clamps multi-line text only (a single line has one row); src/ui/web/dom_host.zig lineClamp.
+    if (text.max_lines && (text.wrap ?? 'none') !== 'none') { css.display = '-webkit-box'; css['-webkit-box-orient'] = 'vertical'; css['-webkit-line-clamp'] = text.max_lines; css.overflow = 'hidden'; }
   }
   return Object.entries(css).map(([k,v]) => `${k}:${v}`).join(';');
 }

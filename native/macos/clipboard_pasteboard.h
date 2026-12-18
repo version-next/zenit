@@ -10,15 +10,17 @@
 #pragma once
 #import <AppKit/AppKit.h>
 #include <stdlib.h>
+#include "automation_environment.h"
+#include "zenit_once.h"
 
 static void zenitReleasePrivatePasteboard(void);
 static NSPasteboard *g_zenit_private_pasteboard;
 
 static inline NSPasteboard *zenitClipboardPasteboard(void) {
     static NSPasteboard *pasteboard;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *name = getenv("ZENIT_E2E_PASTEBOARD");
+    static zenit_once_t once;
+    zenitOnce(&once, ^{
+        const char *name = zenitAutomationEnvironment("ZENIT_E2E_PASTEBOARD");
         if (name && name[0]) {
             pasteboard = [NSPasteboard pasteboardWithName:[NSString stringWithUTF8String:name]];
             g_zenit_private_pasteboard = pasteboard;

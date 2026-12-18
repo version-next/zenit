@@ -342,8 +342,8 @@ test "renderer host identities survive ElementId reuse retirement and two observ
         previous = n.host_id;
         try first.expectForest(&.{n});
         try second.expectForest(&.{n});
-        n.setStyle(null, .layout_isolation, true); // dirty level .none still diffed
-        n.setStyle(a, .tab_index, 3);
+        n.setStyleInline(a, .{ .layout_isolation = true }); // dirty level .none still diffed
+        n.setStyleInline(a, .{ .tab_index = 3 });
         try first.expectForest(&.{n});
         try second.expectForest(&.{n});
         cx.freeNode(n);

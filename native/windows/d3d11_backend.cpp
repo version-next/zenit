@@ -1,4 +1,5 @@
 #include "dual_source_validation.h"
+#include "../automation_environment.h"
 // D3D11 implementation of the shared renderer ABI. The d12 prefix is an ABI
 // name only: this translation unit uses D3D11 and DXGI exclusively.
 #include "d3d12_resources.h"
@@ -86,6 +87,9 @@ struct ZenitD12Buffer {
   std::vector<unsigned char> host;
   uint64_t size;
   uint32_t usage;
+  // Nonzero: `raw` is a structured buffer of this stride that draws bind
+  // directly; `zenit_d12_buffer_did_write` copies `host` into it.
+  uint32_t in_place_stride = 0;
   ~ZenitD12Buffer() { zenit_d12_device_release(owner); }
 };
 struct ZenitD12Texture {
@@ -257,7 +261,7 @@ static constexpr uint32_t MAP_READ = 1, MAP_WRITE = 2, COPY_SRC = 4,
 static bool cpu_timing_trace_enabled() {
   static const bool enabled = [] {
     char flag[2] = {};
-    return GetEnvironmentVariableA("ZENIT_WINDOWS_FRAME_TIMING", flag,
+    return zenitAutomationEnvironmentA("ZENIT_WINDOWS_FRAME_TIMING", flag,
                                    sizeof(flag)) && flag[0] == '1';
   }();
   return enabled;
@@ -438,7 +442,7 @@ extern "C" int zenit_d12_device_create(int force_warp, ZenitD12Device **out) {
   }
   UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
   char env[8] = {};
-  if (GetEnvironmentVariableA("ZENIT_D3D11_DEBUG", env, sizeof(env)) &&
+  if (zenitAutomationEnvironmentA("ZENIT_D3D11_DEBUG", env, sizeof(env)) &&
       env[0] == '1')
     flags |= D3D11_CREATE_DEVICE_DEBUG;
   D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0},
@@ -475,7 +479,7 @@ extern "C" int zenit_d12_device_create(int force_warp, ZenitD12Device **out) {
     }
   if (!d->raw) {
     if (!force_warp &&
-        GetEnvironmentVariableA("ZENIT_D3D11_REQUIRE_HARDWARE", nullptr, 0)) {
+        zenitAutomationEnvironmentA("ZENIT_D3D11_REQUIRE_HARDWARE", nullptr, 0)) {
       delete d;
       return 2;
     }
@@ -566,6 +570,49 @@ extern "C" int zenit_d12_buffer_create(ZenitD12Device *d, uint64_t size,
     return result(hr);
   }
   *out = b;
+  return 0;
+}
+extern "C" int zenit_d12_buffer_create_in_place(ZenitD12Device *d, uint64_t size,
+                                                uint32_t usage, uint32_t stride,
+                                                ZenitD12Buffer **out) {
+  if (!out)
+    return 1;
+  *out = nullptr;
+  if (!d || !size || size > UINT_MAX || usage != (MAP_WRITE | STORAGE) ||
+      !stride || stride > 2048 || stride % 4 || size % stride)
+    return 1;
+  auto b = new (std::nothrow) ZenitD12Buffer;
+  if (!b)
+    return 2;
+  b->owner = d;
+  zenit_d12_device_retain(d);
+  b->size = size;
+  b->usage = usage;
+  b->in_place_stride = stride;
+  b->host.resize((size_t)size);
+  D3D11_BUFFER_DESC desc = {};
+  desc.ByteWidth = (UINT)size;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+  desc.StructureByteStride = stride;
+  HRESULT hr = d->raw->CreateBuffer(&desc, nullptr, b->raw.put());
+  if (FAILED(hr)) {
+    delete b;
+    return result(hr);
+  }
+  *out = b;
+  return 0;
+}
+// Runs on the render thread, which owns the immediate context, after every
+// command list that read the previous contents was executed.
+extern "C" int zenit_d12_buffer_did_write(ZenitD12Buffer *b, uint64_t size) {
+  if (!b || !b->in_place_stride || size > b->size)
+    return 1;
+  if (!size)
+    return 0;
+  D3D11_BOX box = {0, 0, 0, (UINT)size, 1, 1};
+  b->owner->immediate->UpdateSubresource(b->raw, 0, &box, b->host.data(), 0, 0);
   return 0;
 }
 extern "C" void zenit_d12_buffer_retain(ZenitD12Buffer *b) {
@@ -1757,7 +1804,7 @@ extern "C" int zenit_d12_commands_elapsed_micros(ZenitD12Commands *c,
     return 1;
   *micros = 0;
   char trace_flag[2] = {};
-  const bool trace = GetEnvironmentVariableA("ZENIT_D11_TIMESTAMP_TRACE",
+  const bool trace = zenitAutomationEnvironmentA("ZENIT_D11_TIMESTAMP_TRACE",
                                              trace_flag, sizeof(trace_flag)) &&
                      trace_flag[0] == '1';
   if (trace)
@@ -2262,6 +2309,12 @@ static int binding_buffer(ZenitD12Commands *c, const ZenitD12BindingEntry &e,
                           uint32_t kind, D11Com<ID3D11Buffer> &out,
                           uint64_t *first_byte = nullptr) {
   if (first_byte) *first_byte = 0;
+  if (kind == 2 && first_byte && e.buffer->in_place_stride &&
+      e.stride == e.buffer->in_place_stride) {
+    out = e.buffer->raw;
+    *first_byte = e.offset;
+    return 0;
+  }
   if (kind == 2 && first_byte && (e.buffer->usage & MAP_WRITE))
     return arena_bind(c, e, out, *first_byte);
   const bool mapped = (e.buffer->usage & MAP_WRITE) != 0;
@@ -3114,10 +3167,9 @@ static HRESULT surface_update_composition(ZenitD12Surface *s) {
   }
   return hr;
 }
-extern "C" int zenit_d12_surface_create(ZenitD12Queue *q, void *hwnd,
-                                        uint32_t width, uint32_t height,
-                                        uint32_t format, uint32_t buffers,
-                                        ZenitD12Surface **out) {
+static int surface_create(ZenitD12Queue *q, void *hwnd, uint32_t width,
+                          uint32_t height, uint32_t format, uint32_t buffers,
+                          bool sequential, ZenitD12Surface **out) {
   if (!out)
     return 1;
   *out = nullptr;
@@ -3154,7 +3206,10 @@ extern "C" int zenit_d12_surface_create(ZenitD12Queue *q, void *hwnd,
   // Never stretch an older buffer over a resized client: until the new
   // extent is presented, DWM shows the previous frame unscaled.
   d.Scaling = DXGI_SCALING_NONE;
-  d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+  // Dirty presentation redraws only part of the frame and relies on the
+  // back buffer keeping the previous one, which only sequential flips do.
+  d.SwapEffect = sequential ? DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+                            : DXGI_SWAP_EFFECT_FLIP_DISCARD;
   d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
   if (GetPropW((HWND)hwnd, L"Zenit.CustomFrame")) {
     // Composition swap chains support only stretch; the visual tree sizes them.
@@ -3197,6 +3252,17 @@ extern "C" int zenit_d12_surface_create(ZenitD12Queue *q, void *hwnd,
   *out = s;
   return 0;
 }
+extern "C" int zenit_d12_surface_create(ZenitD12Queue *q, void *hwnd,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t format, uint32_t buffers,
+                                        ZenitD12Surface **out) {
+  return surface_create(q, hwnd, width, height, format, buffers, false, out);
+}
+extern "C" int zenit_d12_surface_create_sequential(
+    ZenitD12Queue *q, void *hwnd, uint32_t width, uint32_t height,
+    uint32_t format, uint32_t buffers, ZenitD12Surface **out) {
+  return surface_create(q, hwnd, width, height, format, buffers, true, out);
+}
 extern "C" int zenit_d12_surface_acquire(ZenitD12Surface *s,
                                          ZenitD12Texture **out) {
   if (!out)
@@ -3227,8 +3293,8 @@ extern "C" int zenit_d12_surface_acquire(ZenitD12Surface *s,
   *out = t;
   return 0;
 }
-extern "C" int zenit_d12_surface_present(ZenitD12Surface *s, ZenitD12Texture *t,
-                                         uint32_t interval, int *occluded) {
+static int surface_present(ZenitD12Surface *s, ZenitD12Texture *t,
+                           uint32_t interval, RECT *dirty, int *occluded) {
   if (!s || !t || s->acquired != t || interval > 4 || !occluded)
     return 1;
   d11_prof_dump();
@@ -3236,8 +3302,16 @@ extern "C" int zenit_d12_surface_present(ZenitD12Surface *s, ZenitD12Texture *t,
   const uint64_t start = trace ? cpu_time_micros() : 0;
   HRESULT hr = surface_update_composition(s);
   const uint64_t composition_end = trace ? cpu_time_micros() : 0;
-  if (SUCCEEDED(hr))
-    hr = s->swap->Present(interval, 0);
+  if (SUCCEEDED(hr)) {
+    if (dirty) {
+      DXGI_PRESENT_PARAMETERS parameters = {};
+      parameters.DirtyRectsCount = 1;
+      parameters.pDirtyRects = dirty;
+      hr = s->swap->Present1(interval, 0, &parameters);
+    } else {
+      hr = s->swap->Present(interval, 0);
+    }
+  }
   if (trace)
     fprintf(stderr, "[d3d11-cpu] composition_us=%llu present_us=%llu interval=%u result=0x%08lx\n",
             (unsigned long long)(composition_end - start),
@@ -3249,6 +3323,27 @@ extern "C" int zenit_d12_surface_present(ZenitD12Surface *s, ZenitD12Texture *t,
   s->acquired = nullptr;
   zenit_d12_texture_release(t);
   return 0;
+}
+extern "C" int zenit_d12_surface_present(ZenitD12Surface *s, ZenitD12Texture *t,
+                                         uint32_t interval, int *occluded) {
+  return surface_present(s, t, interval, nullptr, occluded);
+}
+// Same contract as the D3D12 backend: a dirty rectangle is only valid on a
+// sequential HWND swap chain (not composition) and must lie in the buffer.
+extern "C" int zenit_d12_surface_present_dirty(ZenitD12Surface *s,
+                                               ZenitD12Texture *t,
+                                               uint32_t interval, uint32_t x,
+                                               uint32_t y, uint32_t w,
+                                               uint32_t h, int *occluded) {
+  if (!s || !t || s->acquired != t || !w || !h || s->composition)
+    return 1;
+  DXGI_SWAP_CHAIN_DESC1 desc = {};
+  if (FAILED(s->swap->GetDesc1(&desc)) ||
+      desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || x >= desc.Width ||
+      y >= desc.Height || w > desc.Width - x || h > desc.Height - y)
+    return 1;
+  RECT dirty = {(LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h)};
+  return surface_present(s, t, interval, &dirty, occluded);
 }
 extern "C" int zenit_d12_surface_discard(ZenitD12Surface *s,
                                          ZenitD12Texture *t) {

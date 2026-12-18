@@ -46,9 +46,17 @@ pub fn textRasterControls(policy_byte: u8) TextRasterControls {
     return switch (mode) {
         .static_crisp => .{ .force_linear = false, .shader_snap = true },
         .direct_animated => .{ .force_linear = true, .shader_snap = false },
-        // Cached layer contents retain filtering for fractional layer composition.
-        .surface_cached => .{ .force_linear = true, .shader_snap = true },
+        // Rasterize crisp glyphs on the exact surface pixel grid. The downstream
+        // surface composite uses linear sampling for fractional placement.
+        .surface_cached => .{ .force_linear = false, .shader_snap = true },
     };
+}
+
+test "text raster policy: surface_cached snaps and samples glyphs crisply" {
+    const testing = @import("std").testing;
+    const cached = textRasterControls(@backingInt(TextRasterMode.surface_cached));
+    try testing.expect(!cached.force_linear);
+    try testing.expect(cached.shader_snap);
 }
 
 pub fn gradientExtendMode(mode: u8) sdf.GradientExtendMode {

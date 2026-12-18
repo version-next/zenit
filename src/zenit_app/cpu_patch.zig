@@ -11,7 +11,7 @@
 //!   entry bounded by the group's draw rectangle).
 //! - The patch re-renders its whole rectangle from scratch with every paint
 //!   item that reaches it, in order, through the encoder's own instance
-//!   batches executed by render/cpu_flat.zig (Metal shader arithmetic). Any
+//!   batches executed by gpu.Backend.cpu_flat (Metal shader arithmetic). Any
 //!   effect, image, path or unsupported primitive reaching the rectangle sends
 //!   the frame to the GPU instead.
 //! - The next GPU frame presents its drawable and removes all patches in one
@@ -105,7 +105,7 @@ fn budgetOverrideUs() ?u64 {
     };
     if (!S.read) {
         S.read = true;
-        if (std.c.getenv("ZENIT_CPU_PATCH_BUDGET_US")) |v| S.value = std.fmt.parseInt(u64, std.mem.span(v), 10) catch null;
+        if (@import("zenit_environment").getRaw("ZENIT_CPU_PATCH_BUDGET_US")) |v| S.value = std.fmt.parseInt(u64, std.mem.span(v), 10) catch null;
     }
     return S.value;
 }
@@ -114,7 +114,7 @@ fn maxPatchPixels() u64 {
     const S = struct {
         var cached: ?u64 = null;
     };
-    if (S.cached == null) S.cached = if (std.c.getenv("ZENIT_CPU_PATCH_MAX_PIXELS")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch max_patch_pixels else max_patch_pixels;
+    if (S.cached == null) S.cached = if (@import("zenit_environment").getRaw("ZENIT_CPU_PATCH_MAX_PIXELS")) |v| std.fmt.parseInt(u64, std.mem.span(v), 10) catch max_patch_pixels else max_patch_pixels;
     return S.cached.?;
 }
 
@@ -403,7 +403,7 @@ fn debugEnabled() bool {
     const S = struct {
         var cached: ?bool = null;
     };
-    if (S.cached == null) S.cached = std.c.getenv("ZENIT_DEBUG_CPU_PATCH") != null;
+    if (S.cached == null) S.cached = @import("zenit_environment").getRaw("ZENIT_DEBUG_CPU_PATCH") != null;
     return S.cached.?;
 }
 
@@ -816,7 +816,7 @@ fn survey(items: anytype) void {
     const S = struct {
         var cached: ?bool = null;
     };
-    if (S.cached == null) S.cached = std.c.getenv("ZENIT_CPU_PATCH_SURVEY") != null;
+    if (S.cached == null) S.cached = @import("zenit_environment").getRaw("ZENIT_CPU_PATCH_SURVEY") != null;
     if (!S.cached.?) return;
     for (items) |it| {
         if (it.kind == .control and !isBegin(it.control_kind)) continue;

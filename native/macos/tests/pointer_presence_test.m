@@ -62,8 +62,12 @@ static void testStepRule(void) {
 }
 
 static void testTrackingArea(WindowWrapper *w) {
-    // AppKit installs view tracking areas once the window is on screen.
+    // AppKit asks a view for its tracking areas when it next needs them. For a window of an
+    // inactive app on macOS 27 that is only once the pointer is over it (a plain NSView behaves
+    // the same: 27.2.1, 26B131), so the request depends on where the user's cursor rests. This
+    // checks the bridge's own area, so ask for it when AppKit has not yet.
     for (int i = 0; i < 16 && !w.metalView.zenitPointerTrackingArea; i++) pumpAppEventsWithTimeout(10);
+    if (!w.metalView.zenitPointerTrackingArea) [w.metalView updateTrackingAreas];
     NSTrackingArea *area = w.metalView.zenitPointerTrackingArea;
     assert(area && [w.metalView.trackingAreas containsObject:area]);
     const NSTrackingAreaOptions o = area.options;

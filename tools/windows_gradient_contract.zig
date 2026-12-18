@@ -66,7 +66,7 @@ pub fn mount(cx: *ui.Cx) !*ui.Node {
             try root.appendChild(cx.allocator, row);
         }
         const node = try ui.box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 }, .flex_shrink = 0 }, .{});
-        node.meta.ownership.meta.test_id = id;
+        node.setTestId(id);
         node.setCustomDraw(draw, &specs[i]);
         try row.appendChild(cx.allocator, node);
     }

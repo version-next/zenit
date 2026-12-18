@@ -239,6 +239,82 @@ fragment float4 kawase_upsample(
     return untap(sum / 12.0);
 }
 
+// Progressive (variable-radius) separable Gaussian: the edge effect behind a header
+// (backdrop_blur.zig VariableGaussianUniforms, BlurGradient.progressive). The standard
+// deviation follows the BlurGradient profile along the gradient axis, sigma = sigma_max *
+// strength * profile(t), so the blur grows continuously from sharp (profile 0) to the full
+// radius: no crossfade between a sharp and a blurred image, no stacked fixed-radius layers.
+// Each output texel gathers with its own sigma (horizontal pass: exact per row; vertical
+// pass: the output row's sigma). Weights are computed per texel and normalized over the taps
+// taken, gamma-space average like gaussian_filter_gamma.
+// Matches backdrop_blur.zig VariableGaussianUniforms (112 bytes).
+// flags.x = 1: normalize at the valid rect's edges, like CA's inputNormalizeEdges (a tap outside
+// the valid texel centers is dropped and the kernel renormalized: neither extended nor mirrored),
+// one tap per texel; 0: clamp to the valid rect (edge-extended, paired bilinear taps).
+struct VariableGaussianUniforms {
+    float2 texel_size;
+    float2 direction;
+    float4 valid_uv;
+    float4 node_uv;   // gradient frame in the texture: u0, v0, u1, v1
+    float4 stop_pos;
+    float4 stop_str;
+    float4 params;    // x sigma_max (texels), y direction (1 to_bottom .. 4 to_left), z stop count, w strength
+    float4 flags;     // x normalize edges
+};
+
+static inline float variable_gaussian_sigma(float2 uv, constant VariableGaussianUniforms& u) {
+    float2 n = (uv - u.node_uv.xy) / max(u.node_uv.zw - u.node_uv.xy, float2(1e-6));
+    int dir = int(u.params.y + 0.5);
+    float t = clamp(dir == 1 ? n.y : dir == 2 ? 1.0 - n.y : dir == 3 ? n.x : 1.0 - n.x, 0.0, 1.0);
+    int count = clamp(int(u.params.z + 0.5), 2, 4);
+    float prof = u.stop_str[0];
+    for (int i = 0; i < count - 1; i++) {
+        float p0 = u.stop_pos[i];
+        float p1 = max(u.stop_pos[i + 1], p0 + 1e-4);
+        if (t >= p0) prof = mix(u.stop_str[i], u.stop_str[i + 1], smoothstep(p0, p1, t));
+    }
+    return u.params.x * clamp(prof, 0.0, 1.0) * clamp(u.params.w, 0.0, 1.0);
+}
+
+fragment float4 gaussian_variable_gamma(
+    KawaseVertexOutput in [[stage_in]], constant VariableGaussianUniforms& u [[buffer(0)]],
+    texture2d<float> source [[texture(0)]], sampler smp [[sampler(0)]]) {
+    float sigma = variable_gaussian_sigma(in.uv, u);
+    float4 center = source.sample(smp, clamp(in.uv, u.valid_uv.xy, u.valid_uv.zw));
+    if (sigma < 0.25) return center;
+    float2 step = u.direction * u.texel_size;
+    float inv = -0.5 / (sigma * sigma);
+    int radius = min(int(ceil(3.0 * sigma)), 192);
+    float4 sum = center;
+    float norm = 1.0;
+    if (u.flags.x > 0.5) {
+        float2 lo = u.valid_uv.xy - 0.25 * u.texel_size;
+        float2 hi = u.valid_uv.zw + 0.25 * u.texel_size;
+        for (int i = 1; i <= radius; i++) {
+            float w = exp(float(i * i) * inv);
+            float2 offset = step * float(i);
+            float2 a = in.uv + offset;
+            float2 b = in.uv - offset;
+            float wa = all(a >= lo && a <= hi) ? w : 0.0;
+            float wb = all(b >= lo && b <= hi) ? w : 0.0;
+            sum += wa * source.sample(smp, a) + wb * source.sample(smp, b);
+            norm += wa + wb;
+        }
+        return sum / norm;
+    }
+    // Adjacent taps share one bilinear lookup at their weighted centre.
+    for (int i = 1; i <= radius; i += 2) {
+        float w0 = exp(float(i * i) * inv);
+        float w1 = i < radius ? exp(float((i + 1) * (i + 1)) * inv) : 0.0;
+        float w = w0 + w1;
+        float2 offset = step * (float(i) + w1 / max(w, 1e-20));
+        sum += w * (source.sample(smp, clamp(in.uv + offset, u.valid_uv.xy, u.valid_uv.zw))
+                  + source.sample(smp, clamp(in.uv - offset, u.valid_uv.xy, u.valid_uv.zw)));
+        norm += 2.0 * w;
+    }
+    return sum / norm;
+}
+
 // ---- Batched forms of the native bank passes (Metal) ----
 //
 // A render pass costs the CPU a render encoder (~4 us of driver setup on

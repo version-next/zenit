@@ -96,6 +96,8 @@ def stages(include_a11y: bool, renderer: str = "d3d12", full_app_suites: bool = 
     out.append({"name": "multi-window-screenshot", "kind": "e2e", "exe_name": queue.E2E_APPS["storybook"],
                 "suite_source": "e2e/multi-window-screenshot.test.ts", "minimum_cases": 1,
                 "blocking": True, "filter": ""})
+    out.append({"name": "accessibility-native", "kind": "probe",
+                "exe_name": "zenit-windows-drop-contract.exe", "blocking": True})
     out.append({"name": "window-lifetime", "kind": "probe",
                 "exe_name": "zenit-windows-window-chrome.exe", "blocking": True})
     out.append({"name": "gpu-contracts", "kind": "probe",
@@ -139,19 +141,36 @@ def zdoc_stage(zdoc_bin: Path, suite: Path, arch: str | None = None, renderer: s
                         "ZENIT_E2E_DISABLE_FILE_TREE_BOUNCE": "1"}}
 
 
+def build_steps(renderer: str = "d3d12") -> list[tuple[list[str], list[str]]]:
+    """(zig build arguments, installed executables) for every artifact the batch stages use."""
+    steps = [
+        (["windows-arm64-storybook", "windows-arm64-text-input", "windows-arm64-render-gallery", "windows-adaptive-window",
+          "-Dtest-mode=true", f"-Dgpu-backend={renderer}", "-Doptimize=fast"],
+         ["zenit-windows-storybook.exe", "zenit-windows-text-input.exe", "zenit-windows-render-gallery.exe",
+          "zenit-windows-adaptive-window.exe"]),
+        (["windows-arm64-drop-contract", "-Doptimize=fast"], ["zenit-windows-drop-contract.exe"]),
+        # DebugAllocator exit checks are part of the lifetime contract.
+        (["windows-window-chrome", "-Dtest-mode=true", f"-Dgpu-backend={renderer}", "-Doptimize=Debug"],
+         ["zenit-windows-window-chrome.exe"]),
+        (["windows-hover-probe", "-Doptimize=fast"], ["zenit-windows-hover-probe.exe"]),
+    ]
+    if renderer == "d3d11":
+        steps.append((["windows-d3d11-contract", "-Dgpu-backend=d3d11", "-Doptimize=fast"], ["zenit-windows-d3d11-contract.exe"]))
+    else:
+        steps.append((["windows-arm64-gpu-resources-contract", "-Doptimize=fast", "-Dwindows-gpu-contract-scope=all"],
+                      ["zenit-windows-gpu-resources-contract.exe"]))
+    return steps
+
+
 def build(arch: str, prefix: Path, renderer: str = "d3d12") -> None:
     common = [f"-Dwindows-arch={arch}", "--prefix", str(prefix)]
-    subprocess.run(["zig", "build", "windows-arm64-storybook", "windows-arm64-text-input", "windows-arm64-render-gallery", "windows-adaptive-window",
-                    "-Dtest-mode=true", f"-Dgpu-backend={renderer}", "-Doptimize=fast", *common], cwd=REPO, check=True)
-    # DebugAllocator exit checks are part of the lifetime contract.
-    subprocess.run(["zig", "build", "windows-window-chrome", "-Dtest-mode=true",
-                    f"-Dgpu-backend={renderer}", "-Doptimize=Debug", *common], cwd=REPO, check=True)
-    subprocess.run(["zig", "build", "windows-hover-probe", "-Doptimize=fast", *common], cwd=REPO, check=True)
-    if renderer == "d3d11":
-        subprocess.run(["zig", "build", "windows-d3d11-contract", "-Dgpu-backend=d3d11", "-Doptimize=fast", *common], cwd=REPO, check=True)
-        return
-    subprocess.run(["zig", "build", "windows-arm64-gpu-resources-contract", "-Doptimize=fast",
-                    "-Dwindows-gpu-contract-scope=all", *common], cwd=REPO, check=True)
+    for zig_args, _ in build_steps(renderer):
+        subprocess.run(["zig", "build", *zig_args, *common], cwd=REPO, check=True)
+
+
+def missing_artifacts(bin_dir: Path, renderer: str = "d3d12") -> list[str]:
+    """Executables build() installs that are absent from `bin_dir` (for --skip-build callers)."""
+    return [exe for _, exes in build_steps(renderer) for exe in exes if not (bin_dir / exe).is_file()]
 
 
 def bundle_suite(suite: str, outfile: Path, preflight: bool = True) -> None:
@@ -281,6 +300,18 @@ def judge(stage: dict, stage_dir: Path) -> tuple[bool, str]:
     if stage["kind"] == "probe":
         if stage.get("name") == "hover-probe":
             return judge_hover_probe(result, stage_dir)
+        if stage.get("name") == "accessibility-native":
+            stdout = (stage_dir / "windows-probe-stdout.log").read_text(errors="replace")
+            stderr = (stage_dir / "windows-probe-stderr.log").read_text(errors="replace")
+            expected = {"lease and balanced event-only subscriptions", "stale proxy and deferred owner refresh",
+                        "disconnect, callback destruction and HWND reuse", "property subsets and allocation rollback",
+                        "single-pass offsets and allocation rollback", "static text names and retained ownership"}
+            cases = re.findall(r"^Windows UIA demand case: (.+) PASS$", stdout, re.MULTILINE)
+            complete = re.search(r"^Windows native contracts: (\d+)/(\d+) checks passed$", stdout, re.MULTILINE)
+            leaks = bool(re.search(r"(?i)(memory address .* leaked|\bleaked:|error\(gpa\)|error\(debug_allocator\)|runtime error:)", stdout + stderr))
+            ok = (result["exit_code"] == 0 and len(cases) == len(expected) and set(cases) == expected and complete is not None
+                  and int(complete[1]) == int(complete[2]) and int(complete[2]) > 0 and not leaks)
+            return ok, f"UIA cases={len(cases)}/{len(expected)}, completion={bool(complete)}, allocator_or_runtime_errors={leaks}"
         if stage.get("name") == "window-lifetime":
             stderr = (stage_dir / "windows-probe-stderr.log").read_text(errors="replace")
             case_records = re.findall(r"lifetime callback passed: trigger=(click|focus|key|cleanup) close_owner=(true|false)", stderr)

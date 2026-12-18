@@ -1,7 +1,7 @@
 //! DatePicker styling layer, trigger/panel/Today button style and interaction
 //! color pure functions (zenit-styling-revamp). mount init and runtime update
 //! (syncTriggerVisual/updateDisplayLabel) share same color source.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const Padding = core.Padding;
@@ -46,7 +46,7 @@ pub fn panelStyle(t: *const theme.ThemeTokens) core.BoxStyle {
 
 /// Today button: overlay on Button(.secondary) with light fill, no border, fills panel width.
 /// Height / font size / radius from control metrics (no hardcoded 34 / 13 / 10).
-pub fn todayBtnOverride(t: *const theme.ThemeTokens) core.StyleOverride {
+pub fn todayBtnOverride(t: *const theme.ThemeTokens) core.BoxStyle {
     return .{
         .width = .{ .grow = .{} },
         .align_self = .stretch,

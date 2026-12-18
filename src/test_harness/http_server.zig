@@ -28,6 +28,7 @@ fn ownerPid() OwnerPid {
 const RequestResult = struct {
     status: u16,
     body: []const u8,
+    finish_quit_reply: bool = false,
 };
 
 fn readFileCompat(dir: std.Io.Dir, io: std.Io, path: []const u8, allocator: std.mem.Allocator) ![]u8 {
@@ -35,7 +36,7 @@ fn readFileCompat(dir: std.Io.Dir, io: std.Io, path: []const u8, allocator: std.
 }
 
 fn fileRpcDirFromEnv() []const u8 {
-    const raw = @import("zenit_environment").getNative("ZENIT_E2E_FILE_RPC_DIR") orelse return "";
+    const raw = @import("zenit_environment").getRaw("ZENIT_E2E_FILE_RPC_DIR") orelse return "";
     return std.mem.span(raw);
 }
 
@@ -166,6 +167,11 @@ fn handleFileRpcRequest(queue: *CommandQueue, rpc_dir: []const u8, entry_name: [
     const body = if (body_heap) |b| b else "";
 
     const result = dispatchRequest(queue, method, path, body);
+    // Free any large heap-backed response (e.g. /ui_json) once written to res-*.tmp.
+    defer queue.result.clearHeap();
+    // Release the main loop after the atomic publish or on I/O error. An I/O
+    // error still fails the request; it must not strand the app in shutdown.
+    defer if (result.finish_quit_reply) queue.finishQuitReply();
     var res_name_buf: [128]u8 = undefined;
     const res_name = try std.fmt.bufPrint(&res_name_buf, "res-{s}.json", .{id});
     var res_tmp_name_buf: [128]u8 = undefined;
@@ -194,6 +200,10 @@ fn dispatchRequest(queue: *CommandQueue, method: []const u8, path: []const u8, b
         }
         if (std.mem.eql(u8, path, "/tree")) {
             const result = queue.submitAndWait(.{ .query_tree = {} });
+            return .{ .status = 200, .body = result.getData() };
+        }
+        if (std.mem.eql(u8, path, "/ui_json")) {
+            const result = queue.submitAndWait(.{ .query_ui_json = .{} });
             return .{ .status = 200, .body = result.getData() };
         }
         if (std.mem.eql(u8, path, "/windows")) {
@@ -280,6 +290,43 @@ fn dispatchRequest(queue: *CommandQueue, method: []const u8, path: []const u8, b
             }
             return .{ .status = 400, .body = "{\"error\":\"invalid ime_commit payload\"}" };
         }
+        if (std.mem.eql(u8, path, "/tree")) {
+            // {"root": "<test_id>"?, "visible_only": bool?}: a subtree / visible-only read for
+            // windows whose whole tree outgrows RESULT_BUF_SIZE.
+            var payload = command_queue.TreeQueryPayload{};
+            if (findJsonString(body, "root")) |id| copyTestId(id, &payload.root);
+            payload.visible_only = findJsonBool(body, "visible_only") orelse false;
+            const result = queue.submitAndWait(.{ .query_tree_scoped = payload });
+            return .{ .status = 200, .body = result.getData() };
+        }
+        if (std.mem.eql(u8, path, "/ui_json")) {
+            var payload = command_queue.UiJsonQueryPayload{};
+            if (body.len > 0) {
+                const Req = struct {
+                    root: ?[]const u8 = null,
+                    visible_only: ?bool = null,
+                    flatten: ?bool = null,
+                    path: ?[]const u8 = null,
+                };
+                const parsed = std.json.parseFromSlice(Req, std.heap.page_allocator, body, .{ .ignore_unknown_fields = true }) catch
+                    return .{ .status = 400, .body = "{\"error\":\"invalid ui_json payload\"}" };
+                defer parsed.deinit();
+                if (parsed.value.root) |id| {
+                    if (id.len > payload.root.buf.len) return .{ .status = 400, .body = "{\"error\":\"root test_id too long\"}" };
+                    copyTestId(id, &payload.root);
+                }
+                if (parsed.value.visible_only) |v| payload.visible_only = v;
+                if (parsed.value.flatten) |f| payload.flatten = f;
+                if (parsed.value.path) |p| {
+                    if (p.len == 0 or p.len > RecordingStartPayload.PATH_CAP or std.mem.indexOfScalar(u8, p, 0) != null)
+                        return .{ .status = 400, .body = "{\"error\":\"invalid ui_json path\"}" };
+                    @memcpy(payload.path.path[0..p.len], p);
+                    payload.path.path_len = @intCast(p.len);
+                }
+            }
+            const result = queue.submitAndWait(.{ .query_ui_json = payload });
+            return .{ .status = 200, .body = result.getData() };
+        }
         if (std.mem.eql(u8, path, "/query")) {
             if (parseQuery(body, std.heap.page_allocator)) |cmd| {
                 const result = queue.submitAndWait(cmd);
@@ -357,8 +404,8 @@ fn dispatchRequest(queue: *CommandQueue, method: []const u8, path: []const u8, b
             return .{ .status = 200, .body = result.getData() };
         }
         if (std.mem.eql(u8, path, "/quit")) {
-            const result = queue.submitAndWait(.{ .quit_app = {} });
-            return .{ .status = 200, .body = result.getData() };
+            const result = queue.submitAndWait(.{ .quit_app_after_reply = {} });
+            return .{ .status = 200, .body = result.getData(), .finish_quit_reply = true };
         }
         if (std.mem.eql(u8, path, "/magnify")) {
             if (parseMagnify(body)) |cmd| {
@@ -563,7 +610,13 @@ fn parseMousePayload(body: []const u8) ?MousePayload {
     const y = findJsonNumber(body, "y") orelse return null;
     // Modifiers use key_down convention: field presence = true (value irrelevant).
     // Omitted -> all false -> identical to old `{x, y}` request behavior.
+    // Optional "button": "left" | "middle" | "right"; anything else is rejected.
+    const button: @import("ui").events.MouseButton = if (findJsonString(body, "button")) |value|
+        std.meta.stringToEnum(@import("ui").events.MouseButton, value) orelse return null
+    else
+        .left;
     return .{
+        .button = button,
         .x = x,
         .y = y,
         .shift = std.mem.indexOf(u8, body, "\"shift\"") != null,
@@ -844,6 +897,42 @@ fn testTmpRpcDir(tmp: *std.testing.TmpDir, buf: []u8) ![]const u8 {
     return buf[0..len];
 }
 
+test "file RPC quit publishes its acknowledgement before the app loop returns" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testTmpRpcDir(&tmp, &path_buf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "req-quit.json", .data = "{\"method\":\"POST\",\"path\":\"/quit\"}" });
+
+    const Producer = struct {
+        queue: *CommandQueue,
+        path: []const u8,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            handleFileRpcRequest(self.queue, self.path, "req-quit.json") catch return;
+        }
+    };
+
+    var queue: CommandQueue = .{ .io = io };
+    var producer: Producer = .{ .queue = &queue, .path = path };
+    const worker = try std.Thread.spawn(.{}, Producer.run, .{&producer});
+    defer worker.join();
+    while (!queue.hasCommand() and !producer.done.load(.acquire)) std.Thread.yield() catch {};
+    try std.testing.expect(queue.hasCommand());
+
+    _ = @import("command_executor.zig").drainCommandsRequestFrame(&queue);
+    // The main loop may exit as soon as drain returns. Do not join the worker
+    // first: the response must already be published at this point.
+    const response = try readFileCompat(tmp.dir, io, "res-quit.json", std.testing.allocator);
+    defer std.testing.allocator.free(response);
+    // This fixture has no native quit callback. The command's actual result
+    // still has to be delivered, including errors.
+    try std.testing.expectEqualStrings("{\"error\":\"quit callback unavailable\"}", response);
+}
+
 test "file-RPC owner: 空目录首次 claim 成功并写入自身 pid" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -937,6 +1026,15 @@ fn parseScreenshot(body: []const u8) error{ InvalidPayload, InvalidWindowId }!@i
         copyTestId(id, &payload.window_id.?);
     }
     return payload;
+}
+
+test "mouse parsers select the requested button and reject unknown buttons" {
+    try std.testing.expectEqual(@import("ui").events.MouseButton.left, parseMousePayload("{\"x\":1,\"y\":2}").?.button);
+    try std.testing.expectEqual(@import("ui").events.MouseButton.right, parseMousePayload("{\"x\":1,\"y\":2,\"button\":\"right\"}").?.button);
+    const down = parseMousePoint("{\"x\":1,\"y\":2,\"button\":\"middle\",\"shift\":true}", .mouse_down).?;
+    try std.testing.expectEqual(@import("ui").events.MouseButton.middle, down.mouse_down.button);
+    try std.testing.expect(down.mouse_down.shift);
+    try std.testing.expect(parseMousePayload("{\"x\":1,\"y\":2,\"button\":\"back\"}") == null);
 }
 
 test "screenshot parser preserves window identity and rejects native or malformed ids" {

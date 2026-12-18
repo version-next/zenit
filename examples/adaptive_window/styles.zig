@@ -21,7 +21,7 @@ pub const note = ui.css(.{ .font_size = ui.arb.px(12), .color = ui.arb.hex(0x6e6
 pub const gallery = ui.css(.{ .width = ui.Sizing.fill(), .padding = ui.Padding.all(10), .gap = 16, .border = .{ .radius = 10 }, .background = ui.Color.WHITE });
 pub const gallery_row = ui.css(.{ .width = ui.Sizing.fill(), .gap = 8 });
 pub const label_row = ui.css(.{ .gap = 12, .align_items = .center });
-pub const desktop = ui.css(.{ .width = ui.Sizing.fill(), .direction = .column, .padding = .{ .top = 8 }, .background = ui.arb.hex(0xdcdfe6), .border = .{ .radius = 6 }, .overflow_hidden = true });
+pub const desktop = ui.css(.{ .width = ui.Sizing.fill(), .direction = .column, .padding = .{ .top = 8 }, .background = ui.arb.hex(0xdcdfe6), .border = .{ .radius = 6 }, .overflow = .hidden });
 pub const controls_row = ui.css(.{ .gap = 8, .align_items = .center });
 pub const native_title = ui.css(.{ .width = ui.Sizing.fill(), .height = ui.arb.px(30), .align_items = .center, .justify = .space_between, .padding = .{ .left = 12, .right = 12 }, .background = ui.arb.hex(0xc9cdd6) });
 pub const editor = ui.css(.{ .width = ui.Sizing.fill(), .padding = ui.Padding.all(16), .gap = 12, .background = ui.Color.WHITE });
@@ -30,7 +30,7 @@ pub const icon_button: ui.BoxStyle = .{ .width = .{ .px = 28 }, .height = .{ .px
 pub const icon_tint = ui.arb.hex(0x86868b);
 
 pub fn projectSized(width: f32, _: *const ui.ThemeTokens) ui.BoxStyle {
-    return .{ .width = .{ .px = width }, .height = .{ .px = 28 }, .align_items = .center, .gap = 8, .overflow_hidden = true };
+    return .{ .width = .{ .px = width }, .height = .{ .px = 28 }, .align_items = .center, .gap = 8, .overflow = .hidden };
 }
 
 pub fn headerSpacer(height: f32, _: *const ui.ThemeTokens) ui.BoxStyle {

@@ -136,6 +136,8 @@ typedef struct {
     void (*gl_read_pixels)(int, int, int, int, uint32_t, uint32_t, void *);
     void (*gl_copy_image_sub_data)(uint32_t, uint32_t, int, int, int, int, uint32_t, uint32_t, int, int, int, int, int, int, int);
     void (*gl_clear_buffer_fv)(uint32_t, int, const float *);
+    void (*gl_depth_mask)(unsigned char);
+    void (*gl_depth_func)(uint32_t);
     void (*gl_color_mask)(unsigned char, unsigned char, unsigned char, unsigned char);
     unsigned char (*gl_is_enabled)(uint32_t);
     void (*gl_disable)(uint32_t);
@@ -430,6 +432,7 @@ int zenit_gl_device_create(void *wl_display, void *wl_surface, uint32_t width, u
     GL_LOAD(gl_bind_framebuffer, "glBindFramebuffer"); GL_LOAD(gl_framebuffer_texture_2d, "glFramebufferTexture2D");
     GL_LOAD(gl_check_framebuffer_status, "glCheckFramebufferStatus"); GL_LOAD(gl_read_pixels, "glReadPixels");
     GL_LOAD(gl_copy_image_sub_data, "glCopyImageSubData"); GL_LOAD(gl_clear_buffer_fv, "glClearBufferfv");
+    GL_LOAD(gl_depth_mask, "glDepthMask"); GL_LOAD(gl_depth_func, "glDepthFunc");
     GL_LOAD(gl_color_mask, "glColorMask"); GL_LOAD(gl_is_enabled, "glIsEnabled");
     GL_LOAD(gl_disable, "glDisable"); GL_LOAD(gl_enable, "glEnable");
     if (debug) {

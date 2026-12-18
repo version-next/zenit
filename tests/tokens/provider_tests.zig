@@ -91,3 +91,62 @@ fn renamedSpace(comptime old: []const u8) []const u8 {
     const names = .{ ._0 = "space0", ._0_5 = "space50", ._1 = "space100", ._1_5 = "space150", ._2 = "space200", ._3 = "space300", ._4 = "space400", ._6 = "space600", ._8 = "space800", ._10 = "space1000", ._12 = "space1200" };
     return @field(names, old);
 }
+
+test "default theme: every component role equals its default alias target in every mode" {
+    @setEvalBranchQuota(100_000);
+    const generated = @import("default");
+    const roles = @import("token_resolver").roles.component_roles;
+    inline for (.{ "light", "dark", "high_contrast" }) |mode| {
+        const colors = @field(generated.modes, mode).tokens.color;
+        inline for (roles) |role| {
+            const name = comptime role.path["color.".len..];
+            const target = comptime role.target["color.".len..];
+            try std.testing.expectEqual(@field(colors, target), @field(colors, name));
+        }
+    }
+}
+
+test "layered provider: default.json + app overlay generates the base, the app tokens and the override" {
+    @setEvalBranchQuota(100_000);
+    const base = @import("default");
+    const app = @import("layered");
+    const hex = sv.Color.hex;
+    // App-added semantic tokens are typed refs and Values fields like built-in ones.
+    try std.testing.expectEqual(app.Token(.color), @TypeOf(app.refs.color.zw_island_ground));
+    try std.testing.expectEqual(hex(0xF4F1EC), app.modes.light.tokens.color.zw_island_ground);
+    try std.testing.expectEqual(hex(0x1B1A19), app.modes.dark.tokens.color.zw_island_ground);
+    try std.testing.expectEqual(hex(0x141312), app.modes.dim.tokens.color.zw_island_ground);
+    try std.testing.expectEqual(base.modes.light.tokens.color.border, app.modes.light.tokens.color.zw_island_edge);
+    try std.testing.expectEqual(@as(f32, 44), app.resolve(.size, app.refs.size.zw_rail, &app.modes.light));
+    // The overlay's mode falls back to dark for everything it does not set.
+    try std.testing.expectEqual(app.modes.dark.tokens.color.bg_primary, app.modes.dim.tokens.color.bg_primary);
+    // Override: accent and every default alias of it (roles included) follow the app value.
+    try std.testing.expectEqual(hex(0xA23010), app.modes.light.tokens.color.accent);
+    try std.testing.expectEqual(hex(0xE07050), app.modes.dark.tokens.color.accent);
+    try std.testing.expectEqual(hex(0xA23010), app.modes.light.tokens.color.switch_track_on);
+    try std.testing.expectEqual(hex(0xA23010), app.modes.light.tokens.color.progress_fill);
+    try std.testing.expectEqual(hex(0xE07050), app.modes.high_contrast.tokens.color.accent);
+    // Everything the overlay does not touch is the base value.
+    inline for (.{ "light", "dark", "high_contrast" }) |mode| {
+        const b = @field(base.modes, mode).tokens;
+        const l = @field(app.modes, mode).tokens;
+        try std.testing.expectEqual(b.color.bg_primary, l.color.bg_primary);
+        try std.testing.expectEqual(b.color.danger, l.color.danger);
+        try std.testing.expectEqual(b.space.space200, l.space.space200);
+        try std.testing.expectEqualDeep(b.shadow.md, l.shadow.md);
+    }
+    // Metadata pointers name the real file.
+    var saw_app = false;
+    var saw_base = false;
+    for (app.metadata) |meta| {
+        if (std.mem.eql(u8, meta.path, "color.zw_island_ground") or std.mem.eql(u8, meta.path, "color.accent")) {
+            try std.testing.expect(std.mem.endsWith(u8, meta.pointer[0 .. std.mem.indexOfScalar(u8, meta.pointer, '#').?], "app_overlay.json"));
+            saw_app = true;
+        }
+        if (std.mem.eql(u8, meta.path, "color.bg_primary")) {
+            try std.testing.expect(std.mem.endsWith(u8, meta.pointer, "default.json#/semantic/color/bg_primary"));
+            saw_base = true;
+        }
+    }
+    try std.testing.expect(saw_app and saw_base);
+}

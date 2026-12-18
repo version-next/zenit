@@ -278,6 +278,7 @@ pub const WindowsBackend = struct {
                                     .dx = move.dx,
                                     .dy = move.dy,
                                     .modifiers = toModifiers(move.modifiers),
+                                    .from_touch = if (comptime @hasField(@TypeOf(move), "from_touch")) move.from_touch else false,
                                 } });
                                 self.has_last_mouse = true;
                                 self.last_mouse_x = move.x;

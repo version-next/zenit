@@ -8,35 +8,79 @@
 /// - click/hover/manual trigger modes
 /// - OverlayStack manages z-index, Escape, outside-click
 /// - Anchor auto-positions + flip + cross-axis shift
-/// - Default scale_fade enter/exit animations (overridable)
+/// - Anchored fade enter/exit animations (overridable)
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
+const ViewThemeReplay = @import("core").internal.node.ViewThemeReplay;
 const box = core.box;
 const BoxStyle = core.BoxStyle;
 const Color = core.Color;
 const Padding = core.Padding;
 const Signal = core.Signal;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Source = reactive.Source;
 const Model = reactive.Model;
 const Handler = core.Handler;
-const animation = @import("../../animation/mod.zig");
-const overlay_stack_mod = @import("../../overlay_stack.zig");
-const render_engine = @import("../../core/render_engine/mod.zig");
-const floating = @import("../../compute_position.zig");
+const animation = @import("core").internal.animation;
+const overlay_stack_mod = @import("core").internal.overlay_stack;
+const overlay_layer_refs = @import("core").internal.overlay_layer_refs;
+const render_engine = @import("core").internal.render_engine;
+const floating = @import("core").internal.compute_position;
 const scroll_area_mod = @import("../scroll_area/mod.zig");
 
 // Styling layer in styles.zig
 const styles = @import("styles.zig");
+pub const pointer_grace = @import("pointer_grace.zig");
 const HIDDEN_OPACITY: f32 = 0.001;
 
 /// Popover position
 pub const PopoverPosition = floating.Placement;
+
+/// Boundary rectangle in window-global coordinates for flip / bestFit / shift / autosize.
+pub const BoundsRect = floating.Rect;
+
+/// Dynamic boundary provider called during Popover/Tooltip positioning passes.
+/// Returning `null` falls back to the default `cx.viewport` minus `cx.safe_area_*` rect.
+pub const BoundsProvider = struct {
+    callback: *const fn (cx: *Cx, ctx: ?*anyopaque) ?BoundsRect,
+    ctx: ?*anyopaque = null,
+};
+
+/// Custom viewport boundary for Popover/Tooltip placement, flip/bestFit, shift, autosize,
+/// width constraining, and anchor-outside-viewport dismissal.
+pub const ViewportBounds = union(enum) {
+    /// Default: `cx.viewport` shrunk by `cx.safe_area_{left,top,right,bottom}`.
+    default,
+    /// Static window-global rectangle.
+    rect: BoundsRect,
+    /// Dynamic provider queried every positioning pass (for resizable panes / chrome bars).
+    provider: BoundsProvider,
+
+    pub fn fromRect(x: f32, y: f32, w: f32, h: f32) ViewportBounds {
+        return .{ .rect = BoundsRect.init(x, y, @max(@as(f32, 0), w), @max(@as(f32, 0), h)) };
+    }
+
+    pub fn fromProvider(
+        comptime T: type,
+        ctx: *T,
+        comptime cb: fn (cx: *Cx, ctx: *T) ?BoundsRect,
+    ) ViewportBounds {
+        return .{ .provider = .{
+            .ctx = @ptrCast(ctx),
+            .callback = struct {
+                fn call(cx: *Cx, raw: ?*anyopaque) ?BoundsRect {
+                    const ptr: *T = @ptrCast(@alignCast(raw orelse return null));
+                    return cb(cx, ptr);
+                }
+            }.call,
+        } };
+    }
+};
 
 // Virtual Anchor: floating-ui style virtual anchor point
 //
@@ -67,26 +111,20 @@ pub const PopoverPosition = floating.Placement;
 //
 // The popover before-render hook re-reads the anchor every frame, so it follows a moving anchor.
 
-/// Anchor rect, absolute (viewport) coordinates
-pub const AnchorRect = struct {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-};
+/// Anchor rect in window (portal) coordinates (shared with Modal `within`: overlay_stack).
+pub const AnchorRect = overlay_stack_mod.AnchorRect;
 
-/// Virtual anchor: caller provides ctx + callback to fetch rect.
-pub const VirtualAnchor = struct {
-    ctx: *anyopaque,
-    /// Return rect in absolute viewport coordinate system.
-    getRect: *const fn (ctx: *anyopaque) AnchorRect,
-};
+/// Virtual anchor: caller provides ctx + callback to fetch rect (a pure read, see
+/// overlay_stack.VirtualAnchor).
+pub const VirtualAnchor = overlay_stack_mod.VirtualAnchor;
 
-/// Popover anchor: either real Node (using its globalRect()) or VirtualAnchor.
-pub const Anchor = union(enum) {
-    node: *Node,
-    virtual: VirtualAnchor,
-};
+/// Popover anchor: either real Node (its laid-out rect; tracked by identity, a freed node counts
+/// as an invalid anchor) or VirtualAnchor.
+pub const Anchor = overlay_stack_mod.Anchor;
+
+/// An anchor rect below this on either axis means "no valid anchor" (callers return it from a
+/// virtual anchor; a freed node anchor reports it): the panel stays where it was.
+const anchor_offscreen: f32 = -1.0e6;
 
 /// Popover trigger mode
 pub const PopoverTrigger = enum {
@@ -95,24 +133,25 @@ pub const PopoverTrigger = enum {
     manual,
 };
 
-/// Popover size policy:
-///   - hard_clip (default): max_width/max_height are hard limits, overflow clipped.
-///   - fit_content: content lays out at natural size; max_* still soft limit. No scroll.
-///   - fit_or_scroll: content <= max_* expands naturally; exceeding max_* wraps in
-///     ScrollArea for vertical scroll (horizontal still hard constrained, no 2D scroll).
-///     For hover popup/completion docs where long text overflows.
-///
-/// With compute_position.autosize middleware: runtime popover queries viewport space,
-/// takes min(committed_max_height, user max_height) as soft limit.
+/// Popover content sizing policy:
+///   - fit_content (default): content lays out at its natural size, soft-bounded by
+///     max_width/max_height and viewport autosize. Clips only when bounded by a cap or when
+///     `clip_subtree_to_chrome = true`.
+///   - hard_clip: explicit opt-in that keeps `overflow = .hidden` on the chrome whenever visible
+///     so overflowing content is always hard-clipped to chrome bounds.
+///   - fit_or_scroll: content <= max_height expands naturally; exceeding max_height (or the
+///     viewport space committed by autosize) scrolls vertically inside an embedded ScrollArea
+///     (requires `max_height != null`).
 pub const SizePolicy = enum {
-    hard_clip,
     fit_content,
+    hard_clip,
     fit_or_scroll,
 };
 
 /// Equivalent to floating-ui OffsetOptions; exposed to caller as .{ .static = N }
 /// or .{ .derive = .{ .ctx = ..., .compute = fn } }.
 pub const PopoverOffset = floating.OffsetValue;
+
 pub const OffsetDeriveState = floating.OffsetDeriveState;
 
 /// Popover properties
@@ -121,6 +160,9 @@ pub const PopoverProps = struct {
     position: PopoverPosition = .bottom_start,
     /// Trigger mode
     trigger: PopoverTrigger = .click,
+    /// For hover triggers, preserve the panel while the pointer crosses the
+    /// gap towards it. Noninteractive hover hints can opt out.
+    safe_triangle: bool = true,
     /// Main-axis distance from trigger element; supports static/derivable (computed
     /// dynamically per placement). Default static 4px. Caller writes:
     ///   .offset = .{ .static = 8 }  or
@@ -132,14 +174,44 @@ pub const PopoverProps = struct {
     /// Esc just propose; parent can reject, keeping state unchanged).
     open: Model(bool) = .{ .local = false },
     /// Callback after user-initiated open/close lands.
+    /// A close the positioning hook proposes (hover pointer left the grace corridor, anchor
+    /// scrolled or left the viewport) runs it synchronously inside Popover's `.dirty_marking`
+    /// hook, which nothing verifies at run time: it must not write nodes raw; a write goes
+    /// through a dirty-marking API (setters, or the matching mark after a raw write; see
+    /// Node.BeforeRenderScope).
     on_open_change: ?Handler(bool) = null,
     /// Close on outside click
     close_on_outside_click: bool = true,
     /// Consume outside-click to prevent triggering the clicked element. Requires
     /// close_on_outside_click.
-    consume_outside_click: bool = false,
+    consume_outside_click: bool = true,
     /// Escape closes
     close_on_escape: bool = true,
+    /// Click popovers dismiss when a scroll ancestor moves or the anchor is
+    /// no longer visible. Manual consumers can opt in without changing their trigger.
+    close_on_anchor_scroll: ?bool = null,
+    /// Move focus into a click popover, confine Tab, and restore the trigger on close.
+    /// Composite controls such as Menu can supply their own focus policy.
+    /// Focus is restored only while it is still inside the panel (or nowhere): a close caused by
+    /// clicking another control keeps the focus that control took. A trigger with nothing
+    /// focusable in it (a `.manual` popover anchored elsewhere) restores the node that had focus
+    /// when the panel opened, unless `return_focus` names another target.
+    trap_focus: ?bool = null,
+    /// focusId of the control a focus-trapping popover focuses when it takes focus (each open,
+    /// once the panel is positioned): the current value is read then and looked up inside the
+    /// panel (`FocusManager.pushScopeWith`, `ScopeEntry.initial_focus`); a change while the panel
+    /// still waits is followed. A target mounted but not shown or enabled yet is waited for with
+    /// focus on the panel itself; one not mounted yet (rows filled after the open, or a stale
+    /// name) leaves the first control focused meanwhile. Either way it takes focus in the frame it
+    /// becomes ready, unless the user acted or focus moved first. null = a declared `autoFocus`
+    /// inside, else the first focusable control. An opener that already put focus in the panel, or a `focusRequest`
+    /// aimed into it, wins (see `trap_focus`). While the panel itself holds focus, assistive
+    /// technology reads the panel: give it a role / label through `parts.chrome` when it has one.
+    initial_focus: Source(?[]const u8) = .{ .value = null },
+    /// focusId of the control focus returns to when a focus-trapping popover closes with focus
+    /// still inside it (or nowhere). Read at close and looked up in the whole window once the
+    /// panel's trap is gone; null or not ready = the default target (see `trap_focus`).
+    return_focus: Source(?[]const u8) = .{ .value = null },
     /// Content width
     width: ?f32 = null,
     /// Content max width (common for auto-fit; overflow handled by interior content
@@ -147,6 +219,14 @@ pub const PopoverProps = struct {
     max_width: ?f32 = null,
     /// When open, float width tracks trigger width.
     match_trigger_width: bool = false,
+    /// The trigger takes the width it is given instead of its content's (wrapper and trigger
+    /// `fill`, min width 0, children stretched across): a truncating label inside a hover trigger
+    /// (Tooltip over an ellipsized title) stays within its row. Off keeps the content-sized trigger.
+    fill_trigger: bool = false,
+    /// The trigger keeps its content's width but may shrink below it (min width 0) when its row
+    /// runs out of space: a truncating label in a status bar item stays within the bar. Ignored
+    /// when `fill_trigger` is set.
+    shrink_trigger: bool = false,
     /// Allow fixed/matched width to shrink within viewport.
     constrain_width_to_viewport: bool = false,
     /// Content max height
@@ -176,7 +256,7 @@ pub const PopoverProps = struct {
     /// display delay.
     open_delay_ms: f32 = 0,
     /// Enter animation
-    enter_transition: overlay_stack_mod.Transition = .scale_fade,
+    enter_transition: overlay_stack_mod.Transition = .anchored_fade,
     /// Play `enter_transition` when `open` is already true as the popover mounts. Default false:
     /// a popover mounted open (a page shown with its picker open) is the open result, not an
     /// opening, so it appears at once. Set true when the caller mounts it in response to the
@@ -184,8 +264,26 @@ pub const PopoverProps = struct {
     animate_initial_open: bool = false,
     /// Semantic z-index tier; null = overlay (Tooltip passes .tooltip). See StackTier.
     tier: ?overlay_stack_mod.StackTier = null,
+    /// false: the content is display-only (a tooltip bubble). The whole content subtree is
+    /// excluded from hit testing on every showing, so pointer and wheel reach what lies below
+    /// and controls inside the panel cannot be clicked. Consequences of that choice:
+    /// - a click on the panel counts as a click outside it (`close_on_outside_click` closes it;
+    ///   `consume_outside_click` swallows that press);
+    /// - `trigger = .hover`: the panel never receives hover, so use `safe_triangle = false`
+    ///   (Tooltip does) unless the geometric hover retention is wanted;
+    /// - keyboard focus can still be moved in (`trap_focus`, `initial_focus`); do not combine.
+    /// Opening such a panel never interrupts a running scroll gesture.
+    content_hit_test_visible: bool = true,
+    /// Fixed colour scheme of the floating panel (Yix `colorScheme`): the chrome and everything
+    /// in it resolve against `cx.schemeTokens(scheme)` instead of the app theme (a panel over
+    /// remote video that keeps the dark scheme in a light app). The default chrome paints the
+    /// scheme's popover surface; content the caller appends after mount is replayed with the
+    /// scheme's tokens each time the popover opens (see `Cx.setColorScheme` for the limits).
+    /// null = follow the app theme, or the scheme of the subtree the popover is opened from (a
+    /// Select / Menu inside a fixed panel keeps the panel's scheme).
+    color_scheme: ?core.theme.ColorScheme = null,
     /// Exit animation
-    exit_transition: overlay_stack_mod.Transition = .scale_fade,
+    exit_transition: overlay_stack_mod.Transition = .anchored_fade,
     /// Keep hidden measurable layout after close, for first-frame warmup.
     prewarm_hidden_layout: bool = false,
     /// After close and exit animation completes, detach content from wrapper subtree.
@@ -200,10 +298,10 @@ pub const PopoverProps = struct {
     /// dismiss). With trigger=.manual + visible signal, virtual anchor is most common.
     anchor: ?Anchor = null,
 
-    /// Size policy (see SizePolicy docs). Default .hard_clip for backward compat;
-    /// .fit_or_scroll still debugging (fit in parent ScrollArea grow degradation causing
-    /// content collapse).
-    size_policy: SizePolicy = .hard_clip,
+    /// Content sizing policy (see `SizePolicy`). Defaults to `.fit_content`; callers that require
+    /// unconditional clipping at chrome bounds opt in explicitly via `.hard_clip`, and scrollable
+    /// long content opts in via `.fit_or_scroll`.
+    size_policy: SizePolicy = .fit_content,
 
     /// When visible, keep chrome.style.overflow_hidden=true (chrome edge clips child raster).
     /// Default false. Relies on the surface owner self-clip path (compositor_plan apply_clip op)
@@ -216,7 +314,15 @@ pub const PopoverProps = struct {
     /// placement avoids them (treated as 'walls'). Typical: signature popup avoids the current
     /// completion and docs chrome. null = no avoidance. Caller provides buf (stack array fine);
     /// provider writes into it and returns the slice.
+    /// Runs inside Popover's `.dirty_marking` positioning hook, which nothing verifies at run time:
+    /// it must not write nodes raw; a write to the overlay's subtree goes through a dirty-marking
+    /// API (setters, or the matching mark after a raw write; see Node.BeforeRenderScope).
     avoid_rects_provider: ?*const fn (cx: *Cx, buf: []floating.Rect) []const floating.Rect = null,
+
+    /// Optional custom viewport boundary for flip/bestFit, fallback_placements, shift,
+    /// autosize, width constraining, and anchor-outside-viewport dismissal.
+    /// `.default` uses `cx.viewport` shrunk by `cx.safe_area_*`.
+    viewport_bounds: ViewportBounds = .default,
 };
 
 /// Handle returned by Popover mount
@@ -252,9 +358,14 @@ pub const PopoverResult = struct {
     /// popover placement. For 'decide own fallback_placements based on another popover's
     /// active_position' scenario.
     active_position_ptr: *const PopoverPosition,
-    /// Backward-compat field, always false now. Wrapper only carries trigger, always by
-    /// caller to normal doc tree; floating content independently to window portal.
-    portaled: bool,
+
+    pub const public_parts = .{
+        .wrapper = core.PartAccess{ .test_id = true, .style = true },
+        .trigger = core.PartAccess{ .test_id = true, .style = true },
+        .chrome = core.PartAccess{ .test_id = true, .style = true },
+        .content = core.PartAccess{ .test_id = true, .style = true },
+    };
+
     /// ui.view integration (see src/ui/view_parts.zig).
     pub fn viewParts(self: PopoverResult) core.ViewParts {
         return .{ .root = self.wrapper, .slot = self.content, .slot_scope = self.scope, .trigger = self.trigger };
@@ -297,8 +408,11 @@ pub const PopoverBuilder = struct {
         errdefer if (!scope_bound) my_scope.dispose();
         const allocator = cx.allocator;
         const resource_allocator = my_scope.allocator;
-        const t = cx.tokens;
         const p = self.props;
+        const t = if (p.color_scheme) |scheme| cx.schemeTokens(scheme) else cx.tokens;
+        const trap_focus = p.trap_focus orelse (p.trigger == .click);
+        reactive.checkBorrow(my_scope, p.initial_focus);
+        reactive.checkBorrow(my_scope, p.return_focus);
 
         const open_bound = try reactive.resolveModel(bool, my_scope, p.open);
         const open_ctl = try my_scope.allocator.create(PopoverOpen);
@@ -315,7 +429,21 @@ pub const PopoverBuilder = struct {
         // goes portal, see below).
         var trigger_node: *Node = undefined;
         const wrapper = try view.render(my_scope, cx, view.col(.{
-            .style = BoxStyle{
+            .style = if (p.fill_trigger) BoxStyle{
+                // Filled trigger: the wrapper takes the caller's width and the trigger spans it,
+                // so the trigger rect still starts at the wrapper origin (popover positions by it).
+                .width = .fill(),
+                .min_width = 0,
+                .height = .{ .fit = .{} },
+                .align_items = .stretch,
+            } else if (p.shrink_trigger) BoxStyle{
+                // Shrinking trigger: content width, but the wrapper and trigger give way (min 0)
+                // when the caller's row is too narrow.
+                .width = .{ .fit = .{} },
+                .min_width = 0,
+                .height = .{ .fit = .{} },
+                .align_items = .stretch,
+            } else BoxStyle{
                 .width = .{ .fit = .{} },
                 .height = .{ .fit = .{} },
                 .no_cross_stretch = true,
@@ -330,7 +458,19 @@ pub const PopoverBuilder = struct {
             .on_hover = if (p.trigger == .hover) core.Cx.simpleHandler(PopoverOpen.show, open_ctl) else null,
             .on_leave = if (p.trigger == .hover) core.Cx.simpleHandler(PopoverOpen.hide, open_ctl) else null,
         }, view.capture(&trigger_node, view.box(.{
-            .style = BoxStyle{
+            .style = if (p.fill_trigger) BoxStyle{
+                .width = .fill(),
+                .min_width = 0,
+                .height = .{ .fit = .{} },
+                .direction = .column,
+                .align_items = .stretch,
+            } else if (p.shrink_trigger) BoxStyle{
+                .width = .{ .fit = .{} },
+                .min_width = 0,
+                .height = .{ .fit = .{} },
+                .direction = .column,
+                .align_items = .stretch,
+            } else BoxStyle{
                 .width = .{ .fit = .{} },
                 .height = .{ .fit = .{} },
             },
@@ -338,7 +478,7 @@ pub const PopoverBuilder = struct {
             .on_click = if (p.trigger == .click) core.Cx.simpleHandler(PopoverOpen.toggle, open_ctl) else null,
         }, {}))));
         errdefer cx.freeNode(wrapper);
-        wrapper.meta.ownership.meta.component_name = "Popover";
+        wrapper.component_name = "Popover";
         try core.bindScopeToNode(my_scope, wrapper);
         scope_bound = true;
 
@@ -361,7 +501,8 @@ pub const PopoverBuilder = struct {
                 .max_width = p.max_width,
                 .hit_shape = .{ .rounded_rect = styles.popoverRadius(t) },
                 .clip_shape = .{ .rounded_rect = styles.popoverRadius(t) },
-                // Intercept pointer events on blank area, prevent pass-through to below.
+                // Intercept pointer events on blank area, prevent pass-through to below. (A wheel
+                // over the blank area is contained by the layer: cx_input.dispatchScroll.)
                 .hit_roles = .{ .pointer = true, .scroll = false, .inspect = true },
             },
         }, {}));
@@ -370,8 +511,20 @@ pub const PopoverBuilder = struct {
             if (popover_content.parent) |parent| cx.detachChild(parent, popover_content);
             cx.freeNode(popover_content);
         };
-        popover_content.meta.ownership.meta.component_name = "PopoverContent";
-        const layer_handle = try cx.overlay_stack.push(.{
+        popover_content.component_name = "PopoverContent";
+        // The chrome was built with the scheme's tokens above; later replays keep them.
+        popover_content.meta.ownership.color_scheme = p.color_scheme;
+        if (trap_focus) {
+            popover_content.setFocusable(true);
+            popover_content.setTabIndex(-1);
+            popover_content.setFocusScope(.{ .trap = true, .auto_focus = true });
+        }
+        // A closed popover whose content is detached (detach_hidden_content, the default) holds
+        // no overlay layer: the layer is registered on open and released once its exit has
+        // committed, so mounted-but-closed popovers and tooltips do not consume the stack's
+        // capacity. Content kept attached while hidden keeps its (suspended) layer, which gates
+        // its hit testing and semantic actions.
+        const layer_config: overlay_stack_mod.LayerConfig = .{
             .kind = .non_modal,
             .dismiss = .{
                 .outside_click = if (p.close_on_outside_click and p.trigger != .hover)
@@ -386,37 +539,15 @@ pub const PopoverBuilder = struct {
             .on_dismiss_request = core.Cx.simpleHandler(PopoverOpen.hide, open_ctl),
             .trigger_node = trigger_node,
             .tier = p.tier,
-        });
-        var layer_registered = false;
-        errdefer if (!layer_registered) cx.overlay_stack.removePermanently(layer_handle);
-        // z_index allocated by overlay layer (layer registers with trigger_node first, after
-        // node creation).
-        (try popover_content.style.ensureExtFallible(allocator)).z_index = layer_handle.z_index;
-
-        cx.overlay_stack.bindFloatingContent(allocator, layer_handle, popover_content);
-
-        const cleanup_ctx = try resource_allocator.create(PopoverCleanupCtx);
-        cleanup_ctx.* = .{ .handle = layer_handle, .cx = cx };
-        my_scope.adoptResource(@ptrCast(cleanup_ctx), struct {
-            fn cleanup(ptr: *anyopaque, alloc: Allocator) void {
-                const ctx: *PopoverCleanupCtx = @ptrCast(@alignCast(ptr));
-                ctx.cx.overlay_stack.removePermanently(ctx.handle);
-                alloc.destroy(ctx);
-            }
-        }.cleanup) catch |err| {
-            resource_allocator.destroy(cleanup_ctx);
-            return err;
+            .content_hit_test_visible = p.content_hit_test_visible,
         };
-        layer_registered = true;
-
+        _ = try popover_content.style.ensureExtFallible(allocator);
         popover_content.style.width = .{ .px = 0 };
         popover_content.style.height = .{ .px = 0 };
-        popover_content.style.overflow_hidden = true;
-        popover_content.setOpacityRaw(if (p.prewarm_hidden_layout) HIDDEN_OPACITY else 0);
-        cx.overlay_stack.commitExit(layer_handle);
-        popover_content.style.width = .{ .px = 0 };
-        popover_content.style.height = .{ .px = 0 };
-        popover_content.style.overflow_hidden = true;
+        popover_content.style.overflow = .hidden;
+        popover_content.setOpacityRaw(0);
+        // Hidden until a layer reactivates it (the layer owns hit visibility from then on).
+        popover_content.setHitTestVisible(false);
 
         // Portalization: floating content, regardless of trigger mode, always mounts directly to
         // cx.popover_portal_root (App.mount creates it before building the user tree). The wrapper
@@ -437,24 +568,42 @@ pub const PopoverBuilder = struct {
             .parent = content_portal,
             .content = popover_content,
             .cx = cx,
-            .layer_handle = layer_handle,
+            .layer_config = layer_config,
+            .trigger_ref = overlay_layer_refs.trackNode(cx.overlay_stack.node_registry, trigger_node),
+            .wrapper = wrapper,
+            .wrapper_binding = wrapper.meta.ownership.scope.node_slot.?,
             .detach_hidden_content = p.detach_hidden_content,
-            .portaled = true,
             .animate_initial_open = p.animate_initial_open,
+            .trap_focus = trap_focus,
+            .initial_focus = p.initial_focus,
+            .return_focus = p.return_focus,
+            .chrome_theme = t,
+            .color_scheme = p.color_scheme,
         };
         my_scope.adoptResource(@ptrCast(mount_ctx), struct {
             fn cleanup(ptr: *anyopaque, alloc: Allocator) void {
                 const ctx: *DetachedContentCtx = @ptrCast(@alignCast(ptr));
-                // Under portal, content on portal root (outside caller subtree), scope dispose
-                // doesn't
-                // free via caller tree, must detach first then release detached; otherwise portal
-                // root
-                // leaves dangling scope-dead child (UAF).
-                if (ctx.portaled) {
-                    if (ctx.content.parent) |parent| ctx.cx.detachChild(parent, ctx.content);
+                ctx.unlinkSchemeReplay();
+                if (ctx.focus_pushed) {
+                    if (ctx.cx.focus_manager.getFocused()) |focused| {
+                        if (focused.isDescendantOf(ctx.content)) ctx.cx.focus_manager.abandonFocus(focused);
+                    }
+                    ctx.releaseFocus(false);
                 }
+                if (ctx.layer_handle) |handle| ctx.cx.overlay_stack.removePermanently(handle);
+                ctx.layer_handle = null;
+                // Content lives in the host overlay portal (outside caller subtree): detach from
+                // portal parent first, then release so no dangling child remains.
+                if (ctx.content.parent) |parent| ctx.cx.detachChild(parent, ctx.content);
                 if (ctx.content.parent == null) {
                     ctx.cx.freeDetachedNodeAfterScopeDispose(ctx.content);
+                }
+                // Triggerless / manual-virtual Popovers never mount `wrapper` into the caller
+                // tree. When `my_scope` disposes while `wrapper` is still alive and detached
+                // (not already being freed by `freeNode(wrapper)` and not owned by a parent node),
+                // release it here so scope teardown never leaks the unused trigger wrapper.
+                if (ctx.wrapper_binding.* == ctx.wrapper and ctx.wrapper.parent == null) {
+                    ctx.cx.freeDetachedNodeAfterScopeDispose(ctx.wrapper);
                 }
                 alloc.destroy(ctx);
             }
@@ -463,6 +612,34 @@ pub const PopoverBuilder = struct {
             return err;
         };
         content_registered = true;
+        // A name computed from data that arrives after the open: the pending entry follows it.
+        if (trap_focus and !p.initial_focus.isStatic()) try my_scope.createEffect(.{ .mount = mount_ctx, .initial = p.initial_focus }, struct {
+            fn follow(c: anytype) void {
+                const name = c.initial.get();
+                if (c.mount.focus_pushed) c.mount.cx.focus_manager.updateScopeEntry(c.mount.content, name);
+            }
+        }.follow);
+        // Attached-while-hidden content keeps a suspended layer from mount; an initially open
+        // popover registers here so a failure reaches mount's error channel.
+        if (!p.detach_hidden_content or is_open.peek()) _ = try ensurePopoverLayer(mount_ctx);
+        // The chrome recolours whenever its subtree replays with other tokens: a fixed scheme's
+        // new tokens (setSchemeTokens), the scheme it inherits from its trigger when it opens.
+        mount_ctx.scheme_replay.next = popover_content.meta.per_frame.hooks.view_theme;
+        popover_content.meta.per_frame.hooks.view_theme = &mount_ctx.scheme_replay;
+        mount_ctx.scheme_replay_linked = true;
+        if (cx.themeSignal()) |theme_signal| {
+            try my_scope.createEffect(.{ .mount = mount_ctx, .theme = theme_signal }, struct {
+                fn update(c: anytype) void {
+                    _ = c.theme.get();
+                    const theme = c.mount.cx.tokensFor(c.mount.content);
+                    const previous = c.mount.chrome_theme;
+                    c.mount.chrome_theme = theme;
+                    if (previous != theme) styles.updateChromeTheme(c.mount.content, previous, theme);
+                }
+            }.update);
+        } else |err| {
+            if (err != error.TemplateCandidateSideEffects) return err;
+        }
 
         // Determine the caller's content mount point by size_policy. .fit_or_scroll: nest a
         // ScrollArea
@@ -478,22 +655,26 @@ pub const PopoverBuilder = struct {
             // no reason library code kills host for caller skipping a field. (Framework's
             // @panic("OOM:") strategy only for 'half-updated irrecoverable' index/reactive paths,
             // not here.)
-            const max_w: f32 = p.max_width orelse return error.FitOrScrollRequiresMaxWidth;
+            const max_w = p.max_width;
             const max_h: f32 = p.max_height orelse return error.FitOrScrollRequiresMaxHeight;
             if (p.prewarm_hidden_layout) {
-                popover_content.style.width = .{ .fit = .{ .max = max_w } };
+                popover_content.style.width = .{ .fit = .{ .max = max_w orelse std.math.inf(f32) } };
                 popover_content.style.height = .{ .fit = .{ .max = max_h } };
             }
             var scroll_result: scroll_area_mod.ScrollAreaResult = undefined;
             // Bug 1 + Bug 3 fixed: Bug 3 in framework (appendDisplayClipBridgeBegin). Bug 1
             // (scrollbarBeforeRender triggers holdEnterUntilGeometryStable) no longer reproduces,
             // e2e verified hook enabled then popup displays normally.
-            try view.mount(my_scope, cx, popover_content, view.capture(&scroll_result, scroll_area_mod.ScrollArea(.{
+            try view.mountScoped(my_scope, cx, popover_content, view.capture(&scroll_result, scroll_area_mod.ScrollArea(.{
                 .direction = .vertical,
                 .background = Color.TRANSPARENT,
                 .width = max_w,
                 .height = max_h,
             })));
+            if (max_w == null) {
+                scroll_result.container.style.width = .{ .fit = .{} };
+                scroll_result.content.style.width = .{ .fit = .{} };
+            }
             scroll_container_node = scroll_result.container;
             break :blk scroll_result.content;
         } else popover_content;
@@ -511,7 +692,6 @@ pub const PopoverBuilder = struct {
             .is_open = is_open,
             .target_width = effective_target_width,
             .cx = cx,
-            .layer_handle = layer_handle,
             .fit_or_scroll = fit_or_scroll_flag,
             .fit_h = effective_fit_h,
             .mount_ctx = mount_ctx,
@@ -519,23 +699,37 @@ pub const PopoverBuilder = struct {
             // content_width comment.
             .max_w = p.max_width,
             .max_h = p.max_height,
-            .clip_subtree = p.clip_subtree_to_chrome,
+            .clip_subtree = p.clip_subtree_to_chrome or p.size_policy == .hard_clip,
         }, struct {
             fn update(c: anytype) void {
                 const initial = !c.mount_ctx.presence_settled;
                 c.mount_ctx.presence_settled = true;
                 if (c.is_open.get()) {
+                    // A later open cannot throw through the effect: stay closed on failure.
+                    const layer_handle = ensurePopoverLayer(c.mount_ctx) catch |err| {
+                        std.log.warn("[popover] open failed: {s}", .{@errorName(err)});
+                        return;
+                    };
                     ensurePopoverContentAttached(c.mount_ctx);
+                    c.mount_ctx.noteOpenedFrom();
+                    // A popover opened from inside a subtree with a fixed colour scheme (a Select
+                    // or Menu in a dark panel) inherits that scheme: its content is portaled, so
+                    // it is not under the fixed node. Content appended after mount was built with
+                    // the app tokens: resolve the whole panel against the scheme before it shows.
+                    const scheme = c.mount_ctx.color_scheme orelse c.cx.colorSchemeOf(c.mount_ctx.wrapper);
+                    const had = c.popover.meta.ownership.color_scheme;
+                    c.popover.meta.ownership.color_scheme = scheme;
+                    if (scheme != null or had != null) c.cx.replaySubtreeTheme(c.popover);
                     const animate = !initial or c.mount_ctx.animate_initial_open;
                     c.mount_ctx.instant_enter = !animate;
-                    c.cx.overlay_stack.reactivateWith(c.layer_handle, .{ .animate = animate });
+                    c.cx.overlay_stack.reactivateWith(layer_handle, .{ .animate = animate });
                     // Re-open mid-exit animation: reactivate only handles suspended layers; exiting
                     // layers
                     // must pull back to entering, else animation finishes commitExit writes
                     // just-set true
                     // visible back to false (same Modal/Sheet handling).
-                    if (c.cx.overlay_stack.findLayer(c.layer_handle)) |layer| {
-                        if (layer.state == .exiting) c.cx.overlay_stack.cancelExit(c.layer_handle, .entering);
+                    if (c.cx.overlay_stack.findLayer(layer_handle)) |layer| {
+                        if (layer.state == .exiting) c.cx.overlay_stack.cancelExit(layer_handle, .entering);
                     }
                     var sizing_changed = false;
                     // size_policy=.fit_or_scroll: popover_content fixed px (max_width/max_height),
@@ -543,15 +737,9 @@ pub const PopoverBuilder = struct {
                     // (set 0 on hide).
                     if (c.fit_or_scroll) {
                         // Hide state px=0; on open reset to fit{max=N}.
-                        if (c.target_width) |w| {
-                            const need_reset = switch (c.popover.style.width) {
-                                .px => |v| v <= 1,
-                                else => false,
-                            };
-                            if (need_reset) {
-                                c.popover.style.width = .{ .fit = .{ .max = w } };
-                                sizing_changed = true;
-                            }
+                        if (isZeroPx(c.popover.style.width)) {
+                            c.popover.style.width = .{ .fit = .{ .max = c.target_width orelse std.math.inf(f32) } };
+                            sizing_changed = true;
                         }
                         if (c.fit_h) |h| {
                             const need_reset = switch (c.popover.style.height) {
@@ -598,11 +786,11 @@ pub const PopoverBuilder = struct {
                             sizing_changed = true;
                         }
                     }
-                    // When visible, set overflow_hidden per caller intent (default false; with
-                    // clip_subtree=true keep true).
-                    const want_overflow_hidden = c.clip_subtree;
-                    if (c.popover.style.overflow_hidden != want_overflow_hidden) {
-                        c.popover.style.overflow_hidden = want_overflow_hidden;
+                    // When visible, set overflow per caller intent (default .visible; with
+                    // clip_subtree=true keep .hidden).
+                    const want_overflow: core.Overflow = if (c.clip_subtree) .hidden else .visible;
+                    if (c.popover.style.overflow != want_overflow) {
+                        c.popover.style.overflow = want_overflow;
                         sizing_changed = true;
                     }
                     c.popover.markSizingDirty();
@@ -610,7 +798,8 @@ pub const PopoverBuilder = struct {
                     c.popover.markRenderDirty();
                     c.popover.markCompositeDirty();
                 } else {
-                    c.cx.overlay_stack.beginExit(c.layer_handle);
+                    if (c.mount_ctx.layer_handle) |layer_handle| c.cx.overlay_stack.beginExit(layer_handle);
+                    c.mount_ctx.releaseFocus(true);
                 }
                 c.cx.needs_redraw = true;
             }
@@ -619,7 +808,7 @@ pub const PopoverBuilder = struct {
         // on_before_render: position after layout (rect computed correctly by then).
         const position_ctx = try resource_allocator.create(PopoverPositionCtx);
         const effective_anchor: EffectiveAnchor = if (p.anchor) |a| switch (a) {
-            .node => |n| .{ .external_node = n },
+            .node => |n| .{ .external_node = overlay_stack_mod.TrackedNode.track(cx, n) },
             .virtual => |v| .{ .virtual = v },
         } else .self_trigger;
 
@@ -629,7 +818,8 @@ pub const PopoverBuilder = struct {
             .trigger_node = trigger_node,
             .effective_anchor = effective_anchor,
             .is_open = is_open,
-            .layer_handle = layer_handle,
+            .open_ctl = open_ctl,
+            .close_on_anchor_scroll = p.close_on_anchor_scroll orelse (p.trigger == .click),
             .pos = p.position,
             .offset = p.offset,
             .cx = cx,
@@ -652,21 +842,45 @@ pub const PopoverBuilder = struct {
             .enter_transition = p.enter_transition,
             .exit_transition = p.exit_transition,
             .avoid_rects_provider = p.avoid_rects_provider,
+            .viewport_bounds = p.viewport_bounds,
             .scroll_container = scroll_container_node,
+            .size_policy = p.size_policy,
             .clip_subtree_to_chrome = p.clip_subtree_to_chrome,
         };
 
         my_scope.registerResource(@ptrCast(position_ctx), struct {
             fn cleanup(ptr: *anyopaque, alloc: Allocator) void {
                 const ctx: *PopoverPositionCtx = @ptrCast(@alignCast(ptr));
+                clearHoverTimer(ctx);
                 alloc.destroy(ctx);
             }
         }.cleanup) catch |err| {
             resource_allocator.destroy(position_ctx);
             return err;
         };
-        popover_content.meta.per_frame.hooks.before_render.main = popoverBeforeRender;
+        // Every write popoverBeforeRender makes (this node, its fit_or_scroll container, the
+        // content it detaches, the overlay stack's enter controller) goes through a
+        // dirty-marking entry: raw style / opacity / translate writes are followed by
+        // markSizingDirty / markRenderDirty / markComposite*Dirty, structure changes use
+        // appendChild / detachChildRetained. The hover / anchor-scroll checks write only
+        // PopoverPositionCtx state and propose a close (the open effect's beginExit /
+        // commitExit mark what they change); trap_focus moves focus through FocusManager.setFocus,
+        // which marks both nodes (the restored trigger lies outside this subtree, a marked write
+        // all the same). Declared `.dirty_marking`, the overlay root stays
+        // cache-trusted without the per-frame raw-state verification, so its promoted surface is
+        // reused with verification on or off (ZENIT_DISABLE_HOOK_VERIFY).
+        popover_content.addBeforeRenderScoped(popoverBeforeRender, .dirty_marking);
+        // Hook ring full (8 hooks on this node): keep positioning as an undeclared main hook.
+        if (!popover_content.hasScopedBeforeRender(popoverBeforeRender))
+            popover_content.meta.per_frame.hooks.before_render.main = popoverBeforeRender;
         popover_content.meta.per_frame.hooks.slots.anim_state = @ptrCast(position_ctx);
+        if (p.trigger == .hover and p.safe_triangle) {
+            position_ctx.hover = .{};
+            wrapper.behavior.events.on_hover = core.Cx.simpleHandler(hoverEnter, position_ctx);
+            wrapper.behavior.events.on_leave = core.Cx.simpleHandler(hoverLeave, position_ctx);
+            popover_content.behavior.events.on_hover = core.Cx.simpleHandler(hoverPanelEnter, position_ctx);
+            popover_content.behavior.events.on_leave = core.Cx.simpleHandler(hoverPanelLeave, position_ctx);
+        }
 
         if (!is_open.peek()) {
             detachPopoverContentIfSuspended(mount_ctx);
@@ -684,31 +898,131 @@ pub const PopoverBuilder = struct {
             .open_read = open_bound.read,
             .scope = my_scope,
             .active_position_ptr = &position_ctx.active_position,
-            .portaled = false,
         };
     }
 };
 
 // ========== Internal helpers ==========
 
-const PopoverCleanupCtx = struct {
-    handle: overlay_stack_mod.LayerHandle,
-    cx: *Cx,
-};
-
 const DetachedContentCtx = struct {
     parent: *Node,
     content: *Node,
     cx: *Cx,
-    layer_handle: overlay_stack_mod.LayerHandle,
+    /// The registered overlay layer (null while closed and detached, see ensurePopoverLayer).
+    layer_handle: ?overlay_stack_mod.LayerHandle = null,
+    layer_config: overlay_stack_mod.LayerConfig,
+    /// Generation-checked trigger identity: a layer is never pushed for a freed trigger.
+    trigger_ref: ?core.NodeHandle,
+    /// The wrapper holding the trigger and its slot in this scope's binding: freeing the
+    /// wrapper (directly or through an ancestor) clears the slot first, so a slot still naming
+    /// the wrapper proves the trigger alive even when a retained detach retired its registry
+    /// identity. The binding is a resource of the same scope and outlives this context.
+    wrapper: *Node,
+    wrapper_binding: *const ?*Node,
     detach_hidden_content: bool,
-    /// Content on popover_portal_root (not caller subtree), on dispose must manually detach.
-    portaled: bool = false,
     /// The open effect has run once (mount); later opens are openings.
     presence_settled: bool = false,
     /// The current open shows at once (no enter transition), see `animate_initial_open`.
     instant_enter: bool = false,
     animate_initial_open: bool = false,
+    trap_focus: bool = false,
+    focus_pushed: bool = false,
+    initial_focus: Source(?[]const u8) = .{ .value = null },
+    return_focus: Source(?[]const u8) = .{ .value = null },
+    /// Focus when this open began (before the opener may have moved it into the panel):
+    /// generation-tracked handle plus the cached node (`overlay_layer_refs`).
+    opened_from: ?core.NodeHandle = null,
+    opened_from_node: ?*Node = null,
+    chrome_theme: *const core.ThemeTokens,
+    /// Fixed colour scheme (`PopoverProps.color_scheme`) and the chrome's replay hook for it.
+    color_scheme: ?core.theme.ColorScheme = null,
+    scheme_replay: ViewThemeReplay = .{ .run = schemeReplay },
+    scheme_replay_linked: bool = false,
+
+    fn schemeReplay(replay: *ViewThemeReplay, tokens: *const core.ThemeTokens) void {
+        const ctx: *DetachedContentCtx = @fieldParentPtr("scheme_replay", replay);
+        const previous = ctx.chrome_theme;
+        ctx.chrome_theme = tokens;
+        if (previous != tokens) styles.updateChromeTheme(ctx.content, previous, tokens);
+    }
+
+    fn unlinkSchemeReplay(ctx: *DetachedContentCtx) void {
+        if (!ctx.scheme_replay_linked) return;
+        ctx.scheme_replay_linked = false;
+        var link = &ctx.content.meta.per_frame.hooks.view_theme;
+        while (link.*) |r| : (link = &r.next) {
+            if (r == &ctx.scheme_replay) {
+                link.* = r.next;
+                return;
+            }
+        }
+    }
+
+    fn noteOpenedFrom(ctx: *DetachedContentCtx) void {
+        if (!ctx.trap_focus or ctx.focus_pushed) return;
+        const focused = ctx.cx.focus_manager.getFocused() orelse {
+            ctx.opened_from = null;
+            ctx.opened_from_node = null;
+            return;
+        };
+        if (focused == ctx.content or focused.isDescendantOf(ctx.content)) return;
+        ctx.opened_from = overlay_layer_refs.trackNode(&ctx.cx.node_registry, focused);
+        ctx.opened_from_node = if (ctx.opened_from != null) focused else null;
+    }
+
+    /// The panel is positioned (`popoverBeforeRender`, once registered): push its trap scope.
+    /// Moving focus in is the scope entry's (`FocusManager.pushScopeWith`): focus an opener
+    /// already put in the panel stays; else a request aimed in, `initial_focus`, a declared
+    /// `autoFocus`, the first focusable control; waiting for one of them, the panel itself.
+    fn takeFocus(ctx: *DetachedContentCtx, trigger: *Node) void {
+        if (!ctx.trap_focus or ctx.focus_pushed) return;
+        const registry = &ctx.cx.node_registry;
+        if (registry.resolve(registry.handleFor(ctx.content), null) == null) {
+            // The first positioning pass may precede registration of the
+            // portaled subtree. Wait so its focus order is ready.
+            ctx.cx.needs_redraw = true;
+            return;
+        }
+        const fm = &ctx.cx.focus_manager;
+        const focused_now = fm.getFocused();
+        const already_inside = if (focused_now) |node| node == ctx.content or node.isDescendantOf(ctx.content) else false;
+        const recorded = overlay_layer_refs.resolveTrackedNode(&ctx.cx.node_registry, ctx.opened_from, ctx.opened_from_node);
+        ctx.opened_from = null;
+        ctx.opened_from_node = null;
+        // Where focus returns on close: a focusable control of the trigger, else (a trigger with
+        // nothing focusable in it: a manual popover anchored elsewhere, opened by a button or a
+        // shortcut) the node that had focus when the open began.
+        const opened_from = if (already_inside) recorded else focused_now orelse recorded;
+        var restore = opened_from;
+        if (restore == null or !restore.?.isDescendantOf(trigger)) {
+            restore = null;
+            for (fm.focus_order.items) |candidate| {
+                if (candidate.isDescendantOf(trigger) and candidate.isDisplayedInTree()) {
+                    restore = candidate;
+                    break;
+                }
+            }
+        }
+        if (restore == null) if (opened_from) |node| {
+            if (!node.isDescendantOf(ctx.content)) restore = node;
+        };
+        const before = fm.scope_count;
+        fm.pushScopeWith(ctx.content, .{ .initial_focus = ctx.initial_focus.peek(), .default_return = restore orelse trigger });
+        if (before == fm.scope_count) return;
+        ctx.focus_pushed = true;
+    }
+
+    fn releaseFocus(ctx: *DetachedContentCtx, restore: bool) void {
+        if (!ctx.focus_pushed) return;
+        ctx.focus_pushed = false;
+        const fm = &ctx.cx.focus_manager;
+        // Restore only while focus is still in the panel (or nowhere): an outside click that
+        // focused another control closes the panel and keeps that focus.
+        const focused = fm.getFocused();
+        const inside = if (focused) |node| node == ctx.content or node.isDescendantOf(ctx.content) else true;
+        const give_back = restore and inside;
+        fm.removeScopeWith(ctx.content.id, .{ .restore = give_back, .return_focus = if (give_back) ctx.return_focus.peek() else null });
+    }
 };
 
 fn ensurePopoverContentAttached(ctx: *DetachedContentCtx) void {
@@ -721,12 +1035,63 @@ fn ensurePopoverContentAttached(ctx: *DetachedContentCtx) void {
     ctx.cx.needs_redraw = true;
 }
 
+/// Register the popover's layer if it has none: pushed, bound to the content and suspended at
+/// once (the closed state every open reactivates from, as a mount-time layer was).
+fn ensurePopoverLayer(ctx: *DetachedContentCtx) !overlay_stack_mod.LayerHandle {
+    if (ctx.layer_handle) |handle| return handle;
+    const stack = &ctx.cx.overlay_stack;
+    if (ctx.layer_config.trigger_node != null) {
+        if (liveTrigger(ctx) == null) return error.PopoverTriggerFreed;
+    }
+    const ext = try ctx.content.style.ensureExtFallible(ctx.cx.allocator);
+    const handle = try stack.push(ctx.layer_config);
+    ctx.layer_handle = handle;
+    ext.z_index = handle.z_index;
+    stack.bindFloatingContent(ctx.cx.allocator, handle, ctx.content);
+    stack.commitExit(handle);
+    return handle;
+}
+
+/// The popover's trigger while its wrapper is alive, else null (never dereferences a freed
+/// trigger). A retained detach of an ancestor (a menu closing with this popover's trigger in
+/// its content) unregisters the subtree and retires the trigger's registry identity although the
+/// node survives; re-track it here, for the next push and for a layer still registered, or the
+/// stack's freed-trigger guard would close the layer for good and block every later open.
+fn liveTrigger(ctx: *DetachedContentCtx) ?*Node {
+    const trigger = ctx.layer_config.trigger_node orelse return null;
+    const stack = &ctx.cx.overlay_stack;
+    const layer = if (ctx.layer_handle) |handle| stack.findLayer(handle) else null;
+    const tracked = overlay_layer_refs.resolveTrackedNode(stack.node_registry, ctx.trigger_ref, trigger) != null;
+    const layer_tracked = if (layer) |l| stack.resolveTrigger(l) != null else true;
+    if (tracked and layer_tracked) return trigger;
+    // Identity retired: alive only while the wrapper is still bound (a free clears the slot).
+    if (ctx.wrapper_binding.* != ctx.wrapper) return null;
+    if (!tracked) ctx.trigger_ref = overlay_layer_refs.trackNode(stack.node_registry, trigger);
+    if (!layer_tracked) stack.retrackTrigger(layer.?.handle, trigger);
+    return trigger;
+}
+
+/// Whether `node` hangs under the window root (the portal lives under it too).
+fn attachedToWindow(cx: *const Cx, node: *Node) bool {
+    const root = cx.root orelse return false;
+    var top = node;
+    while (top.parent) |parent| top = parent;
+    return top == root;
+}
+
+/// Closed with its exit committed: release the layer and, for detach_hidden_content, take the
+/// content out of the tree (both come back on the next open). Content kept attached keeps its
+/// suspended layer.
 fn detachPopoverContentIfSuspended(ctx: *DetachedContentCtx) void {
     if (!ctx.detach_hidden_content) return;
-    if (ctx.content.parent == null) return;
-    if (ctx.cx.overlay_stack.findLayer(ctx.layer_handle)) |layer| {
-        if (!layer.suspended) return;
+    if (ctx.layer_handle) |handle| {
+        if (ctx.cx.overlay_stack.findLayer(handle)) |layer| {
+            if (!layer.suspended) return;
+        }
+        ctx.cx.overlay_stack.removePermanently(handle);
+        ctx.layer_handle = null;
     }
+    if (ctx.content.parent == null) return;
     ctx.cx.detachChildRetained(ctx.parent, ctx.content);
     ctx.cx.needs_redraw = true;
 }
@@ -735,8 +1100,8 @@ fn detachPopoverContentIfSuspended(ctx: *DetachedContentCtx) void {
 const EffectiveAnchor = union(enum) {
     /// Default: use trigger_node (Popover's own mount).
     self_trigger,
-    /// Caller-provided real Node.
-    external_node: *Node,
+    /// Caller-provided real Node, tracked by identity (the caller may free it while open).
+    external_node: overlay_stack_mod.TrackedNode,
     /// Virtual anchor.
     virtual: VirtualAnchor,
 };
@@ -749,7 +1114,13 @@ pub const PopoverPositionCtx = struct {
     /// Actual anchor for positioning.
     effective_anchor: EffectiveAnchor,
     is_open: Source(bool),
-    layer_handle: overlay_stack_mod.LayerHandle,
+    open_ctl: ?*PopoverOpen = null,
+    close_on_anchor_scroll: bool = false,
+    anchor_scroll_stamp: ?u64 = null,
+    anchor_was_outside: bool = false,
+    /// Current overlay layer (mirrors `mount_ctx.layer_handle`; an unregistered id while closed
+    /// and detached, which no stack lookup matches).
+    layer_handle: overlay_stack_mod.LayerHandle = no_layer,
     pos: PopoverPosition,
     offset: PopoverOffset,
     cx: *Cx,
@@ -771,15 +1142,19 @@ pub const PopoverPositionCtx = struct {
     mount_ctx: ?*DetachedContentCtx = null,
     /// The trigger was found freed (traced once under the popover debug switch).
     orphan_reported: bool = false,
+    /// The self trigger was seen in the window during the current open (see closeOnAnchorDetach).
+    anchor_attached: bool = false,
     enter_transition: overlay_stack_mod.Transition,
     exit_transition: overlay_stack_mod.Transition,
     /// Each frame fetch 'must-avoid rect list' via it (see PopoverProps.avoid_rects_provider
     /// comment).
     avoid_rects_provider: ?*const fn (cx: *Cx, buf: []floating.Rect) []const floating.Rect = null,
+    viewport_bounds: ViewportBounds = .default,
     /// size_policy=.fit_or_scroll nested ScrollArea container (px height = max_height).
     /// When autosize shrinks popover_content, must sync-shrink this; otherwise container
     /// expands by original px beyond chrome.
     scroll_container: ?*Node = null,
+    size_policy: SizePolicy = .fit_content,
     /// Caller's clip_subtree_to_chrome intent; temporarily raised to true when autosize cap
     /// applies.
     clip_subtree_to_chrome: bool = false,
@@ -788,6 +1163,7 @@ pub const PopoverPositionCtx = struct {
     /// rewrite translate.
     rest_translate_x: f32 = 0,
     rest_translate_y: f32 = 0,
+    hover: ?HoverState = null,
 
     /// Current active anchor rect (absolute viewport coordinate).
     pub fn anchorRect(self: *const PopoverPositionCtx) AnchorRect {
@@ -799,7 +1175,9 @@ pub const PopoverPositionCtx = struct {
                 const offset = if (self.cx.windowHeaderOwns(self.trigger_node)) self.cx.window_header_offset else [2]f32{ 0, 0 };
                 break :blk .{ .x = g.x + offset[0], .y = g.y + offset[1], .w = r.w, .h = r.h };
             },
-            .external_node => |n| blk: {
+            .external_node => |tracked| blk: {
+                // A freed anchor is an invalid anchor (the sentinel freezes the panel where it was).
+                const n = tracked.get(self.cx) orelse break :blk .{ .x = anchor_offscreen, .y = anchor_offscreen, .w = 0, .h = 0 };
                 const g = n.globalRect();
                 const r = n.rectFromWorldOrFallback();
                 const offset = if (self.cx.windowHeaderOwns(n)) self.cx.window_header_offset else [2]f32{ 0, 0 };
@@ -809,6 +1187,190 @@ pub const PopoverPositionCtx = struct {
         };
     }
 };
+
+const HoverState = struct {
+    origin: ?core.Point = null,
+    timer: ?u64 = null,
+    over_panel: bool = false,
+};
+
+/// An open popover anchored to its own trigger closes when that trigger, seen in the window
+/// during this open, leaves it alive (the menu holding it closed and detached its content): the
+/// anchor no longer exists on screen, so the panel goes at once rather than fading at the stale
+/// rect, and the close goes through the open state so the next open (a hover, a click) shows
+/// it again. A trigger never mounted in the window (a virtually anchored menu) is not affected.
+fn closeOnAnchorDetach(ctx: *PopoverPositionCtx, mount_ctx: *DetachedContentCtx) bool {
+    if (!ctx.is_open.peek()) {
+        ctx.anchor_attached = false;
+        return false;
+    }
+    if (ctx.effective_anchor != .self_trigger) return false;
+    const trigger = liveTrigger(mount_ctx) orelse return false;
+    if (attachedToWindow(ctx.cx, trigger)) {
+        ctx.anchor_attached = true;
+        return false;
+    }
+    if (!ctx.anchor_attached) return false;
+    ctx.anchor_attached = false;
+    const ctl = ctx.open_ctl orelse return false;
+    PopoverOpen.hide(ctl);
+    // A parent that rejects the proposal keeps the panel open where it was.
+    if (ctx.is_open.peek()) return false;
+    if (mount_ctx.layer_handle) |handle| ctx.cx.overlay_stack.commitExit(handle);
+    ctx.cx.needs_redraw = true;
+    return true;
+}
+
+fn clearHoverTimer(ctx: *PopoverPositionCtx) void {
+    const hover = if (ctx.hover) |*h| h else return;
+    if (hover.timer) |timer| ctx.cx.clearTimer(timer);
+    hover.timer = null;
+}
+
+fn hoverEnter(raw: *anyopaque) void {
+    const ctx: *PopoverPositionCtx = @ptrCast(@alignCast(raw));
+    clearHoverTimer(ctx);
+    const hover = &ctx.hover.?;
+    hover.origin = if (ctx.cx.pointerLive()) .{ .x = ctx.cx.mouse_x, .y = ctx.cx.mouse_y } else null;
+    hover.over_panel = false;
+    PopoverOpen.show(ctx.open_ctl.?);
+}
+
+fn hoverLeave(raw: *anyopaque) void {
+    const ctx: *PopoverPositionCtx = @ptrCast(@alignCast(raw));
+    if (!ctx.is_open.peek()) return;
+    clearHoverTimer(ctx);
+    const hover = &ctx.hover.?;
+    if (ctx.cx.pointerLive() and ctx.entry_ready and hover.origin != null) {
+        hover.timer = ctx.cx.setTimer(pointer_grace.duration_ms * std.time.ns_per_ms, hoverExpired, ctx) catch null;
+        if (hover.timer != null) return;
+    }
+    PopoverOpen.hide(ctx.open_ctl.?);
+}
+
+fn hoverPanelEnter(raw: *anyopaque) void {
+    const ctx: *PopoverPositionCtx = @ptrCast(@alignCast(raw));
+    clearHoverTimer(ctx);
+    ctx.hover.?.over_panel = true;
+}
+
+fn hoverPanelLeave(raw: *anyopaque) void {
+    const ctx: *PopoverPositionCtx = @ptrCast(@alignCast(raw));
+    ctx.hover.?.over_panel = false;
+    if (!ctx.is_open.peek()) return;
+    const cx = ctx.cx;
+    if (cx.pointerLive()) {
+        if (liveHoverTrigger(ctx)) |trigger| {
+            if (trigger.globalRect().contains(cx.mouse_x, cx.mouse_y)) return;
+        }
+    }
+    PopoverOpen.hide(ctx.open_ctl.?);
+}
+
+fn liveHoverTrigger(ctx: *PopoverPositionCtx) ?*Node {
+    const stack = &ctx.cx.overlay_stack;
+    // Hover callbacks run outside popoverBeforeRender, which refreshes the
+    // mirrored handle: read the layer the content currently holds.
+    const handle = if (ctx.mount_ctx) |mount_ctx| mount_ctx.layer_handle orelse return null else ctx.layer_handle;
+    const layer = stack.findLayer(handle) orelse return null;
+    return stack.resolveTrigger(layer);
+}
+
+fn hoverExpired(raw: ?*anyopaque) void {
+    const ctx: *PopoverPositionCtx = @ptrCast(@alignCast(raw orelse return));
+    ctx.hover.?.timer = null;
+    if (ctx.is_open.peek()) _ = updateHover(ctx, true);
+}
+
+/// A dismissal can unmount the trigger. Stop using the positioning state on
+/// this frame after proposing a close.
+fn updateHover(ctx: *PopoverPositionCtx, expired: bool) bool {
+    const hover = if (ctx.hover) |*h| h else return false;
+    const cx = ctx.cx;
+    const pointer: core.Point = .{ .x = cx.mouse_x, .y = cx.mouse_y };
+    if (cx.pointerLive()) {
+        if (liveHoverTrigger(ctx)) |trigger| {
+            if (trigger.globalRect().contains(pointer.x, pointer.y)) {
+                clearHoverTimer(ctx);
+                hover.origin = pointer;
+                hover.over_panel = false;
+                return false;
+            }
+        }
+        const panel = ctx.popover.globalRect();
+        if (ctx.entry_ready and panel.contains(pointer.x, pointer.y)) {
+            clearHoverTimer(ctx);
+            hover.over_panel = true;
+            return false;
+        }
+        if (hover.timer != null and pointer_grace.contains(hover.origin.?, pointer, panel, floating.getSide(ctx.active_position))) return false;
+    }
+    if (!expired and hover.timer == null and !hover.over_panel) return false;
+    clearHoverTimer(ctx);
+    hover.over_panel = false;
+    PopoverOpen.hide(ctx.open_ctl.?);
+    return true;
+}
+
+fn anchorScrolled(ctx: *PopoverPositionCtx) bool {
+    var hash = std.hash.Wyhash.init(0);
+    var parent: ?*Node = switch (ctx.effective_anchor) {
+        .self_trigger => ctx.trigger_node.parent,
+        .external_node => |tracked| if (tracked.get(ctx.cx)) |anchor| anchor.parent else null,
+        .virtual => null,
+    };
+    while (parent) |node| : (parent = node.parent) {
+        if (node.tag != .scroll) continue;
+        const scroll = scroll_area_mod.persistView(node) orelse continue;
+        hash.update(std.mem.asBytes(&node.id));
+        hash.update(std.mem.asBytes(&scroll.x));
+        // Offset changes that moved the content with it (a list keeping the reader's rows in
+        // place across an insert above) are not a scroll of the anchor.
+        const viewed_y: f64 = @as(f64, scroll.y) - scroll.shift_y;
+        hash.update(std.mem.asBytes(&viewed_y));
+    }
+    const stamp = hash.final();
+    const previous = ctx.anchor_scroll_stamp;
+    ctx.anchor_scroll_stamp = stamp;
+    return if (previous) |old| old != stamp else false;
+}
+
+fn defaultViewportBounds(cx: *const Cx) floating.Rect {
+    const safe_left = cx.safe_area_left;
+    const safe_top = cx.safe_area_top;
+    const vp_w = @max(@as(f32, 0), cx.viewport.width - safe_left - cx.safe_area_right);
+    const vp_h = @max(@as(f32, 0), cx.viewport.height - safe_top - cx.safe_area_bottom);
+    return floating.Rect.init(safe_left, safe_top, vp_w, vp_h);
+}
+
+fn resolveViewportBounds(ctx: *const PopoverPositionCtx) floating.Rect {
+    return switch (ctx.viewport_bounds) {
+        .default => defaultViewportBounds(ctx.cx),
+        .rect => |r| floating.Rect.init(r.x, r.y, @max(@as(f32, 0), r.w), @max(@as(f32, 0), r.h)),
+        .provider => |p| if (p.callback(ctx.cx, p.ctx)) |r|
+            floating.Rect.init(r.x, r.y, @max(@as(f32, 0), r.w), @max(@as(f32, 0), r.h))
+        else
+            defaultViewportBounds(ctx.cx),
+    };
+}
+
+fn anchorOutsideViewport(ctx: *const PopoverPositionCtx, rect: AnchorRect) bool {
+    const bounds = resolveViewportBounds(ctx);
+    if (bounds.w <= 0 or bounds.h <= 0) return false;
+    return rect.x + rect.w < bounds.x or
+        rect.y + rect.h < bounds.y or
+        rect.x >= bounds.x + bounds.w or
+        rect.y >= bounds.y + bounds.h;
+}
+
+/// Raw opacity write of the hidden / paused states, marked the way the overlay stack's
+/// transition controller marks the same property (composite only: the promoted surface and the
+/// prewarmed descendant caches stay valid).
+fn setPopoverOpacityMarked(node: *Node, value: f32) void {
+    const changed = node.getOpacity() != value;
+    node.setOpacityRaw(value);
+    if (changed) node.markCompositeAnimFrameDirty();
+}
 
 fn isZeroPx(sizing: core.Sizing) bool {
     return switch (sizing) {
@@ -835,7 +1397,11 @@ fn sizingPxValue(sizing: core.Sizing) ?f32 {
 pub const DROPDOWN_SLIDE_PX: f32 = 6;
 
 pub fn dropdownSlideOffset(side: floating.Side, opacity: f32) [2]f32 {
-    const d = (1 - std.math.clamp(opacity, 0, 1)) * DROPDOWN_SLIDE_PX;
+    return anchorSlideOffset(side, opacity, DROPDOWN_SLIDE_PX);
+}
+
+fn anchorSlideOffset(side: floating.Side, opacity: f32, distance: f32) [2]f32 {
+    const d = (1 - std.math.clamp(opacity, 0, 1)) * distance;
     return switch (side) {
         .bottom => .{ 0, -d },
         .top => .{ 0, d },
@@ -850,28 +1416,41 @@ pub fn dropdownSlideOffset(side: floating.Side, opacity: f32) [2]f32 {
 fn setPopoverRestTranslate(ctx: *PopoverPositionCtx, x: f32, y: f32) bool {
     ctx.rest_translate_x = x;
     ctx.rest_translate_y = y;
-    return applyDropdownSlide(ctx);
+    return applyAnchorSlide(ctx);
 }
 
-fn applyDropdownSlide(ctx: *PopoverPositionCtx) bool {
+fn applyAnchorSlide(ctx: *PopoverPositionCtx) bool {
     var x = ctx.rest_translate_x;
     var y = ctx.rest_translate_y;
-    const uses_dropdown = ctx.enter_transition == .dropdown or ctx.exit_transition == .dropdown;
-    if (uses_dropdown) {
-        const unit = dropdownSlideOffset(floating.getSide(ctx.active_position), 0);
+    const side = floating.getSide(ctx.active_position);
+    const enter_distance = ctx.enter_transition.anchorSlidePx();
+    const exit_distance = ctx.exit_transition.anchorSlidePx();
+    var motion_changed = false;
+    if (enter_distance != 0 or exit_distance != 0) {
+        var distance = enter_distance;
         if (ctx.cx.overlay_stack.findLayer(ctx.layer_handle)) |layer| {
-            layer.enter_ctrl.slide = unit;
-            layer.exit_ctrl.slide = unit;
+            layer.enter_ctrl.slide = anchorSlideOffset(side, 0, enter_distance);
+            layer.exit_ctrl.slide = anchorSlideOffset(side, 0, exit_distance);
+            if (layer.state == .exiting) distance = exit_distance;
         }
-        const off = dropdownSlideOffset(floating.getSide(ctx.active_position), ctx.popover.getOpacity());
+        if (@import("core").internal.a11y_preferences.reduceMotion()) distance = 0;
+        const off = anchorSlideOffset(side, ctx.popover.getOpacity(), distance);
         x += off[0];
         y += off[1];
         // The slide is transient: a composited panel anchors its pixel grid to the rest position.
-        if (ctx.popover.style.ext) |ext| ext.motion_offset = off else if (off[0] != 0 or off[1] != 0) {
+        if (ctx.popover.style.ext) |ext| {
+            motion_changed = !std.meta.eql(ext.motion_offset, off);
+            ext.motion_offset = off;
+        } else if (off[0] != 0 or off[1] != 0) {
             ctx.popover.style.ensureExtPanic(ctx.cx.allocator).motion_offset = off;
+            motion_changed = true;
         }
     }
-    return setPopoverTranslate(ctx.popover, x, y);
+    const moved = setPopoverTranslate(ctx.popover, x, y);
+    // The offset normally changes with the translate it is part of (marked there); a rest move
+    // that cancels it exactly still needs the composite mark.
+    if (motion_changed and !moved) ctx.popover.markCompositePropDirty();
+    return moved;
 }
 
 fn setPopoverTranslate(node: *Node, x: f32, y: f32) bool {
@@ -965,10 +1544,11 @@ fn applyAutosizeMaxHeight(ctx: *PopoverPositionCtx, auto_opt: ?floating.Autosize
     }
     const cap_binding = (!std.math.isInf(target_max_h) and ph >= target_max_h - 0.5) or
         (!std.math.isInf(prev_max_h) and ph >= prev_max_h - 0.5);
-    const want_clip = ctx.clip_subtree_to_chrome or cap_binding;
+    const want_clip = ctx.size_policy == .hard_clip or ctx.clip_subtree_to_chrome or cap_binding;
+    const want_overflow: core.Overflow = if (want_clip) .hidden else .visible;
     var clip_changed = false;
-    if (ctx.popover.style.overflow_hidden != want_clip) {
-        ctx.popover.style.overflow_hidden = want_clip;
+    if (ctx.popover.style.overflow != want_overflow) {
+        ctx.popover.style.overflow = want_overflow;
         clip_changed = true;
     }
     // Clip shape follows chrome's radius (.auto -> rounded_rect from border.radius), so a caller
@@ -998,8 +1578,30 @@ fn applyAutosizeMaxHeight(ctx: *PopoverPositionCtx, auto_opt: ?floating.Autosize
     }
 }
 
+/// Layer ids start at 1: id 0 is never registered.
+const no_layer: overlay_stack_mod.LayerHandle = .{ .id = 0, .z_index = 0 };
+
+/// Enter delay for a popover's current and future opens. A closed popover with detached content
+/// holds no layer, so the delay is also kept in the configuration its next open registers. A
+/// zero delay also skips what remains of a running one (e.g. keyboard focus after hover).
+pub fn setEnterDelay(content: *Node, cx: *Cx, delay_ms: f32) void {
+    const ctx: *PopoverPositionCtx = @ptrCast(@alignCast(content.meta.per_frame.hooks.slots.anim_state orelse return));
+    const mount_ctx = ctx.mount_ctx orelse return;
+    mount_ctx.layer_config.enter_delay_ms = delay_ms;
+    const layer = cx.overlay_stack.findLayer(mount_ctx.layer_handle orelse return) orelse return;
+    layer.config.enter_delay_ms = delay_ms;
+    if (delay_ms == 0) cx.overlay_stack.skipEnterDelay(layer);
+}
+
 pub fn popoverBeforeRender(node: *Node) void {
     const ctx: *PopoverPositionCtx = @ptrCast(@alignCast(node.meta.per_frame.hooks.slots.anim_state orelse return));
+    if (ctx.mount_ctx) |mount_ctx| {
+        ctx.layer_handle = mount_ctx.layer_handle orelse no_layer;
+        // Revalidate the trigger identity a retained detach may have retired (see liveTrigger)
+        // before the freed-trigger guard below reads it.
+        if (mount_ctx.layer_handle != null) _ = liveTrigger(mount_ctx);
+        if (closeOnAnchorDetach(ctx, mount_ctx)) return;
+    }
     // The trigger lives in the caller's subtree and can be freed before the Popover's scope is
     // disposed: a scope disposal requested inside a reactive callback is deferred, while the
     // subtree's nodes may already be gone, and a frame can run in between (zeditor rebuilding a
@@ -1010,38 +1612,47 @@ pub fn popoverBeforeRender(node: *Node) void {
         if (layer.trigger_node != null and ctx.cx.overlay_stack.resolveTrigger(layer) == null) {
             if (popoverDebugEnabled() and !ctx.orphan_reported) {
                 ctx.orphan_reported = true;
-                std.debug.print("[popover] trigger freed before the scope disposal (content test_id={s})\n", .{ctx.popover.meta.ownership.meta.test_id orelse "(nil)"});
+                std.debug.print("[popover] trigger freed before the scope disposal (content test_id={s})\n", .{ctx.popover.testId() orelse "(nil)"});
             }
             if (!layer.suspended and layer.state != .exiting) ctx.cx.overlay_stack.beginExit(ctx.layer_handle);
+            if (ctx.mount_ctx) |mount_ctx| mount_ctx.releaseFocus(true);
             return;
         }
     }
+    if (ctx.is_open.peek() and updateHover(ctx, false)) return;
     const overlay_visual_in_progress = ctx.popover.frame_state.state_bits.flags.manual_opacity_animation_active or
         ctx.popover.frame_state.state_bits.flags.manual_transform_animation_active or
         ((ctx.popover.getOpacity() > (HIDDEN_OPACITY + 0.0001) and ctx.popover.getOpacity() < 0.999) or
             @abs(ctx.popover.style.scale_x() - 1.0) > 0.0001 or
             @abs(ctx.popover.style.scale_y() - 1.0) > 0.0001);
     if (!ctx.is_open.peek()) {
+        ctx.anchor_scroll_stamp = null;
+        ctx.anchor_was_outside = false;
+        if (ctx.hover) |*hover| {
+            hover.origin = null;
+            clearHoverTimer(ctx);
+            hover.over_panel = false;
+        }
         if (ctx.mount_ctx) |mount_ctx| {
-            if (ctx.cx.overlay_stack.findLayer(ctx.layer_handle)) |layer| {
-                if (layer.suspended) {
-                    // An exit with `.none` commits synchronously, so this can
-                    // be the first closed-frame callback. Reset placement
-                    // readiness before detaching; otherwise reopen skips the
-                    // entry-ready branch and retains commitExit's opacity=0.
-                    ctx.active_position = ctx.pos;
-                    ctx.entry_ready = false;
-                    ctx.is_visible = false;
-                    if (!ctx.prewarm_hidden_layout) ctx.prewarmed_ready = false;
-                    detachPopoverContentIfSuspended(mount_ctx);
-                    return;
-                }
+            const suspended = if (ctx.cx.overlay_stack.findLayer(ctx.layer_handle)) |layer| layer.suspended else mount_ctx.layer_handle == null;
+            if (suspended) {
+                // An exit with `.none` commits synchronously, so this can
+                // be the first closed-frame callback. Reset placement
+                // readiness before detaching; otherwise reopen skips the
+                // entry-ready branch and retains commitExit's opacity=0.
+                // Detaching also releases the layer registration.
+                ctx.active_position = ctx.pos;
+                ctx.entry_ready = false;
+                ctx.is_visible = false;
+                if (!ctx.prewarm_hidden_layout) ctx.prewarmed_ready = false;
+                detachPopoverContentIfSuspended(mount_ctx);
+                return;
             }
         }
         if (popoverDebugEnabled()) {
             const exit_rect_pre = ctx.popover.globalRect();
             std.debug.print("[popover-exit] tid={s} stage=enter_branch rect=({d:.0},{d:.0},{d:.0}x{d:.0}) trans=({d:.1},{d:.1}) op={d:.3} scale=({d:.3},{d:.3}) anim_op={} anim_tf={} prewarm={}\n", .{
-                ctx.popover.meta.ownership.meta.test_id orelse "(nil)",
+                ctx.popover.testId() orelse "(nil)",
                 exit_rect_pre.x,
                 exit_rect_pre.y,
                 exit_rect_pre.w,
@@ -1079,10 +1690,10 @@ pub fn popoverBeforeRender(node: *Node) void {
         if (overlay_visual_in_progress or popup_still_visible) {
             // During exit, positioner doesn't run: pass landing direction to exit controller, it
             // same-frame push slide-out.
-            if (ctx.exit_transition == .dropdown) _ = applyDropdownSlide(ctx);
+            if (ctx.exit_transition.anchorSlidePx() != 0) _ = applyAnchorSlide(ctx);
             if (popoverDebugEnabled()) {
                 std.debug.print("[popover-exit] tid={s} stage=transition_freeze visual_in_prog={} still_visible={} op={d:.3}\n", .{
-                    ctx.popover.meta.ownership.meta.test_id orelse "(nil)",
+                    ctx.popover.testId() orelse "(nil)",
                     overlay_visual_in_progress,
                     popup_still_visible,
                     ctx.popover.getOpacity(),
@@ -1095,11 +1706,11 @@ pub fn popoverBeforeRender(node: *Node) void {
         if (!ctx.prewarm_hidden_layout) {
             ctx.prewarmed_ready = false;
             var interaction_changed = false;
-            const collapsed = isZeroPx(ctx.popover.style.width) and isZeroPx(ctx.popover.style.height) and ctx.popover.style.overflow_hidden;
+            const collapsed = isZeroPx(ctx.popover.style.width) and isZeroPx(ctx.popover.style.height) and ctx.popover.style.clipsOverflow();
             if (!collapsed or ctx.popover.getOpacity() != 0 or ctx.popover.style.translate_x != 0 or ctx.popover.style.translate_y != 0) {
                 if (popoverDebugEnabled()) {
                     std.debug.print("[popover-exit] tid={s} stage=reset_no_prewarm trans_was=({d:.1},{d:.1}) op_was={d:.3}\n", .{
-                        ctx.popover.meta.ownership.meta.test_id orelse "(nil)",
+                        ctx.popover.testId() orelse "(nil)",
                         ctx.popover.style.translate_x,
                         ctx.popover.style.translate_y,
                         ctx.popover.getOpacity(),
@@ -1107,7 +1718,7 @@ pub fn popoverBeforeRender(node: *Node) void {
                 }
                 ctx.popover.style.width = .{ .px = 0 };
                 ctx.popover.style.height = .{ .px = 0 };
-                ctx.popover.style.overflow_hidden = true;
+                ctx.popover.style.overflow = .hidden;
                 ctx.popover.setOpacityRaw(0);
                 interaction_changed = setPopoverTranslate(ctx.popover, 0, 0);
                 ctx.popover.markSizingDirty();
@@ -1135,16 +1746,16 @@ pub fn popoverBeforeRender(node: *Node) void {
             else => true,
         };
         const height_needs_restore = isZeroPx(ctx.popover.style.height);
-        if (width_needs_restore or height_needs_restore or ctx.popover.style.overflow_hidden) {
+        if (width_needs_restore or height_needs_restore or ctx.popover.style.clipsOverflow()) {
             ctx.popover.style.width = target_width;
             ctx.popover.style.height = .{ .fit = .{} };
-            ctx.popover.style.overflow_hidden = false;
+            ctx.popover.style.overflow = .visible;
             sizing_changed = true;
         }
         if (ctx.popover.getOpacity() != HIDDEN_OPACITY or ctx.popover.style.scale_x() != hidden_scale or ctx.popover.style.scale_y() != hidden_scale or sizing_changed) {
             if (popoverDebugEnabled()) {
                 std.debug.print("[popover-exit] tid={s} stage=reset_prewarm trans_was=({d:.1},{d:.1}) op_was={d:.3} sizing_changed={}\n", .{
-                    ctx.popover.meta.ownership.meta.test_id orelse "(nil)",
+                    ctx.popover.testId() orelse "(nil)",
                     ctx.popover.style.translate_x,
                     ctx.popover.style.translate_y,
                     ctx.popover.getOpacity(),
@@ -1176,6 +1787,18 @@ pub fn popoverBeforeRender(node: *Node) void {
     }
 
     const anchor_rect = ctx.anchorRect();
+    if (ctx.close_on_anchor_scroll) {
+        const scrolled = anchorScrolled(ctx);
+        const outside = anchorOutsideViewport(ctx, anchor_rect);
+        const left_viewport = outside and !ctx.anchor_was_outside;
+        ctx.anchor_was_outside = outside;
+        if (scrolled or left_viewport) {
+            if (ctx.open_ctl) |ctl| {
+                PopoverOpen.hide(ctl);
+                return;
+            }
+        }
+    }
     // Anchor invalidation signal: caller explicitly marks 'invalid' with
     // ANCHOR_OFFSCREEN_SENTINEL (convention x/y < -1e5). Note: cursor-like anchor legally
     // returns w=0 h=0 (virtual zero-width point), can't deem w/h=0 as invalid.
@@ -1184,7 +1807,7 @@ pub fn popoverBeforeRender(node: *Node) void {
         if (popoverDebugEnabled()) {
             const popover_rect_inv = ctx.popover.globalRect();
             std.debug.print("[popover-inv] tid={s} pop_rect=({d:.0},{d:.0},{d:.0}x{d:.0}) trans=({d:.0},{d:.0}) op={d:.3} entry_ready={}\n", .{
-                ctx.popover.meta.ownership.meta.test_id orelse "(nil)",
+                ctx.popover.testId() orelse "(nil)",
                 popover_rect_inv.x,
                 popover_rect_inv.y,
                 popover_rect_inv.w,
@@ -1267,7 +1890,7 @@ pub fn popoverBeforeRender(node: *Node) void {
             });
         }
         ctx.cx.overlay_stack.setEnterPaused(ctx.layer_handle, true, ctx.cx.allocator);
-        ctx.popover.setOpacityRaw(HIDDEN_OPACITY);
+        setPopoverOpacityMarked(ctx.popover, HIDDEN_OPACITY);
         ctx.cx.needs_redraw = true;
         return;
     }
@@ -1285,7 +1908,7 @@ pub fn popoverBeforeRender(node: *Node) void {
             });
         }
         ctx.cx.overlay_stack.setEnterPaused(ctx.layer_handle, true, ctx.cx.allocator);
-        ctx.popover.setOpacityRaw(HIDDEN_OPACITY);
+        setPopoverOpacityMarked(ctx.popover, HIDDEN_OPACITY);
         ctx.cx.needs_redraw = true;
         return;
     }
@@ -1293,15 +1916,14 @@ pub fn popoverBeforeRender(node: *Node) void {
     const trigger_abs_x = anchor_rect.x;
     const trigger_abs_y = anchor_rect.y;
 
-    // Fold cx.safe_area_* insets into viewport for floating-ui middleware. Viewport
-    // receives 'safe displayable rect', flip/shift/autosize all compute overflow by this,
-    // auto-avoid title bar/tab bar/status bar.
-    const safe_top = ctx.cx.safe_area_top;
-    const safe_left = ctx.cx.safe_area_left;
-    const vp_x: f32 = safe_left;
-    const vp_y: f32 = safe_top;
-    const vp_w = @max(@as(f32, 0), ctx.cx.viewport.width - safe_left - ctx.cx.safe_area_right);
-    const vp_h = @max(@as(f32, 0), ctx.cx.viewport.height - safe_top - ctx.cx.safe_area_bottom);
+    // Resolve the effective usable viewport bounds (custom bounds or cx.viewport shrunk by
+    // cx.safe_area_*). Every positioning stage — flip/fallback_placements, shift, size,
+    // autosize, and Phase 4 best-fit — judges overflow against this exact rect.
+    const viewport_rect_pos = resolveViewportBounds(ctx);
+    const vp_x: f32 = viewport_rect_pos.x;
+    const vp_y: f32 = viewport_rect_pos.y;
+    const vp_w: f32 = viewport_rect_pos.w;
+    const vp_h: f32 = viewport_rect_pos.h;
 
     var middleware_buf: [5]floating.Middleware = undefined;
     var middleware_count: usize = 0;
@@ -1333,7 +1955,6 @@ pub fn popoverBeforeRender(node: *Node) void {
 
     const anchor_rect_pos = floating.Rect.init(trigger_abs_x, trigger_abs_y, tw, th);
     const popover_rect_pos = floating.Rect.init(0, 0, pw, ph);
-    const viewport_rect_pos = floating.Rect.init(vp_x, vp_y, vp_w, vp_h);
 
     // Collect avoid_rects (e.g. signature avoid completion/docs chrome rect): caller
     // provides provider fn, call once per frame. No provider -> empty slice.
@@ -1405,9 +2026,23 @@ pub fn popoverBeforeRender(node: *Node) void {
             const popover_w = ctx.popover.rectFromWorldOrFallback().w;
             const current_within_new_cap = popover_w > 0 and popover_w <= target_max_width + 0.5;
             ext.max_width = target_max_width;
-            needs_remeasure = !current_within_new_cap;
+            // Never clear a remeasure the target width above asked for. A cap the current width
+            // fits does not pause, but it is a layout input all the same (a panel the old cap
+            // held widens).
+            if (!current_within_new_cap) needs_remeasure = true else ctx.popover.markSizingDirty();
         }
 
+        if (needs_remeasure and ctx.entry_ready) {
+            // Already positioned (entered, or its enter transition running): remeasure in place.
+            // Pausing the enter and hiding would never be undone, as the reveal below runs only
+            // before the first placement and the enter controller has finished (or would sit at
+            // progress 0). Keep the panel and its current translate; the next frame places the
+            // remeasured size.
+            ctx.popover.markSizingDirty();
+            ctx.popover.markSubtreeDirty();
+            ctx.cx.needs_redraw = true;
+            return;
+        }
         if (needs_remeasure) {
             if (popoverDebugEnabled()) {
                 std.debug.print("[popover] pause remeasure match_trigger_width={} preferred_width={any} target_width={any} max_width={d:.1}\n", .{
@@ -1481,7 +2116,7 @@ pub fn popoverBeforeRender(node: *Node) void {
     if (popoverDebugEnabled()) {
         const popover_rect = ctx.popover.globalRect();
         std.debug.print("[popover-pos] tid={s} wrap=({d:.0},{d:.0},{d:.0}x{d:.0}) pop_rect=({d:.0},{d:.0},{d:.0}x{d:.0}) trans=({d:.0},{d:.0}) anchor=({d:.0},{d:.0},{d:.0}x{d:.0}) op={d:.3} entry_ready={} side={s}\n", .{
-            ctx.popover.meta.ownership.meta.test_id orelse "(nil)",
+            ctx.popover.testId() orelse "(nil)",
             wrapper_rect.x,
             wrapper_rect.y,
             wrapper_rect.w,
@@ -1508,7 +2143,7 @@ pub fn popoverBeforeRender(node: *Node) void {
         if (popoverDebugEnabled()) {
             std.debug.print("[popover] enter ready node={d} test_id={s} match_trigger_width={} preferred_width={any} prewarmed={} translate=({d:.1},{d:.1}) size=({d:.1},{d:.1})\n", .{
                 ctx.popover.id,
-                ctx.popover.meta.ownership.meta.test_id orelse "(nil)",
+                ctx.popover.testId() orelse "(nil)",
                 ctx.match_trigger_width,
                 ctx.preferred_width,
                 can_use_prewarmed_content,
@@ -1536,7 +2171,7 @@ pub fn popoverBeforeRender(node: *Node) void {
             }
             // Positioning added the hidden dropdown offset (it tracks opacity): land at rest now,
             // or the first opaque frame sits 6 px off and jumps on the next.
-            _ = applyDropdownSlide(ctx);
+            _ = applyAnchorSlide(ctx);
             ctx.popover.markCompositeAnimFrameDirty();
             ctx.popover.markRenderDirty();
             ctx.cx.needs_redraw = true;
@@ -1545,6 +2180,7 @@ pub fn popoverBeforeRender(node: *Node) void {
         ctx.prewarmed_ready = false;
         ctx.is_visible = true;
     }
+    if (ctx.mount_ctx) |mount_ctx| mount_ctx.takeFocus(ctx.trigger_node);
 }
 
 // ========== Flip positioning algorithm (see floating-ui/flip) ==========

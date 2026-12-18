@@ -74,6 +74,23 @@ pub const PerfCounters = struct {
     /// Cross-frame own-content cache (a clean node on a re-recorded path): replays / writes.
     own_payload_cache_hit_count: u32 = 0,
     own_payload_cache_write_count: u32 = 0,
+    /// Subtree payload splices refused because the root moved by translate alone and its cache
+    /// was recorded with a culled node inside (render_engine trySpliceSubtreePayloadCache).
+    translate_splice_culled_refusals: u32 = 0,
+    /// render_engine/raw_shadow.zig pass of this frame: nodes compared, nodes with an unmarked
+    /// change (marked), unverifiable nodes (marked every frame), passes skipped / aborted at the
+    /// node cap, hook subtrees verified, and its CPU time.
+    hook_verify_nodes: u32 = 0,
+    hook_verify_diffs: u32 = 0,
+    hook_verify_unverifiable: u32 = 0,
+    hook_verify_skipped_cap: u32 = 0,
+    /// Frames the hook verification skipped by its adaptive backoff (subset of skipped_cap).
+    hook_verify_skipped_backoff: u32 = 0,
+    hook_verify_hooks: u32 = 0,
+    hook_verify_us: u32 = 0,
+    /// Retained memos replayed although their root itself moved by a pure translation
+    /// (retained_memo.tryReplay self-translation branch).
+    rn_memo_self_translation_replays: u32 = 0,
     /// Scroll clip scopes closed with nothing inside: push dropped instead of pop appended
     /// (render_engine elideEmptyScrollClipScope).
     empty_clip_scope_elided_count: u32 = 0,
@@ -381,6 +398,16 @@ pub const NodeRegistry = struct {
         return entry.ptr;
     }
 
+    /// The node `handle` names while it is alive: a hit-indexed node, or any node whose
+    /// generation was tracked (`trackGeneration`) even if it never entered the hit index. Null
+    /// once it was freed, unregistered or its id recycled.
+    pub fn resolveTracked(self: *const NodeRegistry, handle: NodeHandle) ?*Node {
+        if (self.resolve(handle, null)) |node| return node;
+        const entry = self.generations.get(handle.id) orelse return null;
+        if (entry.generation != handle.generation) return null;
+        return entry.last_ptr;
+    }
+
     pub fn trackGeneration(self: *NodeRegistry, node: *Node) !u32 {
         const gop = try self.generations.getOrPut(node.id);
         if (!gop.found_existing) {
@@ -420,6 +447,9 @@ pub const HitQuery = struct {
     world_x: f32,
     world_y: f32,
     capture_override: ?NodeHandle = null,
+    /// Skip nodes in a wheel-transparent subtree (`NodeInteraction.wheel_transparent`): the
+    /// pointer query a wheel's routing makes to find what lies under such a node.
+    skip_wheel_transparent: bool = false,
 };
 
 pub const HitResult = struct {
@@ -862,6 +892,11 @@ pub const HitRuntime = struct {
     /// Blocks rebuilt / reused unchanged by a layer node's build.
     stat_build_blocks: u32 = 0,
     stat_reused_blocks: u32 = 0,
+    /// translateSubtree: nodes whose stored geometry was moved in place, proxies re-inserted into
+    /// their tree (they left their fat AABB), translated nodes handed back to the rebuild path.
+    stat_translation_moves: u32 = 0,
+    stat_translation_refits: u32 = 0,
+    stat_translation_fallbacks: u32 = 0,
     /// Why the last rebuildSubtree (or caller) fell back to a full rebuild (ZENIT_HIT_SCENE_DEBUG).
     fallback_reason: []const u8 = "?",
 
@@ -964,6 +999,16 @@ pub const HitRuntime = struct {
         }
         self.refreshClipEntriesFromLayout(registry);
 
+        // Below an ancestor that takes no part in hit testing, a full rebuild never reaches the
+        // subtree (buildRecursive cuts it there): it holds nothing, whatever its own state says.
+        var ancestor = root.parent;
+        while (ancestor) |a| : (ancestor = a.parent) {
+            if (interaction_semantics.nodeParticipatesInHitTest(a)) continue;
+            self.removeProxyRangeRecursiveEx(root, true);
+            clearNodeRangesRecursive(root);
+            return true;
+        }
+
         // A block root renumbers its own block from 0: any change of its proxy count is local.
         if (blockLayerNode(root)) |layer_node| return self.rebuildBlockRoot(root, layer_node, registry);
 
@@ -1027,6 +1072,195 @@ pub const HitRuntime = struct {
         return true;
     }
 
+    pub const TranslateOutcome = enum {
+        /// The subtree's hit geometry now equals what a rebuild would store.
+        moved,
+        /// The node's placement already equals what the index holds (a rect written and written
+        /// back within one layout pass): nothing stored changed, the scene epoch stays.
+        unchanged,
+        /// Not movable exactly; the index is still consistent, but the moved node's subtree (in
+        /// its hit layer) must be rebuilt: the caller marks it interaction-dirty, whose partial
+        /// root covers that subtree. Geometry moved before the check failed is overwritten by
+        /// that rebuild.
+        fallback,
+        /// A proxy left the tree on an allocation failure: only a full rebuild is consistent.
+        failed,
+    };
+
+    /// Move the indexed hit geometry of `node`'s subtree after a change of `node`'s placement:
+    /// its translate (node_dirty.markTranslationDirty) or the rect layout gave it
+    /// (node_dirty.markLayoutPlacementDirty). Proxy count, order, roles, behavior, shape and
+    /// node-local rects, clip membership, layers and blocks are unchanged by a move, so a
+    /// rebuild would store the same records with new world matrices: recompute them exactly as
+    /// buildRecursive does (parent's stored matrix times buildNodeLocalTransform, then invert) for
+    /// the node and its descendants in the same hit space, re-derive each proxy's true AABB and
+    /// each owned clip entry's AABB / inverse, and re-insert a proxy into its AABB tree only when
+    /// it left its fat AABB (the tree is a broadphase: a query validates `true_aabb`, so a wider
+    /// leaf than a rebuild would store returns the same hits). A hit-layer descendant ends the
+    /// walk: its own proxies and everything below are stored in its own space and queried through
+    /// its live transform (HitLayer). Every record touched is checked to be the one a rebuild of
+    /// the current node state would keep; anything else is `.fallback` (a resize among them: a
+    /// node-sized record no longer matches). A hit-layer root moves nothing (its space follows
+    /// its live transform) once its own records match its size. A node whose placement equals
+    /// what the index holds is `.unchanged` and its subtree is not walked: a descendant placed
+    /// anew carries its own mark. Clears `translation` on every node it reconciled.
+    pub fn translateSubtree(self: *HitRuntime, node: *Node) TranslateOutcome {
+        const outcome = self.translateRoot(node);
+        if (outcome == .fallback) self.stat_translation_fallbacks +%= 1;
+        // What a fixed world point resolves to may have changed (as for a partial rebuild).
+        if (outcome == .moved) self.scene_epoch +%= 1;
+        return outcome;
+    }
+
+    fn translateRoot(self: *HitRuntime, node: *Node) TranslateOutcome {
+        // The placed node itself: no callback-produced hit geometry, only a translation in its
+        // own transform.
+        const hooks = &node.meta.per_frame.custom_hooks;
+        if (hooks.hit_proxy != null or hooks.hit_test != null or hooks.clip_meta.provider != null) return .fallback;
+        if (node.style.scale_x() != 1 or node.style.scale_y() != 1 or @abs(node.style.rotate()) > 0.0001) return .fallback;
+        const hit = &node.frame_state.frame_local.spatial.hit;
+        var parent_matrix = Transform2D.identity();
+        var block_root: ?u32 = null;
+        if (node.parent) |parent| {
+            if (parent.behavior.interaction.hit_layer and interaction_semantics.nodeParticipatesInHitTest(parent)) {
+                // A block root (rebuildBlock builds it from the identity in the layer's space).
+                const own = self.indexedOwnLayer(parent) orelse return .fallback;
+                if (hit.layer != own) return .fallback;
+                const id = self.validBlockOf(node) orelse return .fallback;
+                if (id != hit.block) return .fallback;
+                const block = self.blockPtr(id);
+                if (!block.built or block.layer != own) return .fallback;
+                // blockReusable's other inputs: a translate changes only the matrix.
+                const r = node.rectFromWorldOrFallback();
+                if (block.w != r.w or block.h != r.h) return .fallback;
+                block_root = id;
+            } else {
+                // Same hit space and numbering scope as the parent it was built under.
+                const parent_hit = parent.frame_state.frame_local.spatial.hit;
+                if (parent_hit.layer != hit.layer or parent_hit.block != hit.block) return .fallback;
+            }
+            parent_matrix = parent.frame_state.frame_local.spatial.world.matrix;
+        }
+        // Placement unchanged: the node's own records are still checked against its size, its
+        // subtree is relative to it and stays as stored.
+        const in_parent_space = !node.behavior.interaction.hit_layer;
+        const unchanged = in_parent_space and interaction_semantics.nodeParticipatesInHitTest(node) and
+            std.meta.eql(parent_matrix.mul(retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true })), node.frame_state.frame_local.spatial.world.matrix);
+        const outcome = self.translateNode(node, parent_matrix, hit.layer, !unchanged);
+        // The moved block's stored geometry matches its inputs again (blockReusable).
+        if (outcome == .moved) if (block_root) |id| {
+            self.blockPtr(id).matrix = retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true });
+        };
+        return if (outcome == .moved and unchanged) .unchanged else outcome;
+    }
+
+    /// `node`'s own proxy and clip entry as a rebuild at its current size would keep them in hit
+    /// space `space` (collectNodeProxySpecs / appendNodeProxies: one node-sized proxy, none when
+    /// the node is empty; buildRecursive / ownClipEntryCandidate: the clip entry updated in
+    /// place), or null when a rebuild would store something else.
+    fn ownRecordsAtSize(self: *HitRuntime, node: *Node, space: u32, local_rect: ComputedRect) ?struct { proxy: ?*HitProxy, entry: ?*ClipChainEntry } {
+        const hit = &node.frame_state.frame_local.spatial.hit;
+        const hooks = &node.meta.per_frame.custom_hooks;
+        if (hooks.hit_proxy != null or hooks.hit_test != null or hooks.clip_meta.provider != null) return null;
+        if (node.style.hit_shape() == .custom) return null;
+        var proxy: ?*HitProxy = null;
+        switch (hit.proxy_len) {
+            0 => if (local_rect.w > 0 and local_rect.h > 0 and interaction_semantics.nodeCreatesHitProxy(node)) return null,
+            1 => {
+                const id = hit.proxy_start;
+                if (id >= self.proxies.items.len) return null;
+                const p = &self.proxies.items[id];
+                if (!p.flags.alive or p.node_id != node.id or p.layer != space or p.block != hit.block) return null;
+                if (!std.meta.eql(p.local_rect, local_rect)) return null;
+                proxy = p;
+            },
+            else => return null,
+        }
+        var entry: ?*ClipChainEntry = null;
+        if (hit.clip_chain_id) |id| {
+            if (id >= self.clip_chain.items.len) return null;
+            const e = &self.clip_chain.items[id];
+            if (e.handle.id == node.id) {
+                if (!node.style.clipsOverflow() or e.layer != space or !std.meta.eql(e.local_rect, local_rect)) return null;
+                if (interaction_semantics.nodeHitClipShape(node) == .custom) return null;
+                entry = e;
+            }
+        }
+        return .{ .proxy = proxy, .entry = entry };
+    }
+
+    fn translateNode(self: *HitRuntime, node: *Node, parent_matrix: Transform2D, layer: u32, descend: bool) TranslateOutcome {
+        const d = node.frame_state.state_bits.dirty;
+        // Any other pending change of this node is a rebuild of its own.
+        if (d.runtime.dirty or d.core.layout or d.pipeline.interaction or d.pipeline.order or
+            d.hit.geometry or d.hit.semantics or d.hit.structure) return .fallback;
+        const hit = &node.frame_state.frame_local.spatial.hit;
+        if (!interaction_semantics.nodeParticipatesInHitTest(node)) {
+            // A rebuild leaves the subtree out of the index (clearNodeRangesRecursive): nothing
+            // stored below moves.
+            if (hit.proxy_len != 0 or hit.clip_chain_id != null) return .fallback;
+            node.frame_state.state_bits.dirty.hit.translation = false;
+            return .moved;
+        }
+        const r = node.rectFromWorldOrFallback();
+        const local_rect = ComputedRect.init(0, 0, r.w, r.h);
+        if (node.behavior.interaction.hit_layer) {
+            // Stored in its own space (identity matrix there): a move changes nothing stored, only
+            // how a world point maps into that space (its live transform, HitLayer). Its own
+            // records are node-sized: a resize is a rebuild.
+            const own = self.indexedOwnLayer(node) orelse return .fallback;
+            if (hit.layer != own) return .fallback;
+            const records = self.ownRecordsAtSize(node, own, local_rect) orelse return .fallback;
+            const has_clip = node.style.clipsOverflow() and r.w > 0 and r.h > 0;
+            if (has_clip != (records.entry != null)) return .fallback;
+            node.frame_state.state_bits.dirty.hit.translation = false;
+            return .moved;
+        }
+        if (hit.layer != layer) return .fallback;
+        const records = self.ownRecordsAtSize(node, layer, local_rect) orelse return .fallback;
+        const proxy = records.proxy;
+        const entry = records.entry;
+
+        const local_transform = retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true });
+        const matrix = parent_matrix.mul(local_transform);
+        const world_rect = matrix.transformRect(local_rect);
+        const has_clip = node.style.clipsOverflow() and world_rect.w > 0 and world_rect.h > 0;
+        // A clip entry would be created or dropped: membership of the subtree changes.
+        if (has_clip != (entry != null)) return .fallback;
+
+        node.frame_state.frame_local.spatial.world.matrix = matrix;
+        node.frame_state.frame_local.spatial.world.inverse = matrix.invert();
+        if (entry) |e| {
+            e.world_aabb = world_rect;
+            e.inverse_world_transform = node.frame_state.frame_local.spatial.world.inverse;
+        }
+        if (proxy) |p| {
+            const proxy_id = hit.proxy_start;
+            const true_rect = transformRect(matrix, p.local_rect);
+            p.true_aabb = true_rect;
+            if (!rectWithin(true_rect, p.fat_aabb)) {
+                const fat_rect = fattenRect(true_rect, 2);
+                const tree = self.layerTree(layer);
+                tree.remove(self.proxy_tree_nodes.items[proxy_id]);
+                p.fat_aabb = fat_rect;
+                self.proxy_tree_nodes.items[proxy_id] = tree.insert(proxy_id, fat_rect) catch {
+                    self.proxy_tree_nodes.items[proxy_id] = INVALID_INDEX;
+                    return .failed;
+                };
+                self.stat_translation_refits +%= 1;
+            }
+        }
+        node.frame_state.state_bits.dirty.hit.translation = false;
+        self.stat_translation_moves +%= 1;
+
+        if (!descend) return .moved;
+        for (node.children.items) |child| {
+            const outcome = self.translateNode(child, matrix, layer, true);
+            if (outcome != .moved) return outcome;
+        }
+        return .moved;
+    }
+
     pub fn hitTest(self: *HitRuntime, x: f32, y: f32, perf: ?*PerfCounters) ?NodeHandle {
         const result = self.hitTestQuery(.{
             .kind = .pointer,
@@ -1062,6 +1296,23 @@ pub const HitRuntime = struct {
             return best;
         }
         return null;
+    }
+
+    /// Test aid: every proxy a query at the point accepts (no broadphase), topmost paint order
+    /// first. The first one is what hitTestQuery returns. Caller frees.
+    pub fn collectHitsForTest(self: *HitRuntime, allocator: Allocator, query: HitQuery, registry: *const NodeRegistry) ![]HitResult {
+        var out: std.ArrayList(HitResult) = .empty;
+        errdefer out.deinit(allocator);
+        self.query_serial +%= 1;
+        for (0..self.proxies.items.len) |i| {
+            if (self.validateProxy(@intCast(i), query, registry)) |hit| try out.append(allocator, hit);
+        }
+        std.sort.block(HitResult, out.items, self, struct {
+            fn above(rt: *HitRuntime, a: HitResult, b: HitResult) bool {
+                return rt.proxySortsAbove(a.proxy_id, b.proxy_id);
+            }
+        }.above);
+        return out.toOwnedSlice(allocator);
     }
 
     fn layerTree(self: *HitRuntime, layer: u32) *DynamicAabbTree {
@@ -1359,6 +1610,42 @@ pub const HitRuntime = struct {
         return self.validateProxy(result.proxy_id, query, registry);
     }
 
+    /// Host-resolved target (Web DOM host: the browser already hit-tested its CSS
+    /// boxes, honoring clip and stacking). Only the query's role/behavior filters
+    /// apply; geometry is the host's. Null when `handle` has no matching proxy.
+    pub fn hostTargetHit(self: *HitRuntime, handle: NodeHandle, query: HitQuery, registry: *const NodeRegistry) ?HitResult {
+        for (self.proxies.items, 0..) |proxy, i| {
+            if (!proxy.flags.alive) continue;
+            if (proxy.handle.id != handle.id or proxy.handle.generation != handle.generation) continue;
+            if (!roleAllowsQuery(proxy.roles, query.kind) or !behaviorAllowsQuery(proxy.behavior)) continue;
+            const node = registry.resolve(proxy.handle, null) orelse return null;
+            if (query.skip_wheel_transparent and interaction_semantics.nodeWheelTransparent(node)) return null;
+            const point = self.layerPoint(proxy.layer, query.world_x, query.world_y, registry) orelse Point{ .x = query.world_x, .y = query.world_y };
+            const local = node.frame_state.frame_local.spatial.world.inverse.applyPoint(point.x, point.y);
+            // The browser hit the element's box; non-rectangular hit shapes (path, ring,
+            // ellipse...) still decide whether this node takes the point.
+            switch (self.shapes.items[proxy.shape_id].kind) {
+                .none, .rect, .rounded_rect, .rounded_corners => {},
+                else => if (!self.shapeContains(proxy.shape_id, node, proxy.local_rect, local.x, local.y)) continue,
+            }
+            return .{
+                .handle = proxy.handle,
+                .proxy_id = @intCast(i),
+                .node_id = proxy.node_id,
+                .world_point = .{ .x = query.world_x, .y = query.world_y },
+                .local_point = local,
+                .shape_kind = self.shapes.items[proxy.shape_id].kind,
+            };
+        }
+        return null;
+    }
+
+    /// Whether a live proxy of `handle` answers pointer or scroll queries (Web DOM
+    /// host maps this to CSS pointer-events).
+    pub fn proxyAnswersInput(proxy: HitProxy) bool {
+        return proxy.flags.alive and (proxy.roles.pointer or proxy.roles.scroll) and behaviorAllowsQuery(proxy.behavior);
+    }
+
     fn resolveHandleDirect(self: *HitRuntime, handle: NodeHandle, registry: *const NodeRegistry, query: HitQuery) ?HitResult {
         for (self.proxies.items, 0..) |proxy, i| {
             if (!proxy.flags.alive) continue;
@@ -1441,7 +1728,17 @@ pub const HitRuntime = struct {
         if (!self.clipChainContains(proxy.clip_chain_id, query.world_x, query.world_y, registry)) return null;
 
         const node = registry.resolve(proxy.handle, null) orelse return null;
+        if (query.skip_wheel_transparent and interaction_semantics.nodeWheelTransparent(node)) return null;
         if (query.kind == .window_chrome and node.behavior.interaction.window_region == .inherit) {
+            if (node.style.hit_behavior()) |explicit| {
+                if (!behaviorAllowsQuery(explicit)) return null;
+            }
+        }
+        // Match DOM/Chrome DevTools `pointer-events: none` semantics: portal hosts,
+        // NotificationViewport, EdgeEffect, and other full-viewport pass-through / children_only
+        // shells never block DevTools Pick or Locate from reaching their floating children or the
+        // UI underneath (unless a node explicitly opts into `hit_roles.inspect = true`).
+        if (query.kind == .inspect and node.style.hit_roles().inspect == null) {
             if (node.style.hit_behavior()) |explicit| {
                 if (!behaviorAllowsQuery(explicit)) return null;
             }
@@ -1523,10 +1820,10 @@ pub const HitRuntime = struct {
         const r = node.rectFromWorldOrFallback();
         const world_rect = node.frame_state.frame_local.spatial.world.matrix.transformRect(ComputedRect.init(0, 0, r.w, r.h));
         node.frame_state.frame_local.spatial.world.inverse = node.frame_state.frame_local.spatial.world.matrix.invert();
+        if (node.frame_state.state_bits.dirty.hit.geometry or node.frame_state.state_bits.dirty.hit.semantics) node_dirty_gen.bumpLooseInteractionGen();
         node.frame_state.state_bits.dirty.hit.geometry = false;
         node.frame_state.state_bits.dirty.hit.semantics = false;
         node.frame_state.state_bits.dirty.hit.structure = false;
-        node_dirty_gen.bumpLooseInteractionGen();
 
         // clip membership determined only by ancestor overflow_hidden chain, unrelated to z_index
         // (z>0 no longer clears
@@ -1536,7 +1833,7 @@ pub const HitRuntime = struct {
         // descendants always paint after ancestor (DFS preorder).
         var clip_chain_id = parent_clip_chain;
         const previous_clip = node.frame_state.frame_local.spatial.hit.clip_chain_id;
-        if (node.style.overflow_hidden and world_rect.w > 0 and world_rect.h > 0) {
+        if (node.style.clipsOverflow() and world_rect.w > 0 and world_rect.h > 0) {
             const reused_entry: ?u32 = self.ownClipEntryCandidate(previous_clip, registry.handleFor(node), layer, clip_chain_id);
             const clip_shape_id = try self.appendClipShape(node, interaction_semantics.nodeHitClipShape(node), if (reused_entry) |id| self.clip_chain.items[id].shape_id else null);
             const entry: ClipChainEntry = .{
@@ -1883,6 +2180,13 @@ fn fattenRect(rect: ComputedRect, padding: f32) ComputedRect {
     };
 }
 
+/// `inner` lies inside `outer`, compared with the same sums ComputedRect.contains uses: every
+/// point `inner` contains, `outer` contains.
+fn rectWithin(inner: ComputedRect, outer: ComputedRect) bool {
+    return inner.x >= outer.x and inner.y >= outer.y and
+        inner.x + inner.w <= outer.x + outer.w and inner.y + inner.h <= outer.y + outer.h;
+}
+
 fn unionRect(a: ComputedRect, b: ComputedRect) ComputedRect {
     const x1 = @min(a.x, b.x);
     const y1 = @min(a.y, b.y);
@@ -2166,7 +2470,7 @@ fn shapeContainsRecord(shape: ShapeRecord, node: ?*const Node, local_rect: Compu
         .path => {
             const n = node orelse return false;
             const n_lo = n.layoutOutput();
-            const geometry = (if (n_lo) |lo| lo.vector.fill.custom_clip orelse lo.vector.fill.path else null) orelse return shape_x >= 0 and shape_x < shape_w and shape_y >= 0 and shape_y < shape_h;
+            const geometry = (if (n_lo) |lo| lo.vector.fill.custom_clip orelse (if (lo.vector.shape) |own| own.fill else null) orelse lo.vector.fill.path else null) orelse return shape_x >= 0 and shape_x < shape_w and shape_y >= 0 and shape_y < shape_h;
             if (!geometry.bounds.contains(local_x, local_y)) return false;
             return pathContainsPoint(geometry, shape.path_fill_rule, local_x, local_y);
         },
@@ -2339,7 +2643,7 @@ test "HitRuntime: positive z does not escape clip for hit testing" {
     const root = try Node.create(allocator, 1, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } });
     defer root.destroy(allocator);
 
-    const clipper = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 80 }, .overflow_hidden = true });
+    const clipper = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 80 }, .overflow = .hidden });
     try root.appendChild(allocator, clipper);
 
     const overlay = try Node.create(allocator, 4, .button, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 } });
@@ -2715,7 +3019,7 @@ test "HitRuntime: per-corner overflow clip trims descendants at rounded corners 
     defer root.destroy(allocator);
     // Clip owner (not itself a hit target) rounded TL/BR, square TR/BL; the child fills it.
     const owner = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } });
-    owner.style.overflow_hidden = true;
+    owner.style.overflow = .hidden;
     (try owner.style.ensureExtFallible(allocator)).corner_radius = .{ .each = .{ 12, 0, 12, 0 } };
     try root.appendChild(allocator, owner);
     const child = try Node.create(allocator, 3, .button, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } });
@@ -3284,7 +3588,7 @@ test "HitRuntime: partial rebuild 刷新祖先 clip 条目的陈旧尺寸（Show
     root.frame_state.state_bits.flags.inspectable = false;
 
     const clipbox = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 150 } });
-    clipbox.style.overflow_hidden = true;
+    clipbox.style.overflow = .hidden;
     try root.appendChild(allocator, clipbox);
 
     const inner = try Node.create(allocator, 3, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 150 } });
@@ -3326,6 +3630,49 @@ test "HitRuntime: partial rebuild 刷新祖先 clip 条目的陈旧尺寸（Show
     const hit_stale = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 20, .world_y = 110 }, &registry, null);
     try std.testing.expect(hit_stale == null or hit_stale.?.node_id != 4);
 }
+
+test "HitRuntime: partial rebuild below a hidden ancestor indexes nothing, like a full rebuild" {
+    // A full rebuild cuts the index at a node that takes no part in hit testing; a partial root
+    // below it (a node whose own interaction changed while the panel is hidden) must not put the
+    // node back.
+    const allocator = std.testing.allocator;
+    var registry = NodeRegistry.init(allocator);
+    defer registry.deinit();
+    var runtime = HitRuntime.init(allocator);
+    defer runtime.deinit();
+
+    const root = try Node.create(allocator, 1, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } });
+    defer root.destroy(allocator);
+    root.frame_state.state_bits.flags.inspectable = false;
+    const panel = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } });
+    try root.appendChild(allocator, panel);
+    const inner = try Node.create(allocator, 3, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } });
+    try panel.appendChild(allocator, inner);
+    const button = try Node.create(allocator, 4, .button, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } });
+    try inner.appendChild(allocator, button);
+    for ([_]*Node{ root, panel, inner }) |n| n.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 200 });
+    button.setLayoutRect(.{ .x = 10, .y = 10, .w = 100, .h = 40 });
+
+    try registry.rebuild(root);
+    try runtime.rebuild(root, &registry);
+    const at = hit_runtime_test_point;
+    try std.testing.expectEqual(@as(u32, 4), runtime.hitTestQuery(at, &registry, null).?.node_id);
+
+    panel.frame_state.state_bits.flags.hit_test_visible = false;
+    try runtime.rebuild(root, &registry);
+    try std.testing.expect(runtime.hitTestQuery(at, &registry, null) == null);
+    for ([_]*Node{ button, inner }) |n| {
+        try std.testing.expect(try runtime.rebuildSubtree(n, &registry));
+        try std.testing.expect(runtime.hitTestQuery(at, &registry, null) == null);
+        try std.testing.expectEqual(@as(u16, 0), button.frame_state.frame_local.spatial.hit.proxy_len);
+    }
+
+    panel.frame_state.state_bits.flags.hit_test_visible = true;
+    try runtime.rebuild(root, &registry);
+    try std.testing.expectEqual(@as(u32, 4), runtime.hitTestQuery(at, &registry, null).?.node_id);
+}
+
+const hit_runtime_test_point: HitQuery = .{ .kind = .pointer, .world_x = 20, .world_y = 20 };
 
 test "HitRuntime: repeated partial rebuilds of an unchanged node leave no garbage" {
     const allocator = std.testing.allocator;

@@ -110,7 +110,7 @@ noinline fn allocatingFrame(gpa: std.mem.Allocator) !usize {
 }
 
 test "Darwin Zig code gets compact unwind entries, not DWARF CFI" {
-    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest; // SKIP-REASON: compact unwind is a Darwin linker format
     try std.testing.expect(builtin.unwind_tables == .sync);
 
     // Both the test body (via the return address) and a callee are Zig code.

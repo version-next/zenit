@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Canvas Studio · Zenit</title>
+<style>
+  html, body { margin: 0; }
+  #app { position: fixed; inset: 0; }
+</style>
+</head>
+<body>
+<main id="app" aria-label="Canvas Studio"></main>
+<script type="module">
+  import { startZenit } from '../runtime/zenit-dom.mjs';
+  const query = new URLSearchParams(location.search);
+  window.__zenit = await startZenit({
+    wasm: './web-gpu-demo.wasm',
+    container: document.getElementById('app'),
+    renderer: query.get('renderer') || 'webgpu',
+    storage: null,
+  });
+</script>
+</body>
+</html>

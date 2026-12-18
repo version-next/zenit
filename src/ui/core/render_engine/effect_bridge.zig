@@ -30,14 +30,24 @@ const CONTROL_HEADER: ItemHeader = .{ .transform_id = INVALID_ID, .node_id = std
 
 /// GPU retained identity key.
 ///
-/// Only layers truly promoted to independent surface qualify: stable_id assigned to each plan layer
-/// (including unpromoted); using it as retained identity lets pass-through layers claim dedicated
-/// texture, but their content depends on outer context, cross-frame reuse fails. Unqualified
-/// returns INVALID_SURFACE_ID; encoder falls back to safe full-repaint each frame.
+/// The id only says which layer may keep a texture across frames; whether a frame reuses it is
+/// decided by the encoder's key (content fingerprint of the commands inside, the aligned source
+/// rect and the raster scale), so an id never makes stale pixels. It is handed to layers that
+/// reuse pays off for:
+/// - promoted layers (long-lived surfaces);
+/// - a surface whose owner runs a composite (transform/opacity) animation, promoted or not (an
+///   own scale, a slide on a group-opacity panel, text captured for a single-run translate:
+///   animation_checks.promotesForTextMotion). Its texture-local grid and raster scale are pinned
+///   at the rest pose (surface_rest_origin / surface_rest_scale), so every frame of the flight
+///   holds the same picture: one raster, then only the composite moves. Declined, it rasterized
+///   its whole subtree again each frame. Once the animation ends the id goes away and the entry
+///   ages back into the pool (offscreen_texture RETAINED_IDLE_FRAMES); during the flight it is
+///   the one texture the declined path also took each frame.
+/// Other layers return INVALID_SURFACE_ID; the encoder redraws them each frame.
 fn retainedSurfaceId(layer: *const layer_tree_mod.CompositedLayer) u32 {
-    if (!layer.promotion_reason.any()) return display_list_mod.INVALID_SURFACE_ID;
     if (layer.stable_id == INVALID_ID) return display_list_mod.INVALID_SURFACE_ID;
-    return layer.stable_id;
+    if (layer.promotion_reason.any() or layer.flags.is_animating) return layer.stable_id;
+    return display_list_mod.INVALID_SURFACE_ID;
 }
 
 pub fn appendLayerBridgeBeginFromPlanState(cx: *RenderContext, effect_state: layer_tree_mod.LayerTree.EffectPlanState) !bool {
@@ -60,7 +70,7 @@ pub fn appendLayerBridgeBeginFromPlanState(cx: *RenderContext, effect_state: lay
     switch (layer.effect_kind) {
         .opacity => {
             const opacity = effect_state.draw_opacity orelse return false;
-            try display_list_lowering.appendLoweredBoth(cx, .{
+            try display_list_lowering.appendLoweredBoth(cx, &.{
                 .begin_opacity_layer = .{
                     .header = CONTROL_HEADER,
                     .x = src.x,
@@ -73,12 +83,15 @@ pub fn appendLayerBridgeBeginFromPlanState(cx: *RenderContext, effect_state: lay
                     .use_draw_transform = layer.has_surface_transform,
                     .draw_transform = layer.surface_draw_transform,
                     .surface_rest_origin = layer.surface_rest_origin,
+                    .surface_rest_scale = layer.surface_rest_scale,
                     .draw_x = draw.x,
                     .draw_y = draw.y,
                     .draw_w = draw.w,
                     .draw_h = draw.h,
                     .blend_mode = layer.blend_mode,
                     .warp = .{ layer.warp.cap, layer.warp.edge, layer.warp.fade_start, layer.warp.fade_width },
+                    .edge_fade = layer.edge_fade.normalize(),
+                    .edge_fade_rect = .{ layer.edge_fade_rect.x, layer.edge_fade_rect.y, layer.edge_fade_rect.w, layer.edge_fade_rect.h },
                     .surface_stable_id = retainedSurfaceId(layer),
                     .surface_content_version = layer.content_version,
                 },
@@ -86,7 +99,7 @@ pub fn appendLayerBridgeBeginFromPlanState(cx: *RenderContext, effect_state: lay
         },
         .composited_group => {
             const opacity = effect_state.draw_opacity orelse return false;
-            try display_list_lowering.appendLoweredBoth(cx, .{
+            try display_list_lowering.appendLoweredBoth(cx, &.{
                 .begin_opacity_layer = .{
                     .header = CONTROL_HEADER,
                     .x = src.x,
@@ -99,18 +112,21 @@ pub fn appendLayerBridgeBeginFromPlanState(cx: *RenderContext, effect_state: lay
                     .use_draw_transform = layer.has_surface_transform,
                     .draw_transform = layer.surface_draw_transform,
                     .surface_rest_origin = layer.surface_rest_origin,
+                    .surface_rest_scale = layer.surface_rest_scale,
                     .draw_x = draw.x,
                     .draw_y = draw.y,
                     .draw_w = draw.w,
                     .draw_h = draw.h,
                     .blend_mode = layer.blend_mode,
                     .warp = .{ layer.warp.cap, layer.warp.edge, layer.warp.fade_start, layer.warp.fade_width },
+                    .edge_fade = layer.edge_fade.normalize(),
+                    .edge_fade_rect = .{ layer.edge_fade_rect.x, layer.edge_fade_rect.y, layer.edge_fade_rect.w, layer.edge_fade_rect.h },
                     .surface_stable_id = retainedSurfaceId(layer),
                     .surface_content_version = layer.content_version,
                 },
             });
         },
-        .backdrop_blur => try display_list_lowering.appendLoweredBoth(cx, .{
+        .backdrop_blur => try display_list_lowering.appendLoweredBoth(cx, &.{
             .begin_blur_layer = .{
                 .header = CONTROL_HEADER,
                 .owner_node = layer.root_node_id,
@@ -124,6 +140,7 @@ pub fn appendLayerBridgeBeginFromPlanState(cx: *RenderContext, effect_state: lay
                 .use_draw_transform = layer.has_surface_transform,
                 .draw_transform = layer.surface_draw_transform,
                 .surface_rest_origin = layer.surface_rest_origin,
+                .surface_rest_scale = layer.surface_rest_scale,
                 .draw_x = draw.x,
                 .draw_y = draw.y,
                 .draw_w = draw.w,
@@ -131,7 +148,7 @@ pub fn appendLayerBridgeBeginFromPlanState(cx: *RenderContext, effect_state: lay
             },
         }),
         .rounded_clip => {
-            try display_list_lowering.appendLoweredBoth(cx, .{
+            try display_list_lowering.appendLoweredBoth(cx, &.{
                 .begin_rounded_clip = .{
                     .header = CONTROL_HEADER,
                     .x = src.x,
@@ -143,6 +160,7 @@ pub fn appendLayerBridgeBeginFromPlanState(cx: *RenderContext, effect_state: lay
                     .use_draw_transform = layer.has_surface_transform,
                     .draw_transform = layer.surface_draw_transform,
                     .surface_rest_origin = layer.surface_rest_origin,
+                    .surface_rest_scale = layer.surface_rest_scale,
                     .draw_x = draw.x,
                     .draw_y = draw.y,
                     .draw_w = draw.w,
@@ -159,9 +177,9 @@ pub fn appendLayerBridgeEndFromPlanState(cx: *RenderContext, effect_state: layer
     const layer = effect_state.layer orelse return false;
 
     switch (layer.effect_kind) {
-        .opacity, .composited_group => try display_list_lowering.appendLoweredBoth(cx, .{ .end_opacity_layer = .{ .header = CONTROL_HEADER } }),
-        .backdrop_blur => try display_list_lowering.appendLoweredBoth(cx, .{ .end_blur_layer = .{ .header = CONTROL_HEADER } }),
-        .rounded_clip => try display_list_lowering.appendLoweredBoth(cx, .{ .end_rounded_clip = .{ .header = CONTROL_HEADER } }),
+        .opacity, .composited_group => try display_list_lowering.appendLoweredBoth(cx, &.{ .end_opacity_layer = .{ .header = CONTROL_HEADER } }),
+        .backdrop_blur => try display_list_lowering.appendLoweredBoth(cx, &.{ .end_blur_layer = .{ .header = CONTROL_HEADER } }),
+        .rounded_clip => try display_list_lowering.appendLoweredBoth(cx, &.{ .end_rounded_clip = .{ .header = CONTROL_HEADER } }),
     }
     return true;
 }
@@ -199,22 +217,17 @@ pub fn appendRectClipBridgeBeginFromPlanState(
             break :blk Transform2D.identity();
         };
         const clip_bounds = projection.transformRect(clip_bounds_raw);
-        try display_list_lowering.appendLoweredBoth(cx, .{
-            .push_clip = .{
-                .header = CONTROL_HEADER,
-                .x = clip_bounds.x,
-                .y = clip_bounds.y,
-                .w = clip_bounds.w,
-                .h = clip_bounds.h,
-                .radii = projection.orientCornerRadii(effect_state.apply_clip_radii),
-                .shape_kind = effect_state.apply_clip_shape_kind,
-                .polygon = effect_state.apply_clip_polygon,
-            },
-        });
+        // Inside a surface the clip is in the owner's content frame (see appendSurfaceClip).
+        const surface_source: ?ComputedRect = blk: {
+            if (!inside_surface) break :blk null;
+            const layer = effect_state.layer orelse break :blk null;
+            break :blk if (layer.has_surface_transform) layer.surface_source_bounds else null;
+        };
+        try appendSurfaceClip(cx, clip_bounds, projection.orientCornerRadii(effect_state.apply_clip_radii), effect_state.apply_clip_shape_kind, effect_state.apply_clip_polygon, surface_source);
         return true;
     }
     if (!use_fallback) return false;
-    try display_list_lowering.appendLoweredBoth(cx, .{
+    try display_list_lowering.appendLoweredBoth(cx, &.{
         .push_clip = .{
             .header = CONTROL_HEADER,
             .x = fallback_bounds.x,
@@ -229,9 +242,92 @@ pub fn appendRectClipBridgeBeginFromPlanState(
     return true;
 }
 
+/// Push a clip; inside a capture surface (`surface_source`: its source rect, in the content frame
+/// the clip is in) a clip that leaves the surface's whole extent visible is pushed as that extent
+/// (surfaceCoveringClip). Such a clip is an ancestor's (a scroll viewport, the apply_clip chain)
+/// projected through the owner's inverse world transform, so its rect follows the owner's
+/// animated scale and translate: it changed the surface's content fingerprint every frame of a
+/// flight and the retained texture never hit, though not one texel changed.
+fn appendSurfaceClip(
+    cx: *RenderContext,
+    rect: ComputedRect,
+    radii: [4]f32,
+    shape: display_list_mod.ClipShapeKind,
+    polygon: ?*const display_list_mod.ClipPolygon,
+    surface_source: ?ComputedRect,
+) !void {
+    // A polygon rides along on rect clips too (a clip whose path was once a polygon keeps its
+    // points); only a polygon-shaped clip draws with it, and surfaceCoveringClip turns those down.
+    if (surface_source) |source| {
+        if (surfaceCoveringClip(rect, radii, shape, source)) |extent| {
+            try display_list_lowering.appendLoweredBoth(cx, &.{
+                .push_clip = .{ .header = CONTROL_HEADER, .x = extent.x, .y = extent.y, .w = extent.w, .h = extent.h, .radii = .{ 0, 0, 0, 0 }, .shape_kind = .rect, .polygon = null },
+            });
+            return;
+        }
+    }
+    try display_list_lowering.appendLoweredBoth(cx, &.{
+        .push_clip = .{ .header = CONTROL_HEADER, .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h, .radii = radii, .shape_kind = shape, .polygon = polygon },
+    });
+}
+
+/// How far (surface-local units) a surface's texture can reach past its source rect: the encoder
+/// grows the rect to the device-pixel grid at rest (opacity_layer.alignTranslationSurface), under
+/// one device pixel divided by the rest scale. Generous, so the extent never cuts a texel.
+const surface_clip_margin: f32 = 16;
+
+/// The surface's own extent (source rect plus surface_clip_margin) when `clip` (in the surface's
+/// content frame) contains it whole, else null. Nothing the texture holds lies outside that
+/// extent, so clipping to it draws exactly what `clip` draws. A rounded clip counts only if the
+/// extent also stays clear of its corner squares along one axis; ellipse and polygon clips never.
+pub fn surfaceCoveringClip(clip: ComputedRect, radii: [4]f32, shape: display_list_mod.ClipShapeKind, source: ComputedRect) ?ComputedRect {
+    const m = surface_clip_margin;
+    const ext = ComputedRect.init(source.x - m, source.y - m, source.w + 2 * m, source.h + 2 * m);
+    for ([_]f32{ clip.x, clip.y, clip.w, clip.h, ext.x, ext.y, ext.w, ext.h }) |v| if (!std.math.isFinite(v)) return null;
+    if (!(ext.w > 0 and ext.h > 0)) return null;
+    const r: f32 = switch (shape) {
+        .rect => 0,
+        .rounded_rect => @max(@max(radii[0], radii[1]), @max(radii[2], radii[3])),
+        .ellipse, .polygon => return null,
+    };
+    if (!std.math.isFinite(r) or r < 0) return null;
+    const x0 = clip.x;
+    const y0 = clip.y;
+    const x1 = clip.x + clip.w;
+    const y1 = clip.y + clip.h;
+    if (!(ext.x >= x0 and ext.y >= y0 and ext.x + ext.w <= x1 and ext.y + ext.h <= y1)) return null;
+    if (r > 0) {
+        const clear_x = ext.x >= x0 + r and ext.x + ext.w <= x1 - r;
+        const clear_y = ext.y >= y0 + r and ext.y + ext.h <= y1 - r;
+        if (!clear_x and !clear_y) return null;
+    }
+    return ext;
+}
+
+test "surfaceCoveringClip: a clip around the whole surface becomes the surface extent" {
+    const source = ComputedRect.init(-2, -2, 304, 68.3);
+    const ext = surfaceCoveringClip(ComputedRect.init(-85.97, -231.65, 875.37, 990.24), .{ 0, 0, 0, 0 }, .rect, source).?;
+    // A different projection of the same covering clip (the owner scaled) gives the same extent.
+    const again = surfaceCoveringClip(ComputedRect.init(-74.28, -218.57, 832.0, 941.17), .{ 0, 0, 0, 0 }, .rect, source).?;
+    try std.testing.expectEqual(ext, again);
+    try std.testing.expectEqual(ComputedRect.init(-18, -18, 336, 100.3), ext);
+}
+
+test "surfaceCoveringClip: a clip that cuts into the surface stays as it is" {
+    const source = ComputedRect.init(0, 0, 100, 40);
+    try std.testing.expect(surfaceCoveringClip(ComputedRect.init(0, 0, 100, 40), .{ 0, 0, 0, 0 }, .rect, source) == null);
+    try std.testing.expect(surfaceCoveringClip(ComputedRect.init(-50, 10, 300, 300), .{ 0, 0, 0, 0 }, .rect, source) == null);
+    // Contains the extent, but a corner arc reaches into it on both axes.
+    try std.testing.expect(surfaceCoveringClip(ComputedRect.init(-20, -20, 140, 80), .{ 8, 8, 8, 8 }, .rounded_rect, source) == null);
+    // Corners clear along x.
+    try std.testing.expect(surfaceCoveringClip(ComputedRect.init(-40, -20, 180, 80), .{ 8, 8, 8, 8 }, .rounded_rect, source) != null);
+    try std.testing.expect(surfaceCoveringClip(ComputedRect.init(-500, -500, 1000, 1000), .{ 0, 0, 0, 0 }, .ellipse, source) == null);
+    try std.testing.expect(surfaceCoveringClip(ComputedRect.init(std.math.nan(f32), 0, 1, 1), .{ 0, 0, 0, 0 }, .rect, source) == null);
+}
+
 pub fn appendRectClipBridgeEnd(cx: *RenderContext, clip_active: bool) !void {
     if (!clip_active) return;
-    try display_list_lowering.appendLoweredBoth(cx, .{ .pop_clip = .{ .header = CONTROL_HEADER } });
+    try display_list_lowering.appendLoweredBoth(cx, &.{ .pop_clip = .{ .header = CONTROL_HEADER } });
 }
 
 pub fn collectEffectBridgeChain(
@@ -362,9 +458,9 @@ pub fn appendDisplayEffectBridgeEnd(cx: *RenderContext, scopes: []const DisplayE
         // Bridge failed between begin/end (defensive fallback, theoretically unreachable): emit raw
         // tokens, prefer double-emitting to leaving layer unclosed.
         switch (scope.entry.effect.kind) {
-            .opacity, .composited_group => try display_list_lowering.appendLoweredBoth(cx, .{ .end_opacity_layer = .{ .header = CONTROL_HEADER } }),
-            .backdrop_blur => try display_list_lowering.appendLoweredBoth(cx, .{ .end_blur_layer = .{ .header = CONTROL_HEADER } }),
-            .rounded_clip => try display_list_lowering.appendLoweredBoth(cx, .{ .end_rounded_clip = .{ .header = CONTROL_HEADER } }),
+            .opacity, .composited_group => try display_list_lowering.appendLoweredBoth(cx, &.{ .end_opacity_layer = .{ .header = CONTROL_HEADER } }),
+            .backdrop_blur => try display_list_lowering.appendLoweredBoth(cx, &.{ .end_blur_layer = .{ .header = CONTROL_HEADER } }),
+            .rounded_clip => try display_list_lowering.appendLoweredBoth(cx, &.{ .end_rounded_clip = .{ .header = CONTROL_HEADER } }),
         }
     }
 }
@@ -429,6 +525,18 @@ pub fn appendDisplayClipBridgeBeginSuffix(
         if (parent_transform_id >= cx.property_tree.transforms.items.len) break :blk Transform2D.identity();
         break :blk cx.property_tree.transforms.items[parent_transform_id].inverse_world;
     };
+    // The active effect's capture surface, when it opens one through begin_opacity_layer: its
+    // source rect is effect.local_bounds in the content frame the clips are projected into
+    // (layer_tree surface_source_bounds).
+    const surface_source: ?ComputedRect = blk: {
+        if (active_parent_effect_id == INVALID_ID or active_parent_effect_id >= cx.property_tree.effects.items.len) break :blk null;
+        const effect = cx.property_tree.effects.items[active_parent_effect_id];
+        if (!effect.requires_offscreen) break :blk null;
+        break :blk switch (effect.kind) {
+            .opacity, .composited_group => effect.local_bounds,
+            .backdrop_blur, .rounded_clip => null,
+        };
+    };
     var chain: [8]u32 = undefined;
     const count = collectDisplayClipChain(cx, clip_id, &chain);
     if (count == 0) return 0;
@@ -472,18 +580,14 @@ pub fn appendDisplayClipBridgeBeginSuffix(
             }
             polygon = own;
         }
-        try display_list_lowering.appendLoweredBoth(cx, .{
-            .push_clip = .{
-                .header = CONTROL_HEADER,
-                .x = clip_rect.x,
-                .y = clip_rect.y,
-                .w = clip_rect.w,
-                .h = clip_rect.h,
-                .radii = .{ clip_radii[0] * clip_scale, clip_radii[1] * clip_scale, clip_radii[2] * clip_scale, clip_radii[3] * clip_scale },
-                .shape_kind = clip.shape_kind,
-                .polygon = polygon,
-            },
-        });
+        try appendSurfaceClip(
+            cx,
+            clip_rect,
+            .{ clip_radii[0] * clip_scale, clip_radii[1] * clip_scale, clip_radii[2] * clip_scale, clip_radii[3] * clip_scale },
+            clip.shape_kind,
+            polygon,
+            surface_source,
+        );
         emitted += 1;
     }
     return emitted;

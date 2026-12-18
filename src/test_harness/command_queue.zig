@@ -36,6 +36,11 @@ pub const TestCommand = union(enum) {
     ime_preedit: ImePayload,
     ime_commit: TextPayload,
     query_tree: void,
+    /// POST /tree: the subtree under the first node with `root` (empty = whole tree), optionally
+    /// only what can show (tree_serializer.serializeTreeQuery).
+    query_tree_scoped: TreeQueryPayload,
+    /// GET/POST /ui_json: `ui-tree/v1` normalized + flex-verified design JSON (inline or written to path).
+    query_ui_json: UiJsonQueryPayload,
     query_selector: TextPayload,
     get_focused: void,
     screen_pos: TestIdPayload,
@@ -93,6 +98,8 @@ pub const TestCommand = union(enum) {
     resize_window: struct { width: u32, height: u32 },
     window: WindowCommand,
     quit_app: void,
+    /// File RPC must finish publishing the response before the app main loop can exit.
+    quit_app_after_reply: void,
     /// Compositor sprites: query, or enable/disable for this window's Cx.
     sprites: SpritesCommand,
     /// CPU damage patches (src/zenit_app/cpu_patch.zig): query/enable/disable.
@@ -151,6 +158,18 @@ pub const ScreenshotPayload = struct {
     pub fn getText(self: *const ScreenshotPayload) []const u8 {
         return self.path.getText();
     }
+};
+
+pub const TreeQueryPayload = struct {
+    root: TestIdPayload = .{},
+    visible_only: bool = false,
+};
+
+pub const UiJsonQueryPayload = struct {
+    root: TestIdPayload = .{},
+    visible_only: bool = true,
+    flatten: bool = true,
+    path: RecordingStartPayload = .{},
 };
 
 pub const TestIdPayload = struct {
@@ -225,6 +244,8 @@ pub const AppRoutePayload = struct {
 };
 
 pub const MousePayload = struct {
+    /// `/click`, `/mouse_down`, `/mouse_up`: the pressed button (default left).
+    button: @import("ui").events.MouseButton = .left,
     x: f32 = 0,
     y: f32 = 0,
     shift: bool = false,
@@ -257,12 +278,34 @@ pub const CommandResult = struct {
     buf: [RESULT_BUF_SIZE]u8 = undefined,
     len: usize = 0,
     success: bool = true,
+    /// Optional heap overflow storage for responses that exceed RESULT_BUF_SIZE (e.g. full /ui_json).
+    /// Owned by this result and freed by `clearHeap()` / next setter.
+    heap: ?[]u8 = null,
+    heap_allocator: ?std.mem.Allocator = null,
+
+    pub fn clearHeap(self: *CommandResult) void {
+        if (self.heap) |slice| {
+            if (self.heap_allocator) |alloc| alloc.free(slice);
+            self.heap = null;
+            self.heap_allocator = null;
+        }
+    }
 
     pub fn getData(self: *const CommandResult) []const u8 {
+        if (self.heap) |slice| return slice;
         return self.buf[0..self.len];
     }
 
+    pub fn setOwnedHeap(self: *CommandResult, allocator: std.mem.Allocator, slice: []u8) void {
+        self.clearHeap();
+        self.heap = slice;
+        self.heap_allocator = allocator;
+        self.len = slice.len;
+        self.success = true;
+    }
+
     pub fn setJson(self: *CommandResult, json: []const u8) void {
+        self.clearHeap();
         // Report an explicit error when it doesn't fit: truncated JSON would be swallowed by the client
         // as a successful result.
         if (json.len > self.buf.len) {
@@ -275,6 +318,7 @@ pub const CommandResult = struct {
     }
 
     pub fn setError(self: *CommandResult, msg: []const u8) void {
+        self.clearHeap();
         const prefix = "{\"error\":\"";
         const suffix = "\"}";
         var pos: usize = 0;
@@ -299,6 +343,7 @@ pub const CommandQueue = struct {
 
     io: std.Io,
     done_event: std.Io.Event = .unset,
+    quit_reply_event: std.Io.Event = .unset,
 
     result: CommandResult = .{},
 
@@ -342,6 +387,15 @@ pub const CommandQueue = struct {
 
     pub fn signalDone(self: *CommandQueue) void {
         self.done_event.set(self.io);
+    }
+
+    pub fn waitForQuitReply(self: *CommandQueue) void {
+        self.quit_reply_event.waitUncancelable(self.io);
+        self.quit_reply_event.reset();
+    }
+
+    pub fn finishQuitReply(self: *CommandQueue) void {
+        self.quit_reply_event.set(self.io);
     }
 };
 

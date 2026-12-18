@@ -1,4 +1,4 @@
-//! Offline generator: AST-scan Zig source trees for component_name assignments
+//! Offline generator: AST-scan Zig source trees for component names
 //! and emit a sorted `component_name -> source location` table for DevTools'
 //! "goto source" button (Elements tree row hover -> open the component's
 //! definition in an editor).
@@ -8,15 +8,13 @@
 //! and `@src()` inside an `inline fn` yields the *callee's* own location, not
 //! the caller's. Capturing the definition site would therefore mean hand-writing
 //! `@src()` at every node-construction site (600+ across zenit + consumers) and
-//! maintaining that forever. Scanning the source is zero-touch and covers every
-//! string-literal assignment. Names built at runtime (e.g.
+//! maintaining that forever. Scanning source covers assignments and initializers
+//! with string literals. Names built at runtime (e.g.
 //! `component_name = pickName(kind)`) are inherently unresolvable statically and
 //! are skipped, DevTools just shows no button for those.
 //!
-//! The matched pattern is structural, not textual: an `.assign` node whose LHS
-//! is a `.field_access` named `component_name` and whose RHS is a
-//! `.string_literal`. Commented-out code and matching text inside strings do not
-//! produce false positives.
+//! Zig names come from field assignments and designated initializers. Yix names
+//! come from View declarations.
 //!
 //! Build & run:
 //!   zig build gen-component-index      (see build.zig `gen-component-index` step)
@@ -38,7 +36,7 @@ const Entry = struct {
     label: []const u8,
 };
 
-/// Recursively AST-scan `root` for `<expr>.component_name = "<literal>"`.
+/// Recursively scan `root` for component names.
 fn scanRoot(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -124,52 +122,83 @@ fn scanFile(
         return;
     }
 
-    const tags = ast.nodes.items(.tag);
-    const datas = ast.nodes.items(.data);
-    const main_tokens = ast.nodes.items(.main_token);
-
-    for (tags, 0..) |tag, i| {
-        if (tag != .assign) continue;
-        const pair = datas[i].node_and_node;
-
-        const lhs = @backingInt(pair[0]);
-        if (tags[lhs] != .field_access) continue;
-        // `.field_access` stores the field-name token as the token half.
-        const field_tok = datas[lhs].node_and_token[1];
-        if (!std.mem.eql(u8, ast.tokenSlice(field_tok), "component_name")) continue;
-
-        const rhs = @backingInt(pair[1]);
-        if (tags[rhs] != .string_literal) {
-            // Runtime-computed name, nothing to point an editor at.
-            stats.dynamic += 1;
-            continue;
+    for (ast.nodes.items(.tag), 0..) |tag, i| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (tag == .assign) {
+            const lhs, const rhs = ast.nodeData(node).node_and_node;
+            if (ast.nodeTag(lhs) != .field_access) continue;
+            const field = ast.nodeData(lhs).node_and_token[1];
+            try recordName(alloc, ast, field, ast.nodeMainToken(lhs), rhs, rel_path, label, out, stats);
+        } else {
+            var fields_buffer: [2]std.zig.Ast.Node.Index = undefined;
+            const init = ast.fullStructInit(&fields_buffer, node) orelse continue;
+            for (init.ast.fields) |value| {
+                // The three tokens before a designated initializer are "." / name / "=".
+                const field = ast.firstToken(value) - 2;
+                try recordName(alloc, ast, field, field - 1, value, rel_path, label, out, stats);
+            }
         }
-
-        const raw = ast.tokenSlice(main_tokens[rhs]);
-        // Decode escapes so the table holds the same bytes the UI compares
-        // against at runtime.
-        var name_buf = std.Io.Writer.Allocating.init(alloc);
-        errdefer name_buf.deinit();
-        switch (try std.zig.string_literal.parseWrite(&name_buf.writer, raw)) {
-            .success => {},
-            .failure => {
-                name_buf.deinit();
-                continue;
-            },
-        }
-        const name = try name_buf.toOwnedSlice();
-
-        // Point at the assignment target, which is the line a developer wants
-        // to land on.
-        const loc = ast.tokenLocation(0, main_tokens[lhs]);
-        try out.append(alloc, .{
-            .name = name,
-            .file = try alloc.dupe(u8, rel_path),
-            .line = @intCast(loc.line + 1),
-            .col = @intCast(loc.column + 1),
-            .label = label,
-        });
     }
+}
+
+fn recordName(
+    alloc: std.mem.Allocator,
+    ast: std.zig.Ast,
+    field: std.zig.Ast.TokenIndex,
+    location: std.zig.Ast.TokenIndex,
+    value: std.zig.Ast.Node.Index,
+    rel_path: []const u8,
+    label: []const u8,
+    out: *std.ArrayList(Entry),
+    stats: *Stats,
+) !void {
+    if (!std.mem.eql(u8, ast.tokenSlice(field), "component_name")) return;
+    if (ast.nodeTag(value) != .string_literal) {
+        stats.dynamic += 1;
+        return;
+    }
+
+    const raw = ast.tokenSlice(ast.nodeMainToken(value));
+    var name_buf = std.Io.Writer.Allocating.init(alloc);
+    defer name_buf.deinit();
+    switch (try std.zig.string_literal.parseWrite(&name_buf.writer, raw)) {
+        .success => {},
+        .failure => return,
+    }
+
+    const name = try name_buf.toOwnedSlice();
+    errdefer alloc.free(name);
+    const file = try alloc.dupe(u8, rel_path);
+    errdefer alloc.free(file);
+    const loc = ast.tokenLocation(0, location);
+    try out.append(alloc, .{
+        .name = name,
+        .file = file,
+        .line = @intCast(loc.line + 1),
+        .col = @intCast(loc.column + 1),
+        .label = label,
+    });
+}
+
+test "source index records component names assigned on nodes and declared in view attrs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var entries: std.ArrayList(Entry) = .empty;
+    var stats: Stats = .{};
+    try scanFile(arena.allocator(),
+        \\fn mount(node: *Node, child: anytype) void {
+        \\    node.component_name = "Header";
+        \\    _ = v.attrs(.{ .component_name = "Header.Content", .test_id = "header" }, child);
+        \\    _ = .{ .component_name = dynamicName() };
+        \\}
+    , "view.zig", "app", &entries, &stats);
+
+    try std.testing.expectEqual(@as(usize, 2), entries.items.len);
+    try std.testing.expectEqualStrings("Header", entries.items[0].name);
+    try std.testing.expectEqual(@as(u32, 2), entries.items[0].line);
+    try std.testing.expectEqualStrings("Header.Content", entries.items[1].name);
+    try std.testing.expectEqual(@as(u32, 3), entries.items[1].line);
+    try std.testing.expectEqual(@as(usize, 1), stats.dynamic);
 }
 
 /// Yix component: fn Name(...) View declaration point (generated code sets component_name to same).

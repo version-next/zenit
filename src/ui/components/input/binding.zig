@@ -38,8 +38,8 @@
 //! release temp history, rebuild checkpoint).
 
 const std = @import("std");
-const core = @import("../../core.zig");
-const reactive = @import("../../reactive.zig");
+const core = @import("core").ui_core;
+const reactive = @import("core").internal.reactive;
 const Handler = core.Handler;
 
 pub fn TextBinding(comptime State: type) type {

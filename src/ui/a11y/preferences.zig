@@ -43,10 +43,20 @@ pub const Preferences = packed struct(u8) {
 
 var g_current: Preferences = .{};
 var g_version: u32 = 0;
+/// macOS 27 system Liquid Glass slider (System Settings > Appearance; the global float default
+/// `NSGlassTintAmount`, 0 = clearest, 1 = most tinted). It is a user display preference like the
+/// accessibility ones above, not API: AppKit applies it to every regular glass, so Zenit follows it
+/// the same way (see `profile.zig` `CoatingModel.tint_amount`). null = no such setting on this
+/// platform / OS version; the glass profile then uses its fixed coating.
+var g_glass_tint_amount: ?f32 = null;
 
 /// Platform injection: read system's current value (bit layout same as Preferences). null =
 /// platform unsupported.
 pub var system_reader: ?*const fn () callconv(.c) u32 = null;
+
+/// Platform injection: the system glass tint amount in [0, 1], or a negative value when the OS
+/// has no such setting.
+pub var glass_tint_reader: ?*const fn () callconv(.c) f32 = null;
 
 pub fn current() Preferences {
     return g_current;
@@ -67,6 +77,35 @@ pub fn reduceTransparency() bool {
 
 pub fn increaseContrast() bool {
     return g_current.increase_contrast;
+}
+
+/// The system Liquid Glass tint amount (null = not supported here). Changes bump `version()`,
+/// so every Cx invalidates and re-resolves its glass at the next render, like the a11y prefs.
+pub fn glassTintAmount() ?f32 {
+    return g_glass_tint_amount;
+}
+
+/// Direct set (tests, or the platform already read it). Values clamp to [0, 1]; version not
+/// incremented if the value is unchanged.
+pub fn setGlassTintAmount(v: ?f32) void {
+    const next: ?f32 = if (v) |x| std.math.clamp(x, 0, 1) else null;
+    if (std.meta.eql(next, g_glass_tint_amount)) return;
+    g_glass_tint_amount = next;
+    g_version +%= 1;
+}
+
+/// Parse `ZENIT_GLASS_TINT_AMOUNT` (a number; anything else = no override).
+pub fn parseGlassTintOverride(text: []const u8) ?f32 {
+    const v = std.fmt.parseFloat(f32, std.mem.trim(u8, text, " \t")) catch return null;
+    if (!std.math.isFinite(v)) return null;
+    return std.math.clamp(v, 0, 1);
+}
+
+fn glassTintEnvOverride() ?f32 {
+    var buf: [64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const text = @import("zenit_environment").getOwned(fba.allocator(), "ZENIT_GLASS_TINT_AMOUNT") catch return null;
+    return parseGlassTintOverride(text);
 }
 
 /// Direct set (tests, or platform already calculated). Version not incremented if value unchanged.
@@ -103,6 +142,13 @@ pub fn refresh() bool {
     const before = g_version;
     const system: Preferences = if (system_reader) |read| Preferences.fromBits(read()) else .{};
     set(system.merge(envOverride()));
+    // Tests and captures pin the glass tint amount with ZENIT_GLASS_TINT_AMOUNT (macOS also
+    // honours the process argument `-NSGlassTintAmount x`, read through NSUserDefaults).
+    const system_tint: ?f32 = if (glass_tint_reader) |read| blk: {
+        const v = read();
+        break :blk if (v >= 0) v else null;
+    } else null;
+    setGlassTintAmount(glassTintEnvOverride() orelse system_tint);
     return g_version != before;
 }
 
@@ -121,6 +167,24 @@ test "Preferences: 位布局与平台约定一致，parseOverride 只认已知�
     try std.testing.expect(p.reduce_motion and p.reduce_transparency and !p.increase_contrast);
     // High bits cannot leak into padding.
     try std.testing.expectEqual(@as(u8, 0x1F), Preferences.fromBits(0xFFFF_FFFF).bits());
+}
+
+test "glass tint amount: clamps, bumps the version only on change, env text parses as a number" {
+    const saved = glassTintAmount();
+    defer setGlassTintAmount(saved);
+    setGlassTintAmount(null);
+    const v0 = version();
+    setGlassTintAmount(null);
+    try std.testing.expectEqual(v0, version());
+    setGlassTintAmount(1.7);
+    try std.testing.expectEqual(@as(?f32, 1), glassTintAmount());
+    try std.testing.expect(version() != v0);
+    const v1 = version();
+    setGlassTintAmount(1);
+    try std.testing.expectEqual(v1, version());
+    try std.testing.expectEqual(@as(?f32, 0.25), parseGlassTintOverride(" 0.25 "));
+    try std.testing.expectEqual(@as(?f32, null), parseGlassTintOverride("tinted"));
+    try std.testing.expectEqual(@as(?f32, 0), parseGlassTintOverride("-3"));
 }
 
 test "set: 值不变不递增版本" {

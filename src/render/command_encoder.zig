@@ -43,11 +43,14 @@ fn logUnknownTextureOnce(handle: anytype) void {
     std.log.scoped(.command_encoder).warn("image skipped: unknown texture handle {d}", .{h});
 }
 const gpu = @import("gpu");
+const img_renderer = @import("image_renderer.zig");
+const genie_warp = @import("zenit_genie_warp");
 // Pure function clusters (damage bounds / content fingerprint / struct folding) extracted; see file
 // head contract.
 const paint_fp = @import("command_encoder/paint_fingerprint.zig");
 const retained_plan = @import("command_encoder/retained_plan.zig");
 const lsort = @import("command_encoder/local_sort.zig");
+const rect_occlusion = @import("command_encoder/rect_occlusion.zig");
 const wire_types = @import("command_encoder/wire_types.zig");
 const script_detect = @import("command_encoder/script_detect.zig");
 const clip_geometry = @import("command_encoder/clip_geometry.zig");
@@ -92,6 +95,7 @@ test {
     _ = @import("command_encoder/persistent_gpu_cache.zig");
     _ = @import("command_encoder/pixel_domain.zig");
     _ = @import("command_encoder/clip_geometry.zig");
+    _ = rect_occlusion;
 }
 pub const colorToFloat4 = color_conversion.toFloat4;
 const colorToRenderColor = color_conversion.toRenderColor;
@@ -271,8 +275,13 @@ const RetainedPending = struct {
     used_tex_h: u32,
     alloc_tex_w: u32,
     alloc_tex_h: u32,
+    raster_scale: f32,
     /// See OffscreenLayer.quad.
     quad: [4]f32 = .{ 0, 0, 0, 0 },
+    /// See OffscreenLayer.genie.
+    genie: genie_warp.Warp = .{},
+    /// See OffscreenLayer.edge_fade.
+    edge_fade: img_renderer.EdgeFadeParams = .{},
 };
 
 /// Offscreen opacity layer state
@@ -306,8 +315,7 @@ pub const OffscreenLayer = struct {
     h: f32,
     /// Composite opacity
     opacity: f32,
-    /// Raster scale before entering layer (endOpacityLayer restores). layer's effective scale =
-    /// parent scale * composite transform magnification (see opacity_layer.layerMagnification).
+    /// Raster scale before entering layer (endOpacityLayer restores).
     saved_scale: f32 = 1,
     /// This layer's own raster scale (texels per logical unit; 0 = unknown, composite the whole
     /// used region). See opacity_layer.contentUv.
@@ -335,6 +343,11 @@ pub const OffscreenLayer = struct {
     blend_mode: BlendMode = .normal,
     /// Lens warp at composite (see types.ContentWarp); all zero = none
     warp: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Genie mesh composite (anchor transitions); inactive = the affine composite.
+    genie: genie_warp.Warp = .{},
+    /// Per-edge alpha feather mask in raster-local logical coordinates (`rect` is owner border/
+    /// viewport box relative to `OffscreenLayer.x/y`, independent of +2pt pad or grid alignment).
+    edge_fade: img_renderer.EdgeFadeParams = .{},
     /// GPU retained: when this layer draws into a dedicated layer texture, record its stable_id.
     /// endOpacityLayer uses it to decide: mark content ready (retained) vs. return to pool
     /// (ordinary temp texture); never mix them up. Returning retained texture to pool lets others
@@ -342,6 +355,7 @@ pub const OffscreenLayer = struct {
     retained_id: u32 = opacity_layer.INVALID_SURFACE_ID,
     /// retained: sequence number of this layer's begin in prescan (damage-rect baseline writeback).
     retained_seq: usize = std.math.maxInt(usize),
+    retained_raster_key: u64 = 0,
     /// Physical pixels actually used by content. Texture allocated in 64px buckets (see
     /// bucketDimension); scale animation's ±1px frame jitter is needed for pool reuse hit.
     /// composite uses used/alloc to clip UVs; re-opening render pass must limit viewport/scissor to
@@ -367,6 +381,14 @@ pub const OffscreenLayer = struct {
 /// Mixing visibility into the type check creates a gap ("not an arc, so treat as fill_path") that
 /// is neither arc nor path; arc commands never carry path_geometry_ptr, so falling into the
 /// fill_path branch ends in a silent orelse return.
+/// A command's item type, whether the command is passed by value or by pointer.
+fn ItemType(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.child,
+        else => T,
+    };
+}
+
 pub fn isArcCommand(it: anytype) bool {
     return it.kind == .path and it.arc_outer_radius > 0;
 }
@@ -513,7 +535,7 @@ pub const RenderCommandEncoder = struct {
     /// parent clip pops incorrectly (push silent / pop unconditional = mismatch).
     clip_overflow_depth: u32 = 0,
     render_pass: ?*gpu.Backend.RenderPass = null,
-    /// CPU damage patch target (render/cpu_flat.zig): pending batches are
+    /// CPU damage patch target (gpu.Backend.cpu_flat): pending batches are
     /// rasterized on the CPU instead of submitted. Borrowed for one encode.
     cpu_flat_target: ?*anyopaque = null,
     /// With `cpu_flat_target`: check every batch is supported and drop it
@@ -550,6 +572,8 @@ pub const RenderCommandEncoder = struct {
     viewport_height: f32 = 0,
     scale: f32 = 1,
     main_destination_opaque: bool = false,
+    rect_occlusion_enabled: bool = false,
+    culled_rects: u32 = 0,
     text_backdrop: text_policy.Backdrop = .{},
     text_layers: text_policy.State = .{},
     frame_index: u64 = 0,
@@ -572,6 +596,11 @@ pub const RenderCommandEncoder = struct {
     /// normal && no transform/rotate; equivalent to not opening layer.
     opacity_mode_stack: [64]OpacityLayerMode = undefined,
     opacity_mode_depth: usize = 0,
+    /// Translation of opacity layers that fell back to direct drawing (the offscreen
+    /// allocation failed): their content is in source coordinates, so it is moved to where
+    /// the surface is presented. Part of offscreenOffset; saved per opacity mode entry.
+    opacity_fallback_offset: [2]f32 = .{ 0, 0 },
+    opacity_saved_offsets: [64][2]f32 = undefined,
     opacity_mode_overflow_depth: u32 = 0,
     /// GPU retained: on cache hit, **all content commands between begin..end skipped** (pixels
     /// already in texture); only do one composite draw at end.
@@ -714,6 +743,28 @@ pub const RenderCommandEncoder = struct {
         };
     }
 
+    /// In-place form of initWithImageAndIcon. The encoder is ~200 KB (clip stacks, offscreen
+    /// layer stack, damage scratch): returning it by value costs a stack slot of that size per
+    /// copy plus a memcpy each frame. Writing the literal through `self` initializes in place.
+    pub fn initWithImageAndIconInPlace(
+        self: *RenderCommandEncoder,
+        sdf_renderer: *SdfRenderer,
+        text_renderer: *TextRenderer,
+        image_renderer: *ImageRenderer,
+        icon_renderer: *IconRenderer,
+        offscreen_pool: *OffscreenTexturePool,
+        persistent: *PersistentGpuCache,
+    ) void {
+        self.* = .{
+            .sdf_renderer = sdf_renderer,
+            .text_renderer = text_renderer,
+            .image_renderer = image_renderer,
+            .icon_renderer = icon_renderer,
+            .offscreen_pool = offscreen_pool,
+            .persistent = persistent,
+        };
+    }
+
     /// Free encoder's lazily-allocated temporary GPU/path resources.
     ///
     /// RenderCommandEncoder often used as per-frame local value; if some frame hits path/blur/glass
@@ -757,7 +808,7 @@ pub const RenderCommandEncoder = struct {
         const opened_layer = self.offscreen_depth > 0;
         if (!opened_layer) self.glass_open_group = null;
         if (self.glass_quarter == null and !opened_layer) return;
-        const T = @TypeOf(it);
+        const T = ItemType(@TypeOf(it));
         var b: [4]f32 = if (comptime @hasField(T, "shadow2_blur") and @hasField(T, "glass_ptr") and @hasField(T, "path_geometry_ptr") and @hasField(T, "text_content"))
             paint_fp.inkWorldBounds(it)
         else
@@ -837,6 +888,7 @@ pub const RenderCommandEncoder = struct {
         self.glass_bank_scale = scale;
         self.glass_bank_extent = .{ width * scale, height * scale };
         self.opacity_mode_depth = 0;
+        self.opacity_fallback_offset = .{ 0, 0 };
         self.opacity_mode_overflow_depth = 0;
         self.retained_skip_depth = 0;
         self.retained_pending_depth = 0;
@@ -974,7 +1026,14 @@ pub const RenderCommandEncoder = struct {
         const skip = self.frame_damage_skip;
         defer self.frame_damage_skip = skip;
         if (first != 0 or self.frame_damage_scissor == null) self.frame_damage_skip = &.{};
-        try self.encodeCommands(cx.lowerForEncoderPaintTable()[first..]);
+        const commands = cx.lowerForEncoderPaintTable()[first..];
+        var mask: [rect_occlusion.capacity]bool = undefined;
+        const culled = if (self.rect_occlusion_enabled and first == 0 and self.frame_damage_scissor == null)
+            rect_occlusion.plan(commands, self.scale, &mask)
+        else
+            &.{};
+        self.culled_rects = 0;
+        try self.encodeCommandsWithCull(commands, culled);
         self.writebackLayerOutcomes(&cx.layer_tree);
     }
 
@@ -1107,7 +1166,12 @@ pub const RenderCommandEncoder = struct {
                         ox -= offscreen_x[idx];
                         oy -= offscreen_y[idx];
                     }
-                    const item_key = prewarmItemKey(it, prewarm_scales[@min(offscreen_depth, prewarm_scales.len - 1)]);
+                    // Plain top-level glyph masks use x phase, not vertical placement.
+                    // Spans, affine transforms and offscreen raster contexts retain
+                    // their complete geometry identity.
+                    const vertical_reuse = offscreen_depth == 0 and prewarm_layer_depth == 0 and
+                        it.text_spans == null and !it.use_draw_transform;
+                    const item_key = prewarmItemKey(it, prewarm_scales[@min(offscreen_depth, prewarm_scales.len - 1)], vertical_reuse, .{ self.viewport_width, self.viewport_height });
                     tr.prewarm_seen.put(tr.allocator, item_key, {}) catch {
                         seen_complete = false;
                     };
@@ -1168,8 +1232,9 @@ pub const RenderCommandEncoder = struct {
                         }
                         if (comptime @import("builtin").os.tag == .windows) {
                             const parent = prewarm_scales[offscreen_depth];
-                            const candidate = parent * opacity_layer.layerMagnification(it.use_draw_transform, it.draw_transform, it.geom.w, it.geom.h, it.draw_w, it.draw_h);
-                            prewarm_scales[offscreen_depth + 1] = if (computeOffscreenTextureSize(it.geom.w, it.geom.h, candidate, self.sdf_renderer.device.limits.max_texture_dimension_2d) != null) candidate else parent;
+                            const magnification = opacity_layer.rasterMagnification(opacity_layer.restScaleOf(it), it.use_draw_transform, it.draw_transform, it.geom.w, it.geom.h, it.draw_w, it.draw_h);
+                            const raster = opacity_layer.computeLayerRaster(parent, it.geom.w, it.geom.h, magnification, self.sdf_renderer.device.limits.max_texture_dimension_2d);
+                            prewarm_scales[offscreen_depth + 1] = if (raster) |r| r.scale else parent;
                         }
 
                         if (offscreen_depth < offscreen_x.len) {
@@ -1212,8 +1277,14 @@ pub const RenderCommandEncoder = struct {
     }
 
     /// Identity of a text item for the prewarm: everything that selects its glyphs (the
-    /// signature's per-item part; on Windows also its position, family and raster scale).
-    fn prewarmItemKey(it: anytype, raster_scale: f32) u64 {
+    /// signature's per-item part; Windows retains horizontal phase, family,
+    /// raster scale and viewport. Vertical placement and layout bounds do not
+    /// select masks for plain, top-level text; other contexts keep full geometry.
+    fn prewarmItemKey(it: anytype, raster_scale: f32, vertical_reuse: bool, viewport: [2]f32) u64 {
+        return prewarmItemKeyForPlatform(it, raster_scale, vertical_reuse, viewport, @import("builtin").os.tag == .windows);
+    }
+
+    fn prewarmItemKeyForPlatform(it: anytype, raster_scale: f32, vertical_reuse: bool, viewport: [2]f32, comptime windows: bool) u64 {
         var h = std.hash.Wyhash.init(0x7072_6577_61726d);
         h.update(it.text_content);
         var fixed: [12]u8 = undefined;
@@ -1223,8 +1294,12 @@ pub const RenderCommandEncoder = struct {
         @memcpy(fixed[7..11], std.mem.asBytes(&it.text_monospace_char_width));
         fixed[11] = it.text_raster_policy;
         h.update(&fixed);
-        if (comptime @import("builtin").os.tag == .windows) {
-            h.update(std.mem.asBytes(&it.geom));
+        if (comptime windows) {
+            h.update(std.mem.asBytes(&vertical_reuse));
+            if (vertical_reuse) {
+                const position = [3]f32{ it.geom.x, viewport[0], viewport[1] };
+                h.update(std.mem.asBytes(&position));
+            } else h.update(std.mem.asBytes(&it.geom));
             h.update(std.mem.asBytes(&it.text_font_family));
             h.update(std.mem.asBytes(&raster_scale));
         }
@@ -1236,6 +1311,10 @@ pub const RenderCommandEncoder = struct {
     /// 2. Build locally-sortable clusters between struct boundaries
     /// 3. Remaining commands take normal dispatch
     pub fn encodeCommands(self: *RenderCommandEncoder, commands: anytype) !void {
+        return self.encodeCommandsWithCull(commands, &.{});
+    }
+
+    fn encodeCommandsWithCull(self: *RenderCommandEncoder, commands: anytype, culled: []const bool) !void {
         self.blur_applied_count = 0;
         self.glass_probe_owner_count = 0;
         if (@import("zenit_environment").flag("ZENIT_DEBUG_CMDSTREAM")) {
@@ -1261,6 +1340,11 @@ pub const RenderCommandEncoder = struct {
         const skip = self.frame_damage_skip;
         var next_skip: usize = 0;
         while (i < commands.len) {
+            if (culled.len != 0 and culled[i]) {
+                self.culled_rects += 1;
+                i += 1;
+                continue;
+            }
             // Outside the damage scissor: nothing of it would reach the target.
             if (next_skip < skip.len and skip[next_skip][0] == i) {
                 // Keep the exclusive end address-sized even for a fixed array
@@ -1296,7 +1380,7 @@ pub const RenderCommandEncoder = struct {
             if (tok != .none) {
                 try self.flushLocalSortCluster(commands, &cluster);
                 self.dispatch_item = @ptrCast(&commands[i]);
-                try self.dispatchCommand(commands[i]);
+                try self.dispatchCommand(&commands[i]);
                 i += 1;
                 continue;
             }
@@ -1308,7 +1392,7 @@ pub const RenderCommandEncoder = struct {
                     const retry = cluster.tryAppend(commands, i);
                     if (retry != .none) {
                         self.dispatch_item = @ptrCast(&commands[i]);
-                        try self.dispatchCommand(commands[i]);
+                        try self.dispatchCommand(&commands[i]);
                     }
                 },
                 .capacity => {
@@ -1316,13 +1400,13 @@ pub const RenderCommandEncoder = struct {
                     const retry = cluster.tryAppend(commands, i);
                     if (retry != .none) {
                         self.dispatch_item = @ptrCast(&commands[i]);
-                        try self.dispatchCommand(commands[i]);
+                        try self.dispatchCommand(&commands[i]);
                     }
                 },
                 .unsortable => {
                     try self.flushLocalSortCluster(commands, &cluster);
                     self.dispatch_item = @ptrCast(&commands[i]);
-                    try self.dispatchCommand(commands[i]);
+                    try self.dispatchCommand(&commands[i]);
                 },
             }
             i += 1;
@@ -1347,7 +1431,15 @@ pub const RenderCommandEncoder = struct {
     /// (opacity/transform/draw_*) are **intentionally excluded**: they only affect compositing, and
     /// retained exists to save work when "content is unchanged, only transform/opacity changed".
     pub fn computeRetainedContentHashes(self: *RenderCommandEncoder, commands: anytype) void {
-        retained_plan.scan(self, commands);
+        retained_plan.scan(self, commands, self);
+    }
+
+    /// Pixel content revision of an image resource (null: unknown or external,
+    /// so an enclosing retained layer cannot be reused).
+    pub fn imageContentRevision(self: *const RenderCommandEncoder, handle: u64) ?u64 {
+        if (handle > std.math.maxInt(u32)) return null;
+        const renderer = self.image_renderer orelse return null;
+        return renderer.textureContentRevision(@intCast(handle));
     }
 
     /// Feed paint command's **pixel-affecting** fields into fingerprint. Overfeed OK (extra
@@ -1359,7 +1451,7 @@ pub const RenderCommandEncoder = struct {
         const dispatch_order = cluster.buildDispatchOrder(&dispatch_order_buf);
 
         for (dispatch_order) |index| {
-            try self.dispatchCommand(commands[index]);
+            try self.dispatchCommand(&commands[index]);
         }
         cluster.clear();
     }
@@ -1383,8 +1475,8 @@ pub const RenderCommandEncoder = struct {
         // beginOpacityLayer subtracts outer-layer accumulation before pushing (see
         // beginOpacityLayer's outer-local conversion).
         // Thus child paint's world coord minus accumulation = inner-surface-local.
-        var dx: f32 = -self.root_crop_origin[0];
-        var dy: f32 = -self.root_crop_origin[1];
+        var dx: f32 = -self.root_crop_origin[0] + self.opacity_fallback_offset[0];
+        var dy: f32 = -self.root_crop_origin[1] + self.opacity_fallback_offset[1];
         for (self.offscreen_stack[0..self.offscreen_depth]) |layer| {
             dx -= layer.x;
             dy -= layer.y;
@@ -1731,7 +1823,11 @@ pub const RenderCommandEncoder = struct {
         return state.allowsLCD(self.text_backdrop.any_opaque);
     }
 
+    /// `it` is a pointer to the command: a paint_table.DisplayItem is 512 B, and passing it by
+    /// value copied it once per command (and again into each by-value helper). Helpers below take
+    /// the pointer as `anytype` and read fields through it.
     fn dispatchCommand(self: *RenderCommandEncoder, it: anytype) !void {
+        comptime std.debug.assert(@typeInfo(@TypeOf(it)) == .pointer);
         const at_main_depth = self.offscreen_depth == 0;
         defer if (at_main_depth) self.noteGlassBankDirty(it);
         if (comptime @import("builtin").os.tag == .windows) {
@@ -2092,7 +2188,10 @@ pub const RenderCommandEncoder = struct {
                 }
             },
             .control => {
-                try self.dispatchControlKind(it);
+                // Out of line: the control arms carry KB-sized locals (glass group shapes,
+                // aligned layer items, clip polygons) that would otherwise grow the stack frame
+                // of every draw command.
+                try @call(.never_inline, dispatchControlKind, .{ self, it });
             },
         }
     }
@@ -2100,6 +2199,21 @@ pub const RenderCommandEncoder = struct {
     /// GPU retained hit composite finish (content pass skipped, composite cached texture once).
     fn compositeRetainedLayer(self: *RenderCommandEncoder) !void {
         try opacity_layer.compositeRetainedLayer(self);
+    }
+
+    /// Control tokens only — clips, opacity and blur layers — with no draw
+    /// paths: the Web DOM host runs zenit's glass pipeline this way while the
+    /// browser draws everything else (src/ui/web/glass.zig). Keeps the text,
+    /// path and image encoders out of that build.
+    pub fn encodeControlItems(self: *RenderCommandEncoder, commands: anytype) !void {
+        self.blur_applied_count = 0;
+        self.glass_probe_owner_count = 0;
+        defer self.dispatch_item = null;
+        for (commands) |*it| {
+            if (it.kind != .control) continue;
+            self.dispatch_item = @ptrCast(it);
+            try self.dispatchControlKind(it);
+        }
     }
 
     /// control kind dispatch (8 sub-kinds via control_kind enum)
@@ -2153,7 +2267,13 @@ pub const RenderCommandEncoder = struct {
                 if (mode == .isolated) try opacity_layer.endOpacityLayer(self);
             },
             .begin_opacity_layer => {
-                const aligned = opacity_layer.alignTranslationSurface(it, self.scale, self.offscreenOffset());
+                var aligned = opacity_layer.alignTranslationSurface(it.*, self.scale, self.offscreenOffset());
+                // A retained layer stays on the rect its texture holds across sub-texel noise
+                // (1/64 device pixel), so the raster key below does not change with it.
+                if (aligned.surface_stable_id != opacity_layer.INVALID_SURFACE_ID) {
+                    if (self.offscreen_pool.retainedGeometry(aligned.surface_stable_id)) |claimed|
+                        aligned = opacity_layer.holdRetainedGeometry(aligned, claimed, 1.0 / (64.0 * self.scale));
+                }
                 // A rounded layer composites its own rect (the mask) from the aligned texture.
                 const quad: [4]f32 = if (maxCornerRadius(it.radii) >= 0.5) opacity_layer.maskQuad(it, aligned) else .{ 0, 0, 0, 0 };
                 const content_seq = self.retained_begin_seq;
@@ -2164,9 +2284,12 @@ pub const RenderCommandEncoder = struct {
                     if (seq >= self.retained_hash_count) break :blk 0;
                     break :blk self.retained_hashes[seq];
                 };
-                // A changed pixel phase must invalidate retained pixels even
-                // when the allocation remains in the same size bucket.
-                content_hash = opacity_layer.rasterContentHash(content_hash, aligned.geom, self.scale);
+                // An anchor-transition picture is a frozen snapshot: its owner names the content
+                // with a version (new snapshot = new version) instead of the per-frame item hash,
+                // which shifts with ids and blob handles the frozen commands carry from the frame
+                // they were taken in (measured: re-rasters every few frames of an anchor flight).
+                if (opacity_layer.isTransitionSurface(aligned.surface_stable_id) and aligned.surface_content_version != 0)
+                    content_hash = std.hash.Wyhash.hash(0x7472616e73697431, std.mem.asBytes(&aligned.surface_content_version)) | 1;
                 const draw_x = if (std.math.isNan(aligned.draw_x)) aligned.geom.x else aligned.draw_x;
                 const draw_y = if (std.math.isNan(aligned.draw_y)) aligned.geom.y else aligned.draw_y;
                 const draw_w = if (std.math.isNan(aligned.draw_w)) aligned.geom.w else aligned.draw_w;
@@ -2183,58 +2306,108 @@ pub const RenderCommandEncoder = struct {
                 // A surface matrix maps local coordinates back to its envelope. Identity linear
                 // terms plus the envelope origin cancel the localization; opaque normal groups need
                 // no intermediate RT.
+                // Not while the surface is away from its rest pose: its content belongs on the
+                // rest grid (opacity_layer.alignTranslationSurface), and drawing it directly
+                // snapped it to the current one for that frame.
                 const identity_surface = gpu.is_direct3d and aligned.use_draw_transform and
                     aligned.draw_transform[0] == 1 and aligned.draw_transform[1] == 0 and
                     aligned.draw_transform[2] == 0 and aligned.draw_transform[3] == 1 and
-                    aligned.draw_transform[4] == aligned.geom.x and aligned.draw_transform[5] == aligned.geom.y;
+                    aligned.draw_transform[4] == aligned.geom.x and aligned.draw_transform[5] == aligned.geom.y and
+                    opacity_layer.atRestPose(it.*);
                 // A draw rect other than the source rect moves/scales the
                 // layer's pixels: that needs the offscreen copy even when
                 // opaque (a noop drew nested legacy layers at their source).
                 const same_rect = @abs(draw_x - aligned.geom.x) < 1e-3 and @abs(draw_y - aligned.geom.y) < 1e-3 and
                     @abs(draw_w - aligned.geom.w) < 1e-3 and @abs(draw_h - aligned.geom.h) < 1e-3;
                 const warp_active = aligned.warp[0] != 0 or aligned.warp[1] != 0;
+                const genie: genie_warp.Warp = if (comptime @hasField(@TypeOf(aligned), "genie")) aligned.genie else .{};
+                const genie_active = genie.isActive();
+                const edge_fade: img_renderer.EdgeFadeParams = blk: {
+                    if (comptime !@hasField(@TypeOf(aligned), "edge_fade")) break :blk .{};
+                    const ef = aligned.edge_fade.normalize();
+                    if (!ef.isActive()) break :blk .{};
+                    const raw_rect: [4]f32 = if (comptime @hasField(@TypeOf(it.*), "edge_fade_rect")) it.edge_fade_rect else .{ 0, 0, 0, 0 };
+                    const mr: [4]f32 = if (raw_rect[2] > 0 and raw_rect[3] > 0) raw_rect else .{ it.geom.x, it.geom.y, it.geom.w, it.geom.h };
+                    break :blk .{
+                        .rect = .{ mr[0] - aligned.geom.x, mr[1] - aligned.geom.y, mr[2], mr[3] },
+                        .width = ef.widths(),
+                        .clear = ef.clears(),
+                        .strength = ef.strengths(),
+                    };
+                };
+                const edge_fade_active = edge_fade.isActive();
+                // A mesh-composited genie layer never draws through draw_transform (that is the
+                // affine fallback of other backends): rasterize and cache its texture at the rest
+                // placement (scale 1), so the affine fallback does not set the mesh's raster scale.
+                if (genie_active and comptime gpu.backend_kind == .metal) {
+                    if (aligned.surface_rest_origin) |rest| aligned.draw_transform = .{ 1, 0, 0, 1, rest[0] + aligned.geom.x - it.geom.x, rest[1] + aligned.geom.y - it.geom.y };
+                }
                 const trivial = aligned.opacity >= 0.999 and
                     blend_mode_val == .normal and
                     !warp_active and
+                    !genie_active and
+                    !edge_fade_active and
                     (!aligned.use_draw_transform or identity_surface) and
                     (aligned.use_draw_transform or same_rect) and
                     aligned.rotate == 0 and
                     maxCornerRadius(aligned.radii) < 0.5;
                 if (trivial) {
                     self.pushOpacityMode(.noop);
-                } else switch (if (warp_active) opacity_layer.RetainedBegin.declined else try opacity_layer.tryBeginRetainedOpacityLayer(
-                    self,
-                    aligned.geom.x,
-                    aligned.geom.y,
-                    aligned.geom.w,
-                    aligned.geom.h,
-                    aligned.opacity,
-                    aligned.rotate,
-                    draw_x,
-                    draw_y,
-                    draw_w,
-                    draw_h,
-                    aligned.use_draw_transform,
-                    aligned.draw_transform,
-                    blend_mode_val,
-                    cornerRadiiArray(aligned.radii),
-                    aligned.surface_stable_id,
-                    content_hash,
-                    content_seq,
-                )) {
+                } else switch (retained: {
+                    if (warp_active or content_hash == 0 or aligned.surface_stable_id == opacity_layer.INVALID_SURFACE_ID or
+                        self.render_pass == null or self.gpu_command_encoder == null) break :retained .declined;
+                    const magnification = opacity_layer.rasterMagnification(opacity_layer.restScaleOf(aligned), aligned.use_draw_transform, aligned.draw_transform, aligned.geom.w, aligned.geom.h, draw_w, draw_h);
+                    const raster = opacity_layer.computeLayerRaster(self.scale, aligned.geom.w, aligned.geom.h, magnification, self.sdf_renderer.device.limits.max_texture_dimension_2d) orelse break :retained .declined;
+                    // A changed pixel grid invalidates retained pixels even in the same size bucket.
+                    const geometry = [4]f32{ aligned.geom.x, aligned.geom.y, aligned.geom.w, aligned.geom.h };
+                    const raster_key = opacity_layer.rasterContentHash(1, geometry, raster.scale);
+                    break :retained try opacity_layer.tryBeginRetainedOpacityLayer(
+                        self,
+                        geometry[0],
+                        geometry[1],
+                        geometry[2],
+                        geometry[3],
+                        aligned.opacity,
+                        aligned.rotate,
+                        draw_x,
+                        draw_y,
+                        draw_w,
+                        draw_h,
+                        aligned.use_draw_transform,
+                        aligned.draw_transform,
+                        blend_mode_val,
+                        cornerRadiiArray(aligned.radii),
+                        aligned.surface_stable_id,
+                        opacity_layer.rasterContentHash(content_hash, geometry, raster.scale),
+                        content_seq,
+                        raster,
+                        raster_key,
+                    );
+                }) {
                     // Hit: content pass fully skipped, end does one composite draw.
                     .hit => {
+                        if (opacity_layer.isTransitionSurface(aligned.surface_stable_id)) opacity_layer.transition_surface_stats.hits += 1;
                         self.retained_skip_depth = 1;
-                        if (self.retained_pending_depth > 0) self.retained_pending[self.retained_pending_depth - 1].quad = quad;
+                        if (self.retained_pending_depth > 0) {
+                            self.retained_pending[self.retained_pending_depth - 1].quad = quad;
+                            self.retained_pending[self.retained_pending_depth - 1].genie = genie;
+                            self.retained_pending[self.retained_pending_depth - 1].edge_fade = edge_fade;
+                        }
                     },
                     // retained already opened layer for us (draws to dedicated texture), encode
                     // content normally. **Must not call beginOpacityLayer again**, that stacks two
                     // layers.
                     .opened_for_repaint => {
+                        if (opacity_layer.isTransitionSurface(aligned.surface_stable_id)) opacity_layer.transition_surface_stats.rasters += 1;
                         self.pushOpacityMode(.layer);
-                        if (self.offscreen_depth > 0) self.offscreen_stack[self.offscreen_depth - 1].quad = quad;
+                        if (self.offscreen_depth > 0) {
+                            self.offscreen_stack[self.offscreen_depth - 1].quad = quad;
+                            self.offscreen_stack[self.offscreen_depth - 1].genie = genie;
+                            self.offscreen_stack[self.offscreen_depth - 1].edge_fade = edge_fade;
+                        }
                     },
                     .declined => {
+                        if (opacity_layer.isTransitionSurface(aligned.surface_stable_id)) opacity_layer.transition_surface_stats.uncached += 1;
                         const opened = try opacity_layer.beginOpacityLayer(
                             self,
                             aligned.geom.x,
@@ -2250,14 +2423,28 @@ pub const RenderCommandEncoder = struct {
                             aligned.use_draw_transform,
                             aligned.draw_transform,
                             blend_mode_val,
+                            opacity_layer.restScaleOf(aligned),
                         );
                         self.pushOpacityMode(if (opened) .layer else .noop);
+                        if (!opened) {
+                            // Direct fallback still loses group opacity, but a translated
+                            // surface must not paint its source-placed content at the source.
+                            const delta = opacity_layer.fallbackTranslation(aligned);
+                            self.opacity_fallback_offset[0] += delta[0];
+                            self.opacity_fallback_offset[1] += delta[1];
+                        }
                         if (opened and maxCornerRadius(aligned.radii) >= 0.5 and self.offscreen_depth > 0) {
                             self.offscreen_stack[self.offscreen_depth - 1].corner_radii = cornerRadiiArray(aligned.radii);
                             self.offscreen_stack[self.offscreen_depth - 1].quad = quad;
                         }
                         if (opened and warp_active and self.offscreen_depth > 0) {
                             self.offscreen_stack[self.offscreen_depth - 1].warp = aligned.warp;
+                        }
+                        if (opened and genie_active and self.offscreen_depth > 0) {
+                            self.offscreen_stack[self.offscreen_depth - 1].genie = genie;
+                        }
+                        if (opened and edge_fade_active and self.offscreen_depth > 0) {
+                            self.offscreen_stack[self.offscreen_depth - 1].edge_fade = edge_fade;
                         }
                     },
                 }
@@ -2302,7 +2489,7 @@ pub const RenderCommandEncoder = struct {
                     // Same pixel-grid alignment as an opacity layer: a fractional surface origin
                     // would composite the whole clipped subtree (text, borders, icons) through a
                     // bilinear half-pixel resample. The mask keeps the original rect (quad).
-                    const aligned = opacity_layer.alignTranslationSurface(it, self.scale, self.offscreenOffset());
+                    const aligned = opacity_layer.alignTranslationSurface(it.*, self.scale, self.offscreenOffset());
                     const quad = opacity_layer.maskQuad(it, aligned);
                     const draw_x = if (std.math.isNan(aligned.draw_x)) aligned.geom.x else aligned.draw_x;
                     const draw_y = if (std.math.isNan(aligned.draw_y)) aligned.geom.y else aligned.draw_y;
@@ -2323,6 +2510,7 @@ pub const RenderCommandEncoder = struct {
                         aligned.use_draw_transform,
                         aligned.draw_transform,
                         .normal,
+                        opacity_layer.restScaleOf(aligned),
                     );
                     if (opened and self.offscreen_depth > 0) {
                         self.offscreen_stack[self.offscreen_depth - 1].corner_radii = cornerRadiiArray(it.radii);
@@ -2357,7 +2545,7 @@ pub const RenderCommandEncoder = struct {
                 const draw_h = if (std.math.isNan(it.draw_h)) it.geom.h else it.draw_h;
                 // test mock item lacks this field, @hasField guard (production PaintItem always
                 // has).
-                const glass_owner: u32 = if (@hasField(@TypeOf(it), "glass_owner_id")) it.glass_owner_id else std.math.maxInt(u32);
+                const glass_owner: u32 = if (@hasField(ItemType(@TypeOf(it)), "glass_owner_id")) it.glass_owner_id else std.math.maxInt(u32);
                 // Same owner composites backdrop once per frame (see blur_applied_owners comment).
                 if (glass_owner != std.math.maxInt(u32)) {
                     for (self.blur_applied_owners[0..self.blur_applied_count]) |applied| {
@@ -2485,6 +2673,7 @@ pub const RenderCommandEncoder = struct {
                     .knob_rim_light = g.knob_rim_light,
                     .a11y = g.a11y,
                     .capture_clamp = g.capture_clamp,
+                    .capture_source = backdrop_blur.CaptureSource.from(g.capture_source),
                     .native_chroma_profile = .{ g.native_chroma_fine_slope, g.native_chroma_fine_curve, g.native_chroma_coarse_slope, g.native_chroma_coarse_curve },
                     .native_tint_response = .{ g.native_tint_mode, g.native_tint_dark, g.native_tint_chroma_base, g.native_tint_chroma_slope },
                     .blur_gradient_direction = @floatFromInt(g.blur_gradient_direction),
@@ -2492,6 +2681,9 @@ pub const RenderCommandEncoder = struct {
                     .blur_gradient_stop_pos = g.blur_gradient_stop_pos,
                     .blur_gradient_stop_str = g.blur_gradient_stop_str,
                     .blur_gradient_stop_count = @floatFromInt(g.blur_gradient_stop_count),
+                    .blur_gradient_progressive = g.blur_gradient_progressive,
+                    .thin_film = g.thin_film,
+                    .edge_line = g.edge_line,
                     .draw_x = draw_x,
                     .draw_y = draw_y,
                     .draw_w = draw_w,
@@ -2693,10 +2885,14 @@ pub const RenderCommandEncoder = struct {
     /// Flush all first, start new batch. Cost: SDF-image/icon interleave fragments batches; correct
     /// first, fast later (downstream app).
     /// CPU patch counterpart of the GPU flush sequence sdf, image, icon, text
-    /// (render/cpu_flat.zig); images cannot be drawn on the CPU.
+    /// (gpu.Backend.cpu_flat, Metal only); images cannot be drawn on the CPU.
     fn cpuFlushRenderers(self: *RenderCommandEncoder, target: *anyopaque, sdf_too: bool, image_too: bool, text_too: bool) !void {
-        const cpu = @import("cpu_flat.zig");
-        const raster = !self.cpu_flat_validate_only;
+        if (self.cpu_flat_validate_only) return self.cpuFlushRenderersAs(false, target, sdf_too, image_too, text_too);
+        return self.cpuFlushRenderersAs(true, target, sdf_too, image_too, text_too);
+    }
+
+    fn cpuFlushRenderersAs(self: *RenderCommandEncoder, comptime raster: bool, target: *anyopaque, sdf_too: bool, image_too: bool, text_too: bool) !void {
+        const cpu = gpu.Backend.cpu_flat;
         if (sdf_too) try cpu.flushSdf(target, self.sdf_renderer, raster);
         if (image_too) if (self.image_renderer) |ir| if (ir.instances.items.len > 0) return error.CpuFlatUnsupportedImage;
         try cpu.flushIcons(target, self.icon_renderer, raster);
@@ -2767,7 +2963,10 @@ pub const RenderCommandEncoder = struct {
     fn flushIfIconPending(self: *RenderCommandEncoder) !void {
         if (self.icon_renderer) |ir| {
             if (ir.instances.items.len > 0) {
-                if (comptime gpu.backend_kind == .metal) if (self.cpu_flat_target) |target| return @import("cpu_flat.zig").flushIcons(target, self.icon_renderer, !self.cpu_flat_validate_only);
+                if (comptime gpu.backend_kind == .metal) if (self.cpu_flat_target) |target| return if (self.cpu_flat_validate_only)
+                    gpu.Backend.cpu_flat.flushIcons(target, self.icon_renderer, false)
+                else
+                    gpu.Backend.cpu_flat.flushIcons(target, self.icon_renderer, true);
                 if (self.render_pass) |rp| ir.flush(rp) catch |err| self.noteFlushDropped("icon", err);
             }
         }
@@ -3283,6 +3482,7 @@ pub const RenderCommandEncoder = struct {
             false,
             aligned.draw_transform,
             .normal,
+            null,
         );
         return if (opened) .opened else .unavailable;
     }
@@ -3313,6 +3513,7 @@ pub const RenderCommandEncoder = struct {
 
     fn pushOpacityMode(self: *RenderCommandEncoder, mode: OpacityLayerMode) void {
         if (self.opacity_mode_depth >= self.opacity_mode_stack.len) return;
+        self.opacity_saved_offsets[self.opacity_mode_depth] = self.opacity_fallback_offset;
         self.opacity_mode_stack[self.opacity_mode_depth] = mode;
         self.opacity_mode_depth += 1;
     }
@@ -3320,7 +3521,30 @@ pub const RenderCommandEncoder = struct {
     fn popOpacityMode(self: *RenderCommandEncoder) ?OpacityLayerMode {
         if (self.opacity_mode_depth == 0) return null;
         self.opacity_mode_depth -= 1;
+        self.opacity_fallback_offset = self.opacity_saved_offsets[self.opacity_mode_depth];
         return self.opacity_mode_stack[self.opacity_mode_depth];
+    }
+
+    test "opacity fallback translation scopes restore across nesting and real targets" {
+        var enc = RenderCommandEncoder.init(undefined, undefined, undefined, undefined);
+        enc.root_crop_origin = .{ 20, 40 };
+        enc.pushOpacityMode(.noop);
+        enc.opacity_fallback_offset = .{ 400, 350 };
+        try std.testing.expectEqual([2]f32{ 380, 310 }, enc.offscreenOffset());
+        enc.pushOpacityMode(.noop);
+        enc.opacity_fallback_offset[0] += 10;
+        try std.testing.expectEqual([2]f32{ 390, 310 }, enc.offscreenOffset());
+        _ = enc.popOpacityMode();
+        try std.testing.expectEqual([2]f32{ 380, 310 }, enc.offscreenOffset());
+        // A real nested target stores its origin in parent-local coordinates.
+        enc.offscreen_stack[0] = undefined;
+        enc.offscreen_stack[0].x = 5 + 380;
+        enc.offscreen_stack[0].y = 7 + 310;
+        enc.offscreen_depth = 1;
+        try std.testing.expectEqual([2]f32{ -5, -7 }, enc.offscreenOffset());
+        enc.offscreen_depth = 0;
+        _ = enc.popOpacityMode();
+        try std.testing.expectEqual([2]f32{ -20, -40 }, enc.offscreenOffset());
     }
 
     /// Sync text renderer's horizontal clip range from current clip stack
@@ -3396,4 +3620,41 @@ test "non-Windows prewarm skips scrolling while Windows keys raster phases" {
     } else try std.testing.expectEqual(original, moved);
     items[0].text_font_size = 20;
     try std.testing.expect(moved != RenderCommandEncoder.prewarmSignature(&items));
+}
+
+test "Windows plain prewarm identity ignores vertical motion but preserves raster dependencies" {
+    const Item = struct {
+        text_content: []const u8 = "Vertical 中A",
+        geom: struct { x: f32 = 8, y: f32 = 4, w: f32 = 100, h: f32 = 20 } = .{},
+        text_font_family: u16 = 0,
+        text_font_size: f32 = 16,
+        text_font_weight: u16 = 400,
+        text_font_flags: u8 = 0,
+        text_monospace_char_width: f32 = 0,
+        text_raster_policy: u8 = 0,
+    };
+    const key = RenderCommandEncoder.prewarmItemKeyForPlatform;
+    const original: Item = .{};
+    const viewport = [2]f32{ 256, 128 };
+    const plain = key(original, 2, true, viewport, true);
+    var moved = original;
+    moved.geom.y = 31.75;
+    moved.geom.w = 120;
+    moved.geom.h = 40;
+    try std.testing.expectEqual(plain, key(moved, 2, true, viewport, true));
+    try std.testing.expect(key(original, 2, false, viewport, true) != key(moved, 2, false, viewport, true));
+    try std.testing.expect(plain != key(original, 2, false, viewport, true));
+    try std.testing.expect(plain != key(original, 1.5, true, viewport, true));
+    try std.testing.expect(plain != key(original, 2, true, .{ 512, 128 }, true));
+    inline for (.{ "text_font_size", "text_font_weight", "text_font_family", "text_font_flags", "text_monospace_char_width", "text_raster_policy" }) |field| {
+        var changed = original;
+        @field(changed, field) += 1;
+        try std.testing.expect(plain != key(changed, 2, true, viewport, true));
+    }
+    moved = original;
+    moved.geom.x += 0.25;
+    try std.testing.expect(plain != key(moved, 2, true, viewport, true));
+    moved = original;
+    moved.text_content = "Other text";
+    try std.testing.expect(plain != key(moved, 2, true, viewport, true));
 }

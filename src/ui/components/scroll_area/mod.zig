@@ -12,8 +12,8 @@
 ///   - Momentum overscroll directly triggers rubber band + exponential decay to zero
 /// - Content size auto-adaptation
 const std = @import("std");
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -23,8 +23,8 @@ const ComputedRect = core.ComputedRect;
 const theme = core.theme;
 const Padding = core.Padding;
 const HitProxySpec = core.HitProxySpec;
-const physics = @import("../../physics.zig");
-const Scope = @import("../../reactive.zig").Scope;
+const physics = @import("core").internal.physics;
+const Scope = @import("core").internal.reactive.Scope;
 
 // Submodules
 pub const debug = @import("debug.zig");
@@ -35,6 +35,9 @@ pub const scroll_physics = @import("physics.zig");
 
 // Re-exports, keep external API unchanged
 pub const ScrollDirection = state_mod.ScrollDirection;
+pub const OverscrollBehavior = state_mod.OverscrollBehavior;
+pub const ScrollbarVisibility = state_mod.ScrollbarVisibility;
+pub const ScrollbarGutter = state_mod.ScrollbarGutter;
 pub const ScrollbarVisual = state_mod.ScrollbarVisual;
 pub const ScrollbarAxisMetrics = state_mod.ScrollbarAxisMetrics;
 pub const ScrollState = state_mod.ScrollState;
@@ -71,13 +74,82 @@ pub const ScrollAreaProps = struct {
     rubber_band_y: bool = true,
     /// Enable rubber band (jelly rebound) effect for horizontal direction
     rubber_band_x: bool = true,
+    /// Nested scrolling at the vertical edges (Yix `overscrollY={.contain}`; CSS
+    /// `overscroll-behavior-y`): `.auto` hands input that would carry this area past an edge on to
+    /// the enclosing ScrollArea (scroll chaining); `.contain` keeps it here (a wheel stops at the
+    /// edge, a gesture and its momentum rubber-band here) while this area has something to scroll,
+    /// and lets it through when it has not. See `OverscrollBehavior`.
+    overscroll_y: OverscrollBehavior = .auto,
+    /// Horizontal counterpart of `overscroll_y` (Yix `overscrollX`).
+    overscroll_x: OverscrollBehavior = .auto,
+    /// When the thumbs show (Yix `scrollbars={.always}`): `.auto` while scrolling / hovering, then
+    /// fade; `.always` also at rest for an axis whose content overflows. See `ScrollbarVisibility`.
+    scrollbars: ScrollbarVisibility = .auto,
+    /// Reserve space beside the scrolling viewport for the scrollbar interaction bands
+    /// (Yix `scrollbarGutter={.stable}`). See `ScrollbarGutter`.
+    scrollbar_gutter: ScrollbarGutter = .none,
+    /// Vertical scroll offset as a controlled value (Yix `scrollY={…}`; see offset_binding.zig).
+    /// - literal (default 0): initial offset, applied once the area is laid out;
+    /// - `*Signal(f32)`: two-way — writing the signal scrolls there, scrolling writes it;
+    /// - read-only source + `on_scroll_y_change` (`ui.split`): the owner (view-model) keeps the
+    ///   offset, e.g. one per page, and the area restores it on remount;
+    /// - read-only source alone: follows the source's changes, never reports.
+    /// A write is applied at the next before-render pass in which the area has a layout (never
+    /// against stale or zero extents), clamped to [0, max]; it cancels momentum / bounce on the
+    /// axis and wins over user scrolling of the same frame. Scrolling reports the settled offset
+    /// (never the rubber-band displacement) at most once per frame, only when it changed.
+    scroll_y: Model(f32) = .{ .local = 0 },
+    /// Horizontal counterpart of `scroll_y` (Yix `scrollX={…}`).
+    scroll_x: Model(f32) = .{ .local = 0 },
+    /// Settled vertical offset changed (Yix `onScrollYChange`); with a read-only `scroll_y`
+    /// it becomes the split write.
+    on_scroll_y_change: ?core.Handler(f32) = null,
+    on_scroll_x_change: ?core.Handler(f32) = null,
+    /// Scroll edge effect (Yix `scrollEdge={.{ .edge = .top, .height = 52 }}`; AppKit / UIKit
+    /// `UIScrollEdgeEffect`): a progressive blur band over the viewport edge, bound to this
+    /// area's own scroll state, that appears as content scrolls under it. null = none.
+    scroll_edge: ?ScrollEdgeEffect = null,
 };
+
+/// `ScrollAreaProps.scroll_edge`: a `.blur_only` `W.GlassBox` laid over the viewport edge (above
+/// the content, below the scrollbars, hit-transparent) with `scroll_edge` bound to the area's
+/// `ScrollState`. At rest (offset 0 on that edge) it is invisible; strength ramps with the
+/// distance scrolled past the edge.
+pub const ScrollEdgeEffect = struct {
+    edge: glass_box.ScrollEdge = .top,
+    /// `.soft` fades the blur out across `fade_width`; `.hard` is uniform over the band.
+    style: glass_box.ScrollEdgeStyle = .automatic,
+    /// Band thickness from the edge (pt): the header / toolbar height it sits under.
+    height: f32 = 52,
+    /// Soft fade length (pt) at the band's inner side.
+    fade_width: f32 = 32,
+    /// `.soft` only: length (pt) from the edge held at full blur before the fade starts — the
+    /// part of the band a floating header covers (CSS `blur 0%, blur <hold>, none <hold +
+    /// fade_width>`). 0 = the fade starts at the edge.
+    hold: f32 = 0,
+    /// Scroll distance (pt) for full strength.
+    ramp_distance: f32 = 28,
+    max_strength: f32 = 0.9,
+    blur_radius: f32 = 15.5,
+};
+const glass_box = @import("../glass_box/mod.zig");
+const Model = @import("core").internal.reactive.Model;
+const offset_binding = @import("offset_binding.zig");
 
 /// ScrollArea mount return value
 pub const ScrollAreaResult = struct {
     container: *Node,
     content: *Node,
     state: *ScrollState,
+    /// The scroll edge band (`ScrollAreaProps.scroll_edge`), else null.
+    scroll_edge: ?*Node = null,
+
+    pub const public_parts = .{
+        .container = core.PartAccess{ .test_id = true, .style = true },
+        .content = core.PartAccess{ .test_id = true, .style = true, .a11y = true, .window_region = true },
+        .scroll_edge = core.PartAccess{ .test_id = true, .style = true },
+    };
+
     /// `ui.view` integration (see src/ui/view_parts.zig).
     pub fn viewParts(self: ScrollAreaResult) core.ViewParts {
         return .{ .root = self.container, .slot = self.content };
@@ -99,8 +171,52 @@ fn a11yScrollIntoView(scroll: *Node, target: *Node) bool {
     return ev_ctx.state.scroll_y != before_y or ev_ctx.state.scroll_x != before_x;
 }
 
+/// Web DOM host: the browser scrolls the container natively (overflow:auto); the DOM
+/// offset is the content's visual offset, -translate.
+fn hostScrollQuery(container: *const Node) ?core.HostScroll {
+    if (container.behavior.events.on_event != scrollEventHandler) return null;
+    const ev_ctx: *ScrollEventCtx = @ptrCast(@alignCast(container.behavior.events.event_context orelse return null));
+    const content = ev_ctx.content orelse return null;
+    return .{
+        .content = content,
+        .x = -content.style.translate_x,
+        .y = -content.style.translate_y,
+        .axis_x = ev_ctx.direction != .vertical,
+        .axis_y = ev_ctx.direction != .horizontal,
+    };
+}
+
+/// The browser scrolled the container to (x, y) (DOM offsets): fold it into the
+/// ScrollState like a programmatic scroll and flash the scrollbar. Returns whether
+/// anything moved.
+fn hostScrollSet(container: *Node, x: f32, y: f32) bool {
+    if (container.behavior.events.on_event != scrollEventHandler) return false;
+    const ev_ctx: *ScrollEventCtx = @ptrCast(@alignCast(container.behavior.events.event_context orelse return false));
+    const content = ev_ctx.content orelse return false;
+    const state = ev_ctx.state;
+    // Keep viewport/content metrics current (the wheel path refreshes them per event).
+    state_mod.refreshExtents(state, container, content);
+    // The browser reports whole pixels: within 1px of the end is the end (else a fractional
+    // maximum is never reached and the end fade stays on; an echo of our own snapped offset
+    // must not pull it back).
+    const max_y = state.maxScrollY();
+    const max_x = state.maxScrollX();
+    const ty = if (max_y > 0 and y >= max_y - 1) max_y else y;
+    const tx = if (max_x > 0 and x >= max_x - 1) max_x else x;
+    const dy = ty - -content.style.translate_y;
+    const dx = tx - -content.style.translate_x;
+    const move_y = ev_ctx.direction != .horizontal and @abs(dy) >= 0.01;
+    const move_x = ev_ctx.direction != .vertical and @abs(dx) >= 0.01;
+    if (move_y) setScrollY(state, content, state.scroll_y + dy);
+    if (move_x) setScrollX(state, content, state.scroll_x + dx);
+    if (!move_y and !move_x) return false;
+    state.onScrollActivityAxes(move_y, move_x);
+    container.markRenderDirty();
+    return true;
+}
+
 pub fn ScrollArea(props: anytype) ScrollAreaBuilder {
-    return .{ .props = @import("../../reactive.zig").props.coerce(ScrollAreaProps, props) };
+    return .{ .props = @import("core").internal.reactive.props.coerce(ScrollAreaProps, props) };
 }
 
 pub const ScrollAreaBuilder = struct {
@@ -113,6 +229,8 @@ pub const ScrollAreaBuilder = struct {
 
 fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
     core.a11y_scroll_into_view_hook = &a11yScrollIntoView;
+    core.host_scroll_query_hook = &hostScrollQuery;
+    core.host_scroll_set_hook = &hostScrollSet;
     {
         const my_scope = try scope.childScope();
         var scope_bound = false;
@@ -123,8 +241,10 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
         // Outer container: fixed size + overflow_hidden
         // ScrollArea container defaults to grow (fill parent); explicit size uses px
         var container_style = BoxStyle{
-            .direction = .column,
-            .overflow_hidden = true,
+            // A horizontal or both-direction area lays its content out along x: the content keeps
+            // at least its own width (no shrink to the viewport) and overflows sideways.
+            .direction = if (p.direction == .vertical) .column else .row,
+            .overflow = if (p.scrollbars == .always) .scroll else .auto,
             .background = p.background,
             .padding = p.padding,
             .width = .{ .grow = .{} },
@@ -138,22 +258,27 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
         const Parts = struct { content: *Node = undefined, bar_v: *Node = undefined, bar_h: *Node = undefined, track_v: *Node = undefined, track_h: *Node = undefined };
         var parts: Parts = .{};
         const bar_radius = ScrollbarVisual.idle_thickness / 2;
-        const container = try view.render(my_scope, cx, view.box(.{ .style = container_style, .tag = .scroll }, .{
-            // Inner content container. will_change_transform -> compositor_plan auto-promotes
-            // scroll content.
-            // Matrix #3: scroll = modify promoted layer transform, no repaint of paint chunks.
-            view.capture(&parts.content, view.box(.{ .style = BoxStyle{
-                .direction = .column,
-                .width = .{ .grow = .{} },
-                .height = .{ .fit = .{} },
-                .will_change_transform = true,
-            } }, {})),
-            view.capture(&parts.track_v, view.box(.{ .hit_test = false, .style = .{ .position = .absolute, .width = 0, .height = 0 } }, {})),
-            view.capture(&parts.track_h, view.box(.{ .hit_test = false, .style = .{ .position = .absolute, .width = 0, .height = 0 } }, {})),
+        // Thumbs/tracks: absolute at the padding-box origin; the per-frame hook moves the insets.
+        const bar_origin: core.Inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 } };
+        // The content box spans what it scrolls. Both-axis content grows from a
+        // max-content basis, with the viewport width as its minimum. Its transform is promoted
+        // so scrolling does not repaint its paint chunks.
+        const content_view = view.capture(&parts.content, view.box(.{ .style = BoxStyle{
+            .direction = .column,
+            .width = if (p.direction == .horizontal) .{ .fit = .{} } else .{ .grow = .{} },
+            .height = .{ .fit = .{} },
+            .flex_shrink = if (p.direction == .vertical) 1 else 0,
+            .align_self = if (p.direction == .both) .start else null,
+            .will_change_transform = true,
+        } }, {}));
+        const bars = .{
+            view.capture(&parts.track_v, view.box(.{ .hit_test = false, .style = .{ .position = .absolute, .inset = bar_origin, .width = 0, .height = 0 } }, {})),
+            view.capture(&parts.track_h, view.box(.{ .hit_test = false, .style = .{ .position = .absolute, .inset = bar_origin, .width = 0, .height = 0 } }, {})),
             view.capture(&parts.bar_v, view.box(.{ .style = BoxStyle{
                 .width = .{ .px = ScrollbarVisual.idle_thickness },
                 .height = .{ .px = ScrollbarVisual.min_length },
                 .position = .absolute,
+                .inset = bar_origin,
                 .background = Color.TRANSPARENT,
                 .border = .{ .radius = bar_radius },
                 .hit_shape = .{ .rounded_rect = bar_radius },
@@ -163,14 +288,36 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
                 .width = .{ .px = ScrollbarVisual.min_length },
                 .height = .{ .px = ScrollbarVisual.idle_thickness },
                 .position = .absolute,
+                .inset = bar_origin,
                 .background = Color.TRANSPARENT,
                 .border = .{ .radius = bar_radius },
                 .hit_shape = .{ .rounded_rect = bar_radius },
                 .clip_shape = .{ .rounded_rect = bar_radius },
             } }, {})),
-        }));
+        };
+        // Reserve space in the layout of a private clipping viewport. Applying a style to the
+        // area or its content cannot replace the gutter. The browser owns the DOM scrollport.
+        const stable_gutter = p.scrollbar_gutter == .stable and !@import("zenit_environment").web_host;
+        const gutter: Padding = if (stable_gutter) .{
+            .right = if (p.direction != .horizontal) ScrollbarVisual.interaction_band else 0,
+            .bottom = if (p.direction != .vertical) ScrollbarVisual.interaction_band else 0,
+        } else .ZERO;
+        const root = .{ .style = container_style, .tag = .scroll };
+        const container = if (stable_gutter) try view.render(my_scope, cx, view.box(root, .{
+            view.box(.{
+                .style = BoxStyle{
+                    .direction = container_style.direction,
+                    .width = .{ .grow = .{} },
+                    .height = .{ .grow = .{} },
+                    .min_width = 0,
+                    .min_height = 0,
+                    .margin = gutter,
+                    .overflow = if (p.scrollbars == .always) .scroll else .auto,
+                },
+            }, content_view),
+        } ++ bars)) else try view.render(my_scope, cx, view.box(root, .{content_view} ++ bars));
         errdefer cx.freeNode(container);
-        container.meta.ownership.meta.component_name = "ScrollArea";
+        container.component_name = "ScrollArea";
         // Below the container the scrollbar hook only moves `content` (translate), flips its
         // linear-text state (part of the cache stamps) and repaints thumbs / tracks with a
         // render-dirty mark on change (scrollbar.syncBar*), so the scrolled content stays
@@ -185,10 +332,10 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
         content.behavior.interaction.hit_layer = true;
         const scrollbar_v = parts.bar_v;
         const scrollbar_h = parts.bar_h;
-        for ([_]*Node{ scrollbar_v, scrollbar_h }) |bar| {
-            bar.frame_state.state_bits.flags.inspectable = false;
-            bar.setHitProxyProvider(scrollbarHitProxyProvider, null);
-        }
+        scrollbar_v.frame_state.state_bits.flags.inspectable = false;
+        scrollbar_h.frame_state.state_bits.flags.inspectable = false;
+        scrollbar_v.setHitProxyProvider(thumbHitProxies(.vertical), null);
+        scrollbar_h.setHitProxyProvider(thumbHitProxies(.horizontal), null);
 
         // Scope allocates ScrollState (retain mode: nodes not rebuilt, state lives with scope)
         const state = blk: {
@@ -205,15 +352,20 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
         };
         container.addDebugState(@ptrCast(state));
 
+        state.window_scale = &cx.window_scale;
         if (p.content_height) |ch| state.content_height = ch;
         if (p.content_width) |cw| state.content_width = cw;
         state.rubber_band_y_enabled = p.rubber_band_y;
         state.rubber_band_x_enabled = p.rubber_band_x;
+        if (p.scrollbars == .always) {
+            if (p.direction != .horizontal) state.scrollbar_fade.persistent = true;
+            if (p.direction != .vertical) state.scrollbar_fade_h.persistent = true;
+        }
         if (p.height) |h| {
-            if (state.viewport_height == 0) state.viewport_height = @max(0, h - container.style.contentInsets().vertical());
+            if (state.viewport_height == 0) state.viewport_height = @max(0, h - container.style.contentInsets().vertical() - gutter.vertical());
         }
         if (p.width) |w| {
-            if (state.viewport_width == 0) state.viewport_width = @max(0, w - container.style.contentInsets().horizontal());
+            if (state.viewport_width == 0) state.viewport_width = @max(0, w - container.style.contentInsets().horizontal() - gutter.horizontal());
         }
 
         // Node on_cleanup relay cell: must outlive my_scope (see ScrollCtxCell),
@@ -250,6 +402,7 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
             event_ctx.* = ScrollEventCtx{
                 .persist_key = p.persist_key,
                 .state = state,
+                .snapped_scale = cx.window_scale,
                 .cell = cell,
                 .content = content,
                 .container = container,
@@ -260,6 +413,8 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
                 .cx = cx,
                 .scroll_speed = p.scroll_speed,
                 .direction = p.direction,
+                .overscroll_y = p.overscroll_y,
+                .overscroll_x = p.overscroll_x,
                 .scrollbar_thumb = cx.tokens.tokens.color.scrollbar_thumb,
             };
             try my_scope.registerResource(@ptrCast(event_ctx), struct {
@@ -275,6 +430,7 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
             break :blk event_ctx;
         };
         cell.ctx = event_ctx;
+        _ = try offset_binding.install(my_scope, event_ctx, p.scroll_y, p.scroll_x, p.on_scroll_y_change, p.on_scroll_x_change);
         // Node may outlive scope.dispose() for one reuse cycle (e.g., VirtualList slot rebind).
         // Unbind event_ctx-based hooks/handlers before freeing ScrollEventCtx to avoid dangling
         // pointers.
@@ -287,14 +443,18 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
             .both => .both,
         };
         container.meta.per_frame.hooks.before_render.main = scrollbarBeforeRender;
+        // Extents and the clamp follow every finished layout pass, on screen or not.
+        container.setLayoutObserver(scrollAreaAfterLayout, null);
 
         // Scrollbar attaches its own handler for hitTest hit + drag interaction handling
         scrollbar_v.behavior.events.on_event = scrollbarEventHandler;
         scrollbar_v.behavior.events.event_context = event_ctx;
+        scrollbar_v.setCursor(.grab);
 
         // Horizontal scrollbar attaches handler
         scrollbar_h.behavior.events.on_event = scrollbarHEventHandler;
         scrollbar_h.behavior.events.event_context = event_ctx;
+        scrollbar_h.setCursor(.grab);
 
         // Reverse: node freed before scope (e.g., ancestor freeNode releases container children,
         // but
@@ -319,8 +479,8 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
         // Write real scroll_id to InteractionTable for layerize's PromotionHint to recognize.
         // ScrollArea state also holds scroll_id for updateScrollOffset during scroll.
         if (container.element_id_raw != 0xFFFFFFFF) {
-            const cx_core = @import("../../core.zig");
-            const property_tree_mod = @import("../../core/property_tree.zig");
+            const cx_core = @import("core").ui_core;
+            const property_tree_mod = @import("core").internal.property_tree;
             const eid = cx_core.world.ElementId.fromRaw(container.element_id_raw);
 
             const w_size: f32 = if (p.width) |w| w else 0;
@@ -344,8 +504,52 @@ fn mountImpl(props: ScrollAreaProps, scope: *Scope, cx: *Cx) !ScrollAreaResult {
             state.world_ref = @ptrCast(&cx.world);
         }
 
-        return .{ .container = container, .content = content, .state = state };
+        const viewport_child = if (stable_gutter) content.parent.? else content;
+        const edge_node: ?*Node = if (p.scroll_edge) |se| try mountScrollEdge(my_scope, cx, container, viewport_child, state, se) else null;
+        return .{ .container = container, .content = content, .state = state, .scroll_edge = edge_node };
     }
+}
+
+/// The scroll edge band, inserted right after the content (scrollbars stay on top).
+fn mountScrollEdge(scope: *Scope, cx: *Cx, container: *Node, viewport_child: *Node, state: *ScrollState, se: ScrollEdgeEffect) !*Node {
+    const a = cx.allocator;
+    const horizontal_band = se.edge == .top or se.edge == .bottom;
+    const band = try glass_box.GlassBox(.{
+        .shape = .{ .rounded = 0 },
+        .material = .blur_only,
+        .blur_radius = se.blur_radius,
+        .drop_shadow = false,
+        .padding = Padding.all(0),
+        .body_gap = 0,
+        .scroll_edge = .{
+            .scroll = state,
+            .edge = se.edge,
+            .style = se.style,
+            .fade_width = se.fade_width,
+            .hold = se.hold,
+            .ramp_distance = se.ramp_distance,
+            .max_strength = se.max_strength,
+        },
+    }).mount(scope, cx);
+    errdefer cx.freeNode(band);
+    band.style.position = .absolute;
+    band.style.width = if (horizontal_band) .{ .grow = .{} } else .{ .px = se.height };
+    band.style.height = if (horizontal_band) .{ .px = se.height } else .{ .grow = .{} };
+    const ext = try band.style.ensureExtFallible(a);
+    const zero: core.InsetValue = .{ .px = 0 };
+    ext.inset = switch (se.edge) {
+        .top => .{ .top = zero, .left = zero },
+        .bottom => .{ .bottom = zero, .left = zero },
+        .left => .{ .top = zero, .left = zero },
+        .right => .{ .top = zero, .right = zero },
+    };
+    // Pointer, wheel and a11y go to the content underneath.
+    ext.hit_behavior = .pass_through;
+    band.behavior.interaction.a11y = null;
+    band.component_name = "ScrollEdgeEffect";
+    const after = std.mem.indexOfScalar(*Node, container.children.items, viewport_child).? + 1;
+    try container.insertChildBefore(a, band, if (after < container.children.items.len) container.children.items[after] else null);
+    return band;
 }
 
 // ============================================================================
@@ -369,12 +573,36 @@ pub const ScrollAlign = enum {
     center,
 };
 
+/// The ScrollArea context of `content`'s container, or null when `content` is not the content node
+/// of a mounted area (bare state / content pairs in tests and embedders).
+fn areaCtxOf(content: *const Node) ?*ScrollEventCtx {
+    const viewport = content.parent orelse return null;
+    // The stable gutter puts a private viewport between the content and the area.
+    const container = if (viewport.behavior.events.on_event == scrollEventHandler) viewport else viewport.parent orelse return null;
+    if (container.behavior.events.on_event != scrollEventHandler) return null;
+    const ctx: *ScrollEventCtx = @ptrCast(@alignCast(container.behavior.events.event_context orelse return null));
+    return if (ctx.content == content) ctx else null;
+}
+
+/// A bound area (scroll_y / scroll_x / on_scroll_*_change) whose offset moved: make sure a frame
+/// comes to report it, whatever phase moved it (see offset_binding.zig).
+fn noteOffsetMoved(content: *const Node) void {
+    const ctx = areaCtxOf(content) orelse return;
+    if (ctx.offset_binding != null) ctx.cx.requestRedraw();
+}
+
 /// Programmatically set vertical scroll position. **Only correct way to write scroll_y.**
 ///
 /// Does: clamp to [0, maxScrollY], zero rubber-band bonus and spring velocity,
-/// cancel in-flight rebound animation, snap translate_y to pixel_scale grid.
+/// cancel in-flight rebound animation, snap translate_y to the window's physical pixel grid.
+///
+/// A primitive: it clamps against the **stored** extents and never re-reads layout (an embedder
+/// may have written a predicted `content_height` for a layout that has not run yet). The stored
+/// extents follow every finished layout pass (the area's layout observer); the node-based
+/// `scrollIntoView` / `scrollIntoViewX` also refresh them from the layout first.
 pub fn setScrollY(state: *ScrollState, content: *Node, y: f32) void {
     const clamped = std.math.clamp(y, 0, state.maxScrollY());
+    if (clamped != state.scroll_y) noteOffsetMoved(content);
     state.scroll_y = clamped;
     // Reset momentum/rebound together; else residual inertia pushes content away next frames
     state.bonus_y = 0;
@@ -414,7 +642,16 @@ pub fn scrollRectIntoView(
     setScrollY(state, content, target);
 }
 
-/// Scroll a **fully laid-out** node into view.
+/// Re-read the extents from the layout (node-based entries: the node's own rect says the layout
+/// it belongs to has run).
+fn refreshFromLayout(state: *ScrollState, content: *Node) void {
+    const viewport = content.parent orelse return;
+    const container = if (areaCtxOf(content)) |ctx| ctx.container orelse viewport else viewport;
+    state_mod.refreshExtents(state, container, content);
+}
+
+/// Scroll a **fully laid-out** node into view (the extents it clamps against are read from that
+/// layout, so it is correct from an after-layout hook in the frame the content changed).
 ///
 /// Uses node-vs-content rect delta for content coords; must call after layout
 /// (zero rect is no-op, won't scroll viewport to weird position).
@@ -426,6 +663,7 @@ pub fn scrollIntoView(
 ) void {
     const nr = node.rectFromWorldOrFallback();
     if (nr.h <= 0) return; // Not yet laid out: don't scroll viewport to weird position with zero rect
+    refreshFromLayout(state, content);
 
     // Accumulate layout-local y along parent chain up to content: that's the
     // content-coordinate offset (not including content's translate/scroll, as needed).
@@ -448,6 +686,7 @@ pub fn scrollIntoView(
 /// Horizontal counterpart of `setScrollY`.
 pub fn setScrollX(state: *ScrollState, content: *Node, x: f32) void {
     const clamped = std.math.clamp(x, 0, state.maxScrollX());
+    if (clamped != state.scroll_x) noteOffsetMoved(content);
     state.scroll_x = clamped;
     state.bonus_x = 0;
     state.bonus_velocity_x = 0;
@@ -493,6 +732,7 @@ pub fn scrollIntoViewX(
 ) void {
     const nr = node.rectFromWorldOrFallback();
     if (nr.w <= 0) return;
+    refreshFromLayout(state, content);
     var left: f32 = 0;
     var cur: ?*Node = node;
     var found = false;
@@ -506,6 +746,17 @@ pub fn scrollIntoViewX(
     }
     if (!found) return;
     scrollRectIntoViewX(state, content, left, nr.w, alignment);
+}
+
+/// The container's layout observer: after every layout pass that laid the area out (visible or
+/// culled), refresh the stored extents and pull the offsets back into range. A bound area that
+/// moved gets a frame to report it (offset_binding.zig).
+fn scrollAreaAfterLayout(container: *Node, _: ?*anyopaque) void {
+    if (container.behavior.events.on_event != scrollEventHandler) return;
+    const ctx: *ScrollEventCtx = @ptrCast(@alignCast(container.behavior.events.event_context orelse return));
+    const content = ctx.content orelse return;
+    state_mod.refreshExtents(ctx.state, container, content);
+    if (ctx.state.clampOffsets(content)) noteOffsetMoved(content);
 }
 
 pub const ScrollEventCtx = state_mod.ScrollEventCtx;
@@ -551,6 +802,10 @@ fn detachScrollAreaBindings(event_ctx: *ScrollEventCtx) void {
     const raw_ctx: *anyopaque = @ptrCast(event_ctx);
     // on_cleanup context is cell (see mountScrollArea), compare by cell here.
     const raw_cell: ?*anyopaque = if (event_ctx.cell) |c| @ptrCast(c) else null;
+    // An offset scrolled since the last frame reaches the owner before the area goes.
+    offset_binding.flushOnTeardown(event_ctx);
+    // The binding is scope state freed with event_ctx; the hook must not reach it afterwards.
+    event_ctx.offset_binding = null;
 
     // IMPORTANT: must clear on_cleanup on each node **before** event_ctx is freed by scope.
     // Else node's freeNode invokes callback to freed ScrollEventCtx (clearContainerOnNodeFree/
@@ -565,6 +820,9 @@ fn detachScrollAreaBindings(event_ctx: *ScrollEventCtx) void {
             }
             if (container.meta.per_frame.hooks.before_render.main == scrollbarBeforeRender) {
                 container.meta.per_frame.hooks.before_render.main = null;
+            }
+            if (container.meta.per_frame.hooks.layout_observer) |o| {
+                if (o.run == scrollAreaAfterLayout) container.meta.per_frame.hooks.layout_observer = null;
             }
             container.behavior.events.event_context = null;
             container.behavior.events.scroll_direction_hint = null;
@@ -632,31 +890,38 @@ fn detachScrollAreaBindings(event_ctx: *ScrollEventCtx) void {
     }
 }
 
-fn scrollbarHitProxyProvider(node: *const Node, _: ?*anyopaque, out: []HitProxySpec) usize {
-    // NOTE: ScrollArea nested-chain tests rely on node.rect direct read (World vs scrollbar rect
-    // write order).
-    // Session 31 attempted World hook switch, reverted.
-    if (out.len < 2) return 0;
-    if (node.rectFromWorldOrFallback().w <= 0 or node.rectFromWorldOrFallback().h <= 0) {
-        // Hidden bar: two empty specs emit no proxy but keep the planned proxy count (the bar's
-        // paint-order range) constant, so showing/hiding the bar is a partial hit rebuild of the
-        // bar instead of a full one (hit_runtime.rebuildSubtree).
-        out[0] = .{ .local_rect = ComputedRect.init(0, 0, 0, 0), .behavior = .self_only };
-        out[1] = out[0];
-        return 2;
-    }
-    const slop = ScrollbarVisual.hover_slop;
-    out[0] = .{
-        .local_rect = ComputedRect.init(-slop, -slop, node.rectFromWorldOrFallback().w + slop * 2, node.rectFromWorldOrFallback().h + slop * 2),
-        .shape = .{ .rounded_rect = node.style.border.radius },
-        .behavior = .self_only,
-    };
-    out[1] = .{
-        .local_rect = ComputedRect.init(0, 0, node.rectFromWorldOrFallback().w, node.rectFromWorldOrFallback().h),
-        .shape = .{ .rounded_rect = node.style.border.radius },
-        .behavior = .self_only,
-    };
-    return 2;
+/// Resting thumbs take the pointer only where they are drawn. Approached and dragged thumbs
+/// widen; their larger hit area makes them easier to grab. Both follow the frame installed by
+/// scrollbarBeforeRender, which marks changed bounds interaction-dirty.
+fn thumbHitProxies(comptime axis: enum { vertical, horizontal }) Node.HitProxyProviderFn {
+    return struct {
+        fn provide(node: *const Node, _: ?*anyopaque, out: []HitProxySpec) usize {
+            if (out.len < 2) return 0;
+            const rect = node.rectFromWorldOrFallback();
+            const hidden: HitProxySpec = .{ .local_rect = ComputedRect.init(0, 0, 0, 0), .behavior = .self_only };
+            // Preserve the planned count across visibility/hover changes for a partial hit rebuild.
+            out[0] = hidden;
+            out[1] = hidden;
+            if (rect.w <= 0 or rect.h <= 0) return 2;
+
+            const radius = node.style.border.radius;
+            const thickness = if (axis == .vertical) rect.w else rect.h;
+            if (thickness >= ScrollbarVisual.active_thickness) {
+                const slop = ScrollbarVisual.hover_slop;
+                out[0] = .{
+                    .local_rect = ComputedRect.init(-slop, -slop, rect.w + 2 * slop, rect.h + 2 * slop),
+                    .shape = .{ .rounded_rect = radius },
+                    .behavior = .self_only,
+                };
+            }
+            out[1] = .{
+                .local_rect = ComputedRect.init(0, 0, rect.w, rect.h),
+                .shape = .{ .rounded_rect = radius },
+                .behavior = .self_only,
+            };
+            return 2;
+        }
+    }.provide;
 }
 
 // ========== Tests ==========
@@ -691,7 +956,163 @@ test "ScrollArea: basic vertical" {
     // COMPONENTS.json Scrollbar: content + two thumbs + two hover tracks.
     try std.testing.expectEqual(@as(usize, 5), result.container.children.items.len);
     try std.testing.expectEqual(@as(usize, 10), result.content.children.items.len);
-    try std.testing.expect(result.container.style.overflow_hidden);
+    try std.testing.expect(result.container.style.clipsOverflow());
+}
+
+test "ScrollArea: scroll_edge mounts a hit-transparent blur band bound to its own scroll state" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const result = try ScrollArea(.{ .width = 300, .height = 200, .scroll_edge = .{ .height = 48 } }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, result.container);
+    for (0..20) |_| _ = try core.adoptChild(ctx, std.testing.allocator, result.content, try box(ctx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 40 } }, .{}));
+    const band = result.scroll_edge.?;
+    // Right after the content: under the scrollbars (content + band + two thumbs + two tracks).
+    try std.testing.expectEqual(@as(usize, 6), result.container.children.items.len);
+    try std.testing.expect(result.container.children.items[1] == band);
+    try std.testing.expectEqual(core.HitBehavior.pass_through, band.style.ext.?.hit_behavior.?);
+    const glass: *glass_box.AdaptiveGlassBoxState = @ptrCast(@alignCast(band.meta.per_frame.hooks.slots.anim_state.?));
+    try std.testing.expectEqual(glass_box.GlassMaterial.blur_only, glass.material);
+    try std.testing.expect(glass.scroll_edge.?.scroll == result.state);
+
+    const render_engine = @import("core").internal.render_engine;
+    const Frames = struct {
+        fn run(cx: *Cx) void {
+            for (0..60) |_| {
+                render_engine.current_frame_time_ms += 16.0;
+                render_engine.current_frame_dt_ms = 16.0;
+                cx.frame_time_ms = render_engine.current_frame_time_ms;
+                cx.layout();
+                _ = cx.render();
+            }
+        }
+    };
+    Frames.run(ctx);
+    const r = band.rectFromWorldOrFallback();
+    try std.testing.expectApproxEqAbs(@as(f32, 300), r.w, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 48), r.h, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), r.y - result.container.rectFromWorldOrFallback().y, 0.5);
+    // At rest: no strength. Scrolled past the ramp distance: full strength.
+    try std.testing.expectEqual(@as(f32, 0), glass.edge_strength);
+    // At rest the band must not blur the content under it. The shader fades between the uniform
+    // base level and the gradient profile by strength (local = mix(blur_level, profile, strength)),
+    // so with strength 0 the base level alone decides: it must be sharp (0), not a full blur_only
+    // blur (1) — that rendered the first line under a header permanently frosted.
+    const rest_params = glass.surface.style.ext.?.glass.?;
+    try std.testing.expectEqual(@as(f32, 0), rest_params.blur_level);
+    try std.testing.expectEqual(@as(f32, 0), restLocalBlur(rest_params, 0));
+    try std.testing.expectEqual(@as(f32, 0), restLocalBlur(rest_params, 0.5));
+    setScrollY(result.state, result.content, 120);
+    Frames.run(ctx);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), glass.edge_strength, 0.01);
+    // Scrolled: the edge of the band blurs, fading to sharp across fade_width.
+    const scrolled_params = glass.surface.style.ext.?.glass.?;
+    try std.testing.expect(restLocalBlur(scrolled_params, 0) > 0.85);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), restLocalBlur(scrolled_params, 1), 0.01);
+    setScrollY(result.state, result.content, 0);
+    Frames.run(ctx);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), glass.edge_strength, 0.01);
+}
+
+/// CPU mirror of glass.metal `gradient_blur_level` (local blur level at position `t` 0..1 along the
+/// gradient axis): stop profile with smoothstep segments, faded in from the base level by strength.
+fn restLocalBlur(g: core.GlassParams, t: f32) f32 {
+    const bg = g.blur_gradient;
+    if (bg.direction == .none or bg.strength <= 0.001) return g.blur_level;
+    const n: usize = @max(@as(usize, 2), @min(@as(usize, bg.stop_count), 4));
+    var prof = bg.stops[0].strength;
+    for (0..n - 1) |i| {
+        const p0 = bg.stops[i].pos;
+        const p1 = @max(bg.stops[i + 1].pos, p0 + 1e-4);
+        if (t >= p0) {
+            const x = std.math.clamp((t - p0) / (p1 - p0), 0, 1);
+            prof = std.math.lerp(bg.stops[i].strength, bg.stops[i + 1].strength, x * x * (3 - 2 * x));
+        }
+    }
+    const str = std.math.clamp(bg.strength, 0, 1);
+    return std.math.lerp(g.blur_level, std.math.clamp(prof, 0, 1), str);
+}
+
+test "ScrollArea: scroll_edge hold keeps the band fully frosted from the edge, then fades to sharp" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const result = try ScrollArea(.{ .width = 300, .height = 200, .scroll_edge = .{ .style = .soft, .height = 76, .hold = 22.8, .fade_width = 53.2, .max_strength = 1, .blur_radius = 180 } }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, result.container);
+    for (0..20) |_| _ = try core.adoptChild(ctx, std.testing.allocator, result.content, try box(ctx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 40 } }, .{}));
+    const glass: *glass_box.AdaptiveGlassBoxState = @ptrCast(@alignCast(result.scroll_edge.?.meta.per_frame.hooks.slots.anim_state.?));
+    try std.testing.expectEqual(@as(f32, 22.8), glass.scroll_edge.?.hold);
+    const render_engine = @import("core").internal.render_engine;
+    const Frames = struct {
+        fn run(cx: *Cx) void {
+            for (0..60) |_| {
+                render_engine.current_frame_time_ms += 16.0;
+                render_engine.current_frame_dt_ms = 16.0;
+                cx.frame_time_ms = render_engine.current_frame_time_ms;
+                cx.layout();
+                _ = cx.render();
+            }
+        }
+    };
+    Frames.run(ctx);
+    // At rest: sharp everywhere (hold does not change the rest behaviour).
+    const rest = glass.surface.style.ext.?.glass.?;
+    try std.testing.expectEqual(@as(f32, 0), restLocalBlur(rest, 0));
+    try std.testing.expectEqual(@as(f32, 0), restLocalBlur(rest, 0.2));
+    setScrollY(result.state, result.content, 120);
+    Frames.run(ctx);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), glass.edge_strength, 0.01);
+    const g = glass.surface.style.ext.?.glass.?;
+    try std.testing.expectEqual(@as(f32, 180), g.backdrop_blur);
+    try std.testing.expectEqual(@as(u8, 3), g.blur_gradient.stop_count);
+    // Full blur across the held 30 %, then a smooth fade to sharp at the band's inner side.
+    try std.testing.expect(restLocalBlur(g, 0) > 0.99);
+    try std.testing.expect(restLocalBlur(g, 0.29) > 0.99);
+    const mid = restLocalBlur(g, 0.65);
+    try std.testing.expect(mid > 0.2 and mid < 0.8);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), restLocalBlur(g, 1), 0.01);
+}
+
+test "GlassBox: a plain blur_only layer (no scroll edge) stays uniformly blurred" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const layer = try glass_box.GlassBox(.{ .material = .blur_only, .blur_radius = 12, .width = 200, .height = 40 }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, layer);
+    ctx.layout();
+    _ = ctx.render();
+    const glass: *glass_box.AdaptiveGlassBoxState = @ptrCast(@alignCast(layer.meta.per_frame.hooks.slots.anim_state.?));
+    const params = glass.surface.style.ext.?.glass.?;
+    try std.testing.expectEqual(@as(f32, 1), params.blur_level);
+    try std.testing.expectEqual(@as(f32, 1), restLocalBlur(params, 0.5));
+}
+
+test "ScrollArea: scroll_edge mount OOM sweep (every allocation failure path frees exactly once)" {
+    try @import("../oom_sweep.zig").sweepMount("scroll_area_edge", struct {
+        fn mount(scope: *Scope, cx: *Cx) anyerror!?*Node {
+            return (try ScrollArea(.{ .width = 300, .height = 200, .scroll_edge = .{} }).mount(scope, cx)).container;
+        }
+    }.mount);
+}
+
+test "ScrollArea: no scroll_edge, no band (tree unchanged)" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const result = try ScrollArea(.{ .width = 300, .height = 200 }).mount(scope, ctx);
+    defer ctx.freeNode(result.container);
+    try std.testing.expect(result.scroll_edge == null);
+    try std.testing.expectEqual(@as(usize, 5), result.container.children.items.len);
 }
 
 test "ScrollArea: scroll state" {
@@ -741,7 +1162,7 @@ fn testState(result: ScrollAreaResult) *ScrollState {
     return event_ctx.state;
 }
 
-fn sendScroll(result: ScrollAreaResult, ev: @import("../../events.zig").ScrollEvent) core.EventResult {
+fn sendScroll(result: ScrollAreaResult, ev: @import("core").internal.events.ScrollEvent) core.EventResult {
     return scrollEventHandler(.{ .scroll = ev }, result.container.behavior.events.event_context);
 }
 
@@ -1243,7 +1664,7 @@ test "ScrollArea: window blur ends in-progress momentum" {
 }
 
 test "ScrollArea: bounce animation blocks outward momentum" {
-    const render_engine = @import("../../core/render_engine/mod.zig");
+    const render_engine = @import("core").internal.render_engine;
     render_engine.current_frame_time_ms = 1000.0;
     var state = ScrollState{
         .content_height = 500,
@@ -1291,6 +1712,36 @@ fn mountBothInsideVertical(ctx: *Cx, scope: *Scope) !struct { outer: ScrollAreaR
     inner_state.external_content_width = true;
     inner_state.content_width = 900;
     return .{ .outer = outer, .inner = inner };
+}
+
+test "ScrollArea: a both-direction area scrolls sideways over a child wider than the viewport" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const root = try box(ctx, .{ .width = .{ .px = 500 }, .height = .{ .px = 400 } }, .{});
+    ctx.root = root;
+    const area = try ScrollArea(.{ .width = 280, .height = 120, .direction = .both, .rubber_band_x = false, .rubber_band_y = false }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, area.container);
+    // The caller's own box decides the scrolled extent; nobody writes the area's state.
+    const canvas = try box(ctx, .{ .width = .{ .px = 900 }, .height = .{ .px = 300 }, .flex_shrink = 0 }, .{});
+    try area.content.appendChild(std.testing.allocator, canvas);
+    ctx.layout();
+    _ = ctx.render();
+    const r = area.container.globalRect();
+    _ = ctx.handleScroll(.{ .x = r.x + 20, .y = r.y + 20, .dx = -50, .dy = 0 });
+    ctx.layout();
+    _ = ctx.render();
+    try std.testing.expectApproxEqAbs(@as(f32, 900), area.state.content_width, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 620), area.state.maxScrollX(), 0.5);
+    try std.testing.expect(area.state.scroll_x > 0);
+    // The child shrinks back inside the viewport: nothing left to scroll sideways.
+    canvas.setStyleInline(std.testing.allocator, .{ .width = .{ .px = 200 } });
+    ctx.layout();
+    _ = ctx.render();
+    _ = ctx.render();
+    try std.testing.expectApproxEqAbs(@as(f32, 0), area.state.maxScrollX(), 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), area.state.scroll_x, 0.5);
 }
 
 test "ScrollArea: both mode hands a diagonal event to the layer of its dominant axis" {
@@ -1367,10 +1818,11 @@ test "ScrollArea: both mode does not inject bonus on non-scrollable axis" {
         .width = 300,
         .height = 200,
         .direction = .both,
-        .content_height = 200,
-        .content_width = 500,
     }).mount(scope, ctx);
     try root.appendChild(std.testing.allocator, result.container);
+    // Content as tall as the viewport and wider than it: only x scrolls. (The extents follow the
+    // laid-out content; initial `content_*` props are replaced by the first layout.)
+    try result.content.appendChild(std.testing.allocator, try box(ctx, .{ .width = .{ .px = 500 }, .height = .{ .px = 200 }, .flex_shrink = 0 }, .{}));
     ctx.layout();
 
     const event_ctx: *ScrollEventCtx = @ptrCast(@alignCast(result.container.behavior.events.event_context.?));
@@ -1468,7 +1920,7 @@ test "ScrollState: effectiveScrollY with bonus" {
 }
 
 test "ScrollState: duration-based bounce decay" {
-    const render_engine = @import("../../core/render_engine/mod.zig");
+    const render_engine = @import("core").internal.render_engine;
     render_engine.current_frame_time_ms = 1000.0;
     var state = ScrollState{
         .content_height = 500,
@@ -1493,7 +1945,7 @@ test "ScrollState: duration-based bounce decay" {
 }
 
 test "ScrollState: bonus bounce blocked while touching" {
-    const render_engine = @import("../../core/render_engine/mod.zig");
+    const render_engine = @import("core").internal.render_engine;
     render_engine.current_frame_time_ms = 1000.0;
     var state = ScrollState{
         .content_height = 500,
@@ -1509,7 +1961,7 @@ test "ScrollState: bonus bounce blocked while touching" {
 }
 
 test "ScrollState: larger displacement settles later (critically damped spring)" {
-    const render_engine = @import("../../core/render_engine/mod.zig");
+    const render_engine = @import("core").internal.render_engine;
     render_engine.current_frame_time_ms = 1000.0;
     var small = ScrollState{
         .content_height = 500,
@@ -1651,6 +2103,35 @@ test "ScrollState: scrollbar metrics" {
     try std.testing.expect(!state.needsScrollbar());
 }
 
+test "ScrollState: vertical track insets shrink the track, not the scroll range" {
+    var state = ScrollState{
+        .content_height = 1000,
+        .viewport_height = 260,
+        .scrollbar_inset_top = 52,
+        .scrollbar_inset_bottom = 8,
+    };
+    // Scroll range is unchanged: content still scrolls under the inset region.
+    try std.testing.expectEqual(@as(f32, 740), state.maxScrollY());
+    try std.testing.expectEqual(@as(f32, 200), state.scrollbarTrackSpan());
+    // Thumb length follows the visible fraction of the shortened track.
+    try std.testing.expectApproxEqAbs(@as(f32, 52), state.scrollbarHeight(), 0.01);
+
+    state.scroll_y = 0;
+    const top = computeVerticalScrollbarMetrics(&state);
+    try std.testing.expectApproxEqAbs(@as(f32, 54), top.pos, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 54), state.scrollbarY(), 0.01);
+
+    state.scroll_y = state.maxScrollY();
+    const bottom = computeVerticalScrollbarMetrics(&state);
+    // Track ends 2px above the bottom inset: 260 - 8 - 2.
+    try std.testing.expectApproxEqAbs(@as(f32, 250), bottom.pos + bottom.length, 0.05);
+
+    // Non-finite / negative insets are ignored.
+    state.scrollbar_inset_top = std.math.nan(f32);
+    state.scrollbar_inset_bottom = -5;
+    try std.testing.expectEqual(@as(f32, 260), state.scrollbarTrackSpan());
+}
+
 test "ScrollState: overscroll shrinks vertical thumb and pins to edge" {
     var state = ScrollState{
         .content_height = 1000,
@@ -1714,6 +2195,9 @@ test "ScrollArea: scrollbar thumb rect updates in before-render hook" {
 
     // COMPONENTS.json Scrollbar variants and zenit.scrollbar.*: 4 -> 6, track 10, inset 2.
     try std.testing.expectEqual(ctx.tokens.tokens.color.scrollbar_thumb, thumb_node.getBackground());
+    // An idle track is hidden and keeps its transparent mount paint, so running
+    // this hook again (e.g. from a theme replay) matches a fresh mount.
+    try std.testing.expectEqual(Color.TRANSPARENT, event_ctx.track_v.?.getBackground());
     state.scrollbar_hovered = true;
     scrollbarBeforeRender(result.container);
     try std.testing.expectEqual(@as(f32, 6), thumb_node.rectFromWorldOrFallback().w);
@@ -1723,6 +2207,10 @@ test "ScrollArea: scrollbar thumb rect updates in before-render hook" {
     ctx.setTheme(&core.theme.dark);
     scrollbarBeforeRender(result.container);
     try std.testing.expectEqual(core.theme.dark.tokens.color.scrollbar_thumb_hover, thumb_node.getBackground());
+    try std.testing.expectEqual(core.theme.dark.tokens.color.scrollbar_track, event_ctx.track_v.?.getBackground());
+    state.scrollbar_hovered = false;
+    scrollbarBeforeRender(result.container);
+    try std.testing.expectEqual(Color.TRANSPARENT, event_ctx.track_v.?.getBackground());
 }
 
 test "ScrollArea: scope dispose detaches before-render hook and event handlers" {
@@ -1761,49 +2249,76 @@ test "ScrollArea: scope dispose detaches before-render hook and event handlers" 
     scrollbarBeforeRender(result.container);
 }
 
-test "ScrollState: scrollbar fade" {
-    var state = ScrollState{
-        .content_height = 500,
-        .viewport_height = 200,
-    };
-
-    state.onScrollActivity();
-    try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
-
-    for (0..90) |_| _ = state.tickScrollbar();
-    try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
-
-    _ = state.tickScrollbar();
-    try std.testing.expect(state.scrollbar_fade.opacity < 0.7);
-
-    for (0..40) |_| _ = state.tickScrollbar();
-    try std.testing.expectEqual(@as(f32, 0), state.scrollbar_fade.opacity);
-
+test "ScrollState: scrollbar fade holds 1.5 s then fades out in 0.42 s, on time at any rate" {
+    // 60 Hz and 120 Hz ticks: same hold, same fade, same end.
+    for ([_]f64{ 1000.0 / 60.0, 1000.0 / 120.0 }) |step| {
+        var state = ScrollState{ .content_height = 500, .viewport_height = 200 };
+        state.onScrollActivity();
+        try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
+        const t0: f64 = 10_000;
+        var t = t0;
+        while (t - t0 <= 1500) : (t += step) _ = state.tickScrollbar(t);
+        try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
+        _ = state.tickScrollbar(t0 + 1500 + 210);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.35), state.scrollbar_fade.opacity, 0.001);
+        _ = state.tickScrollbar(t0 + 1500 + 419);
+        try std.testing.expect(state.scrollbar_fade.opacity > 0);
+        _ = state.tickScrollbar(t0 + 1500 + 420.5);
+        try std.testing.expectEqual(@as(f32, 0), state.scrollbar_fade.opacity);
+        try std.testing.expect(state.scrollbarWake(t0 + 3000) == .none);
+    }
+    var state = ScrollState{ .content_height = 500, .viewport_height = 200 };
     state.onScrollActivity();
     state.scrollbar_hovered = true;
-    _ = state.tickScrollbar();
+    _ = state.tickScrollbar(0);
     try std.testing.expectEqual(@as(f32, 1.0), state.scrollbar_fade.opacity);
+    // Hovered far past the hold: no fade, no frame wanted.
+    _ = state.tickScrollbar(60_000);
+    try std.testing.expectEqual(@as(f32, 1.0), state.scrollbar_fade.opacity);
+    try std.testing.expect(state.scrollbarWake(60_000) == .none);
 }
 
-test "ScrollState: scrollbar fade tick stays idle while opacity is unchanged" {
-    var state = ScrollState{
-        .content_height = 500,
-        .viewport_height = 200,
-    };
-
+test "ScrollState: the scrollbar hold changes nothing however often it ticks, and names its end" {
+    var state = ScrollState{ .content_height = 500, .viewport_height = 200 };
     state.onScrollActivity();
-    try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
-
-    var i: usize = 0;
-    while (i < state.scrollbar_fade.fade_delay) : (i += 1) {
-        const changed = state.tickScrollbar();
-        try std.testing.expect(!changed);
+    // Not ticked since the activity: the hold has not begun, nothing to wake for yet.
+    try std.testing.expect(state.scrollbarWake(0) == .none);
+    // Few ticks or many, the hold reports no change: a frame in it is idle.
+    try std.testing.expect(!state.tickScrollbar(1000));
+    for (0..500) |i| {
+        try std.testing.expect(!state.tickScrollbar(1000 + @as(f64, @floatFromInt(i)) * 2.9));
         try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
     }
-
-    const changed = state.tickScrollbar();
-    try std.testing.expect(changed);
+    // It names its own end instead of asking for frames: one wake, at the hold's end.
+    const w = state.scrollbarWake(1000 + 1450);
+    try std.testing.expect(w == .after_ms);
+    try std.testing.expectApproxEqAbs(@as(f64, 50), w.after_ms, 0.001);
+    // The first tick past it changes the opacity, and from then on every frame does.
+    try std.testing.expect(state.tickScrollbar(1000 + 1517));
     try std.testing.expect(state.scrollbar_fade.opacity < 0.7);
+    try std.testing.expect(state.scrollbarWake(1000 + 1517) == .next_frame);
+    // Activity mid-fade restores the look and restarts the hold.
+    state.onScrollActivity();
+    try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
+    try std.testing.expect(!state.tickScrollbar(5000));
+    try std.testing.expectApproxEqAbs(@as(f64, 1500), state.scrollbarWake(5000).after_ms, 0.001);
+}
+
+test "ScrollState: a scrollbar clock that steps back or is not finite restarts the hold, never fades early" {
+    var state = ScrollState{ .content_height = 500, .viewport_height = 200 };
+    state.onScrollActivity();
+    _ = state.tickScrollbar(5000);
+    _ = state.tickScrollbar(std.math.nan(f64));
+    _ = state.tickScrollbar(std.math.inf(f64));
+    try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
+    // Back 3 s: the hold restarts there instead of waiting out the lost time or ending at once.
+    _ = state.tickScrollbar(2000);
+    try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
+    _ = state.tickScrollbar(3499);
+    try std.testing.expectEqual(@as(f32, 0.7), state.scrollbar_fade.opacity);
+    _ = state.tickScrollbar(3500 + 420.5);
+    try std.testing.expectEqual(@as(f32, 0), state.scrollbar_fade.opacity);
+    try std.testing.expect(std.math.isFinite(state.scrollbar_fade.opacity));
 }
 
 // -- Programmatic scroll API ----------------
@@ -2224,7 +2739,7 @@ test "ScrollArea: fit + max 被夹住的列容器里收缩成可滚动，px 兄�
     const scope = try Scope.init(t.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    const panel = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .fit = .{ .max = 100 } }, .direction = .column, .overflow_hidden = true }, .{});
+    const panel = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .fit = .{ .max = 100 } }, .direction = .column, .overflow = .hidden }, .{});
     try root.appendChild(t.allocator, panel);
     const head = try box(ctx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 20 }, .flex_shrink = 0 }, .{});
     try panel.appendChild(t.allocator, head);
@@ -2266,7 +2781,7 @@ test "ScrollArea: ext.max_height（popover autosize 的写法）夹住的列容�
     const scope = try Scope.init(t.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    const panel = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .fit = .{} }, .direction = .column, .overflow_hidden = true }, .{});
+    const panel = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .fit = .{} }, .direction = .column, .overflow = .hidden }, .{});
     try root.appendChild(t.allocator, panel);
     (try panel.style.ensureExtFallible(t.allocator)).max_height = 100;
     const sa = try ScrollArea(.{}).mount(scope, ctx);
@@ -2299,9 +2814,9 @@ test "ScrollArea: px 0 + overflow_hidden 的隐藏容器里，flex 收缩为零�
     const scope = try Scope.init(t.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    const hidden = try box(ctx, .{ .width = .{ .px = 0 }, .height = .{ .px = 0 }, .direction = .column, .overflow_hidden = true }, .{});
+    const hidden = try box(ctx, .{ .width = .{ .px = 0 }, .height = .{ .px = 0 }, .direction = .column, .overflow = .hidden }, .{});
     try root.appendChild(t.allocator, hidden);
-    const dialog = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .fit = .{ .max = 600 } }, .direction = .column, .overflow_hidden = true }, .{});
+    const dialog = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .fit = .{ .max = 600 } }, .direction = .column, .overflow = .hidden }, .{});
     try hidden.appendChild(t.allocator, dialog);
     const sa = try ScrollArea(.{}).mount(scope, ctx);
     sa.container.style.height = .{ .fit = .{} };
@@ -2323,7 +2838,14 @@ test "ScrollArea: px 0 + overflow_hidden 的隐藏容器里，flex 收缩为零�
 }
 
 /// Validated read interface; never expose an event-context cast to callers.
-pub const PersistView = struct { key: ?[]const u8, x: f32, y: f32, anchor_required: bool };
+pub const PersistView = struct {
+    key: ?[]const u8,
+    x: f32,
+    y: f32,
+    anchor_required: bool,
+    /// `ScrollState.content_shift_y`: `y - shift_y` moves only when the view scrolls.
+    shift_y: f64 = 0,
+};
 fn persistContext(node: *Node) ?*ScrollEventCtx {
     if (node.behavior.events.on_event != scrollEventHandler) return null;
     const ptr = node.behavior.events.event_context orelse return null;
@@ -2333,24 +2855,27 @@ fn persistContext(node: *Node) ?*ScrollEventCtx {
 }
 pub fn persistView(node: *Node) ?PersistView {
     const ctx = persistContext(node) orelse return null;
-    return .{ .key = ctx.persist_key orelse node.meta.ownership.meta.test_id, .x = ctx.state.scroll_x, .y = ctx.state.scroll_y, .anchor_required = ctx.state.external_content_height or ctx.state.external_content_width };
+    return .{ .key = ctx.persist_key orelse node.testId(), .x = ctx.state.scroll_x, .y = ctx.state.scroll_y, .anchor_required = ctx.state.external_content_height or ctx.state.external_content_width, .shift_y = ctx.state.content_shift_y };
 }
+/// Where `restorePersistOffset(x, y)` would land now (clamped to the current extents), without
+/// moving anything or asking for a frame. null: not a persisted scroll container. Lets a caller
+/// that retries a restore skip writes that could only repaint the same offset.
+pub fn persistReachable(node: *Node, x: f32, y: f32) ?[2]f32 {
+    const ctx = persistContext(node) orelse return null;
+    const content = ctx.content orelse return null;
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+    // On a copy: reading the current extents must not update the ones the container keeps.
+    var probe = ctx.state.*;
+    state_mod.refreshExtents(&probe, node, content);
+    return .{ std.math.clamp(x, 0, probe.maxScrollX()), std.math.clamp(y, 0, probe.maxScrollY()) };
+}
+
 pub fn restorePersistOffset(node: *Node, x: f32, y: f32) void {
     const ctx = persistContext(node) orelse return;
     const content = ctx.content orelse return;
     if (!std.math.isFinite(x) or !std.math.isFinite(y)) return;
-    // The cached extents are only refreshed by scroll events; after a layout that
-    // grew or shrank the content they are stale, and clamping against them would
-    // cut the restored offset short. Re-read them from the current layout rects,
-    // exactly like the scroll event handler does.
-    if (content.parent) |parent| {
-        const pr = parent.rectFromWorldOrFallback();
-        if (pr.h > 0) ctx.state.viewport_height = @max(0, pr.h - parent.style.contentInsets().vertical());
-        if (pr.w > 0) ctx.state.viewport_width = @max(0, pr.w - parent.style.contentInsets().horizontal());
-    }
-    const cr = content.rectFromWorldOrFallback();
-    if (!ctx.state.external_content_height and cr.h > 0) ctx.state.content_height = cr.h;
-    if (!ctx.state.external_content_width and cr.w > 0) ctx.state.content_width = cr.w;
+    // Clamp against the current layout (a restore can run before the next layout observer pass).
+    state_mod.refreshExtents(ctx.state, node, content);
     setScrollY(ctx.state, content, y);
     const state = ctx.state;
     state.touching = false;
@@ -2416,6 +2941,34 @@ test "ScrollArea: scrollbar hover survives an offset viewport" {
     // COMPONENTS.json: hover expands thumb 4 -> 6 and reveals the 10px track.
     try std.testing.expectEqual(@as(f32, 6), ec.scrollbar.?.rectFromWorldOrFallback().w);
     try std.testing.expectEqual(@as(f32, 10), ec.track_v.?.rectFromWorldOrFallback().w);
+}
+
+test "ScrollArea: thumbs show grab and hold a capture-scoped grabbing cursor while dragged" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const root = try box(ctx, .{ .width = .fixed(600), .height = .fixed(400) }, .{});
+    ctx.root = root;
+    const sa = try ScrollArea(.{ .width = 300, .height = 200, .content_width = 800, .content_height = 1000 }).mount(scope, ctx);
+    try root.appendChild(ctx.allocator, sa.container);
+    ctx.layout();
+    sa.state.onScrollActivity();
+    scrollbarBeforeRender(sa.container);
+    const ec: *ScrollEventCtx = @ptrCast(@alignCast(sa.container.behavior.events.event_context.?));
+    try std.testing.expectEqual(core.CursorShape.grab, ec.scrollbar.?.style.cursor);
+    try std.testing.expectEqual(core.CursorShape.grab, ec.scrollbar_h.?.style.cursor);
+
+    const r = ec.scrollbar.?.globalRect();
+    _ = scroll_scrollbar.scrollbarEventHandler(.{ .mouse_down = .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2, .button = .left, .modifiers = .{} } }, ec);
+    try std.testing.expect(sa.state.scrollbar_dragging);
+    try std.testing.expectEqual(@as(usize, 1), ctx.cursor_state.leases.items.len);
+    try std.testing.expectEqual(core.CursorShape.grabbing, ctx.cursor_state.leases.items[0].shape);
+
+    // Ending the capture ends the lease; the target underneath decides the cursor again.
+    ctx.releasePointerCapture();
+    ctx.refreshCursor();
+    try std.testing.expectEqual(@as(usize, 0), ctx.cursor_state.leases.items.len);
 }
 
 test "ScrollArea: leaving the container clears scrollbar hover" {
@@ -2492,7 +3045,7 @@ test "ScrollArea: wheel scroll under a stationary pointer moves hover to the row
     try HoverRig.rows(cx, area.content, &rows, 40);
     try HoverRig.settle(cx);
 
-    cx.handleMouseMove(150, 20);
+    cx.handleMouseMoveEx(150, 20, .{});
     try std.testing.expectEqual(@as(?usize, 0), HoverRig.indexOf(&rows, cx.hovered_node));
     cx.handleScroll(.{ .x = 150, .y = 20, .dx = 0, .dy = -80 });
     try HoverRig.settle(cx);
@@ -2512,6 +3065,138 @@ test "ScrollArea: wheel scroll under a stationary pointer moves hover to the row
     try std.testing.expectEqual(@as(?usize, want), HoverRig.indexOf(&rows, cx.hovered_node));
 }
 
+fn mountPixelGridArea(env: OffsetEnv, scale: f32) !ScrollAreaResult {
+    const cx = env.cx;
+    cx.setWindowMetrics(400, 300, scale);
+    try cx.setTestFrameStep(16);
+    cx.caret_flip_host = true;
+    const area = try ScrollArea(.{
+        .width = 300,
+        .height = 200,
+        .direction = .both,
+        .content_width = 900,
+        .content_height = 600,
+        .rubber_band_x = false,
+        .rubber_band_y = false,
+    }).mount(env.scope, cx);
+    try env.root.appendChild(std.testing.allocator, area.container);
+    const canvas = try box(cx, .{ .width = .{ .px = 900 }, .height = .{ .px = 600 }, .flex_shrink = 0 }, .{});
+    try area.content.appendChild(std.testing.allocator, canvas);
+    try HoverRig.settle(cx);
+    return area;
+}
+
+fn expectOnPixelGrid(content: *const Node, scale: f32) !void {
+    for ([_]f32{ content.style.translate_x, content.style.translate_y }) |t| {
+        const pixels = t * scale;
+        try std.testing.expect(@abs(pixels - @round(pixels)) < 0.001);
+    }
+}
+
+fn expectSnappedOffset(area: ScrollAreaResult, scale: f32) !void {
+    try expectOnPixelGrid(area.content, scale);
+    try std.testing.expectApproxEqAbs(-area.state.scroll_x, area.content.style.translate_x, 0.5 / scale);
+    try std.testing.expectApproxEqAbs(-area.state.scroll_y, area.content.style.translate_y, 0.5 / scale);
+}
+
+test "ScrollArea: the scroll translate lands on whole physical pixels at 1x, 1.5x and 2x" {
+    for ([_]f32{ 1, 1.5, 2 }) |scale| {
+        const env = try OffsetEnv.init();
+        defer env.deinit();
+        const area = try mountPixelGridArea(env, scale);
+        for (0..12) |i| {
+            const x = area.state.scroll_x;
+            const y = area.state.scroll_y;
+            const step: f32 = @floatFromInt(i);
+            env.cx.handleScroll(.{ .x = 150, .y = 20, .dx = -3.3 - step * 0.02, .dy = -7.3 - step * 0.01 });
+            try HoverRig.settle(env.cx);
+            try std.testing.expect(area.state.scroll_x > x);
+            try std.testing.expect(area.state.scroll_y > y);
+            try expectSnappedOffset(area, scale);
+        }
+
+        setScrollY(area.state, area.content, 21.6);
+        setScrollX(area.state, area.content, 10.4);
+        try HoverRig.settle(env.cx);
+        try std.testing.expectEqual(@as(f32, 21.6), area.state.scroll_y);
+        try std.testing.expectEqual(@as(f32, 10.4), area.state.scroll_x);
+        try expectSnappedOffset(area, scale);
+        if (scale > 1) {
+            try std.testing.expect(area.content.style.translate_x != @round(area.content.style.translate_x));
+            try std.testing.expect(area.content.style.translate_y != @round(area.content.style.translate_y));
+        }
+    }
+}
+
+test "ScrollArea: a scale change re-aligns a resting offset" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const area = try mountPixelGridArea(env, 2);
+    const offset: f32 = 10.4;
+    setScrollY(area.state, area.content, offset);
+    setScrollX(area.state, area.content, offset);
+    try HoverRig.settle(env.cx);
+    try expectSnappedOffset(area, 2);
+    const original_x = area.content.style.translate_x;
+    const original_y = area.content.style.translate_y;
+
+    for ([_]f32{ 1, 1.5, 2 }) |scale| {
+        const old_x = area.content.style.translate_x;
+        const old_y = area.content.style.translate_y;
+        env.cx.setWindowMetrics(400, 300, scale);
+        try std.testing.expectEqual(scale, area.state.pixelScale());
+        try HoverRig.settle(env.cx);
+        try std.testing.expectEqual(offset, area.state.scroll_x);
+        try std.testing.expectEqual(offset, area.state.scroll_y);
+        try expectSnappedOffset(area, scale);
+        try std.testing.expect(area.content.style.translate_x != old_x);
+        try std.testing.expect(area.content.style.translate_y != old_y);
+    }
+    try std.testing.expectEqual(original_x, area.content.style.translate_x);
+    try std.testing.expectEqual(original_y, area.content.style.translate_y);
+}
+
+test "ScrollArea: a scale change preserves a translate written by an outer scroll owner" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const area = try mountPixelGridArea(env, 2);
+    setScrollY(area.state, area.content, 10.4);
+    setScrollX(area.state, area.content, 10.4);
+    try HoverRig.settle(env.cx);
+
+    area.content.style.translate_y = -10.5001;
+    env.cx.setWindowMetrics(400, 300, 1);
+    try HoverRig.settle(env.cx);
+    try std.testing.expectEqual(@as(f32, -10.5001), area.content.style.translate_y);
+    try std.testing.expectEqual(@as(f32, -10), area.content.style.translate_x);
+}
+
+test "ScrollArea: two windows at different scales align independently" {
+    const first = try OffsetEnv.init();
+    defer first.deinit();
+    const a = try mountPixelGridArea(first, 1);
+    const second = try OffsetEnv.init();
+    defer second.deinit();
+    const b = try mountPixelGridArea(second, 1.5);
+
+    for ([_]f32{ 10.4, 22.4 }) |offset| {
+        setScrollY(a.state, a.content, offset);
+        setScrollY(b.state, b.content, offset);
+        setScrollX(a.state, a.content, offset);
+        setScrollX(b.state, b.content, offset);
+        try HoverRig.settle(first.cx);
+        try HoverRig.settle(second.cx);
+        for ([_]*ScrollState{ a.state, b.state }) |state| {
+            try std.testing.expectEqual(offset, state.scroll_x);
+            try std.testing.expectEqual(offset, state.scroll_y);
+        }
+        try expectSnappedOffset(a, 1);
+        try expectSnappedOffset(b, 1.5);
+        try std.testing.expect(a.content.style.translate_x != b.content.style.translate_x);
+        try std.testing.expect(a.content.style.translate_y != b.content.style.translate_y);
+    }
+}
+
 test "ScrollArea: a wheel that moves nothing requests no frame" {
     var cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
@@ -2528,7 +3213,7 @@ test "ScrollArea: a wheel that moves nothing requests no frame" {
     try HoverRig.rows(cx, area.content, &rows, 40);
     try HoverRig.settle(cx);
     // A live stationary pointer over the rows: hover re-resolution must not keep frames going.
-    cx.handleMouseMove(150, 20);
+    cx.handleMouseMoveEx(150, 20, .{});
     try HoverRig.settle(cx);
 
     // Against the top end: the first wheel reveals the scroller (a visible change) ...
@@ -2565,7 +3250,7 @@ test "ScrollArea: overscroll at a pinned end still renders its rubber band and s
     var rows: [15]*Node = undefined;
     try HoverRig.rows(cx, area.content, &rows, 40);
     try HoverRig.settle(cx);
-    cx.handleMouseMove(150, 20);
+    cx.handleMouseMoveEx(150, 20, .{});
     try HoverRig.settle(cx);
     // Pinned at the top, a trackpad pull past the end rubber-bands: it renders ...
     cx.handleScroll(.{ .x = 150, .y = 20, .dx = 0, .dy = 0, .phase = .began });
@@ -2578,6 +3263,70 @@ test "ScrollArea: overscroll at a pinned end still renders its rubber band and s
     try HoverRig.settle(cx);
     try std.testing.expectEqual(@as(f32, 0), area.state.bonus_y);
     try std.testing.expectEqual(@as(f32, 0), area.state.scroll_y);
+}
+
+test "ScrollArea: text keeps the static raster through overscroll and spring-back" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 300);
+    try cx.setTestFrameStep(16);
+    cx.caret_flip_host = true;
+    const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+    const root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    cx.root = root;
+    const area = try ScrollArea(.{ .width = 300, .height = 200, .content_height = 600 }).mount(scope, cx);
+    try root.appendChild(std.testing.allocator, area.container);
+    // Rows of fractional height put most lines on fractional y, where the two rasters differ.
+    for (0..15) |_| {
+        const row = try core.text(cx, "Draft row", .{ .font_size = 13, .line_height = 1.4 });
+        row.style.height = .{ .px = 40.2 };
+        try area.content.appendChild(std.testing.allocator, row);
+    }
+
+    const Probe = struct {
+        fn frame(c: *Cx, content: *Node) !usize {
+            c.advanceFrameClock();
+            c.layout();
+            _ = c.render();
+            try std.testing.expect(!content.frame_state.state_bits.flags.text_stabilize_subtree);
+            var runs: usize = 0;
+            for (c.display_list.items.items) |item| switch (item) {
+                .text_run => |run| {
+                    runs += 1;
+                    try std.testing.expectEqualStrings("static_crisp", @tagName(run.raster_policy));
+                },
+                else => {},
+            };
+            return runs;
+        }
+    };
+
+    try HoverRig.settle(cx);
+    try std.testing.expect(try Probe.frame(cx, area.content) > 0);
+    cx.handleMouseMoveEx(150, 20, .{});
+    try HoverRig.settle(cx);
+
+    // Pull past the top, hold, release: every frame of the pull and the spring paints text with
+    // the raster it has at rest.
+    cx.handleScroll(.{ .x = 150, .y = 20, .dx = 0, .dy = 0, .phase = .began });
+    var overscrolled_frames: usize = 0;
+    for (0..6) |_| {
+        cx.handleScroll(.{ .x = 150, .y = 20, .dx = 0, .dy = 9, .phase = .changed });
+        _ = try Probe.frame(cx, area.content);
+        if (area.state.bonus_y != 0) overscrolled_frames += 1;
+    }
+    try std.testing.expect(overscrolled_frames > 0);
+    cx.handleScroll(.{ .x = 150, .y = 20, .dx = 0, .dy = 0, .phase = .ended });
+    var spring_frames: usize = 0;
+    while (cx.wantsFrame() and spring_frames < 600) : (spring_frames += 1) {
+        _ = try Probe.frame(cx, area.content);
+    }
+    try std.testing.expect(spring_frames > 1);
+    try std.testing.expect(!cx.wantsFrame());
+    try std.testing.expectEqual(@as(f32, 0), area.state.bonus_y);
+    try std.testing.expect(!area.state.bounce_active_y);
+    try std.testing.expect(try Probe.frame(cx, area.content) > 0);
 }
 
 test "ScrollArea: a wheel over content that cannot scroll requests no frame" {
@@ -2605,7 +3354,7 @@ test "ScrollArea: a wheel over content that cannot scroll requests no frame" {
     };
     root.behavior.events.on_event_capture = Keys.capture;
     try HoverRig.settle(cx);
-    cx.handleMouseMove(150, 20);
+    cx.handleMouseMoveEx(150, 20, .{});
     try HoverRig.settle(cx);
     for ([_]f32{ 40, -40, 12, -12 }) |dy| {
         cx.handleScroll(.{ .x = 150, .y = 20, .dx = 0, .dy = dy });
@@ -2625,7 +3374,7 @@ test "ScrollArea: a scroll handler that takes the event without declaring it ine
     const canvas = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } }, .{});
     const App = struct {
         var seen: u32 = 0;
-        fn onScroll(_: @import("../../events.zig").ScrollEvent, _: ?*anyopaque) core.EventResult {
+        fn onScroll(_: @import("core").internal.events.ScrollEvent, _: ?*anyopaque) core.EventResult {
             seen += 1;
             return .stop;
         }
@@ -2661,7 +3410,7 @@ test "ScrollArea: nested and programmatic scroll re-resolve hover under a statio
     try HoverRig.settle(cx);
 
     // Pointer 50px into the inner list: inner row 1.
-    cx.handleMouseMove(150, 150);
+    cx.handleMouseMoveEx(150, 150, .{});
     try std.testing.expectEqual(@as(?usize, 1), HoverRig.indexOf(&rows, cx.hovered_node));
     // Programmatic scroll of the outer area carries the inner list up by 60: inner row 3.
     setScrollY(outer.state, outer.content, 60);
@@ -3086,4 +3835,1316 @@ test "LC3C ScrollArea border viewport maxScroll and resize use content insets" {
     try std.testing.expectEqual(@as(f32, 520), area.state.maxScrollX());
     try std.testing.expectEqual(area.state.maxScrollY(), area.state.scroll_y);
     try std.testing.expectEqual(area.state.maxScrollX(), area.state.scroll_x);
+}
+
+test "ScrollArea: fit + max viewport follows wrapped text that shrinks or grows after a laid-out frame" {
+    // A bounded details viewport (fit, max 150) around wrapped text. The text's stored layout
+    // comes from the previous pass; measuring the fit size from it after a content change kept
+    // the viewport at its old height (and the intrinsic cache kept it there on later frames).
+    const t = std.testing;
+    var ctx = try Cx.init(t.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(600, 800);
+    const root = try box(ctx, .{ .width = .{ .px = 572 }, .height = .fill(), .direction = .column }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(t.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const sa = try ScrollArea(.{ .direction = .vertical }).mount(scope, ctx);
+    sa.container.setStyleInline(t.allocator, .{ .width = .fill(), .height = .{ .fit = .{ .max = 150 } }, .flex_shrink = 0 });
+    try root.appendChild(t.allocator, sa.container);
+    const long = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np";
+    const label = try core.text(ctx, long, .{ .font_size = 11, .wrap = .word, .line_height = 16.0 / 11.0 });
+    try sa.content.appendChild(t.allocator, label);
+    const settle = struct {
+        fn run(c: *Cx) void {
+            for (0..3) |_| {
+                c.advanceFrameClock();
+                c.layout();
+                _ = c.render();
+            }
+        }
+    }.run;
+    settle(ctx);
+    try t.expectApproxEqAbs(@as(f32, 150), sa.container.globalRect().h, 0.5);
+    try label.setTextContent(t.allocator, "");
+    settle(ctx);
+    try t.expectApproxEqAbs(sa.content.globalRect().h, sa.container.globalRect().h, 0.5);
+    try t.expect(sa.container.globalRect().h < 30);
+    try label.setTextContent(t.allocator, long);
+    settle(ctx);
+    try t.expectApproxEqAbs(@as(f32, 150), sa.container.globalRect().h, 0.5);
+}
+
+// ---------- scroll_y / scroll_x bound to a source (offset_binding.zig) ----------
+
+const OffsetEnv = struct {
+    cx: *Cx,
+    scope: *Scope,
+    root: *Node,
+
+    fn init() !OffsetEnv {
+        const cx = try Cx.init(std.testing.allocator, std.testing.io);
+        errdefer cx.deinit();
+        cx.setViewport(400, 300);
+        const root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+        cx.root = root;
+        return .{ .cx = cx, .scope = try Scope.init(std.testing.allocator, null, cx.owner), .root = root };
+    }
+
+    fn deinit(self: OffsetEnv) void {
+        self.scope.dispose();
+        self.cx.deinit();
+    }
+
+    /// 300x200 area, ten 100px rows (content 1000, max offset 800), not yet attached.
+    fn mountDetached(self: OffsetEnv, scope: *Scope, props: anytype) !ScrollAreaResult {
+        const result = try ScrollArea(props).mount(scope, self.cx);
+        for (0..10) |_| try result.content.appendChild(std.testing.allocator, try box(self.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 100 } }, .{}));
+        return result;
+    }
+
+    fn frame(self: OffsetEnv) void {
+        const render_engine = @import("core").internal.render_engine;
+        render_engine.current_frame_time_ms += 16.0;
+        render_engine.current_frame_dt_ms = 16.0;
+        self.cx.frame_time_ms = render_engine.current_frame_time_ms;
+        self.cx.layout();
+        _ = self.cx.render();
+    }
+};
+
+fn offsetProps(sig: *core.Signal(f32)) ScrollAreaProps {
+    return @import("core").internal.reactive.props.coerce(ScrollAreaProps, .{ .width = 300, .height = 200, .scroll_y = sig });
+}
+
+test "ScrollArea scroll_y: an offset written before layout waits for it, then applies clamped (no after-layout hook)" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const y = try env.scope.createSignal(f32, 350);
+    const r = try env.mountDetached(env.scope, offsetProps(y));
+    // Not in the tree: no layout yet, so nothing is applied (no clamp against zero extents).
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 0), testState(r).scroll_y);
+    try std.testing.expectEqual(@as(f32, 350), y.peek());
+    try env.root.appendChild(std.testing.allocator, r.container);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 350), testState(r).scroll_y);
+    try std.testing.expectEqual(@as(f32, -350), r.content.style.translate_y);
+    try std.testing.expectEqual(@as(f32, 350), y.peek());
+    // Out of range: clamped to the maximum, and the source learns the clamped offset.
+    y.set(5000);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 800), testState(r).scroll_y);
+    try std.testing.expectEqual(@as(f32, 800), y.peek());
+    y.set(-20);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 0), testState(r).scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), y.peek());
+}
+
+test "ScrollArea scroll_y: scrolling publishes the settled offset once per frame, never while resting" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const y = try env.scope.createSignal(f32, 0);
+    const Counter = struct {
+        runs: usize = 0,
+        fn run(c: anytype) void {
+            _ = c.y.get();
+            c.self.runs += 1;
+        }
+    };
+    var counter = Counter{};
+    try env.scope.createEffect(.{ .y = y, .self = &counter }, Counter.run);
+    const r = try env.mountDetached(env.scope, offsetProps(y));
+    try env.root.appendChild(std.testing.allocator, r.container);
+    env.frame();
+    const base = counter.runs;
+    // Three wheel events inside one frame: one publication.
+    for (0..3) |_| _ = sendScroll(r, .{ .x = 150, .y = 100, .dx = 0, .dy = -40 });
+    try std.testing.expectEqual(@as(f32, 0), y.peek());
+    env.frame();
+    try std.testing.expectEqual(testState(r).scroll_y, y.peek());
+    try std.testing.expect(y.peek() > 0);
+    try std.testing.expectEqual(base + 1, counter.runs);
+    // Resting frames publish nothing.
+    env.frame();
+    env.frame();
+    try std.testing.expectEqual(base + 1, counter.runs);
+}
+
+test "ScrollArea scroll_y: an offset scrolled after the last frame is reported when the area is torn down" {
+    const a = std.testing.allocator;
+    const cx = try Cx.init(a, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 300);
+    const parent = try Scope.init(a, null, cx.owner);
+    defer parent.dispose();
+    const kept = try parent.createSignal(f32, 0);
+    const Saved = struct {
+        value: f32 = -1,
+        fn save(self: *@This(), v: f32) void {
+            self.value = v;
+        }
+    };
+    var saved: Saved = .{};
+    cx.root = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 300 }, .direction = .column }, .{});
+    const scope = try parent.childScope();
+    const area = try ScrollArea(.{ .height = 100, .scroll_y = kept, .on_scroll_y_change = cx.on(Saved, &saved, Saved.save) }).mount(scope, cx);
+    try cx.root.?.appendChild(a, area.container);
+    try area.content.appendChild(a, try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 600 }, .flex_shrink = 0 }, .{}));
+    for (0..3) |_| {
+        cx.layout();
+        _ = cx.render();
+    }
+    cx.handleScroll(.{ .x = 20, .y = 20, .dx = 0, .dy = -40 });
+    for (0..2) |_| {
+        cx.layout();
+        _ = cx.render();
+    }
+    try std.testing.expectEqual(@as(f32, 40), kept.peek());
+    // Scrolled again, then torn down before any frame: the last offset still reaches the owner.
+    cx.handleScroll(.{ .x = 20, .y = 20, .dx = 0, .dy = -20 });
+    try std.testing.expectEqual(@as(f32, 40), kept.peek());
+    scope.dispose();
+    cx.detachChild(cx.root.?, area.container);
+    cx.destroyDetached(area.container);
+    try std.testing.expectEqual(@as(f32, 60), kept.peek());
+    try std.testing.expectEqual(@as(f32, 60), saved.value);
+}
+
+test "ScrollArea scroll_y: an outside write during momentum cancels it and wins over that frame's scrolling" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const y = try env.scope.createSignal(f32, 0);
+    const r = try env.mountDetached(env.scope, offsetProps(y));
+    try env.root.appendChild(std.testing.allocator, r.container);
+    env.frame();
+    _ = sendScroll(r, .{ .x = 150, .y = 100, .dx = 0, .dy = -60, .phase = .changed });
+    _ = sendScroll(r, .{ .x = 150, .y = 100, .dx = 0, .dy = -60, .momentum = .changed });
+    y.set(100);
+    env.frame();
+    const s = testState(r);
+    try std.testing.expectEqual(@as(f32, 100), s.scroll_y);
+    try std.testing.expect(!s.momentum_active and !s.touching);
+    try std.testing.expectEqual(@as(f32, 0), s.bonus_y);
+    try std.testing.expectEqual(@as(f32, 100), y.peek());
+}
+
+test "ScrollArea on_scroll_y_change: an area the wheel hands off scrolls out of view and still reports its offset" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const alloc = std.testing.allocator;
+    const Reports = struct {
+        last: ?f32 = null,
+        fn report(self: *@This(), v: f32) void {
+            self.last = v;
+        }
+    };
+    var reports = Reports{};
+    // Outer 300x200 area: a 400px block, then the inner 100px area (300px of content) in a
+    // plain box of the page, the way a view places it.
+    const outer = try ScrollArea(.{ .width = 300, .height = 200, .rubber_band_y = false }).mount(env.scope, env.cx);
+    try env.root.appendChild(alloc, outer.container);
+    try outer.content.appendChild(alloc, try box(env.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 400 } }, .{}));
+    const holder = try box(env.cx, .{ .width = .{ .grow = .{} }, .height = .{ .fit = .{} } }, .{});
+    try outer.content.appendChild(alloc, holder);
+    const inner = try ScrollArea(.{ .width = 300, .height = 100, .rubber_band_y = false, .on_scroll_y_change = env.cx.on(Reports, &reports, Reports.report) }).mount(env.scope, env.cx);
+    try holder.appendChild(alloc, inner.container);
+    try inner.content.appendChild(alloc, try box(env.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 300 } }, .{}));
+    env.frame();
+    // Both at their ends: the inner area is in view and has reported its offset.
+    setScrollY(testState(outer), outer.content, testState(outer).maxScrollY());
+    env.frame();
+    setScrollY(testState(inner), inner.content, testState(inner).maxScrollY());
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 200), testState(inner).scroll_y);
+    try std.testing.expectEqual(@as(?f32, 200), reports.last);
+    // One wheel past the inner area's top: it settles at 0 and hands the event to the outer area,
+    // which scrolls the inner one out of view in the same event.
+    const r = inner.container.globalRect();
+    env.cx.handleScroll(.{ .x = r.x + r.w / 2, .y = r.y + r.h / 2, .dx = 0, .dy = 1000 });
+    try std.testing.expectEqual(@as(f32, 0), testState(inner).scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), testState(outer).scroll_y);
+    // The next frame reports the settled offset although the area is off screen.
+    env.frame();
+    try std.testing.expectEqual(@as(?f32, 0), reports.last);
+    // Resting off screen reports nothing new.
+    reports.last = null;
+    env.frame();
+    try std.testing.expectEqual(@as(?f32, null), reports.last);
+}
+
+test "ScrollArea scroll_y: a view-model keeps one offset per page and a remounted page restores it (split, no handles)" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const Vm = struct {
+        page: *core.Signal(usize),
+        offsets: [2]*core.Signal(f32),
+        reports: usize = 0,
+        fn current(c: anytype) f32 {
+            return c.vm.offsets[c.vm.page.get()].get();
+        }
+        fn remember(self: *@This(), v: f32) void {
+            self.reports += 1;
+            self.offsets[self.page.peek()].set(v);
+        }
+    };
+    var vm = Vm{ .page = try env.scope.createSignal(usize, 0), .offsets = .{ try env.scope.createSignal(f32, 0), try env.scope.createSignal(f32, 0) } };
+    const shown = try env.scope.createMemo(f32, .{ .vm = &vm }, Vm.current);
+
+    const mountPage = struct {
+        fn run(e: OffsetEnv, v: *Vm, src: anytype) !struct { scope: *Scope, r: ScrollAreaResult } {
+            const page_scope = try e.scope.childScope();
+            const r = try e.mountDetached(page_scope, .{ .width = 300, .height = 200, .scroll_y = src, .on_scroll_y_change = e.cx.on(Vm, v, Vm.remember) });
+            try e.root.appendChild(std.testing.allocator, r.container);
+            return .{ .scope = page_scope, .r = r };
+        }
+    }.run;
+    const unmount = struct {
+        fn run(e: OffsetEnv, p: anytype) void {
+            e.cx.detachChild(e.root, p.r.container);
+            p.scope.dispose();
+            e.cx.destroyDetached(p.r.container);
+        }
+    }.run;
+
+    var p = try mountPage(env, &vm, shown);
+    env.frame();
+    _ = sendScroll(p.r, .{ .x = 150, .y = 100, .dx = 0, .dy = -250 });
+    env.frame();
+    const remembered = testState(p.r).scroll_y;
+    try std.testing.expect(remembered > 0);
+    try std.testing.expectEqual(remembered, vm.offsets[0].peek());
+    // Leave page 0 for page 1 (fresh offset 0), scroll it a little.
+    unmount(env, p);
+    vm.page.set(1);
+    p = try mountPage(env, &vm, shown);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 0), testState(p.r).scroll_y);
+    _ = sendScroll(p.r, .{ .x = 150, .y = 100, .dx = 0, .dy = -30 });
+    env.frame();
+    try std.testing.expectEqual(testState(p.r).scroll_y, vm.offsets[1].peek());
+    // Back to page 0: the remounted area restores its offset in its first laid-out frame.
+    unmount(env, p);
+    vm.page.set(0);
+    p = try mountPage(env, &vm, shown);
+    const reports = vm.reports;
+    env.frame();
+    try std.testing.expectEqual(remembered, testState(p.r).scroll_y);
+    try std.testing.expectEqual(-remembered, p.r.content.style.translate_y);
+    // Restoring is not a user scroll: the view-model is not written back.
+    try std.testing.expectEqual(reports, vm.reports);
+    try std.testing.expectEqual(remembered, vm.offsets[0].peek());
+    unmount(env, p);
+}
+
+test "ScrollArea scroll_y: default props create no binding; a read-only source only follows" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const plain = try env.mountDetached(env.scope, .{ .width = 300, .height = 200 });
+    const plain_ctx: *ScrollEventCtx = @ptrCast(@alignCast(plain.container.behavior.events.event_context.?));
+    try std.testing.expect(plain_ctx.offset_binding == null);
+    env.cx.freeNode(plain.container);
+
+    const src = try env.scope.createSignal(f32, 0);
+    const doubled = try env.scope.createMemo(f32, .{ .s = src }, struct {
+        fn f(c: anytype) f32 {
+            return c.s.get() * 2;
+        }
+    }.f);
+    const r = try env.mountDetached(env.scope, .{ .width = 300, .height = 200, .scroll_y = doubled });
+    try env.root.appendChild(std.testing.allocator, r.container);
+    env.frame();
+    src.set(60);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 120), testState(r).scroll_y);
+    _ = sendScroll(r, .{ .x = 150, .y = 100, .dx = 0, .dy = -40 });
+    env.frame();
+    try std.testing.expect(testState(r).scroll_y > 120);
+    try std.testing.expectEqual(@as(f32, 60), src.peek());
+}
+
+test "ScrollArea: a horizontal area sizes its content to the content's width and scrolls it by wheel" {
+    // A strip of fixed-width tiles inside a horizontal area (no content_width prop): the content
+    // column takes the row's width, not the viewport's, so the overflow is scrollable.
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 300);
+    try cx.setTestFrameStep(16);
+    cx.caret_flip_host = true;
+    const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+    const root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 }, .direction = .column }, .{});
+    cx.root = root;
+    const area = try ScrollArea(.{ .direction = .horizontal, .rubber_band_x = false }).mount(scope, cx);
+    area.container.style.width = .{ .px = 200 };
+    area.container.style.height = .{ .px = 40 };
+    try root.appendChild(std.testing.allocator, area.container);
+    const strip = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .px = 40 }, .direction = .row, .gap = 8 }, .{});
+    try area.content.appendChild(std.testing.allocator, strip);
+    for (0..8) |_| try strip.appendChild(std.testing.allocator, try box(cx, .{ .width = .{ .px = 150 }, .height = .{ .px = 40 }, .flex_shrink = 0 }, .{}));
+    try HoverRig.settle(cx);
+    const want: f32 = 8 * 150 + 7 * 8;
+    try std.testing.expectApproxEqAbs(want, area.content.globalRect().w, 0.5);
+    try std.testing.expectApproxEqAbs(want, area.state.content_width, 0.5);
+    cx.handleScroll(.{ .x = 100, .y = 20, .dx = -120, .dy = 0 });
+    try HoverRig.settle(cx);
+    try std.testing.expectEqual(@as(f32, 120), area.state.scroll_x);
+    try std.testing.expectEqual(@as(f32, -120), area.content.style.translate_x);
+}
+
+test "ScrollArea: a layout resize neither reveals the bar nor leaves a shown thumb at the old edge" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const result = try mountTestScrollArea(ctx, scope);
+    const state = testState(result);
+    for (0..3) |_| scrollbarBeforeRender(result.container);
+    // Resizing the viewport by layout is not scroll activity: a hidden bar stays hidden.
+    result.container.setWidth(240);
+    ctx.layout();
+    for (0..3) |_| scrollbarBeforeRender(result.container);
+    try std.testing.expectEqual(@as(f32, 0), state.scrollbar_fade.opacity);
+    // A bar that is shown (activity) follows the new edge as soon as the hook sees the layout.
+    state.onScrollActivity();
+    result.container.setWidth(280);
+    ctx.layout();
+    scrollbarBeforeRender(result.container);
+    const ev_ctx: *ScrollEventCtx = @ptrCast(@alignCast(result.container.behavior.events.event_context.?));
+    const bar = ev_ctx.scrollbar.?.rectFromWorldOrFallback();
+    try std.testing.expectApproxEqAbs(@as(f32, 280 - 2), bar.x + bar.w, 0.01);
+}
+
+// ---- overscroll_y = .contain (nested scrolling at the edges) and scrollbars = .always ----
+
+/// An outer page (400 high, 1000 of filler) holding a 150-high inner body with `content_height`
+/// of its own content, `overscroll_y = .contain`; the pointer rests at (30, 50) over the body.
+const ContainRig = struct {
+    cx: *Cx,
+    scope: *Scope,
+    outer: ScrollAreaResult,
+    inner: ScrollAreaResult,
+    body: *Node,
+
+    fn init(content_height: f32, overscroll: OverscrollBehavior) !ContainRig {
+        const cx = try Cx.init(std.testing.allocator, std.testing.io);
+        errdefer cx.deinit();
+        cx.setViewport(460, 400);
+        try cx.setTestFrameStep(16);
+        const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+        errdefer scope.dispose();
+        cx.root = try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .direction = .column }, .{});
+        const outer = try ScrollArea(.{ .height = 400 }).mount(scope, cx);
+        try cx.root.?.appendChild(std.testing.allocator, outer.container);
+        const inner = try ScrollArea(.{ .width = 360, .height = 150, .overscroll_y = overscroll }).mount(scope, cx);
+        inner.container.setStyleInline(std.testing.allocator, .{ .flex_shrink = 0 });
+        try outer.content.appendChild(std.testing.allocator, inner.container);
+        const body = try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = content_height }, .flex_shrink = 0 }, .{});
+        try inner.content.appendChild(std.testing.allocator, body);
+        try outer.content.appendChild(std.testing.allocator, try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 1000 }, .flex_shrink = 0 }, .{}));
+        var rig = ContainRig{ .cx = cx, .scope = scope, .outer = outer, .inner = inner, .body = body };
+        rig.settle();
+        return rig;
+    }
+    fn settle(rig: *ContainRig) void {
+        for (0..3) |_| {
+            rig.cx.advanceFrameClock();
+            rig.cx.layout();
+            _ = rig.cx.render();
+        }
+    }
+    fn send(rig: *ContainRig, dx: f32, dy: f32, phase: @import("core").internal.events.ScrollPhase, momentum: @import("core").internal.events.MomentumPhase) void {
+        rig.cx.handleScroll(.{ .x = 30, .y = 50, .dx = dx, .dy = dy, .phase = phase, .momentum = momentum });
+        rig.settle();
+    }
+    fn deinit(rig: *ContainRig) void {
+        rig.scope.dispose();
+        rig.cx.deinit();
+    }
+};
+
+test "ScrollArea overscroll_y: .auto chains a wheel at the edge on to the enclosing area, .contain keeps it" {
+    {
+        var rig = try ContainRig.init(650, .auto);
+        defer rig.deinit();
+        rig.send(0, -35, .none, .none);
+        try std.testing.expectEqual(@as(f32, 35), rig.inner.state.scroll_y);
+        // A wheel that would carry the body past its end goes on to the page.
+        rig.send(0, -10000, .none, .none);
+        try std.testing.expectEqual(rig.inner.state.maxScrollY(), rig.inner.state.scroll_y);
+        try std.testing.expect(rig.outer.state.scroll_y > 0);
+    }
+    var rig = try ContainRig.init(650, .contain);
+    defer rig.deinit();
+    rig.send(0, -35, .none, .none);
+    try std.testing.expectEqual(@as(f32, 35), rig.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+    // A delta that crosses the edge is applied once, clamped; the rest goes nowhere.
+    rig.send(0, -10000, .none, .none);
+    try std.testing.expectEqual(rig.inner.state.maxScrollY(), rig.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+    rig.send(0, -30, .none, .none);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+    rig.send(0, 10000, .none, .none);
+    rig.send(0, 30, .none, .none);
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+    // Input outside the contained area still scrolls the page.
+    rig.cx.handleScroll(.{ .x = 430, .y = 50, .dx = 0, .dy = -45 });
+    rig.settle();
+    try std.testing.expectEqual(@as(f32, 45), rig.outer.state.scroll_y);
+}
+
+test "ScrollArea overscroll_y .contain: a gesture and its momentum rubber-band at both edges without moving the page" {
+    var rig = try ContainRig.init(650, .contain);
+    defer rig.deinit();
+    rig.send(0, 0, .may_begin, .none);
+    rig.send(0, -35, .began, .none);
+    rig.send(0, -1000, .changed, .none);
+    rig.send(0, -40, .changed, .none);
+    try std.testing.expect(rig.inner.state.bonus_y > 0);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+    rig.send(0, 0, .ended, .none);
+    rig.send(0, -30, .none, .began);
+    rig.send(0, -15, .none, .changed);
+    rig.send(0, 0, .none, .ended);
+    try std.testing.expect(!rig.inner.state.touching and !rig.inner.state.latched and !rig.inner.state.momentum_active);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+    // The top edge (after the bottom spring settled): a fresh gesture pulling down from the top
+    // rubber-bands too.
+    for (0..60) |_| rig.settle();
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.bonus_y);
+    rig.send(0, 10000, .none, .none);
+    rig.send(0, 0, .may_begin, .none);
+    rig.send(0, 40, .began, .none);
+    rig.send(0, 50, .changed, .none);
+    try std.testing.expect(rig.inner.state.bonus_y < 0);
+    rig.send(0, 0, .cancelled, .none);
+    for (0..60) |_| rig.settle();
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.bonus_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+}
+
+test "ScrollArea overscroll_y .contain: a body with nothing to scroll, and horizontal input, still reach the page" {
+    var short = try ContainRig.init(60, .contain);
+    defer short.deinit();
+    short.send(0, -35, .none, .none);
+    try std.testing.expectEqual(@as(f32, 0), short.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 35), short.outer.state.scroll_y);
+    short.send(0, -35, .began, .none);
+    short.send(0, -35, .changed, .none);
+    short.send(0, 0, .ended, .none);
+    try std.testing.expectEqual(@as(f32, 105), short.outer.state.scroll_y);
+    // Growing content makes the same body contain again.
+    short.body.setStyleInline(std.testing.allocator, .{ .height = .{ .px = 650 } });
+    short.settle();
+    // (The page moved the body up by 105: aim at what is left of it on screen.)
+    short.cx.handleScroll(.{ .x = 30, .y = 20, .dx = 0, .dy = 10000 });
+    short.settle();
+    try std.testing.expectEqual(@as(f32, 0), short.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 105), short.outer.state.scroll_y);
+
+    // A horizontal strip inside the contained body: horizontal input scrolls the strip, vertical
+    // input over it is the body's (and stays there at the body's edges).
+    var rig = try ContainRig.init(650, .contain);
+    defer rig.deinit();
+    const strip = try ScrollArea(.{ .height = 60, .direction = .horizontal, .rubber_band_x = false }).mount(rig.scope, rig.cx);
+    strip.container.setStyleInline(std.testing.allocator, .{ .position = .absolute, .inset = .{ .top = .{ .px = 0 }, .left = .{ .px = 0 } }, .width = .{ .px = 340 } });
+    strip.content.setStyleInline(std.testing.allocator, .{ .width = .{ .px = 1000 }, .height = .{ .px = 60 } });
+    try rig.inner.content.appendChild(std.testing.allocator, strip.container);
+    rig.settle();
+    rig.send(-35, 0, .none, .none);
+    try std.testing.expectEqual(@as(f32, 35), strip.state.scroll_x);
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.scroll_y);
+    rig.send(0, -35, .none, .none);
+    try std.testing.expectEqual(@as(f32, 35), rig.inner.state.scroll_y);
+    rig.send(0, 35, .none, .none);
+    rig.send(0, 35, .none, .none);
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+}
+
+test "ScrollArea overscroll_y .contain: the deepest overflowing area takes each delta once and keeps its gesture" {
+    var rig = try ContainRig.init(650, .contain);
+    defer rig.deinit();
+    const deepest = try ScrollArea(.{ .height = 60, .overscroll_y = .contain }).mount(rig.scope, rig.cx);
+    deepest.container.setStyleInline(std.testing.allocator, .{ .position = .absolute, .width = .{ .px = 340 }, .inset = .{ .top = .{ .px = 0 } } });
+    const long_content = try box(rig.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 240 }, .flex_shrink = 0 }, .{});
+    try deepest.content.appendChild(std.testing.allocator, long_content);
+    try rig.inner.content.appendChild(std.testing.allocator, deepest.container);
+    rig.settle();
+    rig.send(0, -170, .none, .none);
+    try std.testing.expectEqual(@as(f32, 170), deepest.state.scroll_y);
+    rig.send(0, -25, .none, .none);
+    try std.testing.expectEqual(deepest.state.maxScrollY(), deepest.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), deepest.state.bonus_y);
+    rig.send(0, -30, .none, .none);
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+    rig.send(0, 170, .none, .none);
+    rig.send(0, 0, .may_begin, .none);
+    rig.send(0, 0, .began, .none);
+    rig.send(0, -5, .changed, .none);
+    try std.testing.expectEqual(@as(f32, 15), deepest.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.scroll_y);
+    // The pointer leaves the deepest area, the gesture stays with it (session owner).
+    rig.cx.handleScroll(.{ .x = 350, .y = 100, .dx = 0, .dy = -5, .phase = .changed });
+    rig.settle();
+    try std.testing.expectEqual(@as(f32, 20), deepest.state.scroll_y);
+    rig.send(0, -200, .changed, .none);
+    try std.testing.expect(deepest.state.bonus_y > 0);
+    try std.testing.expect(deepest.state.bonus_y < 25); // only the 40pt past the edge overshoots
+    rig.send(0, 0, .ended, .none);
+    rig.send(0, -20, .none, .began);
+    rig.send(0, 0, .none, .ended);
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+    // Shrunk below its viewport (and its rebound settled: while it still bounces it owns the
+    // input), the deepest area lets the body scroll.
+    long_content.setStyleInline(std.testing.allocator, .{ .height = .{ .px = 30 } });
+    for (0..60) |_| rig.settle();
+    try std.testing.expectEqual(@as(f32, 0), deepest.state.bonus_y);
+    rig.send(0, -35, .none, .none);
+    try std.testing.expectEqual(@as(f32, 35), rig.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scroll_y);
+}
+
+test "ScrollArea scrollbars .always: an overflowing axis keeps its thumb at rest, nothing is shown without overflow" {
+    var rig = try ContainRig.init(650, .auto);
+    defer rig.deinit();
+    const always = try ScrollArea(.{ .width = 300, .height = 100, .scrollbars = .always }).mount(rig.scope, rig.cx);
+    always.container.setStyleInline(std.testing.allocator, .{ .flex_shrink = 0 });
+    const filler = try box(rig.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 400 }, .flex_shrink = 0 }, .{});
+    try always.content.appendChild(std.testing.allocator, filler);
+    try rig.outer.content.insertChildBefore(std.testing.allocator, always.container, rig.outer.content.children.items[0]);
+    rig.settle();
+    for (0..240) |_| {
+        rig.cx.advanceFrameClock();
+        rig.cx.root.?.markRenderDirty();
+        _ = rig.cx.render();
+    }
+    const thumb = (try scrollEventCtxOf(always.container)).scrollbar.?;
+    try std.testing.expect(thumb.rectFromWorldOrFallback().w > 0);
+    try std.testing.expect(thumb.getBackground().a > 0);
+    // The plain (auto) areas never scrolled: no thumb at rest.
+    try std.testing.expectEqual(@as(f32, 0), rig.inner.state.scrollbar_fade.opacity);
+    try std.testing.expectEqual(@as(f32, 0), rig.outer.state.scrollbar_fade.opacity);
+    // A frame at rest is idle (the persistent thumb asks for no frames of its own).
+    try std.testing.expect(!always.state.tickScrollbar(rig.cx.frame_time_ms));
+    try std.testing.expect(always.state.scrollbarWake(rig.cx.frame_time_ms) == .none);
+    // Content that no longer overflows: no thumb.
+    filler.setStyleInline(std.testing.allocator, .{ .height = .{ .px = 40 } });
+    rig.settle();
+    try std.testing.expectEqual(@as(f32, 0), thumb.rectFromWorldOrFallback().w);
+    try std.testing.expectEqual(@as(f32, 0), thumb.rectFromWorldOrFallback().h);
+    // A horizontal area keeps its horizontal thumb.
+    const strip = try ScrollArea(.{ .height = 40, .direction = .horizontal, .scrollbars = .always }).mount(rig.scope, rig.cx);
+    strip.container.setStyleInline(std.testing.allocator, .{ .width = .{ .px = 200 }, .flex_shrink = 0 });
+    strip.content.setStyleInline(std.testing.allocator, .{ .width = .{ .px = 900 }, .height = .{ .px = 40 } });
+    try rig.outer.content.insertChildBefore(std.testing.allocator, strip.container, rig.outer.content.children.items[0]);
+    rig.settle();
+    for (0..240) |_| {
+        rig.cx.advanceFrameClock();
+        rig.cx.root.?.markRenderDirty();
+        _ = rig.cx.render();
+    }
+    const thumb_h = (try scrollEventCtxOf(strip.container)).scrollbar_h.?;
+    try std.testing.expect(thumb_h.rectFromWorldOrFallback().h > 0);
+    try std.testing.expect(thumb_h.getBackground().a > 0);
+}
+
+fn scrollEventCtxOf(container: *Node) !*const ScrollEventCtx {
+    if (container.behavior.events.on_event != scrollEventHandler) return error.NotAScrollArea;
+    return @ptrCast(@alignCast(container.behavior.events.event_context.?));
+}
+
+/// A page (400 high) with 200 of header, a 150-high contained card scrolled to its end, then
+/// 1000 of filler. The pointer rests at (30, 250) over the card's lower part... or at (30, 150)
+/// over the header, which the card slides under as the page scrolls.
+const SlideRig = struct {
+    rig: ContainRig,
+
+    fn init() !SlideRig {
+        var rig = try ContainRig.init(650, .contain);
+        const header = try box(rig.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 200 }, .flex_shrink = 0 }, .{});
+        try rig.outer.content.insertChildBefore(std.testing.allocator, header, rig.inner.container);
+        rig.settle();
+        setScrollY(rig.inner.state, rig.inner.content, 10000);
+        rig.settle();
+        return .{ .rig = rig };
+    }
+    fn deinit(self: *SlideRig) void {
+        self.rig.deinit();
+    }
+    fn wheel(self: *SlideRig, x: f32, y: f32, dy: f32) void {
+        self.rig.cx.handleScroll(.{ .x = x, .y = y, .dx = 0, .dy = dy });
+        self.rig.settle();
+    }
+};
+
+test "ScrollArea wheel transaction: a page scrolled by wheel keeps scrolling when a contained card slides under the resting pointer" {
+    var s = try SlideRig.init();
+    defer s.deinit();
+    const r = &s.rig;
+    try std.testing.expectEqual(r.inner.state.maxScrollY(), r.inner.state.scroll_y);
+    // Over the header: the page scrolls; from the second notch on the card is under the pointer.
+    s.wheel(30, 150, -60);
+    try std.testing.expectEqual(@as(f32, 60), r.outer.state.scroll_y);
+    try std.testing.expect(r.inner.container.globalRect().contains(30, 150));
+    s.wheel(30, 150, -60);
+    s.wheel(30, 150, -60);
+    try std.testing.expectEqual(@as(f32, 180), r.outer.state.scroll_y);
+    // The pointer moves (a new transaction): the card under it now takes the wheel and, contained
+    // at its end, keeps the page where it is.
+    s.wheel(31, 160, -60);
+    try std.testing.expectEqual(@as(f32, 180), r.outer.state.scroll_y);
+    // A reversed direction is a new transaction too: the card scrolls up.
+    s.wheel(31, 160, 30);
+    try std.testing.expectEqual(r.inner.state.maxScrollY() - 30, r.inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 180), r.outer.state.scroll_y);
+}
+
+test "ScrollArea wheel transaction: content sliding under a fixed overlay (wheel-transparent or not) does not take the page's wheel" {
+    for ([_]bool{ true, false }) |transparent| {
+        var s = try SlideRig.init();
+        defer s.deinit();
+        const r = &s.rig;
+        // A fixed 40 x 40 node over the resting pointer, outside the scrolled content (a floating
+        // button, a resize strip): the pointer leaf stays the same while the content slides.
+        const overlay = try box(r.cx, .{ .position = .absolute, .inset = .{ .left = .{ .px = 10 }, .top = .{ .px = 130 } }, .width = .{ .px = 40 }, .height = .{ .px = 40 } }, .{});
+        // A pointer handler makes it a pointer hit (its own clicks), not a scroll owner.
+        overlay.behavior.events.on_event = struct {
+            fn f(_: @import("core").internal.events.Event, _: ?*anyopaque) @import("core").internal.events.EventResult {
+                return .ignored;
+            }
+        }.f;
+        overlay.setWheelTransparent(transparent);
+        try r.cx.root.?.appendChild(std.testing.allocator, overlay);
+        r.settle();
+        s.wheel(30, 150, -60);
+        try std.testing.expectEqual(@as(f32, 60), r.outer.state.scroll_y);
+        try std.testing.expect(r.inner.container.globalRect().contains(30, 150));
+        s.wheel(30, 150, -60);
+        s.wheel(30, 150, -60);
+        try std.testing.expectEqual(@as(f32, 180), r.outer.state.scroll_y);
+        try std.testing.expectEqual(r.inner.state.maxScrollY(), r.inner.state.scroll_y);
+    }
+}
+
+test "ScrollArea wheel transaction: without latching (or after the gap) each notch goes to what is under the pointer" {
+    var s = try SlideRig.init();
+    defer s.deinit();
+    const r = &s.rig;
+    r.cx.dispatcher.wheel_latch_ns = 0;
+    s.wheel(30, 150, -60);
+    try std.testing.expectEqual(@as(f32, 60), r.outer.state.scroll_y);
+    s.wheel(30, 150, -60);
+    try std.testing.expectEqual(@as(f32, 60), r.outer.state.scroll_y);
+}
+
+test "ScrollArea: a trackpad gesture starting while the page's momentum still moves goes to the page, not the card that slid under" {
+    var s = try SlideRig.init();
+    defer s.deinit();
+    const r = &s.rig;
+    const at = struct {
+        fn send(rig: *ContainRig, dy: f32, phase: @import("core").internal.events.ScrollPhase, momentum: @import("core").internal.events.MomentumPhase) void {
+            rig.cx.handleScroll(.{ .x = 30, .y = 150, .dx = 0, .dy = dy, .phase = phase, .momentum = momentum });
+            rig.settle();
+        }
+    }.send;
+    at(r, 0, .may_begin, .none);
+    at(r, -40, .began, .none);
+    at(r, -20, .changed, .none);
+    at(r, 0, .ended, .none);
+    at(r, -30, .none, .began);
+    at(r, -20, .none, .changed);
+    const page_before = r.outer.state.scroll_y;
+    try std.testing.expect(page_before >= 60);
+    try std.testing.expect(r.inner.container.globalRect().contains(30, 150));
+    // A new flick right away (the page is still moving): the page takes it.
+    at(r, 0, .may_begin, .none);
+    at(r, -40, .began, .none);
+    at(r, -20, .changed, .none);
+    at(r, 0, .ended, .none);
+    try std.testing.expect(r.outer.state.scroll_y > page_before);
+    try std.testing.expectEqual(r.inner.state.maxScrollY(), r.inner.state.scroll_y);
+    // Once the page has come to rest (window elapsed), a gesture over the card is the card's.
+    r.cx.dispatcher.moving_window_ns = 0;
+    const page_rest = r.outer.state.scroll_y;
+    at(r, 0, .may_begin, .none);
+    at(r, 40, .began, .none);
+    at(r, 0, .ended, .none);
+    try std.testing.expectEqual(page_rest, r.outer.state.scroll_y);
+    try std.testing.expect(r.inner.state.scroll_y < r.inner.state.maxScrollY());
+}
+
+test "ScrollArea: fingers that touch during the page's momentum and rest before moving keep the gesture on the page" {
+    var s = try SlideRig.init();
+    defer s.deinit();
+    const r = &s.rig;
+    const at = struct {
+        fn send(rig: *ContainRig, dy: f32, phase: @import("core").internal.events.ScrollPhase, momentum: @import("core").internal.events.MomentumPhase) void {
+            rig.cx.handleScroll(.{ .x = 30, .y = 150, .dx = 0, .dy = dy, .phase = phase, .momentum = momentum });
+            rig.settle();
+        }
+    }.send;
+    at(r, 0, .may_begin, .none);
+    at(r, -40, .began, .none);
+    at(r, -20, .changed, .none);
+    at(r, 0, .ended, .none);
+    at(r, -30, .none, .began);
+    at(r, -20, .none, .changed);
+    const page_before = r.outer.state.scroll_y;
+    try std.testing.expect(r.inner.container.globalRect().contains(30, 150));
+    // Touch while the page still moves (may_begin: the page catches it) ...
+    at(r, 0, .may_begin, .none);
+    // ... and the fingers rest past the moving window before they move (began): still the page's.
+    r.cx.dispatcher.moving_window_ns = 0;
+    at(r, -40, .began, .none);
+    at(r, -20, .changed, .none);
+    at(r, 0, .ended, .none);
+    try std.testing.expect(r.outer.state.scroll_y > page_before);
+    try std.testing.expectEqual(r.inner.state.maxScrollY(), r.inner.state.scroll_y);
+}
+
+test "ScrollArea overscroll_x .contain: horizontal edges, and per-axis containment in a .both area" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 300);
+    try cx.setTestFrameStep(16);
+    const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+    cx.root = try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .direction = .column }, .{});
+    const outer = try ScrollArea(.{ .height = 300, .direction = .both }).mount(scope, cx);
+    try cx.root.?.appendChild(std.testing.allocator, outer.container);
+    const wide = try box(cx, .{ .width = .{ .px = 2000 }, .height = .{ .px = 1000 }, .flex_shrink = 0, .direction = .column }, .{});
+    try outer.content.appendChild(std.testing.allocator, wide);
+    const strip = try ScrollArea(.{ .width = 200, .height = 100, .direction = .both, .overscroll_x = .contain }).mount(scope, cx);
+    strip.container.setStyleInline(std.testing.allocator, .{ .flex_shrink = 0 });
+    try wide.appendChild(std.testing.allocator, strip.container);
+    try strip.content.appendChild(std.testing.allocator, try box(cx, .{ .width = .{ .px = 500 }, .height = .{ .px = 300 }, .flex_shrink = 0 }, .{}));
+    for (0..3) |_| {
+        cx.advanceFrameClock();
+        cx.layout();
+        _ = cx.render();
+    }
+    const send = struct {
+        fn f(c: *Cx, dx: f32, dy: f32) void {
+            c.handleScroll(.{ .x = 50, .y = 50, .dx = dx, .dy = dy });
+            for (0..3) |_| {
+                c.advanceFrameClock();
+                c.layout();
+                _ = c.render();
+            }
+        }
+    }.f;
+    // Each notch on its own (no wheel transaction across the asserts below).
+    cx.dispatcher.wheel_latch_ns = 0;
+    // Right edge: horizontal input stays in the strip (contained on x).
+    send(cx, -10000, 0);
+    try std.testing.expectEqual(strip.state.maxScrollX(), strip.state.scroll_x);
+    send(cx, -40, 0);
+    try std.testing.expectEqual(@as(f32, 0), outer.state.scroll_x);
+    // Left edge too.
+    send(cx, 10000, 0);
+    send(cx, 40, 0);
+    try std.testing.expectEqual(@as(f32, 0), strip.state.scroll_x);
+    try std.testing.expectEqual(@as(f32, 0), outer.state.scroll_x);
+    // y is .auto: past the strip's bottom the page scrolls.
+    send(cx, 0, -10000);
+    try std.testing.expectEqual(strip.state.maxScrollY(), strip.state.scroll_y);
+    try std.testing.expect(outer.state.scroll_y > 0);
+}
+
+test "ScrollArea overscroll_y .contain with rubber_band_y = false (CSS none): a gesture stops at the edge without bounce or chaining" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(460, 400);
+    try cx.setTestFrameStep(16);
+    const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+    cx.root = try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .direction = .column }, .{});
+    const outer = try ScrollArea(.{ .height = 400 }).mount(scope, cx);
+    try cx.root.?.appendChild(std.testing.allocator, outer.container);
+    const inner = try ScrollArea(.{ .width = 360, .height = 150, .overscroll_y = .contain, .rubber_band_y = false }).mount(scope, cx);
+    inner.container.setStyleInline(std.testing.allocator, .{ .flex_shrink = 0 });
+    try outer.content.appendChild(std.testing.allocator, inner.container);
+    try inner.content.appendChild(std.testing.allocator, try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 650 }, .flex_shrink = 0 }, .{}));
+    try outer.content.appendChild(std.testing.allocator, try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 1000 }, .flex_shrink = 0 }, .{}));
+    const settle = struct {
+        fn f(c: *Cx) void {
+            for (0..3) |_| {
+                c.advanceFrameClock();
+                c.layout();
+                _ = c.render();
+            }
+        }
+    }.f;
+    settle(cx);
+    for ([_]@import("core").internal.events.ScrollPhase{ .may_begin, .began, .changed, .changed }, [_]f32{ 0, -100, -1000, -60 }) |phase, dy| {
+        cx.handleScroll(.{ .x = 30, .y = 50, .dx = 0, .dy = dy, .phase = phase });
+        settle(cx);
+    }
+    try std.testing.expectEqual(inner.state.maxScrollY(), inner.state.scroll_y);
+    try std.testing.expectEqual(@as(f32, 0), inner.state.bonus_y);
+    try std.testing.expectEqual(@as(f32, 0), outer.state.scroll_y);
+}
+
+test "ScrollArea scrollbars .always: a resting area asks for no frame, and hover fades back to the rest look, not out" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 300);
+    try cx.setTestFrameStep(16);
+    const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+    cx.root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    const area = try ScrollArea(.{ .width = 300, .height = 100, .scrollbars = .always }).mount(scope, cx);
+    try cx.root.?.appendChild(std.testing.allocator, area.container);
+    try area.content.appendChild(std.testing.allocator, try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 400 }, .flex_shrink = 0 }, .{}));
+    for (0..10) |_| {
+        cx.advanceFrameClock();
+        cx.layout();
+        _ = cx.render();
+    }
+    // At rest: rendering a frame leaves nothing dirty (no self-scheduled redraw).
+    cx.needs_redraw = false;
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(!cx.needs_redraw);
+    try std.testing.expect(!area.container.frame_state.state_bits.dirty.core.render);
+    try std.testing.expectEqual(area.state.scrollbar_fade.active_opacity, area.state.scrollbar_fade.opacity);
+    // Hover over the bar, then leave: back to the rest look, not faded out.
+    const bar = area.container.globalRect();
+    cx.handleMouseMoveEx(bar.x + bar.w - 3, bar.y + 20, .{});
+    for (0..3) |_| {
+        cx.advanceFrameClock();
+        cx.layout();
+        _ = cx.render();
+    }
+    try std.testing.expectEqual(@as(f32, 1), area.state.scrollbar_fade.opacity);
+    cx.handleMouseMoveEx(390, 290, .{});
+    // The hold and the fade run on time. A locked test clock moves on active frames only and
+    // the hold asks for none there: keep active frames coming, as another animation in the
+    // window would. (On the awake clock the hold ends on its own: deadline_tests.zig D3.)
+    for (0..300) |_| {
+        cx.requestRedraw();
+        cx.advanceFrameClock();
+        cx.layout();
+        _ = cx.render();
+    }
+    try std.testing.expectEqual(area.state.scrollbar_fade.active_opacity, area.state.scrollbar_fade.opacity);
+    // And at rest again it asks for no frame.
+    cx.needs_redraw = false;
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(!cx.needs_redraw);
+}
+
+test "ScrollArea hit layer: an inner area taller than its outer area's viewport hits only inside that viewport" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 600);
+    try cx.setTestFrameStep(16);
+    cx.caret_flip_host = true;
+    const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+    const root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 600 }, .direction = .column }, .{});
+    cx.root = root;
+    // Outer viewport y 0..150; the inner area is 760 tall, so it overflows that viewport by 610.
+    const outer = try ScrollArea(.{ .direction = .vertical, .width = 300, .height = 150 }).mount(scope, cx);
+    try root.appendChild(std.testing.allocator, outer.container);
+    const inner = try ScrollArea(.{ .direction = .both, .width = 300, .height = 760 }).mount(scope, cx);
+    try outer.content.appendChild(std.testing.allocator, inner.container);
+    var rows: [40]*Node = undefined;
+    try HoverRig.rows(cx, inner.content, &rows, 30);
+    // A control below the outer area, where the inner area would be without the outer clip.
+    var below: [1]*Node = undefined;
+    try HoverRig.rows(cx, root, &below, 40);
+    try HoverRig.settle(cx);
+    try std.testing.expectApproxEqAbs(@as(f32, 150), below[0].globalRect().y, 0.5);
+    try std.testing.expectEqual(@as(?usize, 2), HoverRig.indexOf(&rows, cx.hitTest(150, 75)));
+    try std.testing.expectEqual(@as(?*Node, below[0]), cx.hitTest(150, 170));
+    // Scrolled outer area: still clipped to its own viewport.
+    setScrollY(outer.state, outer.content, 300);
+    try HoverRig.settle(cx);
+    try std.testing.expectEqual(@as(?usize, 12), HoverRig.indexOf(&rows, cx.hitTest(150, 75)));
+    try std.testing.expectEqual(@as(?*Node, below[0]), cx.hitTest(150, 170));
+}
+
+test "scrollIntoView: clamps against the finished layout, not the extents of the last painted frame" {
+    const testing = std.testing;
+    var cx = try Cx.init(testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const root = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } }, .{});
+    cx.root = root;
+    const scope = try Scope.init(testing.allocator, null, cx.owner);
+    defer scope.dispose();
+    const sa = try ScrollArea(.{ .width = 200, .height = 200 }).mount(scope, cx);
+    try root.appendChild(testing.allocator, sa.container);
+    // The last painted frame: 300 of content in a 200 viewport (max offset 100).
+    sa.state.content_height = 300;
+    sa.state.viewport_height = 200;
+    // This frame's layout grew the content to 1000 (rows appended); the scrollbar pass that
+    // refreshes the stored extents has not run yet (the caller is an after-layout hook).
+    const target = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 40 } }, .{});
+    try sa.content.appendChild(testing.allocator, target);
+    sa.container.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 200 });
+    sa.content.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 1000 });
+    target.setLayoutRect(.{ .x = 0, .y = 900, .w = 200, .h = 40 });
+    scrollIntoView(sa.state, sa.content, target, .end);
+    try testing.expectEqual(@as(f32, 740), sa.state.scroll_y); // 940 - 200; the stale maximum was 100
+    try testing.expectEqual(@as(f32, 1000), sa.state.content_height);
+}
+
+test "scrollIntoView from an after-layout hook reveals a row that hook just showed (real frame, two rounds)" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const r = try env.mountDetached(env.scope, .{ .width = 300, .height = 200 });
+    try env.root.appendChild(std.testing.allocator, r.container);
+    const last = try box(env.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 100 }, .display = .none }, .{});
+    try r.content.appendChild(std.testing.allocator, last);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 800), testState(r).maxScrollY());
+    const Reveal = struct {
+        area: ScrollAreaResult,
+        row: *Node,
+        fn run(raw: *anyopaque, round: u8, _: bool) core.AfterLayoutResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (round == 0 and self.row.style.display == .none) {
+                self.row.setDisplay(.flex);
+                return .needs_layout;
+            }
+            if (round == 1) scrollIntoView(self.area.state, self.area.content, self.row, .end);
+            return .done;
+        }
+    };
+    var reveal = Reveal{ .area = r, .row = last };
+    try env.cx.addAfterLayoutHook(&reveal, Reveal.run);
+    defer env.cx.removeAfterLayoutHook(&reveal);
+    env.cx.requestRedraw();
+    env.frame();
+    // Content 1100 after round 0's layout: the row's bottom (1100) at the viewport's (200).
+    try std.testing.expectEqual(@as(f32, 900), testState(r).scroll_y);
+}
+
+test "ScrollArea .both: scrollIntoViewX reveals a child past the viewport and keeps the vertical reveal's x offset" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const r = try ScrollArea(.{ .width = 300, .height = 200, .direction = .both }).mount(env.scope, env.cx);
+    try env.root.appendChild(std.testing.allocator, r.container);
+    const row = try box(env.cx, .{ .width = .{ .fit = .{} }, .height = .{ .px = 40 }, .direction = .row }, .{});
+    try r.content.appendChild(std.testing.allocator, row);
+    _ = try core.adoptChild(env.cx, std.testing.allocator, row, try box(env.cx, .{ .width = .{ .px = 700 }, .height = .{ .px = 40 }, .flex_shrink = 0 }, .{}));
+    const tail = try core.adoptChild(env.cx, std.testing.allocator, row, try box(env.cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 }, .flex_shrink = 0 }, .{}));
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 800), testState(r).content_width);
+    scrollIntoViewX(testState(r), r.content, tail, .nearest);
+    try std.testing.expectEqual(@as(f32, 500), testState(r).scroll_x);
+    // A vertical reveal (a11y does both) must not pull the x offset back.
+    scrollIntoView(testState(r), r.content, tail, .nearest);
+    scrollIntoViewX(testState(r), r.content, tail, .nearest);
+    try std.testing.expectEqual(@as(f32, 500), testState(r).scroll_x);
+}
+
+test "ScrollArea .both: the content box spans the widest child (padded area, stretched rows, unwrapped text)" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const r = try ScrollArea(.{ .width = 280, .height = 120, .direction = .both, .padding = Padding.all(10) }).mount(env.scope, env.cx);
+    try env.root.appendChild(std.testing.allocator, r.container);
+    // A stretched header row (no width of its own) and a 900-wide row with a right margin.
+    const header = try box(env.cx, .{ .height = .{ .px = 20 } }, .{});
+    try r.content.appendChild(std.testing.allocator, header);
+    const wide = try box(env.cx, .{ .width = .{ .px = 900 }, .height = .{ .px = 20 }, .margin = .{ .right = 24 } }, .{});
+    try r.content.appendChild(std.testing.allocator, wide);
+    env.frame();
+    const s = testState(r);
+    try std.testing.expectEqual(@as(f32, 924), s.content_width);
+    try std.testing.expectEqual(@as(f32, 924 - 260), s.maxScrollX());
+    // The stretched row spans the scrolled width (CSS width: max-content; min-width: 100%).
+    try std.testing.expectEqual(@as(f32, 924), header.rectFromWorldOrFallback().w);
+    // Content narrower than the viewport still fills it, and nothing scrolls sideways.
+    wide.setStyleInline(std.testing.allocator, .{ .width = .{ .px = 100 } });
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 260), s.content_width);
+    try std.testing.expectEqual(@as(f32, 0), s.maxScrollX());
+    try std.testing.expect(!s.needsHScrollbar());
+    try std.testing.expectEqual(@as(f32, 260), header.rectFromWorldOrFallback().w);
+}
+
+test "ScrollArea scroll_y: an area out of view applies an outside write and reports the clamp of shrunk content in that frame" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const alloc = std.testing.allocator;
+    const outer = try ScrollArea(.{ .width = 300, .height = 200, .rubber_band_y = false }).mount(env.scope, env.cx);
+    try env.root.appendChild(alloc, outer.container);
+    try outer.content.appendChild(alloc, try box(env.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 1000 } }, .{}));
+    const holder = try box(env.cx, .{ .width = .{ .grow = .{} }, .height = .{ .fit = .{} } }, .{});
+    try outer.content.appendChild(alloc, holder);
+    const y = try env.scope.createSignal(f32, 0);
+    const inner = try env.mountDetached(env.scope, offsetProps(y));
+    try holder.appendChild(alloc, inner.container);
+    env.frame();
+    // The inner area sits 1000 below the outer viewport: the tick never visits its hook.
+    const inner_ctx: *ScrollEventCtx = @ptrCast(@alignCast(inner.container.behavior.events.event_context.?));
+    try std.testing.expectEqual(std.math.maxInt(u64), inner_ctx.hook_frame);
+    y.set(350);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 350), testState(inner).scroll_y);
+    // Its content shrinks to 300 (max 100): clamped by the layout observer, reported that frame.
+    for (inner.content.children.items[3..]) |row| row.setDisplay(.none);
+    env.cx.requestRedraw();
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 100), testState(inner).scroll_y);
+    try std.testing.expectEqual(@as(f32, 100), y.peek());
+}
+
+test "ScrollArea scroll_y: a detached area keeps an outside write pending and leaves the source alone" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const y = try env.scope.createSignal(f32, 0);
+    const r = try env.mountDetached(env.scope, offsetProps(y));
+    try env.root.appendChild(std.testing.allocator, r.container);
+    env.frame();
+    setScrollY(testState(r), r.content, 300);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 300), y.peek());
+    // Detached from the root but kept alive (retained for re-insertion) and still bound: a write
+    // waits, nothing is reported.
+    env.root.removeChildRetained(r.container);
+    y.set(120);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 300), testState(r).scroll_y);
+    try std.testing.expectEqual(@as(f32, 120), y.peek());
+    // Back in the tree: the write lands.
+    try env.root.appendChild(std.testing.allocator, r.container);
+    env.frame();
+    try std.testing.expectEqual(@as(f32, 120), testState(r).scroll_y);
+}
+
+test "ScrollArea extents: content an ulp past the viewport is no overflow (no scroll range, no scrollbar)" {
+    var s = ScrollState{ .viewport_height = 200, .content_height = std.math.nextAfter(f32, 200, 1000), .viewport_width = 280, .content_width = std.math.nextAfter(f32, 280, 1000) };
+    try std.testing.expectEqual(@as(f32, 0), s.maxScrollY());
+    try std.testing.expectEqual(@as(f32, 0), s.maxScrollX());
+    try std.testing.expect(!s.needsScrollbar());
+    try std.testing.expect(!s.needsHScrollbar());
+    s.content_height = 201;
+    try std.testing.expectEqual(@as(f32, 1), s.maxScrollY());
+    try std.testing.expect(s.needsScrollbar());
+}
+
+test "ScrollArea offset bindings share one after-layout pass per window" {
+    const env = try OffsetEnv.init();
+    defer env.deinit();
+    const before = env.cx.after_layout_hooks.items.len;
+    var signals: [8]*core.Signal(f32) = undefined;
+    for (&signals) |*sig| {
+        sig.* = try env.scope.createSignal(f32, 0);
+        const r = try env.mountDetached(env.scope, offsetProps(sig.*));
+        try env.root.appendChild(std.testing.allocator, r.container);
+    }
+    try std.testing.expectEqual(before + 1, env.cx.after_layout_hooks.items.len);
+}
+
+// ---- Thumb hit area at rest and the scroller gutter ----
+
+const ThumbHitRig = struct {
+    cx: *Cx,
+    scope: *Scope,
+    area: ScrollAreaResult,
+    control: *Node,
+    downs: u32 = 0,
+
+    fn onControl(event: @import("core").internal.events.Event, context: ?*anyopaque) @import("core").internal.events.EventResult {
+        const self: *ThumbHitRig = @ptrCast(@alignCast(context.?));
+        if (event == .mouse_down) {
+            self.downs += 1;
+            return .stop;
+        }
+        return .ignored;
+    }
+
+    /// A 300 x 100 `.always` area whose content (400 high) has a 24 x 24 control flush with its
+    /// right edge in the first row (under the thumb's span while scrolled to the top).
+    fn init(rig: *ThumbHitRig, gutter: ScrollbarGutter) !void {
+        rig.downs = 0;
+        rig.cx = try Cx.init(std.testing.allocator, std.testing.io);
+        rig.cx.setViewport(400, 300);
+        try rig.cx.setTestFrameStep(16);
+        rig.scope = try Scope.init(std.testing.allocator, null, rig.cx.owner);
+        rig.cx.root = try box(rig.cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+        rig.area = try ScrollArea(.{ .width = 300, .height = 100, .scrollbars = .always, .scrollbar_gutter = gutter }).mount(rig.scope, rig.cx);
+        try rig.cx.root.?.appendChild(std.testing.allocator, rig.area.container);
+        const row = try box(rig.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 24 }, .direction = .row, .justify = .end, .flex_shrink = 0 }, .{});
+        rig.control = try box(rig.cx, .{ .width = .{ .px = 24 }, .height = .{ .px = 24 }, .flex_shrink = 0 }, .{});
+        rig.control.behavior.events.on_event = onControl;
+        rig.control.behavior.events.event_context = rig;
+        try row.appendChild(std.testing.allocator, rig.control);
+        try rig.area.content.appendChild(std.testing.allocator, row);
+        try rig.area.content.appendChild(std.testing.allocator, try box(rig.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 376 }, .flex_shrink = 0 }, .{}));
+        rig.frames(3);
+    }
+    fn frames(rig: *ThumbHitRig, n: usize) void {
+        for (0..n) |_| {
+            rig.cx.advanceFrameClock();
+            rig.cx.root.?.markRenderDirty();
+            rig.cx.layout();
+            _ = rig.cx.render();
+        }
+    }
+    fn deinit(rig: *ThumbHitRig) void {
+        rig.scope.dispose();
+        rig.cx.deinit();
+    }
+};
+
+test "ScrollArea: a resting thumb takes the pointer only where it is drawn; approached, it grows to be grabbed" {
+    var rig: ThumbHitRig = undefined;
+    try rig.init(.none);
+    defer rig.deinit();
+    const thumb = (try scrollEventCtxOf(rig.area.container)).scrollbar.?;
+    const bar = thumb.globalRect();
+    try std.testing.expect(bar.w > 0 and bar.w <= ScrollbarVisual.idle_thickness + 0.01);
+    // A press next to the resting thumb (inside the old slop, outside the drawn bar), arriving with
+    // no hover first (a touch, a programmatic click): the control under it gets it.
+    const near_x = bar.x - 3;
+    rig.cx.handleMouseDown(near_x, bar.y + 10, .{});
+    rig.cx.handleMouseUpEx(near_x, bar.y + 10, .left, .{});
+    try std.testing.expectEqual(@as(u32, 1), rig.downs);
+    try std.testing.expect(!rig.area.state.scrollbar_dragging);
+    // Approaching the edge widens the thumb; a press in its slop now grabs it.
+    rig.cx.handleMouseMoveEx(bar.x + bar.w / 2, bar.y + 10, .{});
+    rig.frames(2);
+    try std.testing.expect(rig.area.state.scrollbar_hovered);
+    const active = thumb.globalRect();
+    try std.testing.expect(active.w > ScrollbarVisual.idle_thickness + 0.5);
+    rig.cx.handleMouseDown(active.x - 3, active.y + 10, .{});
+    try std.testing.expect(rig.area.state.scrollbar_dragging);
+    rig.cx.handleMouseUpEx(active.x - 3, active.y + 10, .left, .{});
+    try std.testing.expectEqual(@as(u32, 1), rig.downs);
+}
+
+test "ScrollArea scrollbar_gutter .stable: content keeps out of the scroller band, an edge control stays clickable when hovered" {
+    var plain: ThumbHitRig = undefined;
+    try plain.init(.none);
+    defer plain.deinit();
+    var kept: ThumbHitRig = undefined;
+    try kept.init(.stable);
+    defer kept.deinit();
+    // The content is narrower by the interaction band; the thumb stays at the container's edge.
+    try std.testing.expectApproxEqAbs(plain.area.content.globalRect().w - ScrollbarVisual.interaction_band, kept.area.content.globalRect().w, 0.5);
+    const thumb = (try scrollEventCtxOf(kept.area.container)).scrollbar.?;
+    try std.testing.expectApproxEqAbs(plain.area.container.globalRect().x + 300 - ScrollbarVisual.edge_inset, thumb.globalRect().x + thumb.globalRect().w, 0.5);
+    // Without a gutter, the edge control's center is inside the scroller band: hovering it wakes
+    // the scroller, which then takes the press.
+    const c0 = plain.control.globalRect();
+    plain.cx.handleMouseMoveEx(c0.x + c0.w / 2, c0.y + c0.h / 2, .{});
+    plain.frames(2);
+    try std.testing.expect(plain.area.state.scrollbar_hovered);
+    plain.cx.handleMouseDown(c0.x + c0.w / 2, c0.y + c0.h / 2, .{});
+    try std.testing.expectEqual(@as(u32, 0), plain.downs);
+    plain.cx.handleMouseUpEx(c0.x + c0.w / 2, c0.y + c0.h / 2, .left, .{});
+    // With the gutter, the same control is clear of the band: hover does not wake the scroller and
+    // the press reaches the control.
+    const c1 = kept.control.globalRect();
+    kept.cx.handleMouseMoveEx(c1.x + c1.w / 2, c1.y + c1.h / 2, .{});
+    kept.frames(2);
+    try std.testing.expect(!kept.area.state.scrollbar_hovered);
+    kept.cx.handleMouseDown(c1.x + c1.w / 2, c1.y + c1.h / 2, .{});
+    kept.cx.handleMouseUpEx(c1.x + c1.w / 2, c1.y + c1.h / 2, .left, .{});
+    try std.testing.expectEqual(@as(u32, 1), kept.downs);
+    // The whole control lies left of the band.
+    try std.testing.expect(c1.x + c1.w <= kept.area.container.globalRect().x + 300 - ScrollbarVisual.interaction_band + 0.5);
+}
+
+test "ScrollArea scrollbar_gutter .stable: both-axis scrolling clips at the reserved gutter" {
+    const t = std.testing;
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    cx.setViewport(400, 300);
+    cx.root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    const scope = try Scope.init(t.allocator, null, cx.owner);
+    defer scope.dispose();
+
+    const area = try ScrollArea(.{
+        .width = 300,
+        .height = 200,
+        .direction = .both,
+        .scrollbars = .always,
+        .scrollbar_gutter = .stable,
+    }).mount(scope, cx);
+    try cx.root.?.appendChild(t.allocator, area.container);
+
+    // Styled content can exceed the viewport in both directions. Its own padding and
+    // margins still belong to the caller, and are independent of the fixed gutter.
+    try area.content.setStyleInlineFallible(t.allocator, .{
+        .width = .{ .px = 480 },
+        .height = .{ .px = 300 },
+        .flex_shrink = 0,
+        .margin = Padding.ZERO,
+    });
+    const target = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    target.behavior.events.on_event = struct {
+        fn handle(_: core.Event, _: ?*anyopaque) core.EventResult {
+            return .stop;
+        }
+    }.handle;
+    try area.content.appendChild(t.allocator, target);
+    cx.layout();
+    _ = cx.render();
+
+    const gutter = ScrollbarVisual.interaction_band;
+    try t.expectApproxEqAbs(300 - gutter, area.state.viewport_width, 0.5);
+    try t.expectApproxEqAbs(200 - gutter, area.state.viewport_height, 0.5);
+    try t.expectApproxEqAbs(180 + gutter, area.state.maxScrollX(), 0.5);
+    try t.expectApproxEqAbs(100 + gutter, area.state.maxScrollY(), 0.5);
+
+    const view_rect = area.container.globalRect();
+    try t.expectEqual(target, cx.hitTest(view_rect.x + 20, view_rect.y + 20).?);
+    try t.expect(cx.hitTest(view_rect.x + view_rect.w - gutter + 2, view_rect.y + 20) != target);
+    try t.expect(cx.hitTest(view_rect.x + 20, view_rect.y + view_rect.h - gutter + 2) != target);
+
+    restorePersistOffset(area.container, 1000, 1000);
+    cx.layout();
+    _ = cx.render();
+    const end = target.globalRect();
+    try t.expectApproxEqAbs(view_rect.x + view_rect.w - gutter, end.x + end.w, 0.5);
+    try t.expectApproxEqAbs(view_rect.y + view_rect.h - gutter, end.y + end.h, 0.5);
+}
+
+test "ScrollArea scrollbar_gutter .stable: fit viewport follows content before and after overflow" {
+    const t = std.testing;
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    cx.setViewport(400, 300);
+    cx.root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    const scope = try Scope.init(t.allocator, null, cx.owner);
+    defer scope.dispose();
+
+    const area = try ScrollArea(.{ .scrollbars = .always, .scrollbar_gutter = .stable }).mount(scope, cx);
+    try area.container.setStyleInlineFallible(t.allocator, .{
+        .height = .{ .fit = .{ .max = 100 } },
+        .min_height = 0,
+        .max_height = 100,
+        .flex_shrink = 0,
+    });
+    try cx.root.?.appendChild(t.allocator, area.container);
+    const child = try box(cx, .{ .width = .fill(), .height = .{ .px = 48 }, .flex_shrink = 0 }, .{});
+    try area.content.appendChild(t.allocator, child);
+    cx.layout();
+    _ = cx.render();
+
+    const initial_width = area.content.globalRect().w;
+    try t.expectApproxEqAbs(@as(f32, 48), area.container.globalRect().h, 0.5);
+    try t.expect(!area.state.needsScrollbar());
+
+    try child.setStyleInlineFallible(t.allocator, .{ .height = .{ .px = 160 } });
+    cx.layout();
+    _ = cx.render();
+    try t.expectApproxEqAbs(@as(f32, 100), area.container.globalRect().h, 0.5);
+    try t.expectApproxEqAbs(@as(f32, 60), area.state.maxScrollY(), 0.5);
+    try t.expectApproxEqAbs(initial_width, area.content.globalRect().w, 0.5);
 }

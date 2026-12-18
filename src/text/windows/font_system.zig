@@ -341,6 +341,10 @@ pub const Font = struct {
     pub fn pixelSize(self: *const Font) f32 {
         return self.size_px;
     }
+    /// DirectWrite family name the face was loaded with; caller owns the result.
+    pub fn familyName(self: *const Font, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
+        return try allocator.dupe(u8, self.family);
+    }
     pub fn debugName(self: *const Font, allocator: std.mem.Allocator) ?[]u8 {
         if (nativeDebugName(allocator, self.native)) |name| return name;
         return std.fmt.allocPrint(allocator, "DirectWrite {s} {d:.1}px", .{ self.family, self.size_px }) catch null;

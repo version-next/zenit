@@ -501,6 +501,12 @@ pub const Sizing = union(enum) {
 
     /// Fill available space (equivalent `.{ .grow = .{} }`). Supports decl literal: `.width =
     /// .fill()`.
+    /// On the parent's main axis it takes the free space (flex-grow). On the cross axis it fills
+    /// only when the child's cross alignment resolves to `.stretch` (the parent's `align_items`
+    /// or the child's `align_self`; `no_cross_stretch` yields to an explicit fill); under
+    /// `.start / .center / .end / .baseline` it keeps its content size, like CSS `flex` items
+    /// with `align-self` other than `stretch`. A box that must fill its parent's cross axis
+    /// regardless of the parent's alignment sets `align_self = .stretch`.
     pub fn fill() Sizing {
         return .{ .grow = .{} };
     }
@@ -940,6 +946,13 @@ pub const FadeEdges = packed struct(u4) {
 pub const OverflowFade = struct {
     /// Gradient area size (px).
     size: f32 = 32,
+    /// Fully opaque band at the clip edge before the gradient starts (px): content that
+    /// reaches the edge is covered completely, not just mostly.
+    solid: f32 = 0,
+    /// Edges that get the solid band. An edge next to other content (an icon, an append
+    /// label) already has a gap there and fades straight from the edge; only a bare outer
+    /// edge needs the band.
+    solid_edges: FadeEdges = .{},
     /// Solid-end color, null = use container background.
     color: ?Color = null,
     /// Which edges enable gradient.
@@ -1143,6 +1156,121 @@ pub const ContentWarp = extern struct {
     fade_width: f32 = 1,
 };
 
+/// Feathered alpha mask on the four edges of a composited subtree (`StyleExt.edge_fade`).
+/// Widths (`top`, `right`, `bottom`, `left`) and transparent hold insets (`clear_*`) are in
+/// logical pixels; per-edge strengths (`strength_*`) are in `[0, 1]`.
+///
+/// For each edge with normalized `strength > 0` and (`width > 0` or `clear > 0`):
+///   - distance `d` is measured inward from that edge of the owner's border/viewport box in
+///     unwarped owner-local coordinates;
+///   - `d <= clear`                -> ramp = 0 (exact equality yields 0);
+///   - `clear < d < clear + width` -> smoothstep(0, 1, (d - clear) / max(width, 1e-4));
+///   - `d >= clear + width`        -> ramp = 1;
+///   - edge coverage = 1 - strength * (1 - ramp).
+/// Active edges multiply (`top * right * bottom * left`). When `isActive()` is false,
+/// no offscreen layer is allocated (zero cost).
+pub const EdgeFade = extern struct {
+    top: f32 = 0,
+    right: f32 = 0,
+    bottom: f32 = 0,
+    left: f32 = 0,
+    clear_top: f32 = 0,
+    clear_right: f32 = 0,
+    clear_bottom: f32 = 0,
+    clear_left: f32 = 0,
+    strength_top: f32 = 1,
+    strength_right: f32 = 1,
+    strength_bottom: f32 = 1,
+    strength_left: f32 = 1,
+
+    fn cleanNonNeg(v: f32) f32 {
+        if (!std.math.isFinite(v) or v <= 0) return 0;
+        return v;
+    }
+
+    fn cleanStrength(v: f32) f32 {
+        if (!std.math.isFinite(v) or v <= 0) return 0;
+        if (v >= 1) return 1;
+        return v;
+    }
+
+    /// Canonicalize non-finite/negative values, `-0.0`, and inactive-edge fields so equal
+    /// visual masks hash and compare identically.
+    pub fn normalize(self: EdgeFade) EdgeFade {
+        var out = EdgeFade{
+            .top = cleanNonNeg(self.top),
+            .right = cleanNonNeg(self.right),
+            .bottom = cleanNonNeg(self.bottom),
+            .left = cleanNonNeg(self.left),
+            .clear_top = cleanNonNeg(self.clear_top),
+            .clear_right = cleanNonNeg(self.clear_right),
+            .clear_bottom = cleanNonNeg(self.clear_bottom),
+            .clear_left = cleanNonNeg(self.clear_left),
+            .strength_top = cleanStrength(self.strength_top),
+            .strength_right = cleanStrength(self.strength_right),
+            .strength_bottom = cleanStrength(self.strength_bottom),
+            .strength_left = cleanStrength(self.strength_left),
+        };
+        if (out.strength_top == 0 or (out.top == 0 and out.clear_top == 0)) {
+            out.top = 0;
+            out.clear_top = 0;
+            out.strength_top = 0;
+        }
+        if (out.strength_right == 0 or (out.right == 0 and out.clear_right == 0)) {
+            out.right = 0;
+            out.clear_right = 0;
+            out.strength_right = 0;
+        }
+        if (out.strength_bottom == 0 or (out.bottom == 0 and out.clear_bottom == 0)) {
+            out.bottom = 0;
+            out.clear_bottom = 0;
+            out.strength_bottom = 0;
+        }
+        if (out.strength_left == 0 or (out.left == 0 and out.clear_left == 0)) {
+            out.left = 0;
+            out.clear_left = 0;
+            out.strength_left = 0;
+        }
+        return out;
+    }
+
+    pub fn isActive(self: EdgeFade) bool {
+        const n = self.normalize();
+        return n.strength_top > 0 or n.strength_right > 0 or n.strength_bottom > 0 or n.strength_left > 0;
+    }
+
+    pub fn eql(a: EdgeFade, b: EdgeFade) bool {
+        const na = a.normalize();
+        const nb = b.normalize();
+        return std.mem.eql(u8, std.mem.asBytes(&na), std.mem.asBytes(&nb));
+    }
+
+    pub fn horizontal(left: f32, right: f32) EdgeFade {
+        return .{ .left = left, .right = right };
+    }
+
+    pub fn horizontalStrength(left: f32, right: f32, strength_left: f32, strength_right: f32) EdgeFade {
+        return .{
+            .left = left,
+            .right = right,
+            .strength_left = strength_left,
+            .strength_right = strength_right,
+        };
+    }
+
+    pub fn widths(self: EdgeFade) [4]f32 {
+        return .{ self.top, self.right, self.bottom, self.left };
+    }
+
+    pub fn clears(self: EdgeFade) [4]f32 {
+        return .{ self.clear_top, self.clear_right, self.clear_bottom, self.clear_left };
+    }
+
+    pub fn strengths(self: EdgeFade) [4]f32 {
+        return .{ self.strength_top, self.strength_right, self.strength_bottom, self.strength_left };
+    }
+};
+
 pub const Style = struct {
     // -- High-freq inline fields (~80 bytes) --
     // background / opacity removed -> World.paint_state SoA.
@@ -1161,7 +1289,6 @@ pub const Style = struct {
     translate_x: f32 = 0,
     translate_y: f32 = 0,
     overflow: Overflow = .visible,
-    overflow_hidden: bool = false,
     margin: Padding = Padding.ZERO,
     position: Position = .relative,
     display: Display = .flex,
@@ -1177,6 +1304,10 @@ pub const Style = struct {
 
     pub inline fn getExt(self: *const Style) *const StyleExt {
         return if (self.ext) |e| e else &default_ext;
+    }
+
+    pub inline fn clipsOverflow(self: Style) bool {
+        return self.overflow.clips();
     }
 
     /// Return first outer shadow (null if none).
@@ -1321,6 +1452,12 @@ pub const Style = struct {
     }
     pub inline fn contentWarp(self: *const Style) ?ContentWarp {
         return self.getExt().content_warp;
+    }
+    pub inline fn edgeFade(self: *const Style) ?EdgeFade {
+        return self.getExt().edge_fade;
+    }
+    pub inline fn hasActiveEdgeFade(self: *const Style) bool {
+        return if (self.getExt().edge_fade) |ef| ef.isActive() else false;
     }
     pub inline fn blendMode(self: *const Style) BlendMode {
         return self.getExt().blend_mode;
@@ -1483,6 +1620,13 @@ pub const BlurGradient = struct {
     /// constraints.
     stops: [max_stops]Stop = @as([max_stops]Stop, @splat(.{})),
     stop_count: u8 = 0,
+    /// Progressive blur (AppKit / UIKit scroll edge effect, CSS "progressive blur"): the blur
+    /// *radius* follows the profile, sigma = backdrop_blur * strength * profile(t), a
+    /// variable-radius Gaussian of the sharp backdrop. false = the profile crossfades the sharp
+    /// and the fully blurred backdrop (cheaper; a mid-profile row shows both images). Backends
+    /// without the variable-radius pass (OpenGL) fall back to one uniform blur at the full
+    /// radius.
+    progressive: bool = false,
 
     pub const max_stops = 4;
 
@@ -1553,6 +1697,16 @@ pub const GlassGroupShapes = struct {
     /// pixel snap, else slow segments quantize to whole physical pixels, motion steps one by one.
     continuous: bool = false,
     shapes: [glass_group_max_shapes]GlassGroupShape = @as([glass_group_max_shapes]GlassGroupShape, @splat(.{})),
+};
+
+/// What a glass inside an offscreen layer (opacity/transform/composited surface) blurs.
+/// Outside layers both sources are the window target.
+pub const GlassCaptureSource = enum(u8) {
+    /// The window backdrop behind the layer (default).
+    window_backdrop,
+    /// The layer surface being drawn, as painted so far (content drawn before the glass
+    /// inside the same isolated surface).
+    current_surface,
 };
 
 pub const GlassParams = struct {
@@ -1660,6 +1814,13 @@ pub const GlassParams = struct {
     a11y: [4]f32 = .{ 0, 0, 0, 0 },
     /// Capture area no outer expand, blur clamped at edge (backgroundExtensionEffect blur layer).
     capture_clamp: bool = false,
+    /// Sample source inside an offscreen layer (see GlassCaptureSource).
+    capture_source: GlassCaptureSource = .window_backdrop,
+    /// AppKit title-bar scroll edge material (`ThinFilm`); null = not this material.
+    thin_film: ?ThinFilm = null,
+    /// macOS 27 regular glass edge (`EdgeLine`): the hairline just outside the shape and the
+    /// orientation of the bright rim; null = off (every other profile).
+    edge_line: ?EdgeLine = null,
     /// Not affected by accessibility material (reduce transparency / increase contrast): pure blur
     /// layer (backgroundExtensionEffect) not glass material; replace with opaque matte -> covers
     /// whole extension.
@@ -1702,7 +1863,8 @@ pub const GlassParams = struct {
             // Native measured (native_tint_backdrop.swift with -reduceTransparency /
             // -increaseContrast process params, not system settings): body becomes
             // opaque—Glass.tint shows tint proper (background-independent), untinted is
-            // fixed-brightness matte (reduce 242; increase 234 + 14*Y), preserves 16% / 10%
+            // fixed-brightness matte (reduce 242, measured in the light appearance only, see
+            // `reduce_transparency_body` for the dark family; increase 234 + 14*Y), preserves 16% / 10%
             // background saturation. Reduce keeps material highlight/shadow; increase replaces
             // highlight with ~0.75pt dark stroke. Body color is blurred background (max blur mixes
             // adjacent areas, dilutes saturation/brightness).
@@ -1712,11 +1874,25 @@ pub const GlassParams = struct {
             frosted.warp_gain = 0.0;
             frosted.magnification = 0.0;
             frosted.edge_field_strength = 0.2;
-            frosted.a11y = if (ic) .{ 2, 234.0 / 255.0, 14.0 / 255.0, 0.10 } else .{ 1, 242.0 / 255.0, 0, 0.16 };
+            frosted.a11y = if (ic) .{ 2, 234.0 / 255.0, 14.0 / 255.0, 0.10 } else .{ 1, reduceTransparencyBody(self.native_tint_dark), 0, 0.16 };
             if (ic) frosted.specular_opacity = 0;
             return frosted.resolveRaw();
         }
         return self.resolveRaw();
+    }
+
+    /// Reduce Transparency body of untinted glass (sRGB 0-1) for a family factor (0 light, 1 dark).
+    /// Light is the native measurement. Dark is not measured: it is the dark regular coating made
+    /// opaque, 20 / (1 - 0.21) from the capsule response 20 + 0.21 in of the same reference glass
+    /// (`glass_profile.macos`), the color the frosted and basic tiers already draw for it. Content
+    /// on a dark-family glass is white, so the light body would hide it.
+    pub const reduce_transparency_body = [2]f32{ 242.0 / 255.0, 25.0 / 255.0 };
+
+    fn reduceTransparencyBody(family_dark: f32) f32 {
+        // A non-finite factor stays on the measured light body.
+        const t = if (family_dark > 0) @min(family_dark, 1) else 0;
+        // Exact at both ends.
+        return reduce_transparency_body[0] * (1 - t) + reduce_transparency_body[1] * t;
     }
 
     fn resolveRaw(self: GlassParams) ResolvedGlassParams {
@@ -1801,6 +1977,7 @@ pub const GlassParams = struct {
             .knob_rim_light = self.knob_rim_light,
             .a11y = self.a11y,
             .capture_clamp = self.capture_clamp,
+            .capture_source = self.capture_source,
             .native_coarse_sigma = @max(self.native_coarse_sigma, 0.0),
             .native_fine_weight = self.native_fine_weight,
             .native_coarse_weight = self.native_coarse_weight,
@@ -1828,7 +2005,113 @@ pub const GlassParams = struct {
             .blur_gradient_stop_pos = stop_pos,
             .blur_gradient_stop_str = stop_str,
             .blur_gradient_stop_count = stop_count,
+            .blur_gradient_progressive = bg.progressive,
+            .thin_film = if (self.thin_film) |tf| tf.uniforms() else @as([12]f32, @splat(0)),
+            .edge_line = if (self.edge_line) |e| e.uniforms() else .{ 0, 0, 0, 0 },
         };
+    }
+};
+
+/// AppKit's scroll edge effect under a toolbar (macOS 27 `NSScrollPocket`, the "ThinFilm" layer
+/// tree it builds for `.automatic` and `.soft` under a title bar; dumped by
+/// scripts/glass_native_model/native_toolbar_pocket.swift, docs/GLASS_NATIVE_FIDELITY.md
+/// 'Title-bar scroll edge (ThinFilm)'). Core Animation runs, in sRGB-encoded values:
+///
+///     c = blur(content, radius profile)        variableBlur, mask R channel (the GlassParams
+///                                              BlurGradient, progressive)
+///     F = blur(content, fill radius)           variableBlur inputBlurFillBlurRadius
+///     f = darken*min(c,F) + lighten*max(c,F) + (1-darken-lighten)*c ;  f = mix(f, F, normal)
+///     f = clamp(saturate(f, saturation) + offset)   colorMatrix (Rec.709 luma) + sdrNormalize
+///     out = mix(f, desaturate(background, background_saturation), background_opacity)
+///                                              ThinFilmBackgroundReplay (what is behind the
+///                                              scrolling content, replayed over the band)
+///
+/// CA's mipmapped blur radii are given here as the Gaussian sigma that matches them (fitted on
+/// CARenderer renders of the same filter: sigma = 1.93 r for r >= 1 pt).
+///
+/// Dumped layer values: replay opacity 0.5 (light) / 0.6 (dark), content offset +0.03 both. The
+/// window server's composite of those layers reads, on flat black / gray / white pages, as replay
+/// 0.511 with +0.043 (light) and 0.602 with +0.000 (dark); a CARenderer replay of the same layers
+/// gives the dumped values exactly. `light` / `dark` carry the window-fitted pair (what the
+/// screen shows), `dumped_*` the layer values.
+pub const ThinFilm = struct {
+    /// Fill blur, Gaussian sigma (pt): inputBlurFillBlurRadius 16 -> 32.5.
+    fill_sigma: f32 = 32.5,
+    darken: f32 = 0.4,
+    lighten: f32 = 0.6,
+    normal: f32 = 0.25,
+    /// Content colour matrix: saturation (Rec.709 luma) and offset (0-1).
+    saturation: f32 = 1.25,
+    offset: f32 = 0.03,
+    /// Background behind the scrolling content (sRGB), replayed over the band.
+    background: Color = Color.rgba(255, 255, 255, 255),
+    /// Replay colour matrix saturation and the replay layer's opacity.
+    background_saturation: f32 = 0.75,
+    background_opacity: f32 = 0.5,
+    /// How much of the band shows (0-1): the composite goes out premultiplied by it, so the band
+    /// fades over what is under it without an opacity layer (which would cut the band off from
+    /// its own backdrop). AppKit's pocket shows only once content scrolls under the edge.
+    amount: f32 = 1,
+
+    pub const light = ThinFilm{ .offset = 0.043, .background_opacity = 0.511 };
+    pub const dark = ThinFilm{ .darken = 0.6, .lighten = 0.4, .normal = 0, .offset = 0, .background = .{ .r = 43, .g = 43, .b = 43 }, .background_saturation = 0.8335, .background_opacity = 0.602 };
+    /// The layer values as dumped (CARenderer-exact; see above).
+    pub const dumped_light = ThinFilm{};
+    pub const dumped_dark = ThinFilm{ .darken = 0.6, .lighten = 0.4, .normal = 0, .background = .{ .r = 43, .g = 43, .b = 43 }, .background_saturation = 0.8335, .background_opacity = 0.6 };
+
+    /// GlassUniforms.thin_film: {darken, lighten, normal, saturation}, {offset, fill sigma (pt),
+    /// enabled, amount}, {replay rgb (sRGB 0-1, the replay matrix applied), replay opacity}.
+    pub fn uniforms(self: ThinFilm) [12]f32 {
+        const r = @as(f32, @floatFromInt(self.background.r)) / 255.0;
+        const g = @as(f32, @floatFromInt(self.background.g)) / 255.0;
+        const b = @as(f32, @floatFromInt(self.background.b)) / 255.0;
+        const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const s = self.background_saturation;
+        const clamp01 = struct {
+            fn f(x: f32) f32 {
+                return std.math.clamp(x, 0, 1);
+            }
+        }.f;
+        const a = std.math.clamp(self.background_opacity, 0, 1) * @as(f32, @floatFromInt(self.background.a)) / 255.0;
+        return .{
+            std.math.clamp(self.darken, 0, 1), std.math.clamp(self.lighten, 0, 1), std.math.clamp(self.normal, 0, 1), @max(self.saturation, 0),
+            self.offset,                       @max(self.fill_sigma, 0),           1,                                 clamp01(self.amount),
+            clamp01(l + (r - l) * s),          clamp01(l + (g - l) * s),           clamp01(l + (b - l) * s),          a,
+        };
+    }
+};
+
+/// Edge of macOS 27 regular glass (NSGlassEffectView / SwiftUI glassEffect / NSToolbar items,
+/// measured on scripts/glass_native_model/baselines/macos-27.2.1-appkit/tint_amount, 2x):
+///
+/// - A hairline one device pixel (0.5 pt) wide just outside the shape darkens what is under it,
+///   per channel in sRGB: ring = c * (a + b * c) with c = min(backdrop, glass body). Light
+///   appearance: 126 channel samples over grays and six colours at tint 0 / 0.5 / 1, rms 0.75,
+///   max 3.3 levels (on white 255 -> 191, 128 -> 67). The body only matters in the dark
+///   appearance, where the coating sits below a bright backdrop (255 under a 184 body -> 118).
+/// - Its strength depends on the edge direction: full on the vertical sides, `cap_weight` of it
+///   on the top and bottom (light 0.32 - 0.35 at every size 28 - 160 pt; dark 0).
+/// - The bright rim lives on the top and bottom only: the sides show the body right inside the
+///   edge (gray 128, tint 0.5: side 67 | 190 192, top 108 | 226 213 200, body 194).
+///   `rim_side_cut` = 1 removes the rim on the vertical sides (weight n.y^2 of the edge normal).
+///
+/// On a white window this hairline is the only thing that outlines a toolbar capsule (body 250,
+/// drop shadow 1 - 3 levels).
+pub const EdgeLine = struct {
+    a: f32 = 0.2899,
+    b: f32 = 0.4663,
+    cap_weight: f32 = 0.335,
+    rim_side_cut: f32 = 1,
+
+    pub const light = EdgeLine{};
+    pub const dark = EdgeLine{ .cap_weight = 0 };
+    /// macOS 27 inactive regular glass outer hairline (measured across light & dark,
+    /// NSGlassTintAmount 0 / 0.5 / 1, gray 32..255: side RMS 0.72, top/bottom RMS 1.09 levels).
+    pub const inactive = EdgeLine{ .a = 0.46765, .b = 0.34961, .cap_weight = 0.69654, .rim_side_cut = 1 };
+
+    /// GlassUniforms.edge_line: {a, b, cap weight, rim side cut}.
+    pub fn uniforms(self: EdgeLine) [4]f32 {
+        return .{ @max(self.a, 1e-4), self.b, std.math.clamp(self.cap_weight, 0, 1), std.math.clamp(self.rim_side_cut, 0, 1) };
     }
 };
 
@@ -1889,6 +2172,7 @@ pub const ResolvedGlassParams = struct {
     a11y: [4]f32 = .{ 0, 0, 0, 0 },
     /// Capture area no outer expand, blur clamped at edge (backgroundExtensionEffect blur layer).
     capture_clamp: bool = false,
+    capture_source: GlassCaptureSource = .window_backdrop,
     native_coarse_sigma: f32 = 0.0,
     native_fine_weight: f32 = 0.0,
     native_coarse_weight: f32 = 0.0,
@@ -1916,6 +2200,11 @@ pub const ResolvedGlassParams = struct {
     blur_gradient_stop_pos: [4]f32 = .{ 0, 1, 1, 1 },
     blur_gradient_stop_str: [4]f32 = .{ 1, 0, 0, 0 },
     blur_gradient_stop_count: u8 = 2,
+    blur_gradient_progressive: bool = false,
+    /// ThinFilm.uniforms(); [6] = 0: not this material.
+    thin_film: [12]f32 = @as([12]f32, @splat(0)),
+    /// EdgeLine.uniforms(); all 0 = off.
+    edge_line: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
 /// Style extension struct (low-freq fields, allocated on-demand).
@@ -2005,6 +2294,8 @@ pub const StyleExt = struct {
     composited_group: bool = false,
     /// Lens warp of the promoted subtree surface (see ContentWarp); promotes like composited_group.
     content_warp: ?ContentWarp = null,
+    /// Per-edge alpha feather mask of the promoted subtree surface (see EdgeFade).
+    edge_fade: ?EdgeFade = null,
     /// SVG/CSS blend mode (multiply/screen/...). Non-normal forces subtree to offscreen surface
     /// (blending needs src raster), composite via W3C Compositing L1 with background. normal =
     /// default SrcOver, zero overhead.
@@ -2053,7 +2344,7 @@ pub const StyleExt = struct {
     }
 };
 
-// ==================== StyleOverride, unified style override ====================
+// ==================== BoxStyle, unified box style declaration ====================
 
 /// Style override struct; all fields default null = 'don't override, use component defaults'.
 /// Unified style description (all optional fields).
@@ -2096,6 +2387,8 @@ pub const BoxStyle = struct {
     composited_group: ?bool = null,
     /// Lens warp of the subtree surface (write StyleExt.content_warp).
     content_warp: ?ContentWarp = null,
+    /// Per-edge alpha feather mask of the subtree surface (write StyleExt.edge_fade).
+    edge_fade: ?EdgeFade = null,
     /// Placement in grid container (write StyleExt.grid_placement).
     grid_placement: ?GridPlacement = null,
     /// Per-corner radius (write StyleExt.corner_radius; when both corner_radius set, this wins).
@@ -2129,7 +2422,6 @@ pub const BoxStyle = struct {
     position: ?Position = null,
     display: ?Display = null,
     overflow: ?Overflow = null,
-    overflow_hidden: ?bool = null,
     layout_isolation: ?bool = null,
 
     // -- Visual fields --
@@ -2224,6 +2516,7 @@ pub const BoxStyle = struct {
         Add.field(&mask, .clip_shape, self.clip_shape != null);
         Add.field(&mask, .composited_group, self.composited_group != null);
         Add.field(&mask, .content_warp, self.content_warp != null);
+        Add.field(&mask, .edge_fade, self.edge_fade != null);
         Add.field(&mask, .grid_placement, self.grid_placement != null);
         Add.field(&mask, .corner_radius, self.corner_radii != null);
         inline for (ext_passthrough) |name| {
@@ -2231,7 +2524,6 @@ pub const BoxStyle = struct {
         }
         Add.field(&mask, .position, self.position != null);
         Add.field(&mask, .overflow, self.overflow != null);
-        Add.field(&mask, .overflow_hidden, self.overflow_hidden != null);
         Add.field(&mask, .layout_isolation, self.layout_isolation != null);
         Add.field(&mask, .background, self.background != null);
         Add.field(&mask, .opacity, self.opacity != null);
@@ -2294,7 +2586,6 @@ pub const BoxStyle = struct {
         if (self.flex_shrink) |v| style.flex_shrink = v;
         if (self.position) |v| style.position = v;
         if (self.overflow) |v| style.overflow = v;
-        if (self.overflow_hidden) |v| style.overflow_hidden = v;
         if (self.display) |v| style.display = v;
         if (self.layout_isolation) |v| style.layout_isolation = v;
         // Visual. Style.background/opacity removed -> World.paint_state. BoxStyle retains
@@ -2410,6 +2701,16 @@ pub const BoxStyle = struct {
                     e.content_warp = v;
                 } else |_| {}
             }
+            if (self.edge_fade) |v| {
+                const norm = v.normalize();
+                if (norm.isActive()) {
+                    if (style.ensureExtFallible(allocator)) |e| {
+                        e.edge_fade = norm;
+                    } else |_| {}
+                } else if (style.ext) |e| {
+                    e.edge_fade = null;
+                }
+            }
             if (self.grid_placement) |v| {
                 if (style.ensureExtFallible(allocator)) |e| {
                     e.grid_placement = v;
@@ -2475,7 +2776,7 @@ pub const BoxStyle = struct {
             self.rotate != null or self.transform_origin != null or self.flex_wrap != null or self.blend_mode != null or
             self.z_index != null or self.inset != null or self.gradient != null or
             self.clip_shape != null or self.shadows != null or
-            self.glass != null or self.multi_gradient != null or self.composited_group != null or self.content_warp != null or
+            self.glass != null or self.multi_gradient != null or self.composited_group != null or self.content_warp != null or self.edge_fade != null or
             self.grid_placement != null or self.anyPassthrough() or
             self.corner_radii != null or self.inset_shadows != null or
             self.text_color != null or self.font_size != null or self.font_weight != null;
@@ -2539,7 +2840,7 @@ pub const BoxStyle = struct {
 };
 
 /// Backward-compat alias (deprecated, use BoxStyle).
-pub const StyleOverride = BoxStyle;
+    // End of BoxStyle.
 
 /// Interaction/component state snapshot (from Signal system or component state).
 ///
@@ -2603,7 +2904,6 @@ pub const StyleField = enum {
     flex_basis,
     flex_wrap,
     overflow,
-    overflow_hidden,
     position,
     aspect_ratio,
     grid,
@@ -2640,6 +2940,7 @@ pub const StyleField = enum {
     will_change_opacity,
     composited_group,
     content_warp,
+    edge_fade,
     // Render level (inherited text property).
     text_color,
     text_font_size,
@@ -2655,8 +2956,8 @@ pub fn styleDirtyLevel(comptime field: StyleField) DirtyLevel {
     return switch (field) {
         .width, .height => .sizing,
         .border, .padding, .margin, .direction, .justify, .align_items, .align_content, .gap, .flex, .flex_shrink, .flex_basis, .flex_wrap, .overflow, .position, .aspect_ratio, .grid, .grid_placement, .min_width, .max_width, .min_height, .max_height, .align_self, .no_cross_stretch, .sticky_insets, .inset => .layout,
-        .opacity, .translate_x, .translate_y, .scale_x, .scale_y, .rotate, .transform_origin, .corner_radius, .overflow_hidden, .z_index, .hit_shape, .clip_shape, .hit_behavior, .hit_roles, .will_change_transform, .will_change_opacity, .composited_group, .content_warp => .interaction,
-        .background, .shadow, .gradient, .outline, .overflow_fade, .text_color, .text_font_size, .text_font_weight => .render,
+        .opacity, .translate_x, .translate_y, .scale_x, .scale_y, .rotate, .transform_origin, .corner_radius, .z_index, .hit_shape, .clip_shape, .hit_behavior, .hit_roles, .will_change_transform, .will_change_opacity, .composited_group, .content_warp => .interaction,
+        .background, .shadow, .gradient, .outline, .overflow_fade, .edge_fade, .text_color, .text_font_size, .text_font_weight => .render,
         .tab_index, .layout_isolation => .none,
         .cursor => .interaction,
     };
@@ -2671,7 +2972,7 @@ pub fn styleDirtyLevelByName(comptime name: []const u8) DirtyLevel {
 /// Compile-time: is ext field (low-freq, stored in StyleExt).
 pub fn isExtField(comptime field: StyleField) bool {
     return switch (field) {
-        .shadow, .gradient, .outline, .corner_radius, .scale_x, .scale_y, .rotate, .transform_origin, .flex_basis, .align_self, .no_cross_stretch, .inset, .sticky_insets, .z_index, .tab_index, .aspect_ratio, .grid, .grid_placement, .min_width, .max_width, .min_height, .max_height, .flex_wrap, .hit_shape, .clip_shape, .hit_behavior, .hit_roles, .overflow_fade, .will_change_transform, .will_change_opacity, .composited_group, .text_color, .text_font_size, .text_font_weight => true,
+        .shadow, .gradient, .outline, .corner_radius, .scale_x, .scale_y, .rotate, .transform_origin, .flex_basis, .align_self, .no_cross_stretch, .inset, .sticky_insets, .z_index, .tab_index, .aspect_ratio, .grid, .grid_placement, .min_width, .max_width, .min_height, .max_height, .flex_wrap, .hit_shape, .clip_shape, .hit_behavior, .hit_roles, .overflow_fade, .will_change_transform, .will_change_opacity, .composited_group, .edge_fade, .text_color, .text_font_size, .text_font_weight => true,
         else => false,
     };
 }
@@ -2881,9 +3182,22 @@ pub const TextInputClient = struct {
     /// which has no marked projection in the committed text. Read-only query.
     /// Escape must reach this client before dismissing an enclosing overlay.
     is_composing: ?*const fn (context: *anyopaque) bool = null,
+    /// Escape outside composition under `Cx.input_escape = .revert_to_focus_value`: put back the
+    /// text the field had when it gained focus; true when it changed the text (Escape is then
+    /// used up, before it can dismiss an enclosing overlay). Null: the client never reverts.
+    escape_revert: ?*const fn (context: *anyopaque) bool = null,
     set_selection: ?*const fn (context: *anyopaque, start_utf8: u32, end_utf8: u32) bool = null,
     frame_for_range: ?*const fn (context: *anyopaque, start_utf8: u32, end_utf8: u32, out: *A11yRect) bool = null,
     range_at_point: ?*const fn (context: *anyopaque, x: f32, y: f32, start_utf8: *u32, end_utf8: *u32) bool = null,
+    /// Optional O(log n) offset conversions for large documents. Native range
+    /// queries (-selectedRange on every window activation and IME event)
+    /// otherwise decode `copy_text` from the start of the text, which takes
+    /// seconds deep in a multi-million-line document. Same contract as the
+    /// streaming fallback: an offset inside a scalar (or a surrogate pair) is
+    /// clamped down to the scalar's start, past the end to the end; null when
+    /// the conversion is not available.
+    utf16_for_utf8: ?*const fn (context: *anyopaque, utf8_offset: usize) ?u64 = null,
+    utf8_for_utf16: ?*const fn (context: *anyopaque, utf16_offset: u64) ?u64 = null,
     secure: bool = false,
 };
 
@@ -2943,6 +3257,15 @@ pub const A11yProps = struct {
         set_selection: *const fn (context: *anyopaque, start_utf8: u32, end_utf8: u32) bool,
         set_value: ?*const fn (context: *anyopaque, value: []const u8) bool = null,
         scroll_into_view: ?*const fn (context: *anyopaque, start_utf8: u32, end_utf8: u32, align_top: bool) bool = null,
+        /// Horizontal text scroll of a single-line control: the text is drawn this many px
+        /// left of its rest position (0 = not scrolled, multi-line controls).
+        scroll_x: f32 = 0,
+        /// Vertical scroll of a multi-line control (its rows are drawn this many px up).
+        scroll_y: f32 = 0,
+        /// Host-driven scroll: a native control scrolled by the platform (Web DOM host
+        /// <input>/<textarea>) reports its offset (x: single-line, y: multi-line) so the
+        /// control's layout and overflow fades follow.
+        set_scroll: ?*const fn (context: *anyopaque, x: f32, y: f32) bool = null,
         /// Owner-thread query of current display-line boundaries, including
         /// 0 and text length. Caller owns the returned UTF-8 offset array.
         line_boundaries: ?*const fn (context: *anyopaque, allocator: std.mem.Allocator) anyerror![]u32 = null,
@@ -2981,6 +3304,11 @@ pub const A11yProps = struct {
     hidden: bool = false,
     /// aria-haspopup: this control opens popover when activated (menu/dialog/etc).
     has_popup: HasPopup = .none,
+    /// Destination of a link (role = .link): an absolute URL, a path, or an in-page
+    /// "#fragment". Borrowed like `label`. The Web DOM host renders it as `<a href>`, so
+    /// the platform owns link behaviour (open in a new tab, copy link, crawlers); without
+    /// it a link is a placeholder `<a>` that only the app's own handlers activate.
+    url: ?[]const u8 = null,
 
     // -- 2026-07-31: fields below never existed in A11yProps; Cx.projectA11yNode **hard-coded to
     // false**, so components couldn't declare. Now wired.
@@ -3085,12 +3413,22 @@ pub const TextAlign = enum(u8) {
     end,
 };
 
-/// Text overflow handling (single-line text wrap=.none only). CSS text-overflow-like, pure visual,
-/// no layout impact.
+/// What a line shows where its text does not fit (CSS `text-overflow` plus the line clamp's
+/// ellipsis). Pure paint: line breaking, sizes and carets are those of the laid-out text.
+/// It marks (1) a line wider than the text box: the single line of `wrap = .none`, a row of
+/// `wrap = .newline_only`, or an unbreakable word of a width-wrapping mode; and (2) the last
+/// visible line of multi-line text that `max_lines` cut short (`TextLayout.lines_truncated`;
+/// blank rows after it are not a cut). Spans that change metrics (weight, italic, monospace,
+/// inline boxes) keep the plain cut; paint-only spans (colour, background, decorations) stay on
+/// the drawn part.
 pub const TextOverflow = enum {
-    clip, // Default: GPU scissor hard-truncate.
-    ellipsis, // Ellipsis tail: "building-a-modern-edi..."
-    ellipsis_smart, // Smart ellipsis (keep suffix): "building-a-m...editor.md"
+    /// Default: the text is cut at the box (GPU scissor), with no mark.
+    clip,
+    /// The line ends in an ellipsis: "building-a-modern-edi…".
+    ellipsis,
+    /// As `ellipsis`, keeping the extension of the text being cut when it fits: the line's own
+    /// text, or for a clamped last line everything after its start: "building-a-m…editor.md".
+    ellipsis_smart,
 };
 
 /// Rich Text Span: text node can hold multiple TextSpan, each with style override. Null = inherit
@@ -3159,6 +3497,8 @@ pub const TextProps = struct {
     overflow_wrap: OverflowWrap = .normal,
     word_break: WordBreak = .normal,
 
+    /// At most this many rows of multi-line text (`wrap != .none`); 0 = no limit. The rest is
+    /// not drawn; `text_overflow` marks the cut. No effect on a single line.
     max_lines: u16 = 0,
     /// Baseline position fraction (0.0-1.0) relative to line height.
     /// 0 uses the resolved face metrics and half-leading, shared by layout and paint.
@@ -3188,7 +3528,7 @@ pub const TextProps = struct {
     /// Set owned=false explicitly or use node.setTextContent.
     owned: bool = false,
 
-    /// text overflow handling (wrap=.none single-line only)
+    /// What an overflowing line or a line-clamped last line shows (see `TextOverflow`).
     text_overflow: TextOverflow = .clip,
 
     /// Per-visual-line horizontal alignment. Node width from layout
@@ -3413,6 +3753,13 @@ pub const EventHandlers = struct {
     on_leave: ?HandlerRef = null,
     on_focus: ?HandlerRef = null,
     on_blur: ?HandlerRef = null,
+    /// Focus entered this node's subtree from outside it (DOM `focusin` on the subtree root):
+    /// runs after the focused node's own on_focus, innermost listener first.
+    on_focus_within: ?HandlerRef = null,
+    /// Focus left this node's subtree (moved outside it or cleared; DOM `focusout`): runs after
+    /// the old node's on_blur, innermost listener first. Teardown that drops focus silently
+    /// (FocusManager.abandonFocus) does not run it.
+    on_blur_within: ?HandlerRef = null,
     on_event: ?GenericEventCallback = null,
     /// Phase 6: capture-phase event handler (root -> target downward).
     /// Default null = skip capture, zero-cost. For: focus trap, scroll
@@ -3507,6 +3854,16 @@ test "TransformOrigin resolves percent and px values" {
     try std.testing.expectApproxEqAbs(@as(f32, 20), custom.y, 0.001);
 }
 
+test "GlassParams.capture_source defaults to the window backdrop and survives resolve" {
+    const default_params: GlassParams = .{};
+    try std.testing.expectEqual(GlassCaptureSource.window_backdrop, default_params.capture_source);
+    try std.testing.expectEqual(GlassCaptureSource.window_backdrop, default_params.resolve().capture_source);
+    const resolved_default: ResolvedGlassParams = .{};
+    try std.testing.expectEqual(GlassCaptureSource.window_backdrop, resolved_default.capture_source);
+    const surface = (GlassParams{ .capture_source = .current_surface }).resolve();
+    try std.testing.expectEqual(GlassCaptureSource.current_surface, surface.capture_source);
+}
+
 test "BoxStyle.applyTo is all or nothing when its ext block cannot be had (acceptance)" {
     // Theme replay re-applies a resolved BoxStyle through applyTo in a void callback. If the
     // node has no ext block yet and none can be allocated, the replay must leave the style as it
@@ -3588,6 +3945,7 @@ test "BoxStyle.merge / isEmpty 覆盖全部字段（曾漏 display）" {
         .multi_gradient = MultiGradient.fromSlice(&.{}, .diagonal),
         .composited_group = true,
         .content_warp = .{ .cap = 6, .edge = 2, .fade_start = 4, .fade_width = 14 },
+        .edge_fade = .{ .left = 12, .right = 24, .clear_right = 8, .strength_left = 0.5 },
         .grid_placement = .{},
         .corner_radii = .{ .each = .{ 1, 2, 3, 4 } },
         .inset_shadows = InsetShadowList.of(&.{.{}}),
@@ -3615,7 +3973,6 @@ test "BoxStyle.merge / isEmpty 覆盖全部字段（曾漏 display）" {
         .position = .absolute,
         .display = .none,
         .overflow = .hidden,
-        .overflow_hidden = true,
         .layout_isolation = true,
         .background = Color.WHITE,
         .opacity = 0.5,
@@ -3764,6 +4121,34 @@ test "GlassParams.resolve: reduce transparency / increase contrast pick the meas
     try std.testing.expectEqual(@as(f32, 0), blur_only.resolve().a11y[0]);
 }
 
+test "GlassParams.resolve: reduce transparency gives dark-family plain glass a dark opaque body, the light family keeps 242" {
+    const saved = a11y_preferences.current();
+    defer a11y_preferences.set(saved);
+    a11y_preferences.set(.{ .reduce_transparency = true });
+    const base = GlassParams{ .backdrop_blur = 20, .tint_mode = .surface };
+    // Light family: bit-identical to the measured material.
+    try std.testing.expectEqual([4]f32{ 1, 242.0 / 255.0, 0, 0.16 }, base.resolve().a11y);
+    // Dark family: content on it is white, so the body is the dark coating made opaque.
+    var dark = base;
+    dark.native_tint_dark = 1;
+    try std.testing.expectEqual([4]f32{ 1, 25.0 / 255.0, 0, 0.16 }, dark.resolve().a11y);
+    // Mid family transition: between the two, like every other family-interpolated value.
+    var mid = base;
+    mid.native_tint_dark = 0.5;
+    try std.testing.expectApproxEqAbs(@as(f32, 133.5 / 255.0), mid.resolve().a11y[1], 1e-6);
+    // Out-of-range factors do not leave the two bodies.
+    var over = base;
+    over.native_tint_dark = 3;
+    try std.testing.expectEqual(@as(f32, 25.0 / 255.0), over.resolve().a11y[1]);
+    over.native_tint_dark = -1;
+    try std.testing.expectEqual(@as(f32, 242.0 / 255.0), over.resolve().a11y[1]);
+    over.native_tint_dark = std.math.nan(f32);
+    try std.testing.expectEqual(@as(f32, 242.0 / 255.0), over.resolve().a11y[1]);
+    // Increase Contrast keeps its own measured body in both families.
+    a11y_preferences.set(.{ .increase_contrast = true });
+    try std.testing.expectEqual(base.resolve().a11y, dark.resolve().a11y);
+}
+
 test "BoxStyle.merge：后层的 border 简写重置前层的细粒度 border_*（CSS 语义）；后层的细粒度字段照常叠在前层简写上" {
     const lower: BoxStyle = .{ .border_color = Color.hex(0xff0000), .border_width = 1 };
     const upper: BoxStyle = .{ .border = .{ .width = 0, .color = Color.hex(0x00ff00) } };
@@ -3792,3 +4177,74 @@ test "Color.lerp from transparent fades the target hue in (no dark flash)" {
     // Equal alphas: unchanged straight lerp.
     try std.testing.expectEqual(Color.rgb(127, 127, 127), Color.lerp(Color.BLACK, Color.WHITE, 0.5));
 }
+
+test "EdgeFade: normalize canonicalizes invalid values, inactive edges, and BoxStyle apply" {
+    const testing = std.testing;
+    const nan = std.math.nan(f32);
+    const neg_zero: f32 = -0.0;
+    const raw = EdgeFade{
+        .top = nan,
+        .right = 16,
+        .bottom = -4,
+        .left = 0,
+        .clear_top = 0,
+        .clear_right = 8,
+        .clear_bottom = 0,
+        .clear_left = 4,
+        .strength_top = 1,
+        .strength_right = 1.5,
+        .strength_bottom = neg_zero,
+        .strength_left = 0.5,
+    };
+    const norm = raw.normalize();
+    try testing.expect(norm.isActive());
+    // Top & bottom inactive -> all fields zeroed canonically.
+    try testing.expectEqual(@as(f32, 0), norm.top);
+    try testing.expectEqual(@as(f32, 0), norm.strength_top);
+    try testing.expectEqual(@as(f32, 0), norm.bottom);
+    try testing.expectEqual(@as(f32, 0), norm.strength_bottom);
+    // Right clamped to strength=1, left clear-only active with strength=0.5.
+    try testing.expectEqual(@as(f32, 16), norm.right);
+    try testing.expectEqual(@as(f32, 8), norm.clear_right);
+    try testing.expectEqual(@as(f32, 1), norm.strength_right);
+    try testing.expectEqual(@as(f32, 0), norm.left);
+    try testing.expectEqual(@as(f32, 4), norm.clear_left);
+    try testing.expectEqual(@as(f32, 0.5), norm.strength_left);
+
+    // Zero strength deactivates edge even with positive width.
+    const zero_str = EdgeFade.horizontalStrength(28, 48, 0, 0);
+    try testing.expect(!zero_str.isActive());
+
+    // BoxStyle apply normalizes active mask and clears when set to inactive.
+    var st = Style{};
+    defer if (st.ext) |e| testing.allocator.destroy(e);
+    (BoxStyle{ .edge_fade = EdgeFade.horizontal(28, 48) }).applyTo(&st, testing.allocator);
+    try testing.expect(st.hasActiveEdgeFade());
+    (BoxStyle{ .edge_fade = .{} }).applyTo(&st, testing.allocator);
+    try testing.expect(!st.hasActiveEdgeFade());
+    try testing.expectEqual(@as(?EdgeFade, null), st.edgeFade());
+}
+
+pub const GlassIdiom = enum(u8) {
+    macos = 0,
+    ios = 1,
+
+    /// The idiom of the platform the app is built for. Desktop targets without a native
+    /// Liquid Glass (Windows, Linux) follow the macOS rendering.
+    pub fn host() GlassIdiom {
+        return switch (@import("builtin").os.tag) {
+            .ios, .tvos, .visionos, .watchos => .ios,
+            else => .macos,
+        };
+    }
+
+    pub fn profile(self: GlassIdiom) *const @import("glass_profile.zig").GlassProfile {
+        const profiles = @import("glass_profile.zig");
+        return switch (self) {
+            // macOS 27 reports the system Liquid Glass tint amount (`glassTintAmount`); earlier
+            // releases (and other desktops) keep the macOS 26.4 rendering.
+            .macos => if (@import("../a11y/preferences.zig").glassTintAmount() != null) &profiles.macos27 else &profiles.macos,
+            .ios => &profiles.ios,
+        };
+    }
+};

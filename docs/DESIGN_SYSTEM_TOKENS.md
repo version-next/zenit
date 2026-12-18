@@ -48,7 +48,7 @@ JSON 不描述组件树、事件、recipe variants、hover/selected 等节点状
 | `semantic` | 否 | semantic 材料，默认空 |
 | `$modes` | 否 | 自定义主题模式的名称、明暗属性和回退关系 |
 
-输入使用严格 UTF-8 JSON。重复键、注释、尾逗号均报错。第一版一个入口文件，不引入 import/extends/deep-merge 配置语言；共享设计系统可以作为 Zig 包提供生成模块，文件组合可在后续有实际需求时另行设计。
+输入使用严格 UTF-8 JSON。重复键、注释、尾逗号均报错。文件内不引入 import/extends/deep-merge 配置语言；多文件组合只有一种：生成器按命令行顺序叠加主题层（底层 + overlay，覆盖须逐 token 显式 `$override`，见 10.1）。共享设计系统可以作为 Zig 包提供生成模块。
 
 ### 2.1 名称和路径
 
@@ -311,9 +311,17 @@ token 条件先选定具体值；组件 `_hover/_active/_focus/_disabled/...` �
 }
 ```
 
-这只是现有 token 引用语法。没有 `bindings` 字段、`Values.system`、旧字段镜像、自动同名映射或缺失 token 的 preset 回退。recipe 直接引用一个不存在的 token 会编译失败；应用需要提供实际使用的 recipe 所依赖的 semantic 名称。默认文字样式同样有明确的 `color.fg_primary` / `font_size.lg` 依赖。
+这只是现有 token 引用语法。没有 `bindings` 字段、`Values.system`、旧字段镜像或自动同名映射；缺失 token 唯一的回退是下面的组件角色默认别名。recipe 直接引用一个不存在的 token 会编译失败；应用需要提供实际使用的 recipe 所依赖的 semantic 名称。默认文字样式同样有明确的 `color.fg_primary` / `font_size.lg` 依赖。
 
-解析器只负责固定 JSON 语法和类型规则，不认识 Button、Input 等组件，也不验证组件 token 名称。两层在消费时地位相同；组件依赖可以直接满足于基础材料，也可以通过 semantic 聚合、补充或引用自定义基础名称。不要为了满足名称约定把整个基础尺度搬进 semantic。全套示例所需的名称见 [examples/theme.json](../examples/theme.json)。
+### 8.0 组件角色 token
+
+内置控件的配色读组件角色 token，而不是直接读 `accent` 等通用语义名：按钮 `button_primary_*` / `button_secondary_*` / `button_danger_*`，Checkbox / Radio `checkbox_*`，Switch `switch_*`，Slider `range_*`，Progress `progress_*`，以及焦点填充 `bg_focus`。完整清单及默认别名目标见 `src/tokens/roles.zig`。`default.json` 与 `examples/theme.json` 显式声明每个角色，值是别名，生成后的平铺值与角色出现前 recipe 读到的值逐字节相同。
+
+生成期别名会展开成平铺值：运行期复制 `ui.theme.light` 改 `tokens.color.accent` 不会传给 `checkbox_checked_bg` 等角色；要改某个控件配色，直接写对应角色字段（例如 `t.tokens.color.checkbox_fg`）后 `cx.setTheme`。
+
+主题 JSON 若缺少某个角色（任一拼写 `a_b` / `a-b` 均算已声明），解析器按 `roles.zig` 把它补成 `semantic` 层对目标 token 的别名（如 `semantic.color.checkbox_fg = {semantic.color.fg_inverse}`）；目标也不存在时不补。这样角色出现前写好的完整主题照常编译、外观不变，生成的 `Values` 也总带这些字段。补齐在解析器里做（生成器、dev preview、yix-lsp 共用），而不是在消费端（`ui.tokenRef` 或手写 Zig 读字段）做回退：后者需要每个读点各自记得回退，并且运行期 `Values` 字段会因主题而异。
+
+除这张角色表外，解析器只负责固定 JSON 语法和类型规则，不认识 Button、Input 等组件，也不验证组件 token 名称。两层在消费时地位相同；组件依赖可以直接满足于基础材料，也可以通过 semantic 聚合、补充或引用自定义基础名称。不要为了满足名称约定把整个基础尺度搬进 semantic。全套示例所需的名称见 [examples/theme.json](../examples/theme.json)。
 
 应用选择默认设计系统时使用框架的 `default.json`；选择自定义 provider 时，完全使用应用声明，不偷偷合并默认材料。ControlShell 的 xs/sm/md/lg 是组件自己的 `sva` size 变体；`ui.widgets.ControlSize` 与 `control_shell.metrics(t, size)` 都属于组件层。主题不存组件尺寸矩阵。
 
@@ -386,6 +394,32 @@ expected font_size reference, found duration: tokens.duration.fast
 安全与资源边界：初始输入上限 8 MiB、嵌套深度 64（根容器深度为 1）、token 数 65536（两层合计）、模式数 64（包含内置 light/dark）；超限报告输入位置，不崩溃。生成器不访问网络、不执行输入中的代码、不读取 `$schema` 指向的内容。分配失败返回错误并释放已分配资源。
 
 空标量分组允许存在，但不产生 token，不能作为引用目标。包装器只允许在 token 最外层出现；`$value` 不再包含包装器，模式分支只接受直接值或引用。
+
+### 10.1 应用主题分层
+
+应用以 zenit 默认主题为底、只追加或覆盖少量 token 时，不复制 `default.json`（复制会随 zenit 更新漂移），而是叠加层：
+
+```text
+zenit-tokens generate default.json app.tokens.json [more.tokens.json ...] --out theme.gen.zig
+zenit-tokens check    default.json app.tokens.json
+zenit-tokens explain  default.json app.tokens.json semantic.color.brand_ground --mode dark
+```
+
+- 第一个文件是底层，其后按顺序合并；每层是一份完整语法的主题文件（`$version: 1`），只有底层必须有 `tokens`，overlay 可以只写 `semantic` 或 `$modes`。
+- overlay 声明下层没有的路径时直接加入，分组跨层合并（overlay 可向底层的 `color.blue` 分组加档位）。新增的 semantic 名称和内置名称一样成为 `Values` 字段、`refs` 常量和 `.yss` / `ui.css` 名称：`semantic.color.brand_ground` 在 Zig 中是 `cx.tokens.tokens.color.brand_ground`，在 `.yss` 中写 `zw-island-ground`。
+- 覆盖下层已声明的路径必须逐 token 显式标注，否则报错，并列出两处声明（`文件#JSON Pointer`）：
+
+  ```json
+  {"$version": 1, "semantic": {"color": {
+    "accent": {"$override": true, "$value": {"$light": "#a23010", "$dark": "#e07050"}}
+  }}}
+  ```
+
+  `$override` 只能为 `true`；它必须真的覆盖了下层的同一路径，且留在同一层级（`semantic.color.accent` 不能被 `tokens.color.accent` 覆盖），否则报错。覆盖后整个合并结果重新解析，下层引用该 token 的别名（包括组件角色 token，如 `switch_track_on`）一并跟随。
+- `$modes` 同理：新增模式直接加入；与下层同名的模式需在该模式对象里写 `"$override": true`。
+- token / 分组冲突、同层重复与单文件规则相同。诊断的偏移和 JSON Pointer 指向出错的那个文件；生成元数据的 `pointer` 在多层时写成 `文件#/json/pointer`（单文件保持 `/json/pointer`，生成结果逐字节不变）。`explain` 按 token 最终来源的文件追踪分支与引用。
+- 构建接入：`zenit.generateThemeLayers(b, dep, &.{ zenit.defaultThemePath(dep), b.path("src/ui/theme/app.tokens.json") }, .{ .target = target, .optimize = optimize })`，结果交给 `wireThemeProvider` / `attachWithOptions(.theme_provider)`。单层时等价 `generateTheme`。
+- 边界：dev preview 的主题热重载（`ui/theme_reload.zig`）仍只解析一个 JSON 文件；分层主题改动走重新构建。
 
 ## 11. 参考
 

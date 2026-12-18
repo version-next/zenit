@@ -24,6 +24,7 @@ const std = @import("std");
 const gpu = @import("gpu");
 const corner_radii = @import("zenit_corner_radii");
 const offscreen_texture = @import("offscreen_texture.zig");
+const image_renderer = @import("image_renderer.zig");
 
 pub var blend_pipeline_compile_count: u64 = 0;
 
@@ -65,6 +66,12 @@ pub const BlendUniforms = extern struct {
     /// xy = src texture UV of the quad's origin (a rounded layer composites its own rect out of
     /// its grid-aligned texture, opacity_layer.compositeQuad); zw = last used texel center.
     src_uv_origin: [4]f32,
+    /// Per-edge alpha feather mask (layer-local physical px; zero rect/strength = disabled).
+    /// Placed before `clip2_*` so byte offsets match on Metal, D3D12, and OpenGL/Vulkan.
+    edge_fade_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_width: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_clear: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_strength: [4]f32 = .{ 0, 0, 0, 0 },
     /// Second shape clip (shape_clip_pair.zig; kind in `clip_shape[1]`), target physical px.
     /// Zero-sized off Metal.
     clip2_rect: PartnerField = partner_none,
@@ -75,9 +82,10 @@ const PartnerField = if (gpu.backend_kind == .metal) [4]f32 else [0]f32;
 const partner_none: PartnerField = if (gpu.backend_kind == .metal) .{ 0, 0, 0, 0 } else .{};
 
 comptime {
-    std.debug.assert(@sizeOf(BlendUniforms) == if (gpu.backend_kind == .metal) 208 else 176);
+    std.debug.assert(@sizeOf(BlendUniforms) == if (gpu.backend_kind == .metal) 272 else 240);
     std.debug.assert(@offsetOf(BlendUniforms, "corner_radii") == 64);
     std.debug.assert(@offsetOf(BlendUniforms, "clip_shape_radii") == 128);
+    std.debug.assert(@offsetOf(BlendUniforms, "edge_fade_rect") == 176);
 }
 
 /// Clips active at composite time, all in target physical pixels.
@@ -215,6 +223,7 @@ pub fn drawBlendComposite(
     /// contour distance use the rect shrunk by it (a folded rounded clip's layer is padded 2 pt)
     mask_inset_px: f32,
     src_uv_max: [2]f32,
+    edge_fade: image_renderer.EdgeFadeParams,
 ) bool {
     if (encoder.render_pass == null) return false;
     var pipeline = encoder.persistent.blend_pipeline orelse return false;
@@ -237,6 +246,10 @@ pub fn drawBlendComposite(
         .clip_shape_radii = clips.shape_radii,
         .warp = warp,
         .src_uv_origin = .{ src_uv_origin[0], src_uv_origin[1], src_uv_max[0], src_uv_max[1] },
+        .edge_fade_rect = edge_fade.rect,
+        .edge_fade_width = edge_fade.width,
+        .edge_fade_clear = edge_fade.clear,
+        .edge_fade_strength = edge_fade.strength,
         .clip2_rect = if (comptime gpu.backend_kind == .metal) clips.partner_rect else .{},
         .clip2_radii = if (comptime gpu.backend_kind == .metal) clips.partner_radii else .{},
     };

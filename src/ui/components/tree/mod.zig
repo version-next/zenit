@@ -6,28 +6,28 @@
 /// - selectable
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const hooks = @import("../../hooks.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const hooks = @import("core").internal.hooks;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const theme = core.theme;
 const Padding = core.Padding;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Source = reactive.Source;
 const Model = reactive.Model;
 const Handler = core.Handler;
-const bind_mod = @import("../../bind.zig");
-const events = @import("../../events.zig");
+const bind_mod = @import("core").internal.bind;
+const events = @import("core").internal.events;
 const Event = events.Event;
 const EventResult = events.EventResult;
 const KeyCode = events.KeyCode;
 const Modifiers = events.Modifiers;
-const svg_assets = @import("../../svg_assets.zig");
+const svg_assets = @import("icons").assets;
 const selection_mod = @import("../selection.zig");
 pub const SelectionMode = selection_mod.SelectionMode;
 
@@ -195,7 +195,7 @@ pub const TreeState = struct {
             const row = self.flat_node_rows[i] orelse continue;
             const visible = self.isVisible(i);
             row.style.height = if (visible) .{ .px = 28 } else .{ .px = 0 };
-            row.style.overflow_hidden = !visible;
+            row.style.overflow = if (!visible) .hidden else .visible;
             if (row.behavior.interaction.a11y) |*a| {
                 a.hidden = !visible;
                 // aria-expanded must follow, else AT users see collapsed after expanding directory
@@ -367,7 +367,7 @@ pub const TreeState = struct {
             self.flat_node_rows = @as([MAX_NODES]?*Node, @splat(null));
             self.flat_count = 0;
         }
-        try view.mount(rows_scope, cx, container, view.items(self, self.flat_nodes[0..self.flat_count], rowElement));
+        try view.mountScoped(rows_scope, cx, container, view.items(self, self.flat_nodes[0..self.flat_count], rowElement));
         // new rows refresh selection / expand / visibility from current data source
         self.applyModels(self.selected.peek(), self.expanded_ids.peek());
     }
@@ -482,7 +482,7 @@ pub const TreeBuilder = struct {
         }, {}));
         // sweep: container guard armed until return
         errdefer cx.freeNode(container);
-        container.meta.ownership.meta.component_name = "Tree";
+        container.component_name = "Tree";
         try core.bindScopeToNode(my_scope, container);
         scope_bound = true;
 

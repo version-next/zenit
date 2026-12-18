@@ -579,7 +579,9 @@ test "glass uniform layout matches Metal constant buffer offsets" {
     try std.testing.expectEqual(@as(usize, 1472), @offsetOf(GlassUniforms, "base_veil"));
     try std.testing.expectEqual(@as(usize, 1488), @offsetOf(GlassUniforms, "veil_curve"));
     try std.testing.expectEqual(@as(usize, 1568), @offsetOf(GlassUniforms, "tab_lens_params"));
-    try std.testing.expectEqual(@as(usize, 1664), @sizeOf(GlassUniforms));
+    try std.testing.expectEqual(@as(usize, 1664), @offsetOf(GlassUniforms, "thin_film"));
+    try std.testing.expectEqual(@as(usize, 1712), @offsetOf(GlassUniforms, "edge_line"));
+    try std.testing.expectEqual(@as(usize, 1728), @sizeOf(GlassUniforms));
 }
 
 test "dynamic blur uniform slots reset per frame" {
@@ -963,6 +965,7 @@ const FullMock = struct {
         knob_rim_light: [4]f32 = .{ 0, 0, 0, 0 },
         a11y: [4]f32 = .{ 0, 0, 0, 0 },
         capture_clamp: bool = false,
+        capture_source: enum { window_backdrop, current_surface } = .window_backdrop,
         native_coarse_sigma: f32 = 0,
         native_fine_weight: f32 = 0,
         native_coarse_weight: f32 = 0,
@@ -990,6 +993,9 @@ const FullMock = struct {
         blur_gradient_stop_pos: [4]f32 = .{ 0, 1, 1, 1 },
         blur_gradient_stop_str: [4]f32 = .{ 1, 0, 0, 0 },
         blur_gradient_stop_count: u8 = 2,
+        blur_gradient_progressive: bool = false,
+        thin_film: [12]f32 = @as([12]f32, @splat(0)),
+        edge_line: [4]f32 = .{ 0, 0, 0, 0 },
     };
     pub const MockSpan = struct {
         start: u32 = 0,
@@ -1047,6 +1053,8 @@ const FullMock = struct {
         warp: [4]f32 = .{ 0, 0, 0, 0 },
         use_draw_transform: bool = false,
         draw_transform: [6]f32 = .{ 1, 0, 0, 1, 0, 0 },
+        /// Rest origin of a promoted surface (display_list item field the encoder reads).
+        surface_rest_origin: ?[2]f32 = null,
         draw_x: f32 = std.math.nan(f32),
         draw_y: f32 = std.math.nan(f32),
         draw_w: f32 = std.math.nan(f32),
@@ -1210,6 +1218,8 @@ const DamageMock = struct {
         warp: [4]f32 = .{ 0, 0, 0, 0 },
         use_draw_transform: bool = false,
         draw_transform: [6]f32 = .{ 1, 0, 0, 1, 0, 0 },
+        /// Rest origin of a promoted surface (display_list item field the encoder reads).
+        surface_rest_origin: ?[2]f32 = null,
         draw_x: f32 = std.math.nan(f32),
         draw_y: f32 = std.math.nan(f32),
         draw_w: f32 = std.math.nan(f32),
@@ -1947,6 +1957,81 @@ test "retained plan: backend-independent layer ranges include nested damage and 
     try std.testing.expectEqual(@as(?usize, null), plan.layers[0].end);
 }
 
+test "retained plan: a nested surface's composite (draw rect, warp) is part of the outer fingerprint" {
+    const Item = DamageMock.MockItem;
+    const begin = Item{ .control_kind = .begin_opacity_layer, .surface_stable_id = 31, .opacity = 0.9 };
+    const nested = Item{ .control_kind = .begin_opacity_layer, .surface_stable_id = 32, .geom = .{ .x = 10, .y = 20, .w = 100, .h = 80 }, .draw_x = 10, .draw_y = 20, .draw_w = 100, .draw_h = 80, .opacity = 0.8 };
+    const end = Item{ .control_kind = .end_opacity_layer };
+    const body = Item{ .kind = .rect, .control_kind = .none, .geom = .{ .x = 15, .y = 25, .w = 20, .h = 10 }, .color = 0xff00ffff };
+    var commands = [_]Item{ begin, nested, body, end, end };
+    var plan: retained_plan.Plan = .{};
+    plan.compute(&commands, 2);
+    const outer = plan.retained_hashes[0];
+    const inner = plan.retained_hashes[1];
+    try std.testing.expect(outer != 0 and inner != 0);
+
+    // The nested surface composites somewhere else: the outer texture's pixels change, the
+    // nested texture's own content does not (its own composite stays out of its key).
+    commands[1].draw_x = 14;
+    plan.compute(&commands, 2);
+    try std.testing.expect(plan.retained_hashes[0] != outer);
+    try std.testing.expectEqual(inner, plan.retained_hashes[1]);
+
+    // Same for a composite warp (content_warp cap).
+    commands[1].draw_x = 10;
+    plan.compute(&commands, 2);
+    try std.testing.expectEqual(outer, plan.retained_hashes[0]);
+    commands[1].warp = .{ 0.4, 0, 0, 0 };
+    plan.compute(&commands, 2);
+    try std.testing.expect(plan.retained_hashes[0] != outer);
+    try std.testing.expectEqual(inner, plan.retained_hashes[1]);
+}
+
+test "retained plan tracks streaming texture revisions in nested layers and damage" {
+    const Item = DamageMock.MockItem;
+    const Revisions = struct {
+        value: ?u64 = 1,
+        pub fn imageContentRevision(self: *const @This(), _: u64) ?u64 {
+            return self.value;
+        }
+    };
+    const begin = Item{ .control_kind = .begin_opacity_layer };
+    const end = Item{ .control_kind = .end_opacity_layer };
+    const image = Item{ .kind = .image, .control_kind = .none, .resource_handle = 17 };
+    const commands = [_]Item{ begin, begin, image, end, end, begin, .{ .kind = .rect }, end };
+    var plan: retained_plan.Plan = .{};
+    var revisions: Revisions = .{};
+    retained_plan.scan(&plan, &commands, &revisions);
+    const outer = plan.retained_hashes[0];
+    const inner = plan.retained_hashes[1];
+    const sibling = plan.retained_hashes[2];
+    const damage = plan.damage_scratch[plan.damage_ranges[0].start + 1].digest;
+    try std.testing.expect(outer != 0 and inner != 0 and sibling != 0);
+    try std.testing.expect(plan.damage_ranges[0].safe);
+
+    retained_plan.scan(&plan, &commands, &revisions);
+    try std.testing.expectEqual(outer, plan.retained_hashes[0]);
+    revisions.value = 2;
+    retained_plan.scan(&plan, &commands, &revisions);
+    try std.testing.expect(plan.retained_hashes[0] != outer);
+    try std.testing.expect(plan.retained_hashes[1] != inner);
+    try std.testing.expectEqual(sibling, plan.retained_hashes[2]);
+    try std.testing.expect(plan.damage_scratch[plan.damage_ranges[0].start + 1].digest != damage);
+
+    revisions.value = null;
+    retained_plan.scan(&plan, &commands, &revisions);
+    try std.testing.expectEqual(@as(u64, 0), plan.retained_hashes[0]);
+    try std.testing.expectEqual(@as(u64, 0), plan.retained_hashes[1]);
+    try std.testing.expectEqual(sibling, plan.retained_hashes[2]);
+    try std.testing.expect(!plan.damage_ranges[0].safe);
+
+    // Plan.compute keeps the immutable-texture contract for hosts without a
+    // revision source: images stay cacheable.
+    plan.compute(&commands, 1);
+    try std.testing.expect(plan.retained_hashes[0] != 0 and plan.retained_hashes[1] != 0);
+    try std.testing.expect(plan.damage_ranges[0].safe);
+}
+
 test "retained plan: a per-corner clip radius change invalidates the layer content hash" {
     const Item = DamageMock.MockItem;
     const begin = Item{ .control_kind = .begin_opacity_layer, .surface_stable_id = 21, .opacity = 0.5 };
@@ -2228,4 +2313,260 @@ test "content fingerprint: a group's draw rect and warp and an icon's snapping c
     var unsnapped = icon;
     unsnapped.icon_snap = !icon.icon_snap;
     try std.testing.expect(content.of(unsnapped) != content.of(icon));
+}
+
+test "glass capture_source: default samples the window backdrop inside layers only" {
+    const Source = backdrop_blur.CaptureSource;
+    inline for (@import("zenit_reflection").fields(backdrop_blur.BackdropBlurParams)) |f| {
+        if (comptime std.mem.eql(u8, f.name, "capture_source"))
+            try std.testing.expectEqual(Source.window_backdrop, f.defaultValue().?);
+    }
+    try std.testing.expect(!Source.window_backdrop.samplesWindowTarget(0));
+    try std.testing.expect(Source.window_backdrop.samplesWindowTarget(1));
+    try std.testing.expect(Source.window_backdrop.samplesWindowTarget(3));
+    try std.testing.expect(!Source.current_surface.samplesWindowTarget(0));
+    try std.testing.expect(!Source.current_surface.samplesWindowTarget(2));
+    const Ui = enum { window_backdrop, current_surface };
+    try std.testing.expectEqual(Source.current_surface, Source.from(Ui.current_surface));
+    try std.testing.expectEqual(Source.window_backdrop, Source.from(Ui.window_backdrop));
+}
+
+test "glass capture_source enters the paint fingerprint" {
+    const M = FullMock.MockItem;
+    const backdrop: FullMock.MockGlass = .{ .backdrop_blur = 12 };
+    var surface = backdrop;
+    surface.capture_source = .current_surface;
+    const a = M{ .control_kind = .begin_blur_layer, .glass_ptr = &backdrop };
+    const b = M{ .control_kind = .begin_blur_layer, .glass_ptr = &surface };
+    try std.testing.expect(paint_fp.fullItemDigest(&a) != paint_fp.fullItemDigest(&b));
+    const again = backdrop;
+    const c = M{ .control_kind = .begin_blur_layer, .glass_ptr = &again };
+    try std.testing.expectEqual(paint_fp.fullItemDigest(&a), paint_fp.fullItemDigest(&c));
+}
+
+/// A complete frame encoder on the null backend: real renderers, offscreen
+/// pool and an open render pass on a main target, so error paths run the
+/// production code end to end.
+const NullFrame = struct {
+    const gpu = @import("gpu");
+    const img = @import("image_renderer.zig");
+    const sdf = @import("sdf_renderer.zig");
+    const txt = @import("text_renderer.zig");
+    const offscreen = @import("offscreen_texture.zig");
+
+    device: gpu.Backend.Device = .{},
+    queue: gpu.Backend.Queue = .{},
+    sdf_renderer: sdf.SdfRenderer = undefined,
+    text_renderer: txt.TextRenderer = undefined,
+    image_renderer: img.ImageRenderer = undefined,
+    pool: offscreen.OffscreenTexturePool = .{},
+    persistent: PersistentGpuCache = .{},
+    target: gpu.Backend.Texture = undefined,
+    command_encoder: gpu.Backend.CommandEncoder = undefined,
+    pass: gpu.Backend.RenderPass = undefined,
+    encoder: RenderCommandEncoder = undefined,
+
+    fn init(self: *NullFrame, width: u32, height: u32) !void {
+        const a = std.testing.allocator;
+        self.* = .{};
+        self.sdf_renderer = try sdf.SdfRenderer.init(a, &self.device);
+        self.text_renderer = try txt.TextRenderer.initWithoutShaper(a, &self.device);
+        try self.image_renderer.init(a, &self.device);
+        self.target = try self.device.createTexture(a, .{
+            .size = .{ .width = width, .height = height },
+            .format = gpu.color_format,
+            .usage = .{ .texture_binding = true, .render_attachment = true, .copy_src = true, .copy_dst = true },
+        });
+        self.command_encoder = try gpu.Backend.CommandEncoder.init(&self.queue);
+        var view = self.target.binding().createView();
+        defer view.destroy();
+        self.pass = try self.command_encoder.beginRenderPass(.{ .color_attachments = &.{.{ .view = view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 1 } }} });
+        self.encoder = RenderCommandEncoder.init(&self.sdf_renderer, &self.text_renderer, &self.pool, &self.persistent);
+        self.encoder.image_renderer = &self.image_renderer;
+        self.encoder.beginFrame(@floatFromInt(width), @floatFromInt(height), 1);
+        self.encoder.gpu_command_encoder = &self.command_encoder;
+        self.encoder.main_render_target = self.target.binding();
+        self.encoder.render_pass = &self.pass;
+        self.encoder.applyOffscreenTargetViewport();
+    }
+
+    fn deinit(self: *NullFrame) void {
+        self.encoder.deinit();
+        if (self.encoder.render_pass) |p| if (p.isActive()) p.end();
+        self.command_encoder.deinit();
+        self.target.destroy();
+        self.persistent.deinit();
+        self.pool.deinit();
+        self.image_renderer.deinit();
+        self.text_renderer.deinit();
+        self.sdf_renderer.deinit();
+    }
+
+    fn externalBindingsInUse(self: *const NullFrame) usize {
+        var n: usize = 0;
+        for (&self.image_renderer.texture_store.external) |*e| {
+            if (e.texture != null) n += 1;
+        }
+        return n;
+    }
+
+    fn poolLeasesInUse(self: *const NullFrame) usize {
+        var n: usize = 0;
+        for (self.pool.entries) |e| if (e) |entry| {
+            if (entry.in_use) n += 1;
+        };
+        return n;
+    }
+};
+
+fn testGlassParams(x: f32, y: f32, w: f32, h: f32) backdrop_blur.BackdropBlurParams {
+    return .{
+        .x = x,
+        .y = y,
+        .w = w,
+        .h = h,
+        .blur_radius = 12,
+        .glass_tint = .{ 1, 1, 1, 0.1 },
+        .glass_intensity = 1,
+        .specular_opacity = 0,
+        .specular_saturation = 0,
+        .refraction_level = 0,
+        .blur_level = 1,
+        .warp_gain = 0,
+        .center_thickness = 0,
+        .surface_kind = 0,
+        .bezel_width = 0,
+        .bottom_surface_kind = 0,
+        .bottom_bezel_width = 0,
+        .specular_angle = 0,
+        .magnification = 1,
+        .scale_ratio = 1,
+        .edge_field_strength = 0,
+        .center_zoom_radius = 0,
+        .center_zoom_falloff = 0,
+        .backdrop_distance = 0,
+        .corner_radii = .{ 8, 8, 8, 8 },
+        .draw_x = x,
+        .draw_y = y,
+        .draw_w = w,
+        .draw_h = h,
+        .use_draw_transform = false,
+        .draw_transform = .{ 1, 0, 0, 1, x, y },
+        .rotate = 0,
+    };
+}
+
+test "backdrop blur composite returns its image binding and pool lease when the composite draw fails" {
+    // SKIP-REASON: drives the full encoder on the null backend's fake GPU objects.
+    if (comptime NullFrame.gpu.backend_kind != .null_backend) return error.SkipZigTest;
+    var frame: NullFrame = undefined;
+    try frame.init(320, 240);
+    defer frame.deinit();
+    // Healthy pass first: the composite runs and its borrowed binding returns.
+    try backdrop_blur.applyBackdropBlur(&frame.encoder, testGlassParams(40, 40, 160, 80));
+    try std.testing.expectEqual(@as(usize, 0), frame.externalBindingsInUse());
+    try std.testing.expectEqual(@as(usize, 0), frame.poolLeasesInUse());
+    // Every image instance allocation now fails: queueing the composite quad errors
+    // after the composite texture was registered as an external binding.
+    const saved = frame.image_renderer.allocator;
+    frame.image_renderer.instances.clearAndFree(saved);
+    frame.image_renderer.instance_textures.clearAndFree(saved);
+    var failing = std.testing.FailingAllocator.init(saved, .{ .fail_index = 0 });
+    frame.image_renderer.allocator = failing.allocator();
+    defer frame.image_renderer.allocator = saved;
+    try std.testing.expectError(error.OutOfMemory, backdrop_blur.applyBackdropBlur(&frame.encoder, testGlassParams(40, 40, 160, 80)));
+    // One of the 256 frame-borrowed slots and the composite lease would otherwise stay
+    // taken until TooManyTextures / pool exhaustion.
+    try std.testing.expectEqual(@as(usize, 0), frame.externalBindingsInUse());
+    try std.testing.expectEqual(@as(usize, 0), frame.poolLeasesInUse());
+}
+
+/// Make every later image-instance allocation fail (the composite quad of an
+/// offscreen layer goes through the image renderer).
+fn failImageInstances(frame: *NullFrame, failing: *std.testing.FailingAllocator) std.mem.Allocator {
+    const saved = frame.image_renderer.allocator;
+    frame.image_renderer.instances.clearAndFree(saved);
+    frame.image_renderer.instance_textures.clearAndFree(saved);
+    failing.* = std.testing.FailingAllocator.init(saved, .{ .fail_index = 0 });
+    frame.image_renderer.allocator = failing.allocator();
+    return saved;
+}
+
+test "opacity layer composite returns its image binding when queueing the composite fails" {
+    // SKIP-REASON: drives the full encoder on the null backend's fake GPU objects.
+    if (comptime NullFrame.gpu.backend_kind != .null_backend) return error.SkipZigTest;
+    const M = FullMock.MockItem;
+    const none = std.math.maxInt(u32); // INVALID_SURFACE_ID: the non-retained composite
+    const geom: FullMock.Geom = .{ .x = 20, .y = 30, .w = 120, .h = 60 };
+    const body = M{ .kind = .rect, .geom = geom, .color = .{ .r = 255, .a = 255 } };
+    const end = M{ .control_kind = .end_opacity_layer };
+    for ([_]bool{ false, true }) |transformed| {
+        var frame: NullFrame = undefined;
+        try frame.init(320, 240);
+        defer frame.deinit();
+        const begin = M{
+            .control_kind = .begin_opacity_layer,
+            .opacity = 0.5,
+            .geom = geom,
+            .surface_stable_id = none,
+            .use_draw_transform = transformed,
+            .draw_transform = .{ 1, 0, 0, 1, 20, 30 },
+            .draw_x = 20,
+            .draw_y = 30,
+            .draw_w = 120,
+            .draw_h = 60,
+        };
+        const commands = [_]M{ begin, body, end };
+        var failing: std.testing.FailingAllocator = undefined;
+        const saved = failImageInstances(&frame, &failing);
+        defer frame.image_renderer.allocator = saved;
+        try std.testing.expectError(error.OutOfMemory, frame.encoder.encodeCommands(commands[0..]));
+        try std.testing.expectEqual(@as(usize, 0), frame.encoder.offscreen_depth);
+        // The layer already left the offscreen stack, so encoder.deinit cannot return
+        // its frame-borrowed slot: the composite itself must.
+        try std.testing.expectEqual(@as(usize, 0), frame.externalBindingsInUse());
+    }
+}
+
+test "opacity layer allocation fallback keeps a translated surface's placement" {
+    // SKIP-REASON: drives the full encoder on the null backend's fake GPU objects.
+    if (comptime NullFrame.gpu.backend_kind != .null_backend) return error.SkipZigTest;
+    const M = FullMock.MockItem;
+    const Pool = @import("offscreen_texture.zig").OffscreenTexturePool;
+    // Source rect at (-2, -3); the surface is presented translated to (398, 347).
+    const geom: FullMock.Geom = .{ .x = -2, .y = -3, .w = 100, .h = 80 };
+    const child = M{ .kind = .rect, .geom = .{ .x = 8, .y = 7, .w = 20, .h = 10 }, .color = .{ .r = 255, .a = 255 } };
+    const sibling = M{ .kind = .rect, .geom = .{ .x = 5, .y = 6, .w = 20, .h = 10 }, .color = .{ .g = 255, .a = 255 } };
+    const end = M{ .control_kind = .end_opacity_layer };
+    for ([_]bool{ false, true }) |transformed| {
+        var frame: NullFrame = undefined;
+        try frame.init(640, 480);
+        defer frame.deinit();
+        // Every pooled and transient texture is taken: the layer cannot open.
+        for (0..Pool.MAX_POOL + Pool.MAX_TRANSIENT) |_| {
+            _ = frame.pool.acquire(&frame.device, 64, 64, frame.encoder.frame_index) orelse return error.TestUnexpectedResult;
+        }
+        try std.testing.expect(frame.pool.acquire(&frame.device, 128, 128, frame.encoder.frame_index) == null);
+        const begin = M{
+            .control_kind = .begin_opacity_layer,
+            .opacity = 0.5,
+            .geom = geom,
+            .surface_stable_id = std.math.maxInt(u32),
+            .use_draw_transform = transformed,
+            .draw_transform = .{ 1, 0, 0, 1, 398, 347 },
+            .draw_x = 398,
+            .draw_y = 347,
+            .draw_w = 100,
+            .draw_h = 80,
+        };
+        const commands = [_]M{ begin, child, end, sibling };
+        try frame.encoder.encodeCommands(commands[0..]);
+        try std.testing.expectEqual(@as(usize, 0), frame.encoder.offscreen_depth);
+        const drawn = frame.sdf_renderer.instances.items;
+        try std.testing.expectEqual(@as(usize, 2), drawn.len);
+        // Drawn directly (group opacity is lost), but where the surface is presented.
+        try std.testing.expectEqual([2]f32{ 408, 357 }, [2]f32{ drawn[0].rect[0], drawn[0].rect[1] });
+        // The translation ends with the layer.
+        try std.testing.expectEqual([2]f32{ 5, 6 }, [2]f32{ drawn[1].rect[0], drawn[1].rect[1] });
+    }
 }

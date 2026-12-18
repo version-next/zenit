@@ -4,12 +4,12 @@
 /// the real laid-out size in the before_render phase to converge blur / tint / refraction / warp
 /// into ranges better suited to hosting text content.
 const std = @import("std");
-const concentric_mod = @import("../../concentric.zig");
-const a11y_preferences = @import("../../a11y/preferences.zig");
+const concentric_mod = @import("core").internal.concentric;
+const a11y_preferences = @import("core").internal.a11y_preferences;
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const types = @import("../../core/types.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const types = @import("core").internal.types;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -18,37 +18,27 @@ const Padding = core.Padding;
 const CornerRadius = core.CornerRadius;
 const Shadow = core.Shadow;
 const theme = core.theme;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Source = reactive.Source;
-const bind_mod = @import("../../bind.zig");
+const bind_mod = @import("core").internal.bind;
 const ScrollState = @import("../scroll_area/state.zig").ScrollState;
-const Event = @import("../../events.zig").Event;
-const EventResult = @import("../../events.zig").EventResult;
-const TransactionClock = @import("../../core/presentation_clock.zig").TransactionClock;
-pub const profile = @import("profile.zig");
+const Event = @import("core").internal.events.Event;
+const EventResult = @import("core").internal.events.EventResult;
+const TransactionClock = @import("core").internal.presentation_clock.TransactionClock;
+pub const profile = @import("core").internal.glass_profile;
 pub const GlassIdiom = profile.GlassIdiom;
 pub const GlassProfile = profile.GlassProfile;
 pub const MaterialFamily = profile.MaterialFamily;
 
-pub const GlassBoxReadability = enum {
-    balanced,
-    preferred,
-    maximum,
-};
+pub const GlassBoxReadability = profile.GlassBoxReadability;
 
 /// `NSGlassEffectView.Style` (macOS 26):
 /// .regular = adaptive, keeps content readable (default; for text/controls);
 /// .clear = highly transparent, almost no tint/fog, for overlaying rich content such as media
 ///          (Apple requires the content beneath clear to bring its own dimming; text relies on its
 ///          own shadow for legibility).
-pub const GlassEffectStyle = enum {
-    regular,
-    clear,
-    /// SwiftUI `Glass.identity` / `glassEffect(isEnabled: false)`: draws no material,
-    /// keeps only layout and content (morphing to/from it gives appear/disappear transitions).
-    identity,
-};
+pub const GlassEffectStyle = profile.GlassEffectStyle;
 
 /// Maps to SwiftUI `glassEffect(in: Shape)`: capsule (SwiftUI default) / circle use half of the
 /// shorter side of the actual size each frame; rounded uses a fixed corner radius.
@@ -69,11 +59,7 @@ pub const GlassBoxShape = union(enum) {
 /// automatic captures are pixel-identical on macOS 26.4, see docs/GLASS_NATIVE_FIDELITY.md).
 pub const ScrollEdgeStyle = enum { automatic, soft, hard };
 
-pub const GlassBoxEmphasis = enum {
-    subtle,
-    regular,
-    prominent,
-};
+pub const GlassBoxEmphasis = profile.GlassBoxEmphasis;
 
 // Header text style extracted to styles.zig.
 const styles = @import("styles.zig");
@@ -103,8 +89,13 @@ pub const GlassBoxProps = struct {
     /// Title/subtitle (empty string = none; can pass signal: hidden when empty).
     title: Source([]const u8) = .{ .value = "" },
     subtitle: Source([]const u8) = .{ .value = "" },
+    /// Fixed width / height (pt); null = fit the content. See `fill` for following the parent.
     width: ?f32 = null,
     height: ?f32 = null,
+    /// Stretch with the parent on an axis (CSS `width` / `height: 100%` with `min-*: 0`): the root
+    /// fills the parent and the content / body wrappers grow with it, so a body child with
+    /// `flex: 1` (a ScrollArea) gets the remaining space. Wins over `width` / `height` on that axis.
+    fill: GlassBoxFill = .none,
     padding: ?Padding = null,
     body_gap: f32 = 12,
     /// `NSGlassEffectView.cornerRadius`; null = the idiom profile's default (macOS 8).
@@ -166,9 +157,38 @@ pub const GlassBoxProps = struct {
     /// content scrolls past the glass edge (driven live by scroll position, with interpolation
     /// smoothing).
     scroll_edge: ?ScrollEdgeBinding = null,
+    /// Static blur gradient (no scroll binding), e.g. `.blur_only` + `progressive` for an edge
+    /// effect under a header (`W.EdgeEffect`). Ignored while `scroll_edge` is set.
+    blur_gradient: ?core.BlurGradient = null,
+    /// `.blur_only` as AppKit's scroll edge under a toolbar (`core.ThinFilm`, the macOS 27
+    /// `NSScrollPocket` material; `W.EdgeEffect` sets it): the light / dark parameter set follows
+    /// the theme. Pair it with a progressive `blur_gradient` (the pocket's radius profile).
+    scroll_pocket: ?ScrollPocket = null,
+};
+
+/// `GlassBoxProps.scroll_pocket`.
+pub const ScrollPocket = struct {
+    /// What is behind the scrolling content (the pocket replays it over the band); null = the
+    /// theme background (`bg_primary`), following `Cx.setTheme`.
+    background: ?Color = null,
 };
 
 pub const ScrollEdge = enum(u8) { top = 1, bottom = 2, left = 3, right = 4 };
+
+/// `GlassBoxProps.fill`: which axes follow the parent instead of a fixed / fitted size.
+pub const GlassBoxFill = enum {
+    none,
+    width,
+    height,
+    both,
+
+    pub fn horizontal(self: GlassBoxFill) bool {
+        return self == .width or self == .both;
+    }
+    pub fn vertical(self: GlassBoxFill) bool {
+        return self == .height or self == .both;
+    }
+};
 
 pub const GlassArrowEdge = enum(u8) { bottom = 1, top = 2, left = 3, right = 4 };
 
@@ -344,13 +364,16 @@ pub const ScrollEdgeBinding = struct {
     style: ScrollEdgeStyle = .automatic,
     /// Gradient band width (logical pixels)
     fade_width: f32 = 32,
+    /// `.soft` only: length (logical pixels) from the edge held at full blur before the fade
+    /// starts (CSS `blur 0%, blur <hold>, none <hold + fade_width>`). 0 = fade from the edge.
+    hold: f32 = 0,
     /// Scroll distance needed for full intensity (logical pixels)
     ramp_distance: f32 = 28,
     max_strength: f32 = 0.9,
 };
 
 pub fn GlassBox(props: anytype) GlassBoxBuilder {
-    return .{ .props = @import("../../reactive.zig").props.coerce(GlassBoxProps, props) };
+    return .{ .props = @import("core").internal.reactive.props.coerce(GlassBoxProps, props) };
 }
 
 pub const GlassBoxBuilder = struct {
@@ -405,7 +428,13 @@ pub const GlassBoxBuilder = struct {
         const want_subtitle = !p.subtitle.isStatic() or p.subtitle.peek().len > 0;
         // An explicitly sized glass panel is a viewport; long content must not
         // impose its intrinsic minimum on the content/body wrappers.
-        const grow_if_sized: core.Sizing = if (p.height != null) .{ .grow = .{ .min = 0 } } else .{ .fit = .{} };
+        // A filled height is a viewport too: the wrappers take the root's height.
+        const sized = p.height != null or p.fill.vertical();
+        const grow_if_sized: core.Sizing = if (sized) .{ .grow = .{ .min = 0 } } else .{ .fit = .{} };
+        // The same floor as ext `min-height: 0` too: callers that retype the body's height
+        // (`body.style.height = .{ .grow = .{} }`, a row of controls) keep the zero minimum, which
+        // a Sizing `.min` would lose.
+        const min_if_sized: ?f32 = if (sized) 0 else null;
         var title_style = glassTitleStyle(tokens);
         if (p.glass_style == .clear) title_style.color = Color.WHITE;
         var subtitle_style = glassSubtitleStyle(tokens);
@@ -416,8 +445,8 @@ pub const GlassBoxBuilder = struct {
         var parts: Parts = .{};
         const root = try view.render(my_scope, cx, view.col(.{
             .style = core.BoxStyle{
-                .width = if (p.width) |value| .{ .px = value } else .{ .fit = .{} },
-                .height = if (p.height) |value| .{ .px = value } else .{ .fit = .{} },
+                .width = if (p.fill.horizontal()) .{ .grow = .{ .min = 0 } } else if (p.width) |value| .{ .px = value } else .{ .fit = .{} },
+                .height = if (p.fill.vertical()) .{ .grow = .{ .min = 0 } } else if (p.height) |value| .{ .px = value } else .{ .fit = .{} },
                 .position = .relative,
                 // interactive / press feedback: hover / press go through root's event handler (see
                 // on_event below)
@@ -454,7 +483,7 @@ pub const GlassBoxBuilder = struct {
                         // `clipsToBounds` is on or off). The clip sits on the content, not on the
                         // glass surface, so the glass rim itself is never cut; it follows the
                         // per-frame shape (applyAdaptiveGlass).
-                        .overflow_hidden = true,
+                        .overflow = .hidden,
                         .corner_radius = corner_radius,
                     },
                 }, .{
@@ -468,12 +497,13 @@ pub const GlassBoxBuilder = struct {
                     view.capture(&parts.body, view.col(.{ .style = core.BoxStyle{
                         .width = .{ .grow = .{} },
                         .height = grow_if_sized,
+                        .min_height = min_if_sized,
                         .gap = p.body_gap,
                     } }, {})),
                 })),
             })),
         }));
-        root.meta.ownership.meta.component_name = "GlassBox";
+        root.component_name = "GlassBox";
         // sweep: the root guard stays armed until return (after bind, freeNode disposes my_scope
         // along with it)
         errdefer cx.freeNode(root);
@@ -532,6 +562,8 @@ pub const GlassBoxBuilder = struct {
         adaptive.press_feedback = p.press_feedback;
         adaptive.union_key = if (p.union_id) |id| unionKey(id) else 0;
         adaptive.scroll_edge = p.scroll_edge;
+        adaptive.static_blur_gradient = p.blur_gradient;
+        adaptive.scroll_pocket = p.scroll_pocket;
         adaptive.arrow = if (p.arrow) |ar| .{ @floatFromInt(@backingInt(ar.edge)), ar.offset, ar.length, ar.tip_radius } else .{ 0, 0, 0, 0 };
         adaptive.drop_shadow = p.drop_shadow;
         adaptive.material = p.material;
@@ -571,6 +603,11 @@ pub const GlassBoxMount = struct {
     box: *Node,
     body: *Node,
     state: *AdaptiveGlassBoxState,
+
+    pub const public_parts = .{
+        .box = core.PartAccess{ .test_id = true, .style = true },
+        .body = core.PartAccess{ .test_id = true, .style = true },
+    };
 
     /// `ui.view` integration: the content of `v.with(W.GlassBox(...), .{ content })` goes into the
     /// body;
@@ -613,14 +650,7 @@ pub fn glassMorphTo(state: *AdaptiveGlassBoxState, spec: MorphSpec) void {
     markGlassSurfaceDirty(state);
 }
 
-fn lerpColor(a: Color, b: Color, t: f32) Color {
-    return .{
-        .r = @intFromFloat(lerp(@floatFromInt(a.r), @floatFromInt(b.r), t)),
-        .g = @intFromFloat(lerp(@floatFromInt(a.g), @floatFromInt(b.g), t)),
-        .b = @intFromFloat(lerp(@floatFromInt(a.b), @floatFromInt(b.b), t)),
-        .a = @intFromFloat(lerp(@floatFromInt(a.a), @floatFromInt(b.a), t)),
-    };
-}
+const lerpColor = profile.lerpColor;
 
 /// Glass parameter-field transition: ResolvedGlassBoxStyle at both ends is interpolated field by
 /// field (f32 linear +
@@ -656,12 +686,7 @@ fn lerpGlassBoxStyle(a: ResolvedGlassBoxStyle, b: ResolvedGlassBoxStyle, t: f32)
     return out;
 }
 
-pub const ResolvedGlassBoxStyle = struct {
-    background: Color,
-    border_color: Color,
-    shadow: Shadow,
-    glass: core.GlassParams,
-};
+pub const ResolvedGlassBoxStyle = profile.ResolvedGlassBoxStyle;
 
 pub const AdaptiveGlassBoxState = struct {
     allocator: Allocator,
@@ -715,6 +740,12 @@ pub const AdaptiveGlassBoxState = struct {
     // scroll-edge: scroll-position-driven edge intensity (with interpolation)
     scroll_edge: ?ScrollEdgeBinding = null,
     edge_strength: f32 = 0,
+    /// `GlassBoxProps.blur_gradient`
+    static_blur_gradient: ?core.BlurGradient = null,
+    /// `GlassBoxProps.scroll_pocket`
+    scroll_pocket: ?ScrollPocket = null,
+    /// `ThinFilm.amount` of the scroll pocket (`glassSetPocketAmount`).
+    pocket_amount: f32 = 1,
     // morph: geometry + glass parameter field transition
     morph: ?MorphState = null,
     /// GlassGroup.transact matched geometry insert/remove (mutually exclusive with morph)
@@ -779,6 +810,10 @@ pub const AdaptiveGlassBoxState = struct {
     family_ink_mix: f32 = 0,
     family_ink_vel: f32 = 0,
     family_ink_hold_s: f32 = 0,
+    /// Frames seen since the appearance last flipped (0 = settled). While it counts, the backdrop
+    /// readings may still describe the previous appearance (see `appearanceSettling`).
+    appearance_settle_frames: u8 = 0,
+    appearance_settle_start_ms: f64 = 0,
     family_ink_settle: bool = false,
     /// Content vibrancy (L4): when family switches, title/subtitle flip with glass brightness
     title_node: ?*Node = null,
@@ -1053,6 +1088,21 @@ pub fn glassSetFamilyImmediate(state: *AdaptiveGlassBoxState, dark: bool) void {
     state.family_ink_hold_s = 0;
     applyContentVibrancy(state);
     state.last_style = null;
+}
+
+/// After an appearance flip the per-glass backdrop readings lag the same few frames the
+/// first-frame probe waits for, so they still describe the previous appearance. Returns true while
+/// they must not drive the family; `reads_backdrop` keeps frames coming until fresh ones can land.
+fn appearanceSettling(state: *AdaptiveGlassBoxState, reads_backdrop: bool) bool {
+    if (state.appearance_settle_frames == 0) return false;
+    const elapsed_ms = @abs(state.cx.frame_time_ms - state.appearance_settle_start_ms);
+    if (state.appearance_settle_frames > family_probe_max_frames and elapsed_ms > family_probe_max_ms) {
+        state.appearance_settle_frames = 0;
+        return false;
+    }
+    state.appearance_settle_frames +|= 1;
+    if (reads_backdrop) state.cx.needs_redraw = true;
+    return true;
 }
 
 /// Style between families interpolated by transition factor: static state is single-parse of
@@ -1465,6 +1515,16 @@ pub fn glassSetMaterializeLevel(state: *AdaptiveGlassBoxState, level: f32) void 
     markGlassSurfaceDirty(state);
 }
 
+/// How much of a scroll pocket band shows (`ThinFilm.amount`, 0-1); no effect on other glass.
+pub fn glassSetPocketAmount(state: *AdaptiveGlassBoxState, amount: f32) void {
+    const a = if (std.math.isFinite(amount)) std.math.clamp(amount, 0, 1) else 0;
+    if (@abs(state.pocket_amount - a) < 1e-4) return;
+    state.pocket_amount = a;
+    state.last_style = null;
+    if (state.root) |root| root.markRenderDirty();
+    markGlassSurfaceDirty(state);
+}
+
 /// Externally hold pressed appearance (`.glass_button` press feedback): native Menu trigger button
 /// stays pressed while menu open (native_menu_morph.swift menu), release waits for menu close.
 /// Drive the body shift directly (sRGB 0-1; null = none), e.g. a pressed bar platter.
@@ -1736,6 +1796,34 @@ pub fn scrollEdgeStops(fade_width: f32, extent: f32, base_blur_level: f32) [2]co
     };
 }
 
+/// `scrollEdgeStops` with a plateau: full blur from the edge across `hold`, then the soft fade
+/// across `fade_width` back to `base_blur_level` (a header that floats over the band keeps the
+/// content under it fully frosted; only the strip below it fades). `hold` <= 0 gives exactly the
+/// two `scrollEdgeStops` stops. Positions clamp to [0, 1].
+pub const ScrollEdgeProfile = struct {
+    stops: [3]core.BlurGradient.Stop,
+    len: u8,
+
+    pub fn slice(self: *const ScrollEdgeProfile) []const core.BlurGradient.Stop {
+        return self.stops[0..self.len];
+    }
+};
+
+pub fn scrollEdgeProfile(hold: f32, fade_width: f32, extent: f32, base_blur_level: f32) ScrollEdgeProfile {
+    if (hold <= 0) {
+        const two = scrollEdgeStops(fade_width, extent, base_blur_level);
+        return .{ .stops = .{ two[0], two[1], two[1] }, .len = 2 };
+    }
+    const span = @max(extent, 1);
+    const hold_end = clampf(hold / span, 0, 1);
+    const fade_end = clampf((hold + @max(fade_width, 0)) / span, hold_end, 1);
+    return .{ .stops = .{
+        .{ .pos = 0, .strength = 1 },
+        .{ .pos = hold_end, .strength = 1 },
+        .{ .pos = fade_end, .strength = clampf(base_blur_level, 0, 1) },
+    }, .len = 3 };
+}
+
 /// shape -> current size corner radius (capsule/circle half short edge)
 pub fn shapeRadius(shape: ?GlassBoxShape, fallback: f32, w: f32, h: f32) f32 {
     const sh = shape orelse return fallback;
@@ -1755,7 +1843,21 @@ fn glassBoxBeforeRender(node: *Node) void {
     // true frame interval: all advances here exact for any step (solve spring, exponential
     // response, clamped ramp)
     const dt = @max(state.cx.frame_dt_seconds, 0);
+    const appearance_flipped = (state.theme_tokens.scheme == .dark) != (state.cx.tokens.scheme == .dark);
     state.theme_tokens = state.cx.tokens;
+    if (appearance_flipped) {
+        // The window repaints in the new appearance on this frame, so the glass shows that
+        // appearance's family on the same frame. The family transition below is the measured
+        // response to a backdrop changing under one appearance; run across an appearance flip it
+        // leaves the old family's coating over the new background for its whole duration.
+        if (adaptsFamily(&state.profile.family, state.variant, state.tint_override != null)) {
+            glassSetFamilyImmediate(state, state.theme_tokens.scheme == .dark);
+            markGlassSurfaceDirty(state);
+            node.markRenderDirty();
+        }
+        state.appearance_settle_frames = 1;
+        state.appearance_settle_start_ms = state.cx.frame_time_ms;
+    }
     tickGroupMerge(state, node, dt);
     if (tickMatched(state, node)) state.last_style = null;
     if (state.group) |g| {
@@ -1851,7 +1953,13 @@ fn glassBoxBeforeRender(node: *Node) void {
         const adaptive_now = adaptsFamily(&state.profile.family, state.variant, state.tint_override != null);
         if (adaptive_now and !state.family_adaptive) glassSetFamilyImmediate(state, state.theme_tokens.scheme == .dark);
         state.family_adaptive = adaptive_now;
-        const next_dark = adaptiveFamilyStep(&state.profile.family, state.family_dark, familyExtent(state, rr), state.variant, state.tint_override != null, state.live_luminance_srgb, state.theme_tokens.scheme == .dark);
+        const reads_backdrop = adaptive_now and state.enabled and state.cx.backdrop_luminance_readback and
+            familyExtent(state, rr) <= state.profile.family.flip_max_dim;
+        const settling = appearanceSettling(state, reads_backdrop);
+        const next_dark = if (settling and adaptive_now)
+            state.family_dark
+        else
+            adaptiveFamilyStep(&state.profile.family, state.family_dark, familyExtent(state, rr), state.variant, state.tint_override != null, state.live_luminance_srgb, state.theme_tokens.scheme == .dark);
         if (next_dark != state.family_dark) {
             state.family_hold_s = if (next_dark) state.profile.family.to_dark_delay_s else state.profile.family.to_light_delay_s;
             state.family_ink_hold_s = if (next_dark) state.profile.family.ink_to_dark_delay_s else state.profile.family.ink_to_light_delay_s;
@@ -2060,12 +2168,12 @@ fn glassBoxBeforeRender(node: *Node) void {
             .top, .bottom => height,
             .left, .right => width,
         };
-        const edge_stops: [2]core.BlurGradient.Stop = if (binding.style == .hard)
-            .{ .{ .pos = 0, .strength = 1 }, .{ .pos = 1, .strength = 1 } }
+        const edge_profile: ScrollEdgeProfile = if (binding.style == .hard)
+            .{ .stops = .{ .{ .pos = 0, .strength = 1 }, .{ .pos = 1, .strength = 1 }, .{ .pos = 1, .strength = 1 } }, .len = 2 }
         else
             // A `.blur_only` layer has no glass frosting of its own to fall back to: its edge fades
             // all the way to sharp (UIScrollEdgeEffect over plain content, no bar platter).
-            scrollEdgeStops(binding.fade_width, extent, if (state.material == .blur_only) 0 else resolved.glass.blur_level);
+            scrollEdgeProfile(binding.hold, binding.fade_width, extent, if (state.material == .blur_only) 0 else resolved.glass.blur_level);
         resolved.glass.blur_gradient = (core.BlurGradient{
             .direction = switch (binding.edge) {
                 .top => .to_bottom,
@@ -2074,8 +2182,12 @@ fn glassBoxBeforeRender(node: *Node) void {
                 .right => .to_left,
             },
             .strength = state.edge_strength,
-        }).withStops(&edge_stops);
+        }).withStops(edge_profile.slice());
     }
+
+    if (state.scroll_edge == null) if (state.static_blur_gradient) |g| {
+        resolved.glass.blur_gradient = g;
+    };
 
     // press feedback: only system .glass button style (frame switch); custom interactive glass
     // native no material change
@@ -2097,8 +2209,12 @@ fn glassBoxBeforeRender(node: *Node) void {
     const presence: f32 = if (state.content_follows_presence) std.math.clamp(level, 0.0, 1.0) else 1.0;
     state.content.setOpacity(content_opacity * presence);
 
-    if (@abs(width - state.last_width) <= 0.5 and
-        @abs(height - state.last_height) <= 0.5 and
+    // Compare against the laid-out rect (`r.w`/`r.h`) that `applyAdaptiveGlass` stores in
+    // `last_width`/`last_height`, not the 220x140 fallback used for style synthesis when hidden
+    // (`display == .none` -> 0x0). Comparing the fallback against stored 0 re-applied and dirtied
+    // hidden GlassBoxes on every frame forever.
+    if (@abs(r.w - state.last_width) <= 0.5 and
+        @abs(r.h - state.last_height) <= 0.5 and
         state.last_style != null and
         std.meta.eql(state.last_style.?, resolved) and
         !groupPositionChanged(state, node))
@@ -2235,7 +2351,12 @@ fn applyShapeExtras(state: *const AdaptiveGlassBoxState, r: *ResolvedGlassBoxSty
     if (state.material == .blur_only) {
         const g = &r.glass;
         g.backdrop_blur = @max(state.blur_radius, 1);
-        g.blur_level = 1;
+        // The shader's BlurGradient.strength fades between this uniform base and the gradient
+        // profile (local = mix(blur_level, profile, strength)). A plain blur layer is uniformly
+        // blurred; a scroll-edge band has no frosting of its own, so its base is sharp: at rest
+        // (strength 0) it must not blur the content under it at all (UIScrollEdgeEffect shows
+        // nothing until content scrolls under the edge).
+        g.blur_level = if (state.scroll_edge != null or state.static_blur_gradient != null) 0 else 1;
         g.native_fine_sigma = 0;
         g.native_coarse_sigma = 0;
         g.native_fine_weight = 0;
@@ -2253,6 +2374,12 @@ fn applyShapeExtras(state: *const AdaptiveGlassBoxState, r: *ResolvedGlassBoxSty
         g.lens_edge_blur = 1;
         g.capture_clamp = true;
         g.a11y_exempt = true;
+        if (state.scroll_pocket) |sp| {
+            var tf = if (state.theme_tokens.scheme == .dark) core.ThinFilm.dark else core.ThinFilm.light;
+            tf.background = sp.background orelse state.theme_tokens.tokens.color.bg_primary;
+            tf.amount = state.pocket_amount;
+            g.thin_film = tf;
+        }
         r.shadow.color.a = 0;
         r.background = Color.rgba(0, 0, 0, 0);
         r.border_color = Color.rgba(0, 0, 0, 0);
@@ -2272,10 +2399,27 @@ fn applyInactiveTint(state: *const AdaptiveGlassBoxState, r: *ResolvedGlassBoxSt
     // 243 title bar is flat 241; dark same, see state.profile.inactive.dark_veil)
     r.glass.specular_opacity = 0;
     r.glass.native_rim_luma = 0;
+    r.glass.edge_line = null;
     r.shadow.color.a = 0;
+    r.glass.backdrop_brightness = 1.0;
+    // macOS 27 untinted regular inactive glass: drops lens warp, keeps a flat blurred coating
+    // following NSGlassTintAmount, and outlines the capsule with a 0.5 pt outer hairline all around.
+    if (state.tint_override == null) {
+        const coating = state.profile.coatingFor(a11y_preferences.glassTintAmount());
+        if (coating.inactive_light_curve != null and coating.inactive_dark_curve != null) {
+            const dark_factor: f32 = if (state.family_adaptive) state.family_mix else if (state.theme_tokens.scheme == .dark) 1.0 else 0.0;
+            const lc = coating.inactive_light_curve.?;
+            const dc = coating.inactive_dark_curve.?;
+            var curve: [17]f32 = undefined;
+            for (0..17) |i| curve[i] = lerp(lc[i], dc[i], dark_factor) / 255.0;
+            r.glass.veil_curve = curve;
+            r.glass.edge_line = state.profile.inactive.edge_line;
+            r.glass.refraction_level = 0.0;
+            return;
+        }
+    }
     // the measured inactive coatings below are affine
     r.glass.veil_curve = null;
-    r.glass.backdrop_brightness = 1.0;
     if (state.family_dark) {
         // dark family only on untinted regular (adaptiveFamilyStep), chroma by veil alpha change
         // compensate
@@ -2443,108 +2587,10 @@ fn applyAdaptiveGlass(node: *Node, state: *AdaptiveGlassBoxState, resolved: Reso
     markGlassSurfaceDirty(state);
 }
 
-/// Signed Gaussian mixture measured with gray DC and four-phase frequencies.
-/// Sigma is in logical pixels, weights sum to one including the main kernel.
-/// The wide component explains broad contrast; compact controls have a small
-/// negative wide weight (native local contrast enhancement).
-pub const NativeBlur = struct {
-    radius: f32,
-    sharp_mix: f32,
-    fine_sigma: f32 = 0,
-    main_grid_mix: f32 = 0,
-    coarse_sigma: f32 = 0,
-    coarse_weight: f32 = 0,
-    fine_slope: f32 = 0,
-    fine_curve: f32 = 0,
-    coarse_slope: f32 = 0,
-    coarse_curve: f32 = 0,
-};
-pub fn nativeBlur(is_clear: bool, min_dim: f32) NativeBlur {
-    return nativeBlurFamily(is_clear, min_dim, false);
-}
-pub fn nativeBlurFamily(is_clear: bool, min_dim: f32, dark: bool) NativeBlur {
-    if (is_clear) return .{ .radius = 2.149, .sharp_mix = 0.11298 };
-    const table = [_]struct { dim: f32, sigma: f32, fine_sigma: f32, fine: f32, coarse: f32, fine_slope: f32, fine_curve: f32, coarse_slope: f32, coarse_curve: f32 }{
-        .{ .dim = 32, .sigma = 4.496000, .fine_sigma = 1.000000, .fine = 0.44187369, .coarse = -0.10634060, .fine_slope = -0.58007467, .fine_curve = 0.19408245, .coarse_slope = -0.04772887, .coarse_curve = 0.03427527 },
-        .{ .dim = 48, .sigma = 4.524000, .fine_sigma = 1.000000, .fine = 0.43988596, .coarse = -0.10654877, .fine_slope = -0.55630535, .fine_curve = 0.17975651, .coarse_slope = -0.06276999, .coarse_curve = 0.04571329 },
-        .{ .dim = 64, .sigma = 4.463463, .fine_sigma = 1.000000, .fine = 0.27497810, .coarse = -0.11051825, .fine_slope = -0.48621559, .fine_curve = 0.09839720, .coarse_slope = 0.01850038, .coarse_curve = -0.01521667 },
-        .{ .dim = 96, .sigma = 4.414000, .fine_sigma = 1.000000, .fine = 0.00009766, .coarse = 0.02002460, .fine_slope = -0.54120691, .fine_curve = 0.09908004, .coarse_slope = 0.05941081, .coarse_curve = -0.04337703 },
-        .{ .dim = 104, .sigma = 5.84, .fine_sigma = 3.8, .fine = 0.53549905, .coarse = 0.06743336, .fine_slope = -0.55106, .fine_curve = 0.04923, .coarse_slope = -0.1276, .coarse_curve = 0.03370 },
-        .{ .dim = 128, .sigma = 8.922000, .fine_sigma = 4.500000, .fine = 0.53338668, .coarse = 0.15189589, .fine_slope = -0.57303269, .fine_curve = -0.10084536, .coarse_slope = -0.24985305, .coarse_curve = 0.14564667 },
-        .{ .dim = 160, .sigma = 8.862000, .fine_sigma = 4.000000, .fine = 0.17082834, .coarse = 0.28185299, .fine_slope = -0.82032039, .fine_curve = 0.16609869, .coarse_slope = 0.00427626, .coarse_curve = 0.02280313 },
-        .{ .dim = 200, .sigma = 8.956000, .fine_sigma = 4.000000, .fine = 0.18317229, .coarse = 0.27740166, .fine_slope = -0.70110064, .fine_curve = 0.07415678, .coarse_slope = -0.07928387, .coarse_curve = 0.08006954 },
-        .{ .dim = 240, .sigma = 9.060000, .fine_sigma = 4.000000, .fine = 0.17446625, .coarse = 0.28093857, .fine_slope = -0.70110064, .fine_curve = 0.07415678, .coarse_slope = -0.07928387, .coarse_curve = 0.08006954 },
-        .{ .dim = 320, .sigma = 11.000000, .fine_sigma = 4.000000, .fine = 0.19651271, .coarse = 0.20131523, .fine_slope = -0.43148690, .fine_curve = -0.13330020, .coarse_slope = -0.13562423, .coarse_curve = 0.06946584 },
-    };
-    var hi: usize = 0;
-    while (hi + 1 < table.len and min_dim > table[hi].dim) : (hi += 1) {}
-    const lo = hi -| 1;
-    const t = if (hi == lo) 0 else norm01(min_dim - table[lo].dim, 0, table[hi].dim - table[lo].dim);
-    var result = NativeBlur{
-        .radius = lerp(table[lo].sigma, table[hi].sigma, t),
-        // Grid4 at64 and grid8 at96/104/128 are separately measured. The
-        // transition is continuous; beyond128 the old large bank is retained
-        // pending independent large-size alias identification.
-        .main_grid_mix = norm01(min_dim - 64, 0, 32) * (1.0 - norm01(min_dim - 128, 0, 32)),
-        .sharp_mix = lerp(table[lo].fine, table[hi].fine, t),
-        .fine_sigma = lerp(table[lo].fine_sigma, table[hi].fine_sigma, t),
-        // Off-panel gray/color surrounds, with local/DC gains frozen from
-        // independent MTF, identify this radius at 128.5 logical px. All
-        // other surrounds and an 80px margin are held out (RMSE .65 RGB).
-        .coarse_sigma = lerp(192, 128.5, norm01(min_dim - 64, 0, 96)),
-        .coarse_weight = lerp(table[lo].coarse, table[hi].coarse, t),
-    };
-    // Source-space aperture profiles, measured independently of the lens.
-    // Anchor each polynomial at rho=1 to the nine-frequency center fit.
-    const size_t = norm01(min_dim - 64, 0, 96);
-    if (dark) {
-        const gain = lerp(0.21, 0.30, size_t);
-        result.radius = lerp(4.502, 8.012, size_t);
-        result.fine_sigma = lerp(1, 3.5, size_t);
-        result.sharp_mix = lerp(0.0544294185, 0.0182902624, size_t) / gain;
-        result.coarse_weight = lerp(-0.0057280019, 0.1873908347, size_t) / gain;
-        result.fine_slope = lerp(-0.06774951, -0.10969245, size_t) / gain;
-        result.fine_curve = lerp(-0.00017697, 0.01995505, size_t) / gain;
-        result.coarse_slope = lerp(-0.00058243, 0.00977234, size_t) / gain;
-        result.coarse_curve = lerp(-0.00138261, 0.00421494, size_t) / gain;
-    } else {
-        result.fine_slope = lerp(table[lo].fine_slope, table[hi].fine_slope, t);
-        result.fine_curve = lerp(table[lo].fine_curve, table[hi].fine_curve, t);
-        result.coarse_slope = lerp(table[lo].coarse_slope, table[hi].coarse_slope, t);
-        result.coarse_curve = lerp(table[lo].coarse_curve, table[hi].coarse_curve, t);
-    }
-    return result;
-}
-
-const NativeRim = struct { alpha: f32, offset: f32, luma: f32, chroma: f32, ratio: f32 };
-fn mixNativeRim(a: NativeRim, b: NativeRim, t: f32) NativeRim {
-    var out = a;
-    inline for (@import("zenit_reflection").fields(NativeRim)) |field| @field(out, field.name) = lerp(@field(a, field.name), @field(b, field.name), t);
-    return out;
-}
-/// Colored rim transfer measured on uniform gray and held-out solid colors.
-/// The shader applies this to the body color, then interpolates the measured
-/// first/second-pixel profile; it is not a white line or a physical BRDF.
-fn nativeRim(is_clear: bool, tinted: bool, min_dim: f32, dark: f32) NativeRim {
-    const t = norm01(min_dim - 64, 0, 136);
-    const light: NativeRim = if (tinted)
-        (if (is_clear) .{ .alpha = 0.58506, .offset = 229.1793, .luma = 0.10892, .chroma = 1.50906, .ratio = 0.5753 } else mixNativeRim(.{ .alpha = 0.58785, .offset = 226.3272, .luma = 0.14991, .chroma = 1.53565, .ratio = 0.5783 }, .{ .alpha = 0.79147, .offset = 228.9464, .luma = 0.12524, .chroma = 1.52181, .ratio = 0.5766 }, t))
-    else if (is_clear) mixNativeRim(.{ .alpha = 0.60126, .offset = 221.9192, .luma = 0.15849, .chroma = 1.54074, .ratio = 0.5824 }, .{ .alpha = 0.77577, .offset = 233.7914, .luma = 0.10015, .chroma = 1.54074, .ratio = 0.5774 }, t) else mixNativeRim(.{ .alpha = 1.0, .offset = 139.7192, .luma = 0.46486, .chroma = 1.27602, .ratio = 0.5909 }, .{ .alpha = 0.93583, .offset = 194.0645, .luma = 0.25010, .chroma = 1.41712, .ratio = 0.6111 }, t);
-    const dim: NativeRim = if (tinted and !is_clear)
-        .{ .alpha = 0.8343, .offset = 27.90, .luma = 1.2314, .chroma = 2.3902, .ratio = 0.574 }
-    else if (is_clear)
-        .{ .alpha = 0.66723, .offset = 32.271, .luma = 1.36928, .chroma = 1.0, .ratio = 0.5814 }
-    else
-        mixNativeRim(.{ .alpha = 0.59601, .offset = 35.6706, .luma = 1.45029, .chroma = 2.97113, .ratio = 0.5769 }, .{ .alpha = 0.80322, .offset = 38.47, .luma = 1.38372, .chroma = 3.09, .ratio = 0.5745 }, t);
-    return mixNativeRim(light, dim, dark);
-}
-
-/// Native lens scale: the measured bevel profile shrinks with the smaller
-/// dimension of the shape (clear reaches full size at ~58 logical px, regular
-/// at ~80) and is otherwise independent of corner radius.
-pub fn nativeLensScale(is_clear: bool, min_dim: f32) f32 {
-    return @min(1.0, min_dim / (if (is_clear) @as(f32, 57.5) else 78.0));
-}
+pub const NativeBlur = profile.NativeBlur;
+pub const nativeBlur = profile.nativeBlur;
+pub const nativeBlurFamily = profile.nativeBlurFamily;
+pub const nativeLensScale = profile.nativeLensScale;
 
 /// `tintColor` with alpha < 1: native output is exactly the untinted glass mixed toward the
 /// fully tinted glass by alpha, in sRGB (native_tint_alpha.swift: regular / clear, light / dark,
@@ -2568,292 +2614,7 @@ fn resolvedGlassBoxStyle(
     return glass_profile.material(glass_profile, tokens, readability, emphasis, variant, tint_override, width, height, radius, live_luminance, family);
 }
 
-/// Fitted native material: the measured functional form shared by the macOS and iOS profiles,
-/// with the profile's coating coefficients.
-pub fn fittedMaterial(
-    glass_profile: *const GlassProfile,
-    tokens: *const theme.ThemeTokens,
-    readability: GlassBoxReadability,
-    emphasis: GlassBoxEmphasis,
-    variant: GlassEffectStyle,
-    tint_override: ?Color,
-    width: f32,
-    height: f32,
-    radius: f32,
-    live_luminance: ?f32,
-    family: MaterialFamily,
-) ResolvedGlassBoxStyle {
-    const tint = tint_override orelse
-        return resolvedGlassBoxStyleOpaque(&glass_profile.coating, tokens, readability, emphasis, variant, null, width, height, radius, live_luminance, family);
-    if (tint.a == 255 or variant == .identity)
-        return resolvedGlassBoxStyleOpaque(&glass_profile.coating, tokens, readability, emphasis, variant, tint, width, height, radius, live_luminance, family);
-    const plain = resolvedGlassBoxStyleOpaque(&glass_profile.coating, tokens, readability, emphasis, variant, null, width, height, radius, live_luminance, family);
-    if (tint.a == 0) return plain;
-    const amount = @as(f32, @floatFromInt(tint.a)) / 255.0;
-    var out = resolvedGlassBoxStyleOpaque(&glass_profile.coating, tokens, readability, emphasis, variant, tint.withAlpha(255), width, height, radius, live_luminance, family);
-    const pg = plain.glass;
-    var g = &out.glass;
-    g.tint_amount = amount;
-    g.base_veil = pg.glass_tint;
-    g.veil_curve = pg.veil_curve;
-    // Transmission transforms before the material are the untinted ones: the tinted branch
-    // reads the transmission without them (shader e_nochroma / tint_source).
-    g.backdrop_saturation = pg.backdrop_saturation;
-    g.backdrop_brightness = pg.backdrop_brightness;
-    g.native_chroma_enabled = pg.native_chroma_enabled;
-    g.specular_opacity = lerp(pg.specular_opacity, g.specular_opacity, amount);
-    g.native_rim_offset = lerp(pg.native_rim_offset, g.native_rim_offset, amount);
-    g.native_rim_luma = lerp(pg.native_rim_luma, g.native_rim_luma, amount);
-    g.native_rim_chroma = lerp(pg.native_rim_chroma, g.native_rim_chroma, amount);
-    g.native_rim_ratio = lerp(pg.native_rim_ratio, g.native_rim_ratio, amount);
-    out.shadow = plain.shadow;
-    return out;
-}
-
-fn resolvedGlassBoxStyleOpaque(
-    coating: *const profile.CoatingModel,
-    tokens: *const theme.ThemeTokens,
-    readability: GlassBoxReadability,
-    emphasis: GlassBoxEmphasis,
-    variant: GlassEffectStyle,
-    tint_override: ?Color,
-    width: f32,
-    height: f32,
-    radius: f32,
-    live_luminance: ?f32,
-    family: MaterialFamily,
-) ResolvedGlassBoxStyle {
-    _ = radius;
-    const w = @max(width, 8);
-    const h = @max(height, 8);
-    const min_dim = @min(w, h);
-    const is_clear = variant == .clear;
-    if (variant == .identity) {
-        // No material: zero blur radius skips the backdrop pass entirely.
-        return .{
-            .background = Color.rgba(255, 255, 255, 0),
-            .border_color = Color.rgba(255, 255, 255, 0),
-            .shadow = .{ .color = Color.rgba(0, 0, 0, 0), .blur = 37, .offset_x = 0, .offset_y = 8 },
-            .glass = .{
-                .backdrop_blur = 0,
-                .glass_tint = Color.rgba(255, 255, 255, 0),
-                .tint_mode = .surface,
-                .glass_intensity = 0,
-                .specular_opacity = 0,
-                .refraction_level = 0,
-                .blur_level = 0,
-                .surface = .convex_plate,
-                .bottom_surface = .flat,
-                .lens_bezel_px = 0,
-            },
-        };
-    }
-
-    // The appearance selects the light/dark material family; the measured
-    // backdrop only nudges the drop shadow. Native regular glass flips family
-    // on extreme backdrops, which GlassBox deliberately does not emulate.
-    // Measured backdrop luminance is kept for the adaptive family flip (M5);
-    // the static material and shadow do not depend on it.
-    _ = live_luminance;
-    // Adaptive family (small regular elements over dark backdrops) overrides
-    // the appearance-selected family; both use the measured dark material.
-    const dark_factor: f32 = switch (family) {
-        .dark => 1.0,
-        .light => 0.0,
-        .appearance => norm01(0.5 - relativeLuminance(tokens.tokens.color.bg_primary), 0.0, 0.35),
-    };
-    const is_dark_theme = dark_factor > 0.5;
-
-    // Size responses measured on native: chroma gain and dark luma gain ramp
-    // between 64 and 160 logical px; the rim brightens above ~180 px.
-    const size_t = norm01(min_dim - 64, 0, 96);
-
-    const readability_bias: f32 = switch (readability) {
-        .balanced => -0.06,
-        .preferred => 0.0,
-        .maximum => 0.04,
-    };
-    const emphasis_bias: f32 = switch (emphasis) {
-        .subtle => -0.08,
-        .regular => 0.0,
-        .prominent => 0.06,
-    };
-
-    // Veil (sRGB blend after the chroma boost). Native regular on gray 128:
-    // light 213 + 0.137·in, dark 20 + 0.21·in (0.25 on large panels).
-    // Chroma gain after the veil: light 0.39 → 0.73, dark 0.78 → 0.93.
-    // Coefficients per idiom profile (profile.CoatingModel).
-    const c = coating;
-    const coat_t = norm01(min_dim - c.ramp[0], 0, c.ramp[1] - c.ramp[0]);
-    const compact: ?profile.CompactCoating = if (c.compact) |k| (if (min_dim <= k.max_dim) k else null) else null;
-    const light_alpha = clampf((if (compact) |k| k.light_alpha else lerp(c.light_alpha[0], c.light_alpha[1], coat_t)) + readability_bias, 0.5, 0.95);
-    const light_veil_value = if (compact) |k| k.light_veil else lerp(c.light_veil[0], c.light_veil[1], coat_t);
-    const light_brightness = if (compact) |k| k.light_brightness else c.light_brightness;
-    // Dark: capsule 20 + 0.21·Y, large panel 14 + 0.30·Y on macOS (measured on gray,
-    // blue and red backdrops).
-    const dark_luma_gain = if (compact) |k| k.dark_gain else lerp(c.dark_gain[0], c.dark_gain[1], coat_t);
-    const dark_offset = if (compact) |k| k.dark_offset else lerp(c.dark_offset[0], c.dark_offset[1], coat_t);
-    const dark_alpha = clampf(1.0 - dark_luma_gain + readability_bias, 0.5, 0.95);
-    const veil_alpha = lerp(light_alpha, dark_alpha, dark_factor);
-    const light_chroma = if (compact) |k| k.light_chroma else lerp(c.light_chroma[0], c.light_chroma[1], coat_t);
-    const dark_chroma = if (compact) |k| k.dark_chroma else lerp(c.dark_chroma[0], c.dark_chroma[1], coat_t);
-    const chroma_gain = lerp(light_chroma, dark_chroma, dark_factor);
-    const saturation = chroma_gain / @max(1.0 - veil_alpha, 0.05);
-    const light_veil_u8 = alphaU8(light_veil_value);
-    const light_veil = Color.rgba(light_veil_u8, light_veil_u8, light_veil_u8, alphaU8(veil_alpha * 255.0));
-    // Measured non-affine coating (compact elements): a transfer curve per family, interpolated
-    // like the affine coefficients; a family without a curve contributes its affine line.
-    const veil_curve: ?[17]f32 = if (compact) |k| (if (k.light_curve != null or k.dark_curve != null) curve: {
-        var out: [17]f32 = undefined;
-        for (0..17) |i| {
-            const x: f32 = @as(f32, @floatFromInt(i)) * 16.0;
-            const lc = if (k.light_curve) |lcv| lcv[i] else light_veil_value * light_alpha + light_brightness * x * (1.0 - light_alpha);
-            const dc = if (k.dark_curve) |dcv| dcv[i] else dark_offset + x * dark_luma_gain;
-            out[i] = lerp(lc, dc, dark_factor) / 255.0;
-        }
-        break :curve out;
-    } else null) else null;
-    const dark_veil_value: u8 = alphaU8(dark_offset / @max(dark_alpha, 0.05));
-    const dark_veil = Color.rgba(dark_veil_value, dark_veil_value, dark_veil_value, alphaU8(veil_alpha * 255.0));
-    // Glass.tint: multiplicative transmission through the tint color after a
-    // dense white lift (measured 0.93 light / 0.98 dark / 0.63 clear).
-    const tinted = tint_override != null;
-    const regular_tint = if (tint_override) |override|
-        Color.rgba(override.r, override.g, override.b, alphaU8(lerp(0.93, 0.98, dark_factor) * 255.0))
-    else
-        lerpColor(light_veil, dark_veil, dark_factor);
-    // Clear: 19 + 1.04·in in both appearances = gain 1.124 under a 7.5% white veil.
-    const clear_tint = if (tint_override) |override|
-        Color.rgba(override.r, override.g, override.b, alphaU8(0.63 * 255.0))
-    else
-        Color.rgba(255, 255, 255, alphaU8(19));
-
-    const rim = nativeRim(is_clear, tinted, min_dim, dark_factor);
-
-    // Drop shadow (regular only), measured on white and gray 128
-    // (native_tint_backdrop.swift capsule 120×44): a fixed multiplicative
-    // darkening, identical over text and solid colour and unchanged while
-    // content scrolls; no colour bleed. The GlassBox shadow is a black
-    // overlay composited in sRGB-encoded space (docs/SRGB_BLENDING_PLAN.md),
-    // which is exactly that multiplicative model. Fitted to the below / above /
-    // side profiles with Zenit's smoothstep(blur, -blur, sdf) falloff:
-    // alpha 0.095, blur 37, offset 8 (RMS 0.5 levels). The dark family keeps the
-    // previous light:dark ratio (0.245 : 0.10, fitted under linear blending).
-    const light_shadow = if (compact) |k| k.light_shadow else lerp(c.light_shadow[0], c.light_shadow[1], coat_t);
-    const dark_shadow = if (compact) |k| k.dark_shadow else lerp(c.dark_shadow[0], c.dark_shadow[1], coat_t);
-    const shadow_alpha: f32 = if (is_clear) 0.0 else lerp(light_shadow, dark_shadow, dark_factor) * 255.0;
-
-    const k_lens = nativeLensScale(is_clear, min_dim);
-    const blur_dim = if (compact) |k| (if (is_clear) min_dim else k.blur_dim) else min_dim;
-    const blur = nativeBlurFamily(is_clear, blur_dim, dark_factor > 0.5);
-    // Gray and color modulation share kernel widths but have different
-    // transfer coefficients. These local ratios and source curves come from
-    // held-out equal-luma red/green and blue/green four-phase captures.
-    const chroma_fine_ratio = if (is_dark_theme) lerp(1.0, 1.177, size_t) else lerp(0.8984, 0.4400, size_t);
-    const chroma_main_ratio = if (is_dark_theme) lerp(0.949, 1.461, size_t) else lerp(0.9100, 0.4896, size_t);
-    const chroma_fine = blur.sharp_mix * chroma_fine_ratio;
-    const chroma_coarse = 1.0 - chroma_fine - (1.0 - blur.sharp_mix - blur.coarse_weight) * chroma_main_ratio;
-    const chroma_profile: [4]f32 = if (is_dark_theme) .{
-        lerp(blur.fine_slope, -0.47398679, size_t),  lerp(blur.fine_curve, 0.05129214, size_t),
-        lerp(blur.coarse_slope, 0.13904008, size_t), lerp(blur.coarse_curve, -0.06298607, size_t),
-    } else .{
-        lerp(-0.57244797, -0.26844589, size_t), lerp(0.16761576, -0.03094569, size_t),
-        lerp(-0.05940911, 0.13296813, size_t),  lerp(0.03113592, -0.12629294, size_t),
-    };
-    const background = Color.rgba(255, 255, 255, if (is_clear) 0 else 1);
-    const border_color = Color.rgba(255, 255, 255, 1);
-
-    return .{
-        .background = background,
-        .border_color = border_color,
-        .shadow = .{
-            .color = Color.rgba(0, 0, 0, alphaU8(shadow_alpha)),
-            .blur = 37,
-            .offset_x = 0,
-            .offset_y = 8,
-        },
-        .glass = .{
-            .backdrop_blur = blur.radius,
-            .glass_tint = if (is_clear) clear_tint else regular_tint,
-            .tint_mode = if (tinted) .absorption else .surface,
-            .backdrop_brightness = if (is_clear) 1.124 else if (veil_curve != null and !tinted) 1.0 else lerp(light_brightness, 1.0, dark_factor),
-            .veil_curve = if (is_clear or tinted) null else veil_curve,
-            // A tinted material transmits the same color over gray and colored
-            // backdrops (native): no chroma boost before the tint.
-            .backdrop_saturation = if (is_clear or tinted) 1.0 else saturation,
-            .glass_intensity = 1.0,
-            .specular_opacity = clampf(rim.alpha + emphasis_bias, 0.0, 1.0),
-            .native_rim_offset = rim.offset / 255.0,
-            .native_rim_luma = rim.luma,
-            .native_rim_chroma = rim.chroma,
-            .native_rim_ratio = rim.ratio,
-            .native_chroma_enabled = if (!is_clear and !tinted) 1 else 0,
-            .native_chroma_fine = chroma_fine,
-            .native_chroma_coarse = chroma_coarse,
-            .native_chroma_fine_slope = chroma_profile[0],
-            .native_chroma_fine_curve = chroma_profile[1],
-            .native_chroma_coarse_slope = chroma_profile[2],
-            .native_chroma_coarse_curve = chroma_profile[3],
-            .native_tint_mode = if (tinted) (if (is_clear) 2 else 1) else 0,
-            .native_tint_dark = dark_factor,
-            // A single boost/clip/recenter pipeline is shared by all neutral
-            // tint families; appearance changes only its continuous gain.
-            // Coefficients use three controlled backgrounds, with seven held
-            // out. Clear independently identifies the common source boost.
-            .native_tint_chroma_base = if (is_clear) 0.923383797 else lerp(0.139988433, 0.851218159, dark_factor),
-            .native_tint_chroma_slope = if (is_clear) 0 else lerp(0.280662395, -0.546423593, dark_factor),
-            .specular_saturation = 1.0,
-            .refraction_level = 1.0,
-            .blur_level = 1.0 - blur.sharp_mix,
-            .warp_gain = 1.0,
-            .center_thickness = 0.0,
-            .native_fine_sigma = blur.fine_sigma,
-            .native_main_grid_mix = blur.main_grid_mix,
-            .native_coarse_sigma = blur.coarse_sigma,
-            .native_fine_weight = blur.sharp_mix,
-            .native_coarse_weight = blur.coarse_weight,
-            .native_fine_slope = blur.fine_slope,
-            .native_fine_curve = blur.fine_curve,
-            .native_coarse_slope = blur.coarse_slope,
-            .native_coarse_curve = blur.coarse_curve,
-            .surface = .convex_plate,
-            .bezel_width = 0.5,
-            .bottom_surface = .flat,
-            .bottom_bezel_width = 0.08,
-            .specular_angle = if (is_dark_theme) -std.math.pi / 2.7 else -std.math.pi / 3.1,
-            .magnification = 0.0,
-            .scale_ratio = 1.0,
-            .edge_field_strength = 1.0,
-            .center_zoom_radius = 0.58,
-            .center_zoom_falloff = 2.2,
-            .backdrop_distance = 0.0,
-            .lens_bezel_px = 19.75 * k_lens,
-            .lens_height_px = 27.0 * k_lens,
-            .lens_base_px = 37.5 * k_lens,
-            // Rim transmits more sharp detail than the center (native amplitude
-            // ratio ≈ 1.9 for clear, similar for regular).
-            // Light regular transmits noticeably more detail through the rim
-            // of large panels (text edges); dark regular transmits less.
-            .lens_edge_blur = if (is_clear) 0.72 else lerp(lerp(0.75, 0.70, size_t), 1.0, dark_factor),
-        },
-    };
-}
-
-fn autoTint(is_dark_theme: bool, tint_override: ?Color, alpha: u8) Color {
-    if (tint_override) |override| {
-        return .{
-            .r = override.r,
-            .g = override.g,
-            .b = override.b,
-            .a = @max(override.a, alpha),
-        };
-    }
-
-    return if (is_dark_theme)
-        Color.rgba(44, 52, 66, alpha)
-    else
-        Color.rgba(244, 247, 252, alpha);
-}
+pub const fittedMaterial = profile.fittedMaterial;
 
 fn norm01(value: f32, min: f32, max: f32) f32 {
     if (max <= min) return 0;
@@ -2943,7 +2704,7 @@ test "GlassBox: mountBody installs adaptive liquid glass" {
     ctx.layout();
     runBeforeRenderHooks(mounted.box);
 
-    try std.testing.expectEqualStrings("GlassBox", mounted.box.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("GlassBox", mounted.box.component_name.?);
     try std.testing.expectEqual(@as(usize, 1), mounted.box.children.items.len);
     const surface_node = mounted.box.children.items[0];
     try std.testing.expect(surface_node.style.glass_params() != null);
@@ -3486,6 +3247,28 @@ test "GlassBox: scroll-edge 渐变 stops 不低于玻璃基底糊度" {
     try std.testing.expectEqual(@as(f32, 1), scrollEdgeStops(80, 44, 0.8)[1].pos);
 }
 
+test "GlassBox: scroll-edge hold keeps full blur from the edge, then fades; hold 0 is the two-stop fade" {
+    // hold 0: byte-identical to scrollEdgeStops (existing bands unchanged)
+    const plain = scrollEdgeProfile(0, 28, 44, 0.5);
+    const two = scrollEdgeStops(28, 44, 0.5);
+    try std.testing.expectEqual(@as(u8, 2), plain.len);
+    try std.testing.expectEqualSlices(core.BlurGradient.Stop, &two, plain.slice());
+    // hold 22.8 of 76, fade 53.2: CSS `blur 0%, blur 30%, none 100%`
+    const held = scrollEdgeProfile(22.8, 53.2, 76, 0);
+    try std.testing.expectEqual(@as(u8, 3), held.len);
+    try std.testing.expectEqual(@as(f32, 0), held.stops[0].pos);
+    try std.testing.expectEqual(@as(f32, 1), held.stops[0].strength);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), held.stops[1].pos, 1e-5);
+    try std.testing.expectEqual(@as(f32, 1), held.stops[1].strength);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), held.stops[2].pos, 1e-5);
+    try std.testing.expectEqual(@as(f32, 0), held.stops[2].strength);
+    // never below the glass base; positions clamp and stay ascending
+    const over = scrollEdgeProfile(60, 80, 44, 0.7);
+    try std.testing.expectEqual(@as(f32, 1), over.stops[1].pos);
+    try std.testing.expectEqual(@as(f32, 1), over.stops[2].pos);
+    try std.testing.expectEqual(@as(f32, 0.7), over.stops[2].strength);
+}
+
 test "glass_box: mount 在任意分配点失败时不泄漏（sweep）" {
     try @import("../oom_sweep.zig").sweepMount("glass_box", struct {
         fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
@@ -3658,8 +3441,8 @@ test "GlassBox: AppKit NSGlassEffectView defaults and contentView clipping" {
     // shape; hit testing keeps the rectangular bounds (AppKit hitTest:).
     const surface = g.children.items[0];
     const content = surface.children.items[0];
-    try std.testing.expect(!surface.style.overflow_hidden);
-    try std.testing.expect(content.style.overflow_hidden);
+    try std.testing.expect(!surface.style.clipsOverflow());
+    try std.testing.expect(content.style.clipsOverflow());
     try std.testing.expect(content.style.clip_shape() == .auto);
     try std.testing.expect(content.style.getExt().hit_clip_shape.? == .rect);
 }
@@ -3875,6 +3658,201 @@ test "GlassBox: re-entering the adaptive family starts from the appearance (no l
     try std.testing.expect(clear_light.glass.native_tint_dark < 0.01);
 }
 
+test "GlassBox: reduce transparency gives plain glass the opaque body of its family (dark under white content)" {
+    const saved = a11y_preferences.current();
+    defer a11y_preferences.set(saved);
+    const saved_tint = a11y_preferences.glassTintAmount();
+    defer a11y_preferences.setGlassTintAmount(saved_tint);
+    const wcag = struct {
+        fn lum(c: [3]f32) f32 {
+            var out: [3]f32 = undefined;
+            for (c, 0..) |v, i| out[i] = if (v <= 0.04045) v / 12.92 else std.math.pow(f32, (v + 0.055) / 1.055, 2.4);
+            return 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2];
+        }
+        fn contrast(a: [3]f32, b: [3]f32) f32 {
+            const la = lum(a);
+            const lb = lum(b);
+            return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
+        }
+        fn rgb(c: Color) [3]f32 {
+            return .{ @as(f32, @floatFromInt(c.r)) / 255.0, @as(f32, @floatFromInt(c.g)) / 255.0, @as(f32, @floatFromInt(c.b)) / 255.0 };
+        }
+    };
+    // macOS 26.4 and macOS 27 coatings.
+    for ([_]?f32{ null, 0.5 }) |tint_amount| {
+        a11y_preferences.setGlassTintAmount(tint_amount);
+        a11y_preferences.set(.{ .reduce_transparency = true });
+        var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer ctx.deinit();
+        ctx.tokens = &theme.light;
+        ctx.frame_dt_seconds = 1.0 / 60.0;
+        ctx.frame_time_ms = 5000;
+        const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 300 }, .direction = .row, .gap = 24 }, .{});
+        ctx.root = root;
+        const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+        defer scope.dispose();
+        const pill = try GlassBox(.{ .idiom = .macos, .width = 120, .height = 32, .shape = .capsule, .title = "Drafts" }).mountWithState(scope, ctx);
+        const panel = try GlassBox(.{ .idiom = .macos, .width = 320, .height = 200 }).mountWithState(scope, ctx);
+        const tinted = try GlassBox(.{ .idiom = .macos, .width = 120, .height = 32, .shape = .capsule, .tint_color = Color.rgba(255, 141, 40, 255) }).mountWithState(scope, ctx);
+        try root.appendChild(std.testing.allocator, pill.box);
+        try root.appendChild(std.testing.allocator, panel.box);
+        try root.appendChild(std.testing.allocator, tinted.box);
+        ctx.layout();
+        const all = [_]*Node{ pill.box, panel.box, tinted.box };
+        const frame = struct {
+            fn run(c: *Cx, nodes: []const *Node) void {
+                c.frame_time_ms += 1000.0 / 60.0;
+                for (nodes) |node| runBeforeRenderHooks(node);
+            }
+        }.run;
+
+        // Light appearance: the measured 242 frost, bit for bit.
+        frame(ctx, &all);
+        for ([_]*Node{ pill.box, panel.box }) |n| {
+            try std.testing.expectEqual([4]f32{ 1, 242.0 / 255.0, 0, 0.16 }, n.children.items[0].style.glass_params().?.resolve().a11y);
+        }
+        const light_title = wcag.rgb(pill.state.title_node.?.getText().?.color);
+        try std.testing.expect(wcag.contrast(light_title, @splat(242.0 / 255.0)) >= 4.5);
+        const light_tinted = tinted.box.children.items[0].style.glass_params().?.resolve();
+
+        // Dark appearance: the title is white, the body under it is dark.
+        ctx.setTheme(&theme.dark);
+        frame(ctx, &all);
+        try std.testing.expectEqual(Color.WHITE, pill.state.title_node.?.getText().?.color);
+        for ([_]*Node{ pill.box, panel.box }) |n| {
+            const rt = n.children.items[0].style.glass_params().?.resolve();
+            try std.testing.expectEqual([4]f32{ 1, 25.0 / 255.0, 0, 0.16 }, rt.a11y);
+            // Still the opaque untinted body in the shader (not the tint branch).
+            try std.testing.expect(rt.tint_mode >= 0.5);
+            try std.testing.expectEqual(@as(f32, 0), rt.refraction_level);
+        }
+        const dark_body: [3]f32 = @splat(pill.box.children.items[0].style.glass_params().?.resolve().a11y[1]);
+        try std.testing.expect(wcag.contrast(wcag.rgb(Color.WHITE), dark_body) >= 4.5);
+        // Secondary label and icon grey of a dark theme (196) and a light accent icon.
+        try std.testing.expect(wcag.contrast(@splat(196.0 / 255.0), dark_body) >= 4.5);
+        try std.testing.expect(wcag.contrast(.{ 140.0 / 255.0, 152.0 / 255.0, 238.0 / 255.0 }, dark_body) >= 3.0);
+
+        // Tinted glass shows its tint in both appearances: the shader's tint branch, no body swap.
+        const dark_tinted = tinted.box.children.items[0].style.glass_params().?.resolve();
+        for ([_]@TypeOf(light_tinted){ light_tinted, dark_tinted }) |t| {
+            try std.testing.expect(t.tint_mode < 0.5);
+            try std.testing.expect(t.glass_tint[3] > 0.01);
+            try std.testing.expectApproxEqAbs(@as(f32, 141.0 / 255.0), t.glass_tint[1], 1e-6);
+        }
+
+        // Back to light: 242 again.
+        ctx.setTheme(&theme.light);
+        frame(ctx, &all);
+        try std.testing.expectEqual([4]f32{ 1, 242.0 / 255.0, 0, 0.16 }, pill.box.children.items[0].style.glass_params().?.resolve().a11y);
+    }
+}
+
+test "GlassBox: an appearance flip lands the glass in the new family on that frame" {
+    const saved = a11y_preferences.glassTintAmount();
+    defer a11y_preferences.setGlassTintAmount(saved);
+    // macOS 26.4 (compact glass adapts to its backdrop) and macOS 27 (the appearance alone).
+    for ([_]?f32{ null, 0.5 }) |tint_amount| {
+        a11y_preferences.setGlassTintAmount(tint_amount);
+        const adapts_to_backdrop = tint_amount == null;
+        var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer ctx.deinit();
+        ctx.tokens = &theme.light;
+        ctx.frame_dt_seconds = 1.0 / 60.0;
+        ctx.frame_time_ms = 5000;
+        const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 300 }, .direction = .row, .gap = 24 }, .{});
+        ctx.root = root;
+        const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+        defer scope.dispose();
+        const pill = try GlassBox(.{ .idiom = .macos, .width = 120, .height = 32, .shape = .capsule, .title = "Drafts" }).mountWithState(scope, ctx);
+        const panel = try GlassBox(.{ .idiom = .macos, .width = 320, .height = 200 }).mountWithState(scope, ctx);
+        try root.appendChild(std.testing.allocator, pill.box);
+        try root.appendChild(std.testing.allocator, panel.box);
+        ctx.layout();
+        // Light appearance over the light window background.
+        ctx.backdrop_luminance_regions[0] = .{ .node_id = pill.state.surface.id, .lum = 0.9, .lum_srgb = 247.0 / 255.0 };
+        ctx.backdrop_luminance_regions[1] = .{ .node_id = panel.state.surface.id, .lum = 0.9, .lum_srgb = 247.0 / 255.0 };
+        ctx.backdrop_luminance_region_count = 2;
+        const frames = struct {
+            fn run(c: *Cx, nodes: []const *Node, n: usize) void {
+                for (0..n) |_| {
+                    c.frame_time_ms += 1000.0 / 60.0;
+                    for (nodes) |node| runBeforeRenderHooks(node);
+                }
+            }
+        }.run;
+        const both = [_]*Node{ pill.box, panel.box };
+        frames(ctx, &both, 4);
+        try std.testing.expectEqual(@as(f32, 0), pill.state.family_mix);
+        const light_pill = pill.box.children.items[0].style.glass_params().?;
+        const light_title = pill.state.title_node.?.getText().?.color;
+
+        // To dark. The readings still describe the light window for a few frames.
+        ctx.setTheme(&theme.dark);
+        frames(ctx, &both, 1);
+        try std.testing.expectEqual(@as(f32, 1), pill.state.family_mix);
+        try std.testing.expectEqual(@as(f32, 1), pill.state.family_ink_mix);
+        try std.testing.expectEqual(@as(f32, 1), panel.state.family_mix);
+        try std.testing.expectEqual(Color.WHITE, pill.state.title_node.?.getText().?.color);
+        const dark_first_pill = pill.box.children.items[0].style.glass_params().?;
+        const dark_first_panel = panel.box.children.items[0].style.glass_params().?;
+        try std.testing.expect(dark_first_pill.native_tint_dark > 0.99);
+        try std.testing.expect(dark_first_panel.native_tint_dark > 0.99);
+        try std.testing.expect(dark_first_pill.glass_tint.?.r + 100 < light_pill.glass_tint.?.r);
+        // The stale light reading never pulls the family back while it is still in flight.
+        try std.testing.expect(pill.state.family_dark);
+        frames(ctx, &both, 3);
+        try std.testing.expect(pill.state.family_dark);
+        try std.testing.expectEqual(@as(f32, 0), pill.state.family_hold_s);
+        try std.testing.expectEqual(@as(f32, 1), pill.state.family_mix);
+        ctx.backdrop_luminance_regions[0].lum_srgb = 18.0 / 255.0;
+        ctx.backdrop_luminance_regions[1].lum_srgb = 18.0 / 255.0;
+        for (0..60) |_| {
+            frames(ctx, &both, 1);
+            try std.testing.expectEqual(@as(f32, 1), pill.state.family_mix);
+            try std.testing.expectEqual(@as(f32, 1), panel.state.family_mix);
+        }
+        // The first dark frame already carried the settled dark family.
+        const dark_settled_pill = pill.box.children.items[0].style.glass_params().?;
+        try std.testing.expectEqual(dark_settled_pill.glass_tint.?, dark_first_pill.glass_tint.?);
+        try std.testing.expectEqual(dark_settled_pill.native_tint_dark, dark_first_pill.native_tint_dark);
+
+        // Compact glass still follows its own backdrop afterwards, with the usual transition.
+        ctx.backdrop_luminance_regions[0].lum_srgb = 250.0 / 255.0;
+        frames(ctx, &both, 2);
+        if (adapts_to_backdrop) {
+            try std.testing.expect(!pill.state.family_dark);
+            try std.testing.expect(pill.state.family_mix > 0.8);
+        } else {
+            try std.testing.expect(pill.state.family_dark);
+        }
+        ctx.backdrop_luminance_regions[0].lum_srgb = 18.0 / 255.0;
+        frames(ctx, &both, 90);
+        try std.testing.expectEqual(@as(f32, 1), pill.state.family_mix);
+
+        // Back to light: same frame again.
+        ctx.setTheme(&theme.light);
+        frames(ctx, &both, 1);
+        try std.testing.expectEqual(@as(f32, 0), pill.state.family_mix);
+        try std.testing.expectEqual(@as(f32, 0), pill.state.family_ink_mix);
+        try std.testing.expectEqual(@as(f32, 0), panel.state.family_mix);
+        try std.testing.expectEqual(light_title, pill.state.title_node.?.getText().?.color);
+        const light_first_pill = pill.box.children.items[0].style.glass_params().?;
+        try std.testing.expectEqual(light_pill.glass_tint.?, light_first_pill.glass_tint.?);
+        // The stale dark reading does not start a dark transition in the light appearance.
+        try std.testing.expect(!pill.state.family_dark);
+        frames(ctx, &both, 3);
+        try std.testing.expect(!pill.state.family_dark);
+        try std.testing.expectEqual(@as(f32, 0), pill.state.family_hold_s);
+        try std.testing.expectEqual(@as(f32, 0), pill.state.family_mix);
+        ctx.backdrop_luminance_regions[0].lum_srgb = 247.0 / 255.0;
+        ctx.backdrop_luminance_regions[1].lum_srgb = 247.0 / 255.0;
+        for (0..60) |_| {
+            frames(ctx, &both, 1);
+            try std.testing.expectEqual(@as(f32, 0), pill.state.family_mix);
+        }
+    }
+}
+
 test "GlassBox: single-radius glass shapes (arrow, tab lens) clip and hit with the corner the glass draws" {
     // Concentric glass whose corners differ: only the plain shape keeps them per corner. A popover
     // arrow or a tab lens silhouette carries one radius in the glass shader (and in the encoder,
@@ -3930,4 +3908,176 @@ test "GlassBox bounded sidebar keeps scroll viewport below content height" {
     try std.testing.expect(glass.box.rectFromWorldOrFallback().h <= 1000);
     try std.testing.expect(scroll.container.rectFromWorldOrFallback().h <= 1000);
     try std.testing.expect(scroll.content.rectFromWorldOrFallback().h >= 4000);
+}
+
+test "GlassBox: a sized body keeps its zero minimum when a caller retypes its height" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 400 }, .direction = .column, .align_items = .start }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const glass = try GlassBox(.{ .width = 200, .height = 56, .padding = Padding.ZERO, .body_gap = 0 }).mountWithState(scope, ctx);
+    try root.appendChild(ctx.allocator, glass.box);
+    // The bar pattern: a row of controls in the body, height retyped to a plain grow.
+    glass.body.style.direction = .row;
+    glass.body.style.height = .{ .grow = .{} };
+    _ = try core.adoptChild(ctx, ctx.allocator, glass.body, try box(ctx, .{ .width = .{ .px = 40 }, .height = .{ .px = 300 }, .flex_shrink = 0 }, .{}));
+    ctx.layout();
+    try std.testing.expectApproxEqAbs(@as(f32, 56), glass.box.rectFromWorldOrFallback().h, 0.5);
+    try std.testing.expect(glass.body.rectFromWorldOrFallback().h <= 56.5);
+}
+
+test "GlassBox: fill stretches root, content and body with the parent (flex child gets the rest)" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .fixed(900), .height = .fixed(400), .direction = .row }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const Probe = struct {
+        fn mount(c: *Cx, s: *Scope, fill: GlassBoxFill) !struct { glass: *Node, rest: *Node } {
+            const g = try GlassBox(.{ .width = 120, .fill = fill, .padding = Padding.all(10), .body_gap = 0 }).mountWithState(s, c);
+            _ = try core.adoptChild(c, c.allocator, g.body, try box(c, .{ .width = .{ .grow = .{} }, .height = .fixed(40) }, .{}));
+            const rest = try core.adoptChild(c, c.allocator, g.body, try box(c, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{ .min = 0 } } }, .{}));
+            return .{ .glass = g.box, .rest = rest };
+        }
+    };
+    // Height fill in a row: the root stretches on the cross axis, the body's flex child gets the
+    // height left after padding and the fixed sibling; width stays the fixed 120.
+    const tall = try Probe.mount(ctx, scope, .height);
+    try root.appendChild(std.testing.allocator, tall.glass);
+    // Default (no fill): the row still stretches the root, but the wrappers fit their content and
+    // the flex child gets nothing.
+    const fit = try Probe.mount(ctx, scope, .none);
+    try root.appendChild(std.testing.allocator, fit.glass);
+    // Both axes inside a 300 x 400 column: the root takes the column's width too (wins over
+    // `width`).
+    const column = try box(ctx, .{ .width = .fixed(300), .height = .fixed(400), .direction = .column }, .{});
+    try root.appendChild(std.testing.allocator, column);
+    const both = try Probe.mount(ctx, scope, .both);
+    try column.appendChild(std.testing.allocator, both.glass);
+    ctx.layout();
+    try std.testing.expectApproxEqAbs(@as(f32, 400), tall.glass.rectFromWorldOrFallback().h, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 120), tall.glass.rectFromWorldOrFallback().w, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 400 - 20 - 40), tall.rest.rectFromWorldOrFallback().h, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), fit.rest.rectFromWorldOrFallback().h, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 300), both.glass.rectFromWorldOrFallback().w, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 400), both.glass.rectFromWorldOrFallback().h, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 400 - 20 - 40), both.rest.rectFromWorldOrFallback().h, 0.5);
+}
+
+test "macOS 27 regular glass carries the outer hairline; clear, tinted and 26.4 do not" {
+    // baselines/macos-27.2.1-appkit/tint_amount: a one-pixel hairline outside the shape (gray 128
+    // -> 67 on the sides, 108 on top) and a top / bottom-only bright rim (core.EdgeLine).
+    const light = resolvedGlassBoxStyle(&profile.macos27, &theme.light, .preferred, .regular, .regular, null, 90, 36, 18, null, .light).glass;
+    const el = light.edge_line orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(core.EdgeLine.light, el);
+    const u = el.uniforms();
+    // ring(c) = c (a + b c): white 255 -> 191-192, gray 128 -> 67 (native; fit rms 0.75, max 3.3 levels)
+    try std.testing.expectApproxEqAbs(@as(f32, 191), 255 * (u[0] + u[1]), 2.5);
+    const g: f32 = 128.0 / 255.0;
+    try std.testing.expectApproxEqAbs(@as(f32, 67), 255 * g * (u[0] + u[1] * g), 2.5);
+    try std.testing.expectEqual(@as(f32, 1), u[3]);
+
+    const dark = resolvedGlassBoxStyle(&profile.macos27, &theme.dark, .preferred, .regular, .regular, null, 90, 36, 18, null, .dark).glass;
+    try std.testing.expectEqual(@as(f32, 0), (dark.edge_line orelse return error.TestUnexpectedResult).cap_weight);
+
+    try std.testing.expect(resolvedGlassBoxStyle(&profile.macos27, &theme.light, .preferred, .regular, .clear, null, 90, 36, 18, null, .light).glass.edge_line == null);
+    try std.testing.expect(resolvedGlassBoxStyle(&profile.macos27, &theme.light, .preferred, .regular, .regular, Color.rgba(255, 128, 0, 255), 90, 36, 18, null, .light).glass.edge_line == null);
+    try std.testing.expect(resolvedGlassBoxStyle(&profile.macos, &theme.light, .preferred, .regular, .regular, null, 90, 36, 18, null, .light).glass.edge_line == null);
+}
+
+test "GlassBox: hidden display=none settles without re-dirtying every frame and updates on reveal" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .fixed(400), .height = .fixed(200) }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const glass = try GlassBox(.{ .width = 116, .height = 36, .corner_radius = 18 }).mountWithState(scope, ctx);
+    glass.box.style.display = .none;
+    try root.appendChild(ctx.allocator, glass.box);
+    ctx.layout();
+
+    // First tick records the 0x0 hidden layout; second tick must settle cleanly.
+    runBeforeRenderHooks(glass.box);
+    glass.box.frame_state.state_bits.dirty.core.render = false;
+    runBeforeRenderHooks(glass.box);
+    try std.testing.expect(!glass.box.frame_state.state_bits.dirty.core.render);
+    try std.testing.expectEqual(@as(f32, 0), glass.state.last_width);
+    try std.testing.expectEqual(@as(f32, 0), glass.state.last_height);
+
+    // Revealing the glass updates immediately and settles on the following tick.
+    glass.box.style.display = .flex;
+    glass.box.markSizingDirty();
+    ctx.layout();
+    glass.box.frame_state.state_bits.dirty.core.render = false;
+    runBeforeRenderHooks(glass.box);
+    try std.testing.expect(glass.box.frame_state.state_bits.dirty.core.render);
+    try std.testing.expectApproxEqAbs(@as(f32, 116), glass.state.last_width, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 36), glass.state.last_height, 0.5);
+
+    glass.box.frame_state.state_bits.dirty.core.render = false;
+    runBeforeRenderHooks(glass.box);
+    try std.testing.expect(!glass.box.frame_state.state_bits.dirty.core.render);
+}
+
+test "GlassBox: macOS 27 inactive window uses flat tint-amount curve, outer hairline, and drops rim/shadow/refraction" {
+    const saved = a11y_preferences.glassTintAmount();
+    defer a11y_preferences.setGlassTintAmount(saved);
+    a11y_preferences.setGlassTintAmount(0.5);
+
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.tokens = &theme.light;
+    const root = try box(ctx, .{ .width = .{ .px = 600 }, .height = .{ .px = 400 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const capsule = try GlassBox(.{ .width = 80, .height = 36, .corner_radius = 18 }).mountWithState(scope, ctx);
+    try root.appendChild(std.testing.allocator, capsule.box);
+    ctx.layout();
+
+    // Active light: bright rim, refraction, active EdgeLine.light, drop shadow.
+    runBeforeRenderHooks(capsule.box);
+    const active_gp = capsule.box.children.items[0].style.glass_params().?;
+    try std.testing.expectEqual(@as(?core.EdgeLine, core.EdgeLine.light), active_gp.edge_line);
+    try std.testing.expect(active_gp.native_rim_luma > 0);
+    try std.testing.expectEqual(@as(f32, 1.0), active_gp.refraction_level);
+
+    // Inactive light (NSGlassTintAmount = 0.5): flat coating (133..240), outer EdgeLine.inactive,
+    // no rim, no shadow, no lens refraction.
+    ctx.window_active = false;
+    runBeforeRenderHooks(capsule.box);
+    const inactive_gp = capsule.box.children.items[0].style.glass_params().?;
+    try std.testing.expectEqual(@as(?core.EdgeLine, core.EdgeLine.inactive), inactive_gp.edge_line);
+    try std.testing.expectEqual(@as(f32, 0), inactive_gp.native_rim_luma);
+    try std.testing.expectEqual(@as(f32, 0), inactive_gp.specular_opacity);
+    try std.testing.expectEqual(@as(f32, 0), inactive_gp.refraction_level);
+    try std.testing.expectEqual(@as(u8, 0), capsule.box.style.ext.?.shadows[0].color.a);
+    const light_curve = inactive_gp.veil_curve orelse return error.TestUnexpectedResult;
+    try std.testing.expectApproxEqAbs(@as(f32, 133.0 / 255.0), light_curve[0], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 240.4 / 255.0), light_curve[16], 0.01);
+
+    // Inactive dark (NSGlassTintAmount = 0.5): dark inactive curve (20..180), same EdgeLine.inactive.
+    ctx.tokens = &theme.dark;
+    glassSetFamilyImmediate(capsule.state, true);
+    capsule.state.last_style = null;
+    runBeforeRenderHooks(capsule.box);
+    const dark_inactive_gp = capsule.box.children.items[0].style.glass_params().?;
+    try std.testing.expectEqual(@as(?core.EdgeLine, core.EdgeLine.inactive), dark_inactive_gp.edge_line);
+    const dark_curve = dark_inactive_gp.veil_curve orelse return error.TestUnexpectedResult;
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0 / 255.0), dark_curve[0], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 180.2 / 255.0), dark_curve[16], 0.01);
+
+    // Regaining focus restores active material.
+    ctx.tokens = &theme.light;
+    glassSetFamilyImmediate(capsule.state, false);
+    ctx.window_active = true;
+    runBeforeRenderHooks(capsule.box);
+    const restored_gp = capsule.box.children.items[0].style.glass_params().?;
+    try std.testing.expectEqual(@as(?core.EdgeLine, core.EdgeLine.light), restored_gp.edge_line);
+    try std.testing.expect(restored_gp.native_rim_luma > 0);
+    try std.testing.expectEqual(@as(f32, 1.0), restored_gp.refraction_level);
 }

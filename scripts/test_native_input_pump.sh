@@ -19,7 +19,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 PLIST
-xcrun clang -fobjc-arc -Wno-deprecated-declarations \
+xcrun clang -fobjc-arc -DZENIT_AUTOMATION_ENVIRONMENT=1 -Wno-deprecated-declarations \
   "$ROOT/native/macos/tests/input_pump_test.m" \
   -framework Cocoa -framework Metal -framework IOSurface -framework QuartzCore -framework CoreVideo \
   -framework UniformTypeIdentifiers -o "$APP_DIR/Contents/MacOS/input-pump-test"

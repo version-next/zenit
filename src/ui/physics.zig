@@ -58,18 +58,27 @@ pub const RubberBand = struct {
 ///
 /// Shows when active, auto-fades after idle time. Stays visible on hover.
 ///
+/// Two clocks: `tick()` counts frames (one call = one 60 Hz frame); `tickAt(now_ms)` runs on
+/// time, so the hold and the fade take the same time at any refresh rate, and a caller that
+/// asks for no frame during the hold (`holdRemainingMs`) can wake once when it ends.
+///
 /// Usage:
 /// ```zig
 /// var indicator = FadeIndicator{};
-/// indicator.onActivity();   // call on scroll
-/// indicator.tick();         // call each frame
+/// indicator.onActivity();       // call on scroll
+/// indicator.tickAt(now_ms);     // call each frame
+/// if (indicator.holdRemainingMs(now_ms)) |ms| scheduleRedrawAfter(ms);
 /// const alpha = indicator.opacity;
 /// ```
 pub const FadeIndicator = struct {
     /// Current opacity [0, 1].
     opacity: f32 = 0,
-    /// Idle frame count.
+    /// Idle frame count (ticks since the last activity / hover; `tickAt` counts them too).
     idle_frames: u32 = 0,
+    /// `tickAt`: when the current hold began (the first tick after activity / hover), and the
+    /// opacity it holds. null: not idle above rest (reset by activity and hover).
+    idle_since_ms: ?f64 = null,
+    hold_opacity: f32 = 0,
     /// Whether hovered (no fade on hover).
     hovered: bool = false,
     /// Delay frames before fade (default 90 frames ~ 1.5s at 60fps).
@@ -78,10 +87,20 @@ pub const FadeIndicator = struct {
     fade_speed: f32 = 1.0 / 36.0,
     /// Initial opacity when active.
     active_opacity: f32 = 0.7,
+    /// Persistent indicator: at rest it stays at `active_opacity` (fades back to it after hover /
+    /// activity instead of out). The floor is read live, so a later `active_opacity` change keeps
+    /// rest and active looks equal.
+    persistent: bool = false,
+
+    /// Opacity the fade settles at when idle: `active_opacity` when persistent, else 0.
+    pub fn restOpacity(self: *const FadeIndicator) f32 {
+        return if (self.persistent) self.active_opacity else 0;
+    }
 
     /// Mark active (call on scroll/interaction).
     pub fn onActivity(self: *FadeIndicator) void {
         self.idle_frames = 0;
+        self.idle_since_ms = null;
         if (self.opacity < self.active_opacity) {
             self.opacity = self.active_opacity;
         }
@@ -96,13 +115,82 @@ pub const FadeIndicator = struct {
             return;
         }
 
-        if (self.opacity <= 0) return;
+        const rest = self.restOpacity();
+        if (self.opacity < rest) self.opacity = rest;
+        if (self.opacity <= rest) return;
 
         self.idle_frames +|= 1; // Saturating add prevents overflow.
         if (self.idle_frames > self.fade_delay) {
             self.opacity -= self.fade_speed;
-            if (self.opacity < 0) self.opacity = 0;
+            if (self.opacity < rest) self.opacity = rest;
         }
+    }
+
+    /// Hold before the fade, in ms (`fade_delay` frames at 60 Hz).
+    pub fn delayMs(self: *const FadeIndicator) f64 {
+        return @as(f64, @floatFromInt(self.fade_delay)) * frame_ms;
+    }
+
+    /// Fade per ms (`fade_speed` per 60 Hz frame).
+    pub fn speedPerMs(self: *const FadeIndicator) f64 {
+        return @as(f64, self.fade_speed) / frame_ms;
+    }
+
+    const frame_ms: f64 = 1000.0 / 60.0;
+
+    /// Tick on time (`now_ms` on a clock that keeps running while no frame is drawn): hold for
+    /// `delayMs` from the first tick after the last activity / hover, then fade at
+    /// `speedPerMs` to rest. Hovered: fully opaque, no fade. A clock that steps back restarts
+    /// the hold (no NaN, no early fade).
+    pub fn tickAt(self: *FadeIndicator, now_ms: f64) void {
+        if (self.hovered) {
+            self.opacity = 1.0;
+            self.idle_frames = 0;
+            self.idle_since_ms = null;
+            return;
+        }
+        const rest = self.restOpacity();
+        if (self.opacity < rest) self.opacity = rest;
+        if (self.opacity <= rest) {
+            self.idle_since_ms = null;
+            return;
+        }
+        if (!std.math.isFinite(now_ms)) return;
+        self.idle_frames +|= 1;
+        const since = self.idle_since_ms orelse blk: {
+            self.idle_since_ms = now_ms;
+            self.hold_opacity = self.opacity;
+            break :blk now_ms;
+        };
+        if (now_ms < since) {
+            self.idle_since_ms = now_ms;
+            self.opacity = self.hold_opacity;
+            return;
+        }
+        const past = (now_ms - since) - self.delayMs();
+        if (past <= 0) {
+            self.opacity = self.hold_opacity;
+            return;
+        }
+        const faded: f64 = @as(f64, self.hold_opacity) - past * self.speedPerMs();
+        self.opacity = if (faded <= rest) rest else @floatCast(faded);
+    }
+
+    /// While holding (`tickAt` seen, not yet fading): ms left until the fade starts. null when
+    /// not holding (at rest, hovered, already fading, or not ticked since the last activity).
+    pub fn holdRemainingMs(self: *const FadeIndicator, now_ms: f64) ?f64 {
+        if (self.hovered or self.opacity <= self.restOpacity()) return null;
+        const since = self.idle_since_ms orelse return null;
+        if (!std.math.isFinite(now_ms)) return null;
+        const left = self.delayMs() - @max(now_ms - since, 0);
+        return if (left > 0) left else null;
+    }
+
+    /// Fading (past the hold, above rest): the next frame changes the opacity.
+    pub fn isFading(self: *const FadeIndicator, now_ms: f64) bool {
+        if (self.hovered or self.opacity <= self.restOpacity()) return false;
+        if (self.idle_since_ms == null) return false;
+        return self.holdRemainingMs(now_ms) == null;
     }
 
     /// Whether visible.
@@ -196,6 +284,26 @@ test "FadeIndicator: fade after delay" {
     for (0..40) |_| fi.tick();
     try std.testing.expectEqual(@as(f32, 0), fi.opacity);
     try std.testing.expect(!fi.isVisible());
+}
+
+test "FadeIndicator: a persistent indicator rests at the active look and fades back to it after hover" {
+    var fi = FadeIndicator{ .persistent = true };
+    fi.tick();
+    try std.testing.expect(fi.isVisible());
+    try std.testing.expectEqual(fi.active_opacity, fi.opacity);
+    for (0..300) |_| fi.tick();
+    try std.testing.expectEqual(fi.active_opacity, fi.opacity);
+    fi.hovered = true;
+    fi.tick();
+    try std.testing.expectEqual(@as(f32, 1.0), fi.opacity);
+    fi.hovered = false;
+    for (0..300) |_| fi.tick();
+    // Back at the active look, not out.
+    try std.testing.expectEqual(fi.active_opacity, fi.opacity);
+    // The floor follows a later active_opacity change.
+    fi.active_opacity = 0.5;
+    for (0..300) |_| fi.tick();
+    try std.testing.expectEqual(@as(f32, 0.5), fi.opacity);
 }
 
 test "FadeIndicator: hover suppresses fade" {

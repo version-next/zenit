@@ -10,19 +10,19 @@
 /// still cleared).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Source = reactive.Source;
 const Model = reactive.Model;
 const Handler = core.Handler;
-const bind_mod = @import("../../bind.zig");
-const events = @import("../../events.zig");
+const bind_mod = @import("core").internal.bind;
+const events = @import("core").internal.events;
 const Event = events.Event;
 const EventResult = events.EventResult;
 const icons = @import("zenit_system_icons");
@@ -65,6 +65,12 @@ pub const TagsInputResult = struct {
     state: *TagsInputState,
     /// Default Add action; null when show_add_button is false.
     add_button: ?*Node = null,
+
+    pub const public_parts = .{
+        .wrapper = core.PartAccess{ .test_id = true, .style = true },
+        .input = core.PartAccess{ .test_id = true, .style = true },
+        .add_button = core.PartAccess{ .test_id = true, .style = true },
+    };
 
     /// `ui.view` entry (see src/ui/view_parts.zig).
     pub fn viewParts(self: TagsInputResult) core.ViewParts {
@@ -190,7 +196,7 @@ pub const TagsInputState = struct {
         try child.adoptResource(@ptrCast(ctxs), Ctxs.destroy);
         ctxs.items = try child.allocator.alloc(ChipCloseCtx, tags.len);
         for (ctxs.items, 0..) |*c, i| c.* = .{ .state = self, .index = i };
-        try view.mount(child, self.cx, row, view.items(ctxs.items, tags, chipElement));
+        try view.mountScoped(child, self.cx, row, view.items(ctxs.items, tags, chipElement));
     }
 
     const ChipArgs = struct { close: *ChipCloseCtx, label: []const u8 };
@@ -302,7 +308,7 @@ fn mountImpl(props: TagsInputProps, scope: *Scope, cx: *Cx) !TagsInputResult {
             })) else null,
         }),
     }));
-    wrapper.meta.ownership.meta.component_name = "TagsInput";
+    wrapper.component_name = "TagsInput";
     // sweep: wrapper guards to return (freeNode carries dispose of bound my_scope)
     errdefer cx.freeNode(wrapper);
     try core.bindScopeToNode(my_scope, wrapper);

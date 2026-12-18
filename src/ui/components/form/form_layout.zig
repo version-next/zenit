@@ -10,8 +10,8 @@
 /// try form_node.appendChild(allocator, field2_wrapper);
 /// ```
 const std = @import("std");
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -51,7 +51,7 @@ pub const FormResult = struct {
 
 /// Create Form layout container.
 pub fn Form(props: anytype) FormBuilder {
-    return .{ .props = @import("../../reactive.zig").props.coerce(FormProps, props) };
+    return .{ .props = @import("core").internal.reactive.props.coerce(FormProps, props) };
 }
 
 pub const FormBuilder = struct {
@@ -70,7 +70,7 @@ pub const FormBuilder = struct {
             .gap = p.gap,
             .padding = p.padding orelse Padding.all(0),
         } }, {}));
-        wrapper.meta.ownership.meta.component_name = "Form";
+        wrapper.component_name = "Form";
 
         return .{ .node = wrapper };
     }
@@ -83,7 +83,7 @@ pub fn FormSection(title: []const u8, scope: *Scope, cx: *Cx) !*Node {
         view.text(.{ .style = S.sectionTitle }, title),
         view.box(.{ .style = S.sectionDivider }, {}),
     }));
-    section.meta.ownership.meta.component_name = "FormSection";
+    section.component_name = "FormSection";
     return section;
 }
 
@@ -103,7 +103,7 @@ test "Form: vertical layout" {
     const result = try Form(.{ .layout = .vertical, .gap = 16 }).mount(scope, ctx);
     try root.appendChild(allocator, result.node);
 
-    try std.testing.expectEqualStrings("Form", result.node.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("Form", result.node.component_name.?);
     try std.testing.expectEqual(core.Direction.column, result.node.style.direction);
     try std.testing.expectEqual(@as(f32, 16), result.node.style.gap);
 }

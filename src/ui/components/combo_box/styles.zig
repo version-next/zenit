@@ -1,6 +1,6 @@
 /// ComboBox, styling layer. Named style functions and shared geometry
 /// constants; logic / State / portal mounted in mod.zig.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 
 /// RYMhT: 28px menu row with 13px body and 8px horizontal inset. Panel scroll
@@ -33,7 +33,7 @@ pub fn comboItemStyle(t: *const theme.ThemeTokens) core.BoxStyle {
         .padding = core.Padding.symmetric(0, t.tokens.space.space200),
         .justify = .space_between,
         .align_items = .center,
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .corner_radius = t.tokens.radius.control,
     };
 }
@@ -70,6 +70,15 @@ pub fn optionStyle(t: *const theme.ThemeTokens, selected: bool) core.Conditional
         .base = .{ .background = t.tokens.color.transparent, .text_color = t.tokens.color.fg_primary },
         .selected = .{ .background = t.tokens.color.list_selection_bg, .text_color = t.tokens.color.selection_fg },
         .hover = .{ .background = if (selected) t.tokens.color.list_selection_hover_bg else t.tokens.color.bg_hover },
+        .active = .{ .background = t.tokens.color.bg_active },
         .disabled = .{ .background = t.tokens.color.transparent, .text_color = t.tokens.color.fg_disabled },
+    };
+}
+
+pub fn optionFocusOutline(t: *const theme.ThemeTokens) core.Outline {
+    return .{
+        .color = t.tokens.color.focus_ring,
+        .width = t.tokens.border_width.focus,
+        .offset = t.tokens.size.focus_offset,
     };
 }

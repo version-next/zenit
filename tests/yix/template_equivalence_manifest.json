@@ -15,6 +15,16 @@
     ]
   },
   {
+    "source": "examples/storybook/edge_effect/edge_effect.yix",
+    "components": [
+      "Line",
+      "ColorRow",
+      "Page",
+      "Stage",
+      "EdgeEffectStory"
+    ]
+  },
+  {
     "source": "src/ui/components/alert/alert.yix",
     "components": [
       "Alert"
@@ -65,6 +75,12 @@
     ]
   },
   {
+    "source": "src/ui/components/chip/attachment.yix",
+    "components": [
+      "AttachmentChip"
+    ]
+  },
+  {
     "source": "src/ui/components/chip/chip.yix",
     "components": [
       "Chip"
@@ -77,15 +93,34 @@
     ]
   },
   {
+    "source": "src/ui/components/disclosure/disclosure.yix",
+    "components": [
+      "Disclosure"
+    ]
+  },
+  {
     "source": "src/ui/components/divider/divider.yix",
     "components": [
       "Divider"
     ]
   },
   {
+    "source": "src/ui/components/empty/empty.yix",
+    "components": [
+      "Empty"
+    ]
+  },
+  {
+    "source": "src/ui/components/grabber/grabber.yix",
+    "components": [
+      "Grabber"
+    ]
+  },
+  {
     "source": "src/ui/components/menu/menu.yix",
     "components": [
       "MenuSeparator",
+      "MenuHeader",
       "MenuEntry"
     ]
   },
@@ -99,6 +134,18 @@
     "source": "src/ui/components/progress/progress.yix",
     "components": [
       "Progress"
+    ]
+  },
+  {
+    "source": "src/ui/components/progress/ring.yix",
+    "components": [
+      "ProgressRing"
+    ]
+  },
+  {
+    "source": "src/ui/components/progress/segments.yix",
+    "components": [
+      "ProgressSegments"
     ]
   },
   {

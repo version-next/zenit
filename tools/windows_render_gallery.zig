@@ -69,7 +69,7 @@ fn drawArc(ctx: ui.DrawContext, context: ?*anyopaque) anyerror!void {
 
 fn arcNode(cx: *ui.Cx, parent: *ui.Node, id: []const u8, index: usize, opacity: f32) !void {
     const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .opacity = opacity }, .{});
-    node.meta.ownership.meta.test_id = id;
+    node.setTestId(id);
     node.setCustomDraw(drawArc, &arc_specs[index]);
     try parent.appendChild(cx.allocator, node);
 }
@@ -230,7 +230,7 @@ const Actions = struct {
 
 fn image(cx: *ui.Cx, parent: *ui.Node, id: []const u8, texture: u32, tint: ui.Color, radius: f32, opacity: f32, rotate: f32) !*ui.Node {
     const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .corner_radius = radius, .opacity = opacity, .rotate = rotate }, .{});
-    node.meta.ownership.meta.test_id = id;
+    node.setTestId(id);
     node.setImage(.{ .texture_id = texture, .tint = tint });
     try parent.appendChild(cx.allocator, node);
     return node;
@@ -238,7 +238,7 @@ fn image(cx: *ui.Cx, parent: *ui.Node, id: []const u8, texture: u32, tint: ui.Co
 
 fn shadowBox(cx: *ui.Cx, parent: *ui.Node, id: []const u8, shadow: ?ui.Shadow) !*ui.Node {
     const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .corner_radius = 16, .background = ui.Color.WHITE, .shadow = shadow }, .{});
-    node.meta.ownership.meta.test_id = id;
+    node.setTestId(id);
     try parent.appendChild(cx.allocator, node);
     return node;
 }
@@ -268,13 +268,13 @@ fn mount(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
     };
     const root = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .min_height = 0, .direction = .column, .padding = ui.Padding.all(20), .gap = 20, .background = background }, .{});
     status = try ui.text(cx, "textures=2 bytes=20", .{ .font_size = 14, .color = ui.Color.WHITE });
-    status.meta.ownership.meta.test_id = "gallery.status";
+    status.setTestId("gallery.status");
     const status_row = try ui.box(cx, .{ .width = .{ .grow = .{} }, .direction = .row, .gap = 20 }, .{});
     try root.appendChild(cx.allocator, status_row);
     try status_row.appendChild(cx.allocator, status);
     const live_menu = try menu_contract.mountLive(app, cx, scope, root);
     const menu_status = try ui.text(cx, if (menu_ok) "menu-contract=PASS" else "menu-contract=FAIL", .{ .font_size = 14, .color = ui.Color.WHITE });
-    menu_status.meta.ownership.meta.test_id = "gallery.menu-status";
+    menu_status.setTestId("gallery.menu-status");
     menu_status.behavior.events.on_click = ui.Cx.simpleHandler(struct {
         fn clicked(context: *anyopaque) void {
             const state_: *menu_contract.Live = @ptrCast(@alignCast(context));
@@ -290,10 +290,10 @@ fn mount(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
         break :ok true;
     };
     const erase_status = try ui.text(cx, if (erase_ok) "erase-contract=PASS" else "erase-contract=FAIL", .{ .font_size = 14, .color = ui.Color.WHITE });
-    erase_status.meta.ownership.meta.test_id = "gallery.erase-status";
+    erase_status.setTestId("gallery.erase-status");
     try status_row.appendChild(cx.allocator, erase_status);
     const window_status = try ui.text(cx, if (window_ok) "window-contract=PASS" else "window-contract=FAIL", .{ .font_size = 14, .color = ui.Color.WHITE });
-    window_status.meta.ownership.meta.test_id = "gallery.window-status";
+    window_status.setTestId("gallery.window-status");
     const PointerCheck = struct {
         app_: *App,
         node: *ui.Node,
@@ -340,16 +340,16 @@ fn mount(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
     _ = try image(cx, row, "gallery.rotated", quadrant_id, ui.Color.WHITE, 0, 1, std.math.pi / 2.0);
     _ = try image(cx, row, "gallery.tint", white_id, .{ .r = 128, .g = 64, .b = 255, .a = 128 }, 0, 1, 0);
     _ = try image(cx, row, "gallery.opacity", white_id, ui.Color.WHITE, 0, 0.5, 0);
-    const clip = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .overflow_hidden = true }, .{});
-    clip.meta.ownership.meta.test_id = "gallery.clip";
+    const clip = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .overflow = .hidden }, .{});
+    clip.setTestId("gallery.clip");
     try row.appendChild(cx.allocator, clip);
     _ = try image(cx, clip, "gallery.clipped-image", quadrant_id, ui.Color.WHITE, 0, 1, 0);
     const state = try cx.bindState(Actions, .{});
     const button = try ui.widgets.Button(.{ .label = "Replace texture", .on_click = cx.on(Actions, state, Actions.replace) }).mount(scope, cx);
-    button.meta.ownership.meta.test_id = "gallery.replace";
+    button.setTestId("gallery.replace");
     try root.appendChild(cx.allocator, button);
     const shadows = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 160 }, .flex_shrink = 0, .direction = .row, .padding = ui.Padding.all(24), .gap = 32, .background = ui.Color.WHITE }, .{});
-    shadows.meta.ownership.meta.test_id = "gallery.shadow-panel";
+    shadows.setTestId("gallery.shadow-panel");
     try root.appendChild(cx.allocator, shadows);
     const outer = try shadowBox(cx, shadows, "shadow.outer", .{ .color = ui.Color.rgba(0, 0, 0, 200), .blur = 12, .offset_y = 8 });
     // Transparent body still punches a hole in its own outer shadow.
@@ -368,25 +368,25 @@ fn mount(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
     try arcNode(cx, arcs, "arc.negative", 2, 1);
     try arcNode(cx, arcs, "arc.opacity", 3, 0.5);
     try arcNode(cx, arcs, "arc.zero", 4, 1);
-    const arc_clip = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .flex_shrink = 0, .overflow_hidden = true }, .{});
+    const arc_clip = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .flex_shrink = 0, .overflow = .hidden }, .{});
     try arcs.appendChild(cx.allocator, arc_clip);
     try arcNode(cx, arc_clip, "arc.clipped", 1, 1);
     const clipboard_button = try ui.widgets.Button(.{ .label = "Verify native clipboard", .on_click = cx.on(Actions, state, Actions.clipboard) }).mount(scope, cx);
-    clipboard_button.meta.ownership.meta.test_id = "gallery.clipboard";
+    clipboard_button.setTestId("gallery.clipboard");
     const clipboard_row = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 40 }, .flex_shrink = 0, .direction = .row, .align_items = .center, .gap = 12 }, .{});
     try root.appendChild(cx.allocator, clipboard_row);
     try clipboard_row.appendChild(cx.allocator, clipboard_button);
     clipboard_status = try ui.text(cx, "", .{ .font_size = 14, .color = ui.Color.WHITE });
-    clipboard_status.meta.ownership.meta.test_id = "gallery.clipboard-status";
+    clipboard_status.setTestId("gallery.clipboard-status");
     try clipboard_row.appendChild(cx.allocator, clipboard_status);
     const paths_button = try ui.widgets.Button(.{ .label = "Show paths", .on_click = cx.on(Actions, state, Actions.paths) }).mount(scope, cx);
-    paths_button.meta.ownership.meta.test_id = "gallery.paths";
+    paths_button.setTestId("gallery.paths");
     try clipboard_row.appendChild(cx.allocator, paths_button);
     const blends_button = try ui.widgets.Button(.{ .label = "Show blends", .on_click = cx.on(Actions, state, Actions.blends) }).mount(scope, cx);
-    blends_button.meta.ownership.meta.test_id = "gallery.blends";
+    blends_button.setTestId("gallery.blends");
     try clipboard_row.appendChild(cx.allocator, blends_button);
     const icons_button = try ui.widgets.Button(.{ .label = "Icons", .on_click = cx.on(Actions, state, Actions.icons) }).mount(scope, cx);
-    icons_button.meta.ownership.meta.test_id = "gallery.icons";
+    icons_button.setTestId("gallery.icons");
     try clipboard_row.appendChild(cx.allocator, icons_button);
     icon_gallery = try path_contract.mountIcons(cx);
     try root.appendChild(cx.allocator, icon_gallery);
@@ -395,16 +395,16 @@ fn mount(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
     blend_gallery = try blend_contract.mount(cx);
     try root.appendChild(cx.allocator, blend_gallery);
     const blur_button = try ui.widgets.Button(.{ .label = "Show blur", .on_click = cx.on(Actions, state, Actions.backdrop) }).mount(scope, cx);
-    blur_button.meta.ownership.meta.test_id = "gallery.blur";
+    blur_button.setTestId("gallery.blur");
     try clipboard_row.appendChild(cx.allocator, blur_button);
     const fade_button = try ui.widgets.Button(.{ .label = "Fade glass", .on_click = cx.on(Actions, state, Actions.fadeBackdrop) }).mount(scope, cx);
-    fade_button.meta.ownership.meta.test_id = "gallery.blur-fade";
+    fade_button.setTestId("gallery.blur-fade");
     try clipboard_row.appendChild(cx.allocator, fade_button);
     const change_button = try ui.widgets.Button(.{ .label = "Change backdrop", .on_click = cx.on(Actions, state, Actions.changeBackdrop) }).mount(scope, cx);
-    change_button.meta.ownership.meta.test_id = "gallery.blur-change";
+    change_button.setTestId("gallery.blur-change");
     try clipboard_row.appendChild(cx.allocator, change_button);
     const change_optics_button = try ui.widgets.Button(.{ .label = "Change optics", .on_click = cx.on(Actions, state, Actions.changeOptics) }).mount(scope, cx);
-    change_optics_button.meta.ownership.meta.test_id = "gallery.optics-change";
+    change_optics_button.setTestId("gallery.optics-change");
     try clipboard_row.appendChild(cx.allocator, change_optics_button);
     backdrop_gallery = try backdrop_contract.mount(cx);
     try root.appendChild(cx.allocator, backdrop_gallery);
@@ -415,36 +415,36 @@ fn mount(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
     const lum_row = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 30 }, .flex_shrink = 0, .direction = .row, .gap = 12 }, .{});
     try root.appendChild(cx.allocator, lum_row);
     const glass_button = try ui.widgets.Button(.{ .label = "Show glass", .on_click = cx.on(Actions, state, Actions.glass) }).mount(scope, cx);
-    glass_button.meta.ownership.meta.test_id = "gallery.glass";
+    glass_button.setTestId("gallery.glass");
     try lum_row.appendChild(cx.allocator, glass_button);
     const optics_button = try ui.widgets.Button(.{ .label = "Optics", .on_click = cx.on(Actions, state, Actions.optics) }).mount(scope, cx);
-    optics_button.meta.ownership.meta.test_id = "gallery.optics";
+    optics_button.setTestId("gallery.optics");
     try lum_row.appendChild(cx.allocator, optics_button);
     const isolate_button = try ui.widgets.Button(.{ .label = "Fade only", .on_click = cx.on(Actions, state, Actions.isolateBackdrop) }).mount(scope, cx);
-    isolate_button.meta.ownership.meta.test_id = "gallery.blur-isolate";
+    isolate_button.setTestId("gallery.blur-isolate");
     try lum_row.appendChild(cx.allocator, isolate_button);
     const lum_button = try ui.widgets.Button(.{ .label = "Read luminance", .on_click = cx.on(Actions, state, Actions.luminance) }).mount(scope, cx);
-    lum_button.meta.ownership.meta.test_id = "gallery.luminance";
+    lum_button.setTestId("gallery.luminance");
     try lum_row.appendChild(cx.allocator, lum_button);
     const solid_button = try ui.widgets.Button(.{ .label = "Solid backgrounds", .on_click = cx.on(Actions, state, Actions.solidBackdrop) }).mount(scope, cx);
-    solid_button.meta.ownership.meta.test_id = "gallery.luminance-solid";
+    solid_button.setTestId("gallery.luminance-solid");
     try lum_row.appendChild(cx.allocator, solid_button);
     const retained_button = try ui.widgets.Button(.{ .label = "Retained contract", .on_click = cx.on(Actions, state, Actions.retained) }).mount(scope, cx);
-    retained_button.meta.ownership.meta.test_id = "gallery.retained";
+    retained_button.setTestId("gallery.retained");
     try lum_row.appendChild(cx.allocator, retained_button);
     luminance_status = try ui.text(cx, "", .{ .font_size = 12, .color = ui.Color.WHITE });
-    luminance_status.meta.ownership.meta.test_id = "gallery.luminance-status";
+    luminance_status.setTestId("gallery.luminance-status");
     const gradient_button = try ui.widgets.Button(.{ .label = "Gradients", .on_click = cx.on(Actions, state, Actions.gradients) }).mount(scope, cx);
-    gradient_button.meta.ownership.meta.test_id = "gallery.gradients";
+    gradient_button.setTestId("gallery.gradients");
     try lum_row.appendChild(cx.allocator, gradient_button);
     const dialogs_button = try ui.widgets.Button(.{ .label = "Native dialogs", .on_click = cx.on(Actions, state, Actions.dialogs) }).mount(scope, cx);
-    dialogs_button.meta.ownership.meta.test_id = "gallery.dialogs";
+    dialogs_button.setTestId("gallery.dialogs");
     try lum_row.appendChild(cx.allocator, dialogs_button);
     const drops_button = try ui.widgets.Button(.{ .label = "OLE drops", .on_click = cx.on(Actions, state, Actions.drops) }).mount(scope, cx);
-    drops_button.meta.ownership.meta.test_id = "gallery.drops";
+    drops_button.setTestId("gallery.drops");
     try lum_row.appendChild(cx.allocator, drops_button);
     const noise_button = try ui.widgets.Button(.{ .label = "Noise", .on_click = cx.on(Actions, state, Actions.noise) }).mount(scope, cx);
-    noise_button.meta.ownership.meta.test_id = "gallery.noise";
+    noise_button.setTestId("gallery.noise");
     try lum_row.appendChild(cx.allocator, noise_button);
     try lum_row.appendChild(cx.allocator, luminance_status);
     drop_gallery = try drop_contract.mount(app, scope, cx);

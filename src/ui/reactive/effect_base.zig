@@ -6,8 +6,7 @@ const std = @import("std");
 /// - SignalOwner needs unified Effect management
 /// - Polymorphism via virtual function table
 ///
-/// Single-track dependency: all relations go through ReactiveGraph (src/ui/reactive/graph.zig);
-/// graph.sources is the sole dependency source.
+/// ReactiveGraph owns all dependency edges.
 pub const EffectBase = struct {
     /// Virtual function table
     vtable: *const VTable,
@@ -15,8 +14,6 @@ pub const EffectBase = struct {
     /// For effect self-allocation (Scope path: scope.allocator; Arena path: fallback)
     scope_allocator: ?std.mem.Allocator = null,
 
-    /// Effect in execution queue (avoid duplicate-add)
-    is_queued: bool = false,
     /// Effect running (prevent recursive execute)
     is_running: bool = false,
     /// Marked needs re-run when re-triggered mid-execution
@@ -65,8 +62,7 @@ pub const EffectBase = struct {
 
     /// Run Effect and re-collect dependencies, with reentry guard
     ///
-    /// runWithTrackingFast skips graph.clearSources/pushTracking setup. Call it only from
-    /// graph.recomputeNode -> graphRecomputeCb, which already did those.
+    /// Called by graphRecomputeCb with a tracking frame already open.
     pub fn runWithTrackingFast(self: *EffectBase, owner: anytype) void {
         if (self.is_running) {
             self.needs_rerun = true;
@@ -106,11 +102,7 @@ pub const EffectBase = struct {
         }
     }
 
-    /// Single-track: push/pop graph.tracking_stack + clearSources.
-    /// For (a) effect create initial run (effect.zig:50/75) and (b) batch.flush path
-    /// (batch.zig:93).
-    /// graph.recomputeNode -> graphRecomputeCb path use runWithTrackingFast to skip duplicate
-    /// setup.
+    /// Collect dependencies for the initial run and any immediate reruns.
     pub fn runWithTracking(self: *EffectBase, owner: anytype, allocator: std.mem.Allocator) void {
         if (self.is_running) {
             self.needs_rerun = true;
@@ -127,6 +119,11 @@ pub const EffectBase = struct {
         _ = allocator;
         var rerun_count: u32 = 0;
         const max_reruns: u32 = 128;
+        const has_graph = comptime @hasField(@TypeOf(owner.*), "graph");
+        const nid: @import("graph.zig").NodeId = @bitCast(self.graph_node_raw);
+        const has_node = has_graph and !nid.isNull();
+        const previous = if (has_node) owner.graph.beginReadScope() else undefined;
+        defer if (has_node) owner.graph.finishInitialEffectRun(nid, previous);
 
         while (true) {
             self.needs_rerun = false;
@@ -137,22 +134,14 @@ pub const EffectBase = struct {
             owner.current_effect = self;
             defer owner.current_effect = prev_effect;
 
-            // Single-track: push graph node, let signal.get -> graph.trackRead add edge
-            const has_graph = comptime @hasField(@TypeOf(owner.*), "graph");
-            const has_node = has_graph and self.graph_node_raw != 0xFFFFFFFF;
             if (has_node) {
-                const nid: @import("graph.zig").NodeId = @bitCast(self.graph_node_raw);
-                if (owner.graph.getNode(nid)) |node| node.tracking_failed = false;
-                owner.graph.pushTracking(nid) catch {
-                    if (owner.graph.getNode(nid)) |node| {
-                        node.tracking_failed = true;
-                        node.state = .dirty;
-                    }
+                if (rerun_count != 0) _ = owner.graph.beginReadScope();
+                owner.graph.beginTracking(nid) catch {
+                    owner.graph.markTrackingFailedDirty(nid);
                     return;
                 };
-                owner.graph.clearSourcesPub(nid);
             }
-            defer if (has_node) owner.graph.popTracking();
+            defer if (has_node) owner.graph.endTracking(nid, true);
 
             // Execute Effect
             self.run();

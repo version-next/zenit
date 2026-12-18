@@ -3,13 +3,13 @@
 //! Business logic (TabsRuntime/Builder/mount/event/before_render) in mod.zig; this file has only
 //! style declarations. TabsVariant/TabsSize are public API, left in mod.zig, accessed via cycle
 //! import.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const Padding = core.Padding;
 const ConditionalStyle = core.ConditionalStyle;
-const StyleOverride = core.StyleOverride;
-const recipe_mod = @import("../../recipe.zig");
+const BoxStyle = core.BoxStyle;
+const recipe_mod = @import("core").internal.recipe;
 const mod = @import("mod.zig");
 const TabsVariant = mod.TabsVariant;
 const TabsSize = mod.TabsSize;
@@ -104,6 +104,23 @@ pub const TabsSlotRecipe = recipe_mod.slotRecipe(struct {
                             .shadow = .{ .color = t.tokens.shadow.sm.color, .blur = 3, .offset_y = 1 },
                         } },
                     },
+                    // Translucent ink track (reads on any surface) + raised bg_primary slider.
+                    .segmented => .{
+                        .root = .{ .base = .{
+                            .background = segmentedTrack(t),
+                        } },
+                        .tab = .{ .base = .{
+                            .text_color = t.tokens.color.fg_secondary,
+                            .font_weight = 400,
+                        }, .selected = .{
+                            .text_color = t.tokens.color.fg_primary,
+                            .font_weight = 500,
+                        } },
+                        .highlight = .{ .base = .{
+                            .background = t.tokens.color.bg_primary,
+                            .shadow = .{ .color = t.tokens.shadow.sm.color, .blur = 2, .offset_y = 1 },
+                        } },
+                    },
                     .tab => .{
                         .root = .{ .base = .{ .border_overlay = true, .background = t.tokens.color.bg_secondary, .border_bottom_width = 1, .border_color = t.tokens.color.border } },
                         .tab = .{ .base = .{
@@ -123,6 +140,54 @@ pub const TabsSlotRecipe = recipe_mod.slotRecipe(struct {
                             .corner_radii = .{ .each = .{ 6, 6, 0, 0 } },
                         } },
                     },
+                    // Floating pill track with a smoothly sliding white highlight capsule
+                    // (recessed neutral track + elevated crisp white capsule with rim & drop shadow).
+                    .floating_pill => blk: {
+                        const is_dark = t.scheme == .dark;
+                        break :blk .{
+                            .root = .{ .base = .{
+                                .background = if (is_dark) Color.hex(0x131317) else Color.hex(0xEFEFF3),
+                                .border_overlay = true,
+                                .border_width = 1,
+                                .border_color = if (is_dark) Color.hex(0x27272E) else Color.hex(0xE0E0E6),
+                                .shadow = .{
+                                    .color = if (is_dark) Color.rgba(0, 0, 0, 72) else Color.rgba(0, 0, 0, 12),
+                                    .blur = 10,
+                                    .offset_x = 0,
+                                    .offset_y = 2,
+                                },
+                            } },
+                            .tab = .{
+                                .base = .{
+                                    .text_color = if (is_dark) Color.hex(0x9C9CA8) else Color.hex(0x686872),
+                                    .font_weight = 400,
+                                },
+                                .selected = .{
+                                    .text_color = if (is_dark) Color.hex(0xFAFAFC) else Color.hex(0x111114),
+                                    .font_weight = 500,
+                                },
+                            },
+                            .highlight = .{ .base = .{
+                                .background = if (is_dark) Color.hex(0x2A2A32) else Color.hex(0xFFFFFF),
+                                .border_overlay = true,
+                                .border_width = 1,
+                                .border_color = if (is_dark) Color.hex(0x44444F) else Color.hex(0xCFCFD8),
+                                .shadow = .{
+                                    .color = if (is_dark) Color.rgba(0, 0, 0, 90) else Color.rgba(0, 0, 0, 24),
+                                    .blur = 6,
+                                    .offset_x = 0,
+                                    .offset_y = 1,
+                                },
+                            } },
+                            .badge = .{ .base = .{
+                                .height = .{ .px = 14 },
+                                .min_width = 14,
+                                .padding = Padding.symmetric(0, 4),
+                                .border = .{ .radius = 7 },
+                                .font_size = 9,
+                            } },
+                        };
+                    },
                 };
             }
         }.resolve,
@@ -132,28 +197,45 @@ pub const TabsSlotRecipe = recipe_mod.slotRecipe(struct {
     /// here. Produce only geometry fields, never touch background (see recipe.zig derived
     /// contract).
     pub fn derived(v: Variants, t: *const theme.ThemeTokens) Slots {
-        const item_geo = StyleOverride{
+        const item_geo = BoxStyle{
             .height = .{ .px = itemHeight(v.variant, v.size) },
             .padding = itemPadding(v.variant, v.size),
             .gap = itemGap(v.variant, v.size),
-            .font_size = tabFontSize(v.size),
+            .font_size = switch (v.variant) {
+                .segmented => segmentedFontSize(v.size),
+                .floating_pill => floatingPillFontSize(v.size),
+                else => tabFontSize(v.size),
+            },
         };
         return .{
             .root = .{ .base = .{
                 .padding = rootPadding(v.variant, v.size),
-                .corner_radius = if (v.variant == .pill) t.tokens.radius.xl else 0,
+                .corner_radius = switch (v.variant) {
+                    .pill => t.tokens.radius.xl,
+                    .segmented => pillOuterRadius(v.size),
+                    .floating_pill => floatingPillRadius(v.size),
+                    else => 0,
+                },
                 .gap = rootGap(v.variant, v.size),
             } },
             // Selected condition doesn't change geometry, one base suffices. The hover /
             // pressed fill takes the selected slider's shape (pill: control radius; tab:
             // its rounded top corners); the underline bar runs along a square bottom edge.
             .tab = .{ .base = item_geo.merge(switch (v.variant) {
-                .underline => StyleOverride{},
-                .pill => StyleOverride{ .corner_radius = t.tokens.radius.control },
-                .tab => StyleOverride{ .corner_radii = .{ .each = .{ 6, 6, 0, 0 } } },
+                .underline => BoxStyle{},
+                .pill => BoxStyle{ .corner_radius = t.tokens.radius.control },
+                .segmented => BoxStyle{ .corner_radius = pillInnerRadius(v.size) },
+                .floating_pill => BoxStyle{ .corner_radius = floatingPillRadius(v.size) },
+                .tab => BoxStyle{ .corner_radii = .{ .each = .{ 6, 6, 0, 0 } } },
             }) },
             .highlight = .{ .base = .{
-                .corner_radius = if (v.variant == .tab) null else if (v.variant == .pill) t.tokens.radius.control else 0,
+                .corner_radius = switch (v.variant) {
+                    .tab => null,
+                    .pill => t.tokens.radius.control,
+                    .segmented => pillInnerRadius(v.size),
+                    .floating_pill => floatingPillRadius(v.size),
+                    .underline => 0,
+                },
             } },
         };
     }
@@ -181,7 +263,7 @@ pub fn inkOverlay(t: *const theme.ThemeTokens, state: InkState) Color {
 
 // Tabs independent spec table, 4 sizes (xs/sm/md/lg).
 //
-// Consumed only by TabsSlotRecipe.derived (tabIconSize exception: icon size not a StyleOverride
+// Consumed only by TabsSlotRecipe.derived (tabIconSize exception: icon size not a BoxStyle
 // field, consumed directly by buildTab). Component logic must not call directly.
 
 /// Tab text font size (slightly smaller than ControlSize.fontSize).
@@ -192,6 +274,25 @@ pub fn tabFontSize(size: TabsSize) f32 {
         .md => 13,
         .lg => 14,
     };
+}
+
+/// Segment label size: the control text size of that step (a segmented control reads like a row of
+/// buttons, not like a tab strip).
+pub fn segmentedFontSize(size: TabsSize) f32 {
+    return switch (size) {
+        .xs => 11,
+        .sm => 12,
+        .md => 13,
+        .lg => 14,
+    };
+}
+
+/// Segmented track: the primary text colour as a faint ink (light ink = dark scheme reads stronger,
+/// so it gets a touch more alpha to stay visible on the dark surfaces).
+pub fn segmentedTrack(t: *const theme.ThemeTokens) Color {
+    const ink = t.tokens.color.fg_primary;
+    const light_ink = @as(u32, ink.r) + ink.g + ink.b > 3 * 128;
+    return ink.withAlpha(if (light_ink) 23 else 18);
 }
 
 // ── Underline variant spec ──
@@ -281,12 +382,68 @@ pub fn tabCornerRadius(size: TabsSize) f32 {
     };
 }
 
+// ── Floating pill variant spec ──
+
+pub fn floatingPillFontSize(size: TabsSize) f32 {
+    return switch (size) {
+        .xs => 11,
+        .sm => 11.5,
+        .md => 13,
+        .lg => 14,
+    };
+}
+
+pub fn floatingPillItemPadding(size: TabsSize) Padding {
+    return switch (size) {
+        .xs => Padding.symmetric(0, 8),
+        .sm => Padding.symmetric(0, 10),
+        .md => Padding.symmetric(0, 12),
+        .lg => Padding.symmetric(0, 14),
+    };
+}
+
+pub fn floatingPillRadius(size: TabsSize) f32 {
+    return itemHeight(.floating_pill, size) * 0.5;
+}
+
+pub fn tabIconTint(variant: TabsVariant, t: *const theme.ThemeTokens, is_active: bool) Color {
+    if (variant == .floating_pill) {
+        const is_dark = t.scheme == .dark;
+        if (is_active) return if (is_dark) Color.hex(0x8C98EE) else Color.hex(0x4F5ED9);
+        return if (is_dark) Color.hex(0xA1A1AA) else Color.hex(0x80808A);
+    }
+    return if (is_active and variant != .underline) t.tokens.color.accent else t.tokens.color.fg_secondary;
+}
+
+pub const BadgeToneVisual = struct {
+    bg: Color,
+    fg: Color,
+    font_weight: u16,
+};
+
+pub fn badgeToneVisual(t: *const theme.ThemeTokens, tone: mod.TabBadgeTone) BadgeToneVisual {
+    const is_dark = t.scheme == .dark;
+    return switch (tone) {
+        .accent => .{ .bg = t.tokens.color.accent, .fg = t.tokens.color.button_primary_fg, .font_weight = 500 },
+        .danger => .{
+            .bg = if (is_dark) Color.rgba(220, 38, 38, 48) else Color.hex(0xFEE2E2),
+            .fg = if (is_dark) Color.hex(0xFCA5A5) else Color.hex(0xB91C1C),
+            .font_weight = 700,
+        },
+        .neutral => .{
+            .bg = t.tokens.color.bg_active,
+            .fg = t.tokens.color.fg_secondary,
+            .font_weight = 600,
+        },
+    };
+}
+
 // -- Container-level spec --
 
 pub fn rootPadding(variant: TabsVariant, size: TabsSize) Padding {
     return switch (variant) {
-        .underline => Padding.ZERO,
-        .pill => Padding.all(pillOuterPadding(size)),
+        .underline, .floating_pill => Padding.ZERO,
+        .pill, .segmented => Padding.all(pillOuterPadding(size)),
         .tab => Padding.ZERO,
     };
 }
@@ -295,6 +452,8 @@ pub fn rootGap(variant: TabsVariant, size: TabsSize) f32 {
     return switch (variant) {
         .underline => 0,
         .pill => 1,
+        .segmented => 2,
+        .floating_pill => 4,
         .tab => switch (size) {
             .xs => 2,
             .sm => 2,
@@ -308,7 +467,8 @@ pub fn rootGap(variant: TabsVariant, size: TabsSize) f32 {
 pub fn itemPadding(variant: TabsVariant, size: TabsSize) Padding {
     return switch (variant) {
         .underline => underlineItemPadding(size),
-        .pill => pillInnerPadding(size),
+        .pill, .segmented => pillInnerPadding(size),
+        .floating_pill => floatingPillItemPadding(size),
         .tab => tabItemPadding(size),
     };
 }
@@ -316,9 +476,15 @@ pub fn itemPadding(variant: TabsVariant, size: TabsSize) Padding {
 /// Item gap per variant.
 pub fn itemGap(variant: TabsVariant, size: TabsSize) f32 {
     return switch (variant) {
-        .underline, .pill => switch (size) {
+        .underline, .pill, .segmented => switch (size) {
             .xs => 4,
             .sm => 4,
+            .md => 6,
+            .lg => 8,
+        },
+        .floating_pill => switch (size) {
+            .xs => 4,
+            .sm => 5,
             .md => 6,
             .lg => 8,
         },
@@ -328,6 +494,14 @@ pub fn itemGap(variant: TabsVariant, size: TabsSize) f32 {
 
 // cokFx: default underline 30px, segmented/document 28px.
 pub fn itemHeight(variant: TabsVariant, size: TabsSize) f32 {
+    if (variant == .floating_pill) {
+        return switch (size) {
+            .xs => 24,
+            .sm => 28,
+            .md => 32,
+            .lg => 40,
+        };
+    }
     return switch (size) {
         .xs => 20,
         .sm => 24,

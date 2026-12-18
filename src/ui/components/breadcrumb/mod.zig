@@ -9,11 +9,11 @@
 /// - Last item is current page (unclickable)
 /// - Path from signals (content is the key: items with unchanged content don't rebuild)
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 
 /// Breadcrumb item

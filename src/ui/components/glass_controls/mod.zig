@@ -14,17 +14,17 @@
 //! corrected).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const Handler = core.Handler;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Model = reactive.Model;
-const events = @import("../../events.zig");
+const events = @import("core").internal.events;
 const Event = events.Event;
 const EventResult = events.EventResult;
 const KeyCode = events.KeyCode;
@@ -48,7 +48,7 @@ pub const track_pressed = Color.rgba(0, 0, 0, 48);
 /// fill / enabled (0,58,202), track with 1pt black outline outside fill.
 pub const track_color_ic = Color.rgba(0, 0, 0, 90);
 pub const accent_ic = Color.rgba(0, 58, 202, 255);
-const a11y_preferences = @import("../../a11y/preferences.zig");
+const a11y_preferences = @import("core").internal.a11y_preferences;
 
 fn contrastOutline(node: *Node, on: bool, radius: f32) void {
     const want: f32 = if (on) 1 else 0;
@@ -653,8 +653,8 @@ pub const GlassSliderBuilder = struct {
             .position = .relative,
         }, .{});
         errdefer cx.freeNode(container);
-        container.meta.ownership.meta.component_name = "GlassSlider";
-        if (p.test_id) |tid| container.meta.ownership.meta.test_id = tid;
+        container.component_name = "GlassSlider";
+        if (p.test_id) |tid| container.setTestId(tid);
         container.behavior.interaction.a11y = .{ .role = .slider, .value_min = p.min, .value_max = p.max, .orientation = .horizontal };
         try core.bindScopeToNode(my_scope, container);
         bound = true;
@@ -682,8 +682,7 @@ pub const GlassSliderBuilder = struct {
         const knob = try GlassKnob.mount(my_scope, cx, container, lk.slider_knob);
         if (p.test_id) |tid| {
             // anchor for the instruments (the knob's frame); the node owns it
-            knob.white.meta.ownership.meta.test_id = try std.fmt.allocPrint(a, "{s}.knob", .{tid});
-            knob.white.frame_state.state_bits.flags.test_id_owned = true;
+            try knob.white.setTestIdFmt(a, "{s}.knob", .{tid});
         }
 
         const rt = try my_scope.allocator.create(GlassSliderRuntime);
@@ -962,8 +961,8 @@ pub const GlassToggleBuilder = struct {
             .position = .relative,
         }, .{});
         errdefer cx.freeNode(container);
-        container.meta.ownership.meta.component_name = "GlassToggle";
-        if (p.test_id) |tid| container.meta.ownership.meta.test_id = tid;
+        container.component_name = "GlassToggle";
+        if (p.test_id) |tid| container.setTestId(tid);
         container.behavior.interaction.a11y = .{ .role = .switch_role, .checked = on0 };
         try core.bindScopeToNode(my_scope, container);
         bound = true;
@@ -995,8 +994,7 @@ pub const GlassToggleBuilder = struct {
         const knob = try GlassKnob.mount(my_scope, cx, container, lk.toggle_knob);
         if (p.test_id) |tid| {
             // anchors for the dynamics instruments (knob frames per frame); the nodes own them
-            knob.white.meta.ownership.meta.test_id = try std.fmt.allocPrint(a, "{s}.knob", .{tid});
-            knob.white.frame_state.state_bits.flags.test_id_owned = true;
+            try knob.white.setTestIdFmt(a, "{s}.knob", .{tid});
         }
         const rt = try my_scope.allocator.create(GlassToggleRuntime);
         const t0: f32 = if (on0) 1 else 0;

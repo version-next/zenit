@@ -9,8 +9,12 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#import "../automation_environment.h"
 static unsigned renderCopies;
 void metal_command_buffer_note_engine(void *command, int engine) { (void)command; assert(engine == 0); renderCopies++; }
+static void zenit_pass_timer_attach(id<MTLCommandBuffer> command, MTLRenderPassDescriptor *pass) {
+    (void)command; (void)pass;
+}
 @interface ZenitFullscreenHeaderHost : NSObject
 @property(nonatomic,strong) NSView *header;
 @property(nonatomic) BOOL pendingFullscreen, exiting, active;
@@ -27,8 +31,48 @@ void metal_command_buffer_note_engine(void *command, int engine) { (void)command
 @end
 @implementation WindowWrapper
 @end
+static BOOL zenitWindowOnActiveSpace(WindowWrapper *wrapper) { return wrapper.window.onActiveSpace; }
 #import "../render_copy.inc"
 #import "../caret_patch_flip.inc"
+
+static void testTransparentPatch(CAMetalLayer *host, id<MTLTexture> source, id<MTLCommandQueue> queue) {
+    void *nativeHost = (__bridge void *)host;
+    host.opaque = NO;
+    const float rects[][4] = {{3.3, 5.1, 1.8, 18.6}, {5, 7, 2, 15}};
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    unsigned priorCopies = renderCopies;
+    assert(macos_caret_patch_encode(nativeHost, (__bridge void *)source, (__bridge void *)command, rects, 1, 1.25, 0));
+    [command commit]; [command waitUntilCompleted];
+    assert(command.status == MTLCommandBufferStatusCompleted && renderCopies == priorCopies);
+    CALayer *patch = host.sublayers.firstObject;
+    assert(patch.hidden && !patch.opaque && [patch.contentsFormat isEqual:kCAContentsFormatRGBA8Uint]);
+    unsigned rect[4];
+    id<MTLTexture> target = (__bridge id<MTLTexture>)macos_caret_patch_target(nativeHost, 0, &rect);
+    assert(target && rect[0] == 2 && rect[1] == 4 && rect[2] == 8 && rect[3] == 28);
+    unsigned char patchPixels[28][8][4] = {0};
+    const unsigned char ink[] = {10, 54, 96, 128};
+    memcpy(patchPixels[1][1], ink, sizeof(ink));
+    [target replaceRegion:MTLRegionMake2D(0, 0, 8, 28) mipmapLevel:0 withBytes:patchPixels bytesPerRow:sizeof(patchPixels[0])];
+
+    unsigned char bgra[101][64][4];
+    const unsigned char panel[] = {21, 45, 89, 128};
+    const unsigned char over[] = {20, 76, 140, 192};
+    for (int visible = 0; visible <= 1; visible++) {
+        for (unsigned y = 0; y < 101; y++) for (unsigned x = 0; x < 64; x++) memcpy(bgra[y][x], panel, sizeof(panel));
+        macos_caret_patch_show(nativeHost, visible);
+        assert(macos_caret_patch_composite(nativeHost, &bgra[0][0][0], 64, 101, 1.25));
+        for (unsigned y = 0; y < 101; y++) for (unsigned x = 0; x < 64; x++) {
+            const unsigned char *expected = visible && x == 3 && y == 5 ? over : panel;
+            assert(!memcmp(bgra[y][x], expected, sizeof(panel)));
+        }
+    }
+
+    // The second crop overlaps the first. Admission must also clear a partial build.
+    id<MTLCommandBuffer> rejected = [queue commandBuffer];
+    assert(!macos_caret_patch_encode(nativeHost, (__bridge void *)source, (__bridge void *)rejected, rects, 2, 1.25, 0));
+    assert(macos_caret_patch_count(nativeHost) == 0 && host.sublayers.count == 1);
+    assert(renderCopies == priorCopies);
+}
 
 int main(void) { @autoreleasepool {
     __weak CALayer *retiredHost;
@@ -62,7 +106,7 @@ int main(void) { @autoreleasepool {
     for (unsigned i=0;i<2;i++) {
         CGColorSpaceRef space=CGColorSpaceCreateWithName(spaces[i]); host.colorspace=space;
         id<MTLCommandBuffer> command=[queue commandBuffer];
-        assert(macos_caret_patch_encode((__bridge void *)host,(__bridge void *)source,(__bridge void *)command,rects,1,1.25));
+        assert(macos_caret_patch_encode((__bridge void *)host,(__bridge void *)source,(__bridge void *)command,rects,1,1.25,1));
         [command commit]; [command waitUntilCompleted]; assert(command.status==MTLCommandBufferStatusCompleted);
         CALayer *patch=host.sublayers[0]; assert(patch!=overlay && host.sublayers.lastObject==overlay);
         unsigned targetRect[4];
@@ -70,7 +114,7 @@ int main(void) { @autoreleasepool {
         assert(target && target.width==8 && target.height==28);
         assert(targetRect[0]==2 && targetRect[1]==4 && targetRect[2]==8 && targetRect[3]==28);
         assert(!macos_caret_patch_target((__bridge void *)host,1,&targetRect));
-        assert(patch.zPosition==0 && [patch.contentsFormat isEqual:kCAContentsFormatRGBA8Uint]);
+        assert(patch.opaque && patch.zPosition==0 && [patch.contentsFormat isEqual:kCAContentsFormatRGBA8Uint]);
         assert(fabs(patch.frame.origin.y*1.25-69)<0.00001); // source.height=101, not bounds.height*scale=100.75
         IOSurfaceRef surface=(__bridge IOSurfaceRef)patch.contents;
         CFTypeRef spec=IOSurfaceCopyValue(surface,kIOSurfaceColorSpace); assert(spec);
@@ -84,9 +128,11 @@ int main(void) { @autoreleasepool {
         for (unsigned y=4;y<32;y++) for(unsigned x=2;x<10;x++) assert(!memcmp(composite+(y*64+x)*4,pixels+(y*64+x)*4,4));
     }
     assert(renderCopies==2); // render-copy only; no blit encoder exists in this TU.
+    testTransparentPatch(host, source, queue);
     overlay.zPosition=-1;
     id<MTLCommandBuffer> rejected=[queue commandBuffer];
-    assert(!macos_caret_patch_encode((__bridge void *)host,(__bridge void *)source,(__bridge void *)rejected,rects,1,1.25));
+    for (int opaque = 0; opaque <= 1; opaque++)
+        assert(!macos_caret_patch_encode((__bridge void *)host,(__bridge void *)source,(__bridge void *)rejected,rects,1,1.25,opaque));
     assert(macos_caret_patch_count((__bridge void *)host)==0 && host.sublayers.count==1);
     macos_caret_patch_clear((__bridge void *)host); macos_caret_patch_clear((__bridge void *)host);
     assert(host.sublayers[0]==overlay);
@@ -121,6 +167,6 @@ int main(void) { @autoreleasepool {
     stable = macos_caret_native_signature((__bridge void *)wrapper);
     host.drawableSize = CGSizeMake(200,100);
     assert(stable != macos_caret_native_signature((__bridge void *)wrapper));
-    puts("caret patch contracts: sRGB/P3 metadata, fractional pixel grid, render copies, overlay ordering and idempotent clear passed");
+    puts("caret patch contracts: opaque copies, transparent source-over, color metadata, pixel grid, layer ordering and cleanup passed");
     return 0;
 } }

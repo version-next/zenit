@@ -82,6 +82,11 @@ pub const Buffer = struct {
         return self.bytes[@intCast(offset)..@intCast(offset + size)];
     }
 
+    /// CPU memory: nothing to publish.
+    pub fn didWrite(self: *Buffer, size: u64) !void {
+        if (size > self.size) return error.OutOfBounds;
+    }
+
     pub fn destroy(self: *Buffer) void {
         alloc.free(self.bytes);
         self.bytes = &.{};
@@ -453,6 +458,7 @@ pub const RenderPipelineDescriptor = struct {
     fragment_function: ?*const ShaderFunction = null,
     color_attachment_formats: []const gpu.TextureFormat = &.{},
     depth_attachment_format: ?gpu.TextureFormat = null,
+    depth_state: ?gpu.DepthState = null,
     stencil_attachment_format: ?gpu.TextureFormat = null,
     sample_count: u32 = 1,
     vertex_buffers: []const VertexBufferLayoutDescriptor = &.{},

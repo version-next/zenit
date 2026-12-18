@@ -44,6 +44,11 @@ test('HTML grid, border and text mappings expose CSS semantics without emulating
   assert.match(css,/border-top-width:2px/);assert.match(css,/border-right-width:5px/);assert.match(css,/border-left-width:0px/);
   const text = styleCSS({width:{px:90},height:{fit:{}}},null,{content:'full source',wrap:'word',max_lines:2,fade_right:20});
   assert.match(text,/-webkit-line-clamp:2/);assert.match(text,/mask-image:linear-gradient/);
+  // Line clamp with an ellipsis stays multi-line (pre-wrap); a single line is never clamped.
+  const clamped = styleCSS({width:{px:90},height:{fit:{}}},null,{content:'long text',wrap:'word',max_lines:3,text_overflow:'ellipsis'});
+  assert.match(clamped,/white-space:pre-wrap/);assert.match(clamped,/-webkit-line-clamp:3/);assert.match(clamped,/text-overflow:ellipsis/);
+  const single = styleCSS({width:{px:90},height:{fit:{}}},null,{content:'long text',wrap:'none',max_lines:3,text_overflow:'ellipsis'});
+  assert.match(single,/white-space:pre/);assert.doesNotMatch(single,/line-clamp/);assert.match(single,/text-overflow:ellipsis/);
 });
 
 test('LC3 basis auto/content and explicit zero stay distinct', () => {

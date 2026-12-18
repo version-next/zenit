@@ -272,7 +272,7 @@ test "LP3 setup/view: external attrs effects events and root refs replay on the 
         const new = (try instance.rebuild()).root.?;
         try t.expectEqual(new, cx.root.?);
         try t.expectEqual(new, ref.get().?);
-        try t.expectEqualStrings("external", new.meta.ownership.meta.test_id.?);
+        try t.expectEqualStrings("external", new.testId().?);
         try t.expectEqual(@as(f32, 23), new.style.gap);
         label.set("next");
         try t.expectEqualStrings("next", new.behavior.interaction.a11y.?.label.?);
@@ -313,7 +313,7 @@ test "LP3 setup/view: slots parts and typed result refs follow rebuilt insertion
         const parts = try instance.rebuild();
         try t.expectEqual(parts.root.?, ref.get().?.root.?);
         try t.expectEqual(parts.slot.?, ref.get().?.slot.?);
-        try t.expectEqualStrings("body", parts.slot.?.meta.ownership.meta.test_id.?);
+        try t.expectEqualStrings("body", parts.slot.?.testId().?);
         try t.expectEqualStrings("slot 1", parts.slot.?.children.items[0].getText().?.content);
         text.set("slot 2");
         try t.expectEqualStrings("slot 2", parts.slot.?.children.items[0].getText().?.content);
@@ -344,7 +344,7 @@ test "LP3 setup/view: promoted root rebuilds through its outer instance" {
         try t.expectEqual(refreshed.root, outer.parts.root);
         try t.expectEqual(refreshed.root, live.get());
         try t.expectEqual(@as(f32, 17), refreshed.root.?.style.gap);
-        try t.expectEqualStrings("promoted", refreshed.root.?.meta.ownership.meta.test_id.?);
+        try t.expectEqualStrings("promoted", refreshed.root.?.testId().?);
         try t.expectEqual(outer, ui.view.componentInstance(refreshed.root.?).?);
         try t.expectEqual(signal, @as(*ui.Signal(i32), @ptrCast(@alignCast(inner.setup.signals.items[0]))));
         try t.expectEqual(@as(i32, 23), signal.peek());
@@ -529,7 +529,7 @@ test "LP3 setup/view: rebuilt parent retires nested external scopes before their
     const nodes = cx.world.elements.count();
     for (0..3) |_| {
         const result = try instance.rebuild();
-        try t.expectEqualStrings("nested attrs", result.root.?.children.items[0].meta.ownership.meta.test_id.?);
+        try t.expectEqualStrings("nested attrs", result.root.?.children.items[0].testId().?);
         try t.expectEqual(nodes, cx.world.elements.count());
         try t.expectEqual(graph, cx.owner.graph.nodeCount());
     }
@@ -589,7 +589,7 @@ test "LP3 setup/view: portal ownership follows rebuilt roots and both final tear
             cx.popover_portal_root = null;
             cx.freeNode(win);
         }
-        try ui.view.mount(parent, cx, win, .{ui.view.portal(fixture.Split(.{}))});
+        try ui.view.mountScoped(parent, cx, win, .{ui.view.portal(fixture.Split(.{}))});
         const portal = try cx.ensurePopoverPortalRoot();
         const instance = ui.view.componentInstance(portal.children.items[0]).?;
         sendClick(instance.parts.root.?);
@@ -681,7 +681,7 @@ test "LP3 setup/view: external setup decorators replay and initial destruction c
     const Decorator = struct {
         fn stamp(calls: *usize, node: *ui.Node) void {
             calls.* += 1;
-            node.meta.ownership.meta.test_id = "replayed setup";
+            node.setTestId("replayed setup");
         }
         fn destroy(_: void, node: *ui.Node, _: *ui.Scope, context: *ui.Cx) void {
             context.freeNode(node);
@@ -692,7 +692,7 @@ test "LP3 setup/view: external setup decorators replay and initial destruction c
     const instance = ui.view.componentInstance(root).?;
     _ = try instance.rebuild();
     try t.expectEqual(@as(usize, 2), calls);
-    try t.expectEqualStrings("replayed setup", instance.parts.root.?.meta.ownership.meta.test_id.?);
+    try t.expectEqualStrings("replayed setup", instance.parts.root.?.testId().?);
     cx.freeNode(instance.parts.root.?);
     reset();
     try t.expectError(error.ViewMountCancelled, ui.view.render(parent, cx, ui.view.setup(fixture.Split(.{}), {}, Decorator.destroy)));

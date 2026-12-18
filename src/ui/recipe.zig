@@ -32,7 +32,7 @@ const types = @import("core/types.zig");
 const theme = @import("theme.zig");
 
 pub const Color = types.Color;
-pub const StyleOverride = types.StyleOverride;
+pub const BoxStyle = types.BoxStyle;
 pub const TransitionProp = types.TransitionProp;
 pub const TransitionSpec = types.TransitionSpec;
 pub const Easing = types.Easing;
@@ -55,32 +55,32 @@ pub const ThemeTokens = theme.ThemeTokens;
 /// Each variant value self-contains all interaction-state styles.
 pub const ConditionalStyle = struct {
     /// Base state (always applied)
-    base: StyleOverride = .{},
+    base: BoxStyle = .{},
     /// Persistent selected/checked state (selected and checked unified, see
     /// InteractionState.is_selected)
-    selected: ?StyleOverride = null,
+    selected: ?BoxStyle = null,
     /// Expanded state (accordion item / tree node / chevron)
-    expanded: ?StyleOverride = null,
+    expanded: ?BoxStyle = null,
     /// Hover state (merged over base on mouse hover)
-    hover: ?StyleOverride = null,
+    hover: ?BoxStyle = null,
     /// Active / pressed state
-    active: ?StyleOverride = null,
+    active: ?BoxStyle = null,
     /// Focus state
-    focus: ?StyleOverride = null,
+    focus: ?BoxStyle = null,
     /// Focus-visible state: focus via keyboard etc, not click (layers after focus)
-    focus_visible: ?StyleOverride = null,
+    focus_visible: ?BoxStyle = null,
     /// Invalid state (after interaction states in chain: error visual overrides hover/focus,
     /// aligns with Input semantics, suppresses focus/hover border changes on error)
-    invalid: ?StyleOverride = null,
+    invalid: ?BoxStyle = null,
     /// Disabled state (when disabled, no other conditional states layer)
-    disabled: ?StyleOverride = null,
+    disabled: ?BoxStyle = null,
 
-    /// Runtime resolution: final StyleOverride per state. Priority (low to high):
+    /// Runtime resolution: final BoxStyle per state. Priority (low to high):
     ///   base <- selected <- expanded <- hover <- active <- focus <- focus_visible <- invalid <-
     ///   disabled
     /// - selected/expanded persistent base states; interaction states layer over;
     /// - invalid overrides interaction states; disabled short-circuits (no state stacking).
-    pub fn resolve(self: ConditionalStyle, state: InteractionState) StyleOverride {
+    pub fn resolve(self: ConditionalStyle, state: InteractionState) BoxStyle {
         var result = self.base;
         if (state.is_disabled) {
             if (self.disabled) |d| result = result.merge(d);
@@ -127,19 +127,19 @@ pub const ConditionalStyle = struct {
         };
     }
 
-    /// Override base state with external StyleOverride (for component style prop to override recipe
+    /// Override base state with external BoxStyle (for component style prop to override recipe
     /// output)
     ///
     /// Typical case: Button style/hover_style/pressed_style props
     pub fn override(self: ConditionalStyle, overrides: struct {
-        style: StyleOverride = .{},
-        selected_style: ?StyleOverride = null,
-        expanded_style: ?StyleOverride = null,
-        hover_style: ?StyleOverride = null,
-        pressed_style: ?StyleOverride = null,
-        focus_style: ?StyleOverride = null,
-        invalid_style: ?StyleOverride = null,
-        disabled_style: ?StyleOverride = null,
+        style: BoxStyle = .{},
+        selected_style: ?BoxStyle = null,
+        expanded_style: ?BoxStyle = null,
+        hover_style: ?BoxStyle = null,
+        pressed_style: ?BoxStyle = null,
+        focus_style: ?BoxStyle = null,
+        invalid_style: ?BoxStyle = null,
+        disabled_style: ?BoxStyle = null,
     }) ConditionalStyle {
         var result = self;
         if (!overrides.style.isEmpty()) {
@@ -182,7 +182,7 @@ pub const ConditionalStyle = struct {
             self.disabled == null;
     }
 
-    fn mergeOptionalOverride(a: ?StyleOverride, b: ?StyleOverride) ?StyleOverride {
+    fn mergeOptionalOverride(a: ?BoxStyle, b: ?BoxStyle) ?BoxStyle {
         if (a == null and b == null) return null;
         if (a == null) return b;
         if (b == null) return a;
@@ -253,8 +253,8 @@ pub fn recipe(comptime Config: type) type {
             return result;
         }
 
-        /// Convenience method: extract base-state StyleOverride only
-        pub fn resolveBase(variants: Variants, tokens: *const ThemeTokens) StyleOverride {
+        /// Convenience method: extract base-state BoxStyle only
+        pub fn resolveBase(variants: Variants, tokens: *const ThemeTokens) BoxStyle {
             return resolve(variants, tokens).base;
         }
     };

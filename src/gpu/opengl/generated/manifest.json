@@ -11,11 +11,11 @@
       "stage": "vertex",
       "bindings": [],
       "storage_layouts": {},
-      "source_sha256": "ae2659a0b5e07a61334d35b3156fdbe00fd682b1a977054cf016cb4196a65e9d",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "kawase_vertex_main.glsl",
-      "spirv_sha256": "5cb600c5eaf51e2051ffc96378357ea89cb4711f8689f7d50f771d1589e07bbe",
-      "glsl_sha256": "0ac4b16b18e4b94ed40ad58bca1952633ca2c3137dff11589059fe101169caa2",
+      "spirv_sha256": "2d8c4bc88a0a5cc03da220df2fe4e9a5c2c53070d65b1f1370a59525570aa691",
+      "glsl_sha256": "3b16fd5aa98669db08130ab608f5d3a483eb5b6559a52083fafc0f22f29beaf1",
       "first_instance_uniform": null,
       "texture_units": [],
       "gl_resources": {
@@ -51,11 +51,11 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "ae2659a0b5e07a61334d35b3156fdbe00fd682b1a977054cf016cb4196a65e9d",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "kawase_downsample.glsl",
-      "spirv_sha256": "f729926474cd9b98d583ae1c542a142f2256cf7663275f7b7db0bf09dbba70e2",
-      "glsl_sha256": "1bbe6298ab4837343c9d58a00e2eea00c28df2356d9632cbac51a00f3424f328",
+      "spirv_sha256": "3eb18360ed5972be436d9b82954c6ef360e56053e1694d491c338722b8effe51",
+      "glsl_sha256": "143fe2406eac7a468fed02adae1007dabde24b16ad26eb75c706dcf2fd74236f",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -108,11 +108,11 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "ae2659a0b5e07a61334d35b3156fdbe00fd682b1a977054cf016cb4196a65e9d",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "kawase_upsample.glsl",
-      "spirv_sha256": "4fc8a477d8e6d80194eb80bb45e95dce5e5a451efed92fd3e7956c0828353678",
-      "glsl_sha256": "5b15fa79e13d2504dea5a86757e07ba4b8f115ef3874ce40bd4b70e7eda51d28",
+      "spirv_sha256": "c53845bcb8d0947a03206a1c6245b0f0d6f66a90278155e8a30f9efb46880d47",
+      "glsl_sha256": "6ca427978e42b5e3233c3752663a3ca12642a453704e4b5f9cc76fcaf7e6c7fd",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -165,11 +165,11 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "ae2659a0b5e07a61334d35b3156fdbe00fd682b1a977054cf016cb4196a65e9d",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "gaussian_blur.glsl",
-      "spirv_sha256": "dee54606ee4104df6693213c3c5570947024abb29755949f2f344ca25f8c685f",
-      "glsl_sha256": "67851b1b4bb3a1699704987a70cf756eeecee02ba2a2fd6b710a9c7b8ede933d",
+      "spirv_sha256": "b08f56e8c2bbbec8a4ea13a966003b694322c4ac69c8dd95b25a0bd11e2d7020",
+      "glsl_sha256": "53bc53b09c2b4d8e2712d4229961d517b626326ab15700d4c5ba9b7748cda5f5",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -222,11 +222,11 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "ae2659a0b5e07a61334d35b3156fdbe00fd682b1a977054cf016cb4196a65e9d",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "gaussian_downsample.glsl",
-      "spirv_sha256": "ca812896a969aa1dab90c4113a32eaac7f20e9d68236304e2f9eba217a84958a",
-      "glsl_sha256": "0b5dc451553f295f5e138cf32b9bba9d44e90d9b47fc630c83a33787ff3eaeb7",
+      "spirv_sha256": "cf7875b7cc6e05423023679b88309ca7f517e70c4c420040b116bba02de1b77f",
+      "glsl_sha256": "298dba9f2aa575dd2217930dc11fdb4ab1476aade016d268475e6e0080611044",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -279,10 +279,10 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "ae2659a0b5e07a61334d35b3156fdbe00fd682b1a977054cf016cb4196a65e9d",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "gaussian_encode.glsl",
-      "spirv_sha256": "b6a49eead9fe123702f6e40152213872e1c84d875b2d8da40446f8e3ba4b33b9",
+      "spirv_sha256": "fbc9b8f6ed000254f22c01351a6f9ca3cfd5f7c3abe57bc1cc09e2e4af443e97",
       "glsl_sha256": "3cd3ba347ce401bf32b5ad2f5ed2457a1991600de01cd987ded4b43d9b49c26b",
       "first_instance_uniform": null,
       "texture_units": [
@@ -329,10 +329,10 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "ae2659a0b5e07a61334d35b3156fdbe00fd682b1a977054cf016cb4196a65e9d",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "gaussian_decode.glsl",
-      "spirv_sha256": "37e1d295cfbad9834e6f5eccd4ef8115a3fc895c2eeec8aabe86ae6edf48df59",
+      "spirv_sha256": "14b08ea5ba3b1569dd9bbe9d54ccfd3aaa026ca26cfd44a9f64129497cc70caf",
       "glsl_sha256": "700feee0664e9be3c2b517ac5e7bd7f7eb8f0a015aa0b4f2156ddba118341ed7",
       "first_instance_uniform": null,
       "texture_units": [
@@ -378,11 +378,11 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "ae2659a0b5e07a61334d35b3156fdbe00fd682b1a977054cf016cb4196a65e9d",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "gaussian_filter_gamma.glsl",
-      "spirv_sha256": "6198f8d5bf5cad6b31167b9c0dc61a11085ab9d9ff62d4ee327d1d6534b4c77f",
-      "glsl_sha256": "134017918ed23888cf95e117d72c4d1869db1c2f36cf126eab2415be1bece8d8",
+      "spirv_sha256": "93e2aaa98ab44be178b9bbc505c6d5f6409eb2640e07dac30518163f4e32dce6",
+      "glsl_sha256": "bd68fc9429bac4f57e002086bcd778306d9a69bf9317c27aaab82c59bf10cb0a",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -435,11 +435,11 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "ae2659a0b5e07a61334d35b3156fdbe00fd682b1a977054cf016cb4196a65e9d",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "gaussian_downsample_gamma.glsl",
-      "spirv_sha256": "bd6805bd5c14fb7cadfdb00a3ba0339ce3e7ec190427a861b2b1925a83368fa3",
-      "glsl_sha256": "ce8dfafdccecb0dec96956bc37bdaf7f2f14ad46abb0470773acd9b6c6ab6803",
+      "spirv_sha256": "c981d57cb75331a38ee8b5bf6d2647763caff632b18719f599d47bc83d5ddae7",
+      "glsl_sha256": "11e0e371b0176e559feac541b4659045995264ab45f13c0525be90ba2072ab55",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -465,15 +465,72 @@
       }
     },
     {
+      "program": "blur",
+      "name": "gaussian_variable_gamma",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 112,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "gaussian_variable_gamma.glsl",
+      "spirv_sha256": "94194cd267e340fb13d28c749f5c26fdd89f96f8da1a021fdc0442d089916e0b",
+      "glsl_sha256": "0de41055fe79a2b079a2c59c52d7fedf083f639226b0488fbaed1ab2692c3754",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_42",
+            "name": "VariableGaussianUniforms",
+            "block_size": 112,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
       "program": "composite",
       "name": "blend_vertex_main",
       "stage": "vertex",
       "bindings": [],
       "storage_layouts": {},
-      "source_sha256": "bc8d5de069c010f54654ab9426cea4729da2d37618a89bc3a7f40a7f1941160b",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "b1ee73b27a2c9e6a7b0c85e4e55852758285ae8537a0a19aeda33faafca826e6",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "blend_vertex_main.glsl",
-      "spirv_sha256": "913599c1c5b634d9daa7acf5cc8f42d35c710d9772da2263cf14df3ceb4bc596",
+      "spirv_sha256": "59bbeedc3292ddba2205f8f9ada59164f8e6ed6fe3a92459aa285a729223c799",
       "glsl_sha256": "4ffa89dd5536114c0cddb18070f98f62e5fd907da5739df25287b9de09745e7c",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -491,7 +548,7 @@
           "group": 0,
           "binding": 0,
           "kind": 0,
-          "min_size": 176,
+          "min_size": 240,
           "stride": 0
         },
         {
@@ -517,11 +574,11 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "bc8d5de069c010f54654ab9426cea4729da2d37618a89bc3a7f40a7f1941160b",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "b1ee73b27a2c9e6a7b0c85e4e55852758285ae8537a0a19aeda33faafca826e6",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "blend_fragment_main.glsl",
-      "spirv_sha256": "2b5b2542bb56cbb846d9b7df4a438de40559d693b495e9bcf0df550601a07d04",
-      "glsl_sha256": "21d5888d0d792ae3cee06d04ea7f9bb6055d54519f9ab80c5b9b30b9962bbcb9",
+      "spirv_sha256": "c4f66303933ec9c0c3ba4f76a840009dc7d6018830fd2b4d9b4666aa34fc2fb5",
+      "glsl_sha256": "e8693a09c527f75429366b5955f40d46344407cee08527a452d3c2780e55057a",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -544,9 +601,9 @@
       "gl_resources": {
         "ubos": [
           {
-            "type": "_467",
+            "type": "_522",
             "name": "BlendUniforms",
-            "block_size": 176,
+            "block_size": 240,
             "set": 0,
             "binding": 0
           }
@@ -578,9 +635,9 @@
         "PathVertexIn": 28
       },
       "source_sha256": "c2ab4e5a32686e5c1274805c31f72c3b552a5eee12fb50907004e4e71798bca3",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "path_vertex_main.glsl",
-      "spirv_sha256": "238ac04789b859e3b03462d734eeadc0596fde138fd25e9b704fac8c78d1ebe3",
+      "spirv_sha256": "bbfa06c6ade5373976b5a0cc17fe0356d759662171da339cc55e42918a8fa898",
       "glsl_sha256": "6982509e9d3b9aa9fbbfbbd18d6f484c9c43966ace5a87cad611b720f040e057",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -621,9 +678,9 @@
       ],
       "storage_layouts": {},
       "source_sha256": "c2ab4e5a32686e5c1274805c31f72c3b552a5eee12fb50907004e4e71798bca3",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "path_fragment_main.glsl",
-      "spirv_sha256": "402bda394f3763484076a7c13af465f1aae411d36009fb3cd27026f8bcbe3e9e",
+      "spirv_sha256": "357685decffb2deaf8c192f66619fce8a0b0214b38b122faaa60e7e1a34e429b",
       "glsl_sha256": "2f579daf2545189571ed7667d567623004402369eb6f73ea773109412d2ed059",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -649,7 +706,7 @@
           "group": 0,
           "binding": 0,
           "kind": 0,
-          "min_size": 352,
+          "min_size": 432,
           "stride": 0
         },
         {
@@ -663,11 +720,11 @@
       "storage_layouts": {
         "ImageInstanceData": 128
       },
-      "source_sha256": "4ffb48c5cd324513d774c859f819d4e6bcc697b758e5a5fb5fa770113416ce2c",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "ee4d7e8cb0702864f85ad97d53291b6edb03e75a9ba95ec2f52f41e14fa0b80e",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "image_vertex_main.glsl",
-      "spirv_sha256": "27cbdc7f6bf4ad6bac642866af2c35e6dc072d5ff6871b9024620cc960341eb5",
-      "glsl_sha256": "fcce44cee159b9eadf902b91c3af7698c79b1edc534986ccc6dca6f5cfddef3d",
+      "spirv_sha256": "1ceb43ded1ffe89e6734870c41785db0ad40199076a9681cddf401474034445f",
+      "glsl_sha256": "a133603fbd199cb67a49b423d43217f3fd91d9b290b715c9dcff8c133e3607a2",
       "first_instance_uniform": "zenit_first_instance",
       "texture_units": [],
       "gl_resources": {
@@ -675,7 +732,7 @@
           {
             "type": "_100",
             "name": "ImageParams",
-            "block_size": 352,
+            "block_size": 432,
             "set": 0,
             "binding": 0
           }
@@ -701,7 +758,7 @@
           "group": 0,
           "binding": 0,
           "kind": 0,
-          "min_size": 352,
+          "min_size": 432,
           "stride": 0
         },
         {
@@ -720,11 +777,11 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "4ffb48c5cd324513d774c859f819d4e6bcc697b758e5a5fb5fa770113416ce2c",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "ee4d7e8cb0702864f85ad97d53291b6edb03e75a9ba95ec2f52f41e14fa0b80e",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "image_fragment_main.glsl",
-      "spirv_sha256": "19454b644007e9b63f45b5729da887b66d0da5c44508cdc0a4ccb7e881d56a9d",
-      "glsl_sha256": "c980f6b820f373726936b06f5c99865cfe3cb80ea79c4332325910e5a42d06fc",
+      "spirv_sha256": "ae18906256766769d26f329f35640027f8665075793ce556fb79efad97219272",
+      "glsl_sha256": "6c365da099177819132f5560907c90b64561d2ba170fbe509094d1c47197f135",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -739,9 +796,9 @@
       "gl_resources": {
         "ubos": [
           {
-            "type": "_810",
+            "type": "_965",
             "name": "ImageParams",
-            "block_size": 352,
+            "block_size": 432,
             "set": 0,
             "binding": 0
           }
@@ -758,7 +815,7 @@
           "group": 0,
           "binding": 0,
           "kind": 0,
-          "min_size": 352,
+          "min_size": 432,
           "stride": 0
         },
         {
@@ -777,11 +834,11 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "4ffb48c5cd324513d774c859f819d4e6bcc697b758e5a5fb5fa770113416ce2c",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "ee4d7e8cb0702864f85ad97d53291b6edb03e75a9ba95ec2f52f41e14fa0b80e",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "image_unmasked_fragment_main.glsl",
-      "spirv_sha256": "b00d9b7f9ec420b87ee320b149907c5d11eaec884e4e56fdb4254a4a706c6aed",
-      "glsl_sha256": "ff3fe24739fa1977c6e318c68ccce17132055ce04672616a07a228b169ec2a17",
+      "spirv_sha256": "2bed5678d44e781aeb14d8709052f81954daf835f9583c118a7bf366291ebc26",
+      "glsl_sha256": "a452701c0ed7c2dcd05c58af98f13e89b5453d9dc8907e4b785664a7c3b2d249",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -796,9 +853,9 @@
       "gl_resources": {
         "ubos": [
           {
-            "type": "_810",
+            "type": "_965",
             "name": "ImageParams",
-            "block_size": 352,
+            "block_size": 432,
             "set": 0,
             "binding": 0
           }
@@ -813,9 +870,9 @@
       "bindings": [],
       "storage_layouts": {},
       "source_sha256": "d32be116f46978b2b50ab6c0568e9d9929aadec581e9df45b9f10f10ba1e4ad6",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "damage_clear_vertex_main.glsl",
-      "spirv_sha256": "7a3a453dc07ffacfc9ef2bdc944c21057d94ba3b65a68f640a054b442dd7539f",
+      "spirv_sha256": "9b8513951a054d0f12cd8e3fb8ab3d8f25dabd046104e5bbac28c1b180422e99",
       "glsl_sha256": "7351bc4b1739ba156b4468f57714feb4565e44dff760e693573d2cbd13002642",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -831,9 +888,9 @@
       "bindings": [],
       "storage_layouts": {},
       "source_sha256": "d32be116f46978b2b50ab6c0568e9d9929aadec581e9df45b9f10f10ba1e4ad6",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "damage_clear_fragment_main.glsl",
-      "spirv_sha256": "bfcefadf6d4da83f60a61bb3820077423753854055f2b717e33fc2e2e2c2cfea",
+      "spirv_sha256": "262f7396cdc7f6ca5f50bb3e121aa2f78ff57fc1b0483640737469e208ed54d4",
       "glsl_sha256": "45bca33e5f8d4cc4862d50052edad37413730329311707ebbf53a1538c8a25d1",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -866,9 +923,9 @@
         "IconInstanceData": 64
       },
       "source_sha256": "67b8e753150d0467ec170bc99b6d0af80b51dd29844f67a39ddda4e65eb23f67",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "icon_vertex_main.glsl",
-      "spirv_sha256": "9eb542c977bd67a997248836e9c5633e1690af035ded5da0af673613354d09d8",
+      "spirv_sha256": "dbdffb73924ffb47eb00e9d9ba6d81a163a2f74b37906778a69ed279502fad61",
       "glsl_sha256": "6f95067bfb4a093962d1b95116eac97716c989df252b27edf82b0cb13e0d9a6d",
       "first_instance_uniform": "zenit_first_instance",
       "texture_units": [],
@@ -932,9 +989,9 @@
         "IconInstanceData": 64
       },
       "source_sha256": "67b8e753150d0467ec170bc99b6d0af80b51dd29844f67a39ddda4e65eb23f67",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "icon_fragment_main.glsl",
-      "spirv_sha256": "79a14d6c9cb5c9ef297b94da3798a5eefa44b0872bb1cc0bb538b714833286f6",
+      "spirv_sha256": "a2012e6760cb25da6482b8634a2f84e123a386a0ae1e3baa46d9d5d1ca3d3c95",
       "glsl_sha256": "ac3407a78fcc8be73627bbeadb30256a2dd2bbe215cb749723114893748faa03",
       "first_instance_uniform": null,
       "texture_units": [
@@ -993,9 +1050,9 @@
         "GlyphInstance": 80
       },
       "source_sha256": "25cdc2cf8a3cc09ada8e5032c110216466402dd5b44b6e6fac0d5f05f25ff88e",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "text_vertex_main.glsl",
-      "spirv_sha256": "4b5065290926544213bf559a053659694c65d768cf29fe6a7268c9f5ad4bcc2d",
+      "spirv_sha256": "a1e4bda7a213ba2c2fdbf4d1e25b65eae78e3b9c97196c4006bc64b50426a41a",
       "glsl_sha256": "f96018b41aa075e9e1c9a0db91362bf2503a7274c6deb1a7b265f6f971773400",
       "first_instance_uniform": "zenit_first_instance",
       "texture_units": [],
@@ -1066,9 +1123,9 @@
         "GlyphInstance": 80
       },
       "source_sha256": "25cdc2cf8a3cc09ada8e5032c110216466402dd5b44b6e6fac0d5f05f25ff88e",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "text_fragment_main.glsl",
-      "spirv_sha256": "f07c5675a7502fc9dce6ddca7f299fe97096edf17c639dd440e4b76c0599c404",
+      "spirv_sha256": "34f6f5be6c18f69023e45ad79631a2118543fff8b7349944ba09428ab6199d80",
       "glsl_sha256": "d664eae1d9c4a82eb55f161fb4c5c7c41102904130b0bce9fe730120059c7544",
       "first_instance_uniform": null,
       "texture_units": [
@@ -1134,10 +1191,10 @@
       "storage_layouts": {
         "InstanceData": 176
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_tiled_rect_vertex_main.glsl",
-      "spirv_sha256": "9e057dcc40662b9a6ba5c5387c6e85673c802b9c8fe0f5321101dc0a2c82626d",
+      "spirv_sha256": "39c3c6cdf965be672737146ab86b5086b54823a2958ea4644dac3e5c81115be8",
       "glsl_sha256": "4424370569a1e6d46eb859297e79508b396e5719f6bd85d9d53bf8ef3447a85c",
       "first_instance_uniform": "zenit_first_instance",
       "texture_units": [],
@@ -1194,10 +1251,10 @@
         "InstanceData": 176,
         "ShadowParam": 32
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_vertex_main.glsl",
-      "spirv_sha256": "fb501c647e422dffd9b39d44087e35a118add617575b8d2c119e471486f31419",
+      "spirv_sha256": "961459fb321e8ccb401f5dbefca2cbd648c73fb7a3caa0396a449930d68c255e",
       "glsl_sha256": "c615fc22d6358ff6ec3d612f468a294d6e9b23e65cefa907576a170a42d75a94",
       "first_instance_uniform": "zenit_first_instance",
       "texture_units": [],
@@ -1262,11 +1319,79 @@
         "InstanceData": 176,
         "ShadowParam": 32
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_shadow_ring_vertex_main.glsl",
-      "spirv_sha256": "72da7910b97e885472e54dda4e7c28a14f2bb069d8f22f8314bf66d3cea2c117",
+      "spirv_sha256": "d19c09b1cbc1ddee4daa7712497f7ddcd8d7eb7a7e4d5504011e5048b3b7c725",
       "glsl_sha256": "7ca5304b53eb7e339a2b47bb0ed89c0bc6c66a6fffe72f14cba377d9eb208195",
+      "first_instance_uniform": "zenit_first_instance",
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_144",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_32",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          },
+          {
+            "type": "_191",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_shadow_gradient_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "InstanceData": 176,
+        "ShadowParam": 32
+      },
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_shadow_gradient_vertex_main.glsl",
+      "spirv_sha256": "a2bdb63c93d5eab8cf4484944a4efc7aa524eee800f1127eefef19de052efd42",
+      "glsl_sha256": "3aeb08d1d096e7bfff64004cd6ce5d6dcd77e9d385cb2408e49383d9d214f271",
       "first_instance_uniform": "zenit_first_instance",
       "texture_units": [],
       "gl_resources": {
@@ -1330,10 +1455,10 @@
         "InstanceData": 176,
         "ShadowParam": 32
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_dual_shadow_vertex_main.glsl",
-      "spirv_sha256": "ea14fac392d20bcd1b7ee598e49707954b46fc682911a4e1ff9b56408d4ad3ba",
+      "spirv_sha256": "89c3962f63c0e5e9193d54a4003d0688c7af6ca65078abe0d66dac42746bf97f",
       "glsl_sha256": "947a88c96321e7e78ee410516ec4f4e7ed018e90b09d2a3c3d86e453acf7b071",
       "first_instance_uniform": "zenit_first_instance",
       "texture_units": [],
@@ -1390,10 +1515,10 @@
       "storage_layouts": {
         "ShadowParam": 32
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_shadow_ring_fragment_main.glsl",
-      "spirv_sha256": "6cd5a29dc990a9a8dd5694fd24e618795f7b1f28d0ba5c534611793f49aab8ac",
+      "spirv_sha256": "4280a380a70d7779c32d69aa83f37f90adcd64d85ac87c01cd2aa48aabea66cc",
       "glsl_sha256": "2f31ecd5ca3a1df287d0ac3ec920522266cca1590fd1034ace5e4409363f369d",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -1421,6 +1546,90 @@
     },
     {
       "program": "sdf_primitives",
+      "name": "sdf_shadow_gradient_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "GradientStop": 32,
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_shadow_gradient_fragment_main.glsl",
+      "spirv_sha256": "b01320bd64fa3420f2bc08f1795e6b313c2da81920db650aa8488322bab73128",
+      "glsl_sha256": "89ba49a4432d3db5a50ba164abec1dd681eaa67008d1305c76ef8344a4f309a1",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1786",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_2442",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_63",
+            "name": "grad_stops",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 2
+          },
+          {
+            "type": "_2981",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
       "name": "sdf_dual_shadow_fragment_main",
       "stage": "fragment",
       "bindings": [
@@ -1433,10 +1642,10 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_dual_shadow_fragment_main.glsl",
-      "spirv_sha256": "7c5ba62adb6a16611935eb935e693bd3946d0d32108e2aebcf275e47eb25b760",
+      "spirv_sha256": "f1c99ee123d3782534e65887625837f46ba919872c95519716c42f8102aab1be",
       "glsl_sha256": "c3390e7bd93222a13b945b488d86d81ef3704c89bf92e60a0143fe68a7cd89fd",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -1492,10 +1701,10 @@
         "ShadowParam": 32,
         "InstanceData": 176
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_linear_x_fragment_main.glsl",
-      "spirv_sha256": "82d2416b2ada2b99ae5e8f7c82fe117212ab004d2153f5b2cd79da3ef8ff2b63",
+      "spirv_sha256": "466188ca75b96754a2e769805227811b5926bed0bf06cedc698fd24717cd9aaf",
       "glsl_sha256": "f1016a25abc7d48ed476a0468fca0cbd8f6c92534532c4743a32586b27193943",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -1576,10 +1785,10 @@
         "ShadowParam": 32,
         "InstanceData": 176
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_linear_y_fragment_main.glsl",
-      "spirv_sha256": "b8f3cf72a49cbc2a3fc3e3a9a39ac38c7af462b856e789432f8e14b2e545d88b",
+      "spirv_sha256": "290241d8333ce8f7a0082b214b5bbc2fd8a3e5923d50b75166fa300c96e38b25",
       "glsl_sha256": "bc1335ffacbf12586d8b36f78edea25926783039e6de26e5a27457b44128702a",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -1644,10 +1853,10 @@
       "storage_layouts": {
         "InstanceData": 176
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_inset_rect_fragment_main.glsl",
-      "spirv_sha256": "608b65f23644379d5d7992555bd64add094c53ca0fb08d45e12d45873d6c78f3",
+      "spirv_sha256": "2c3f3e6f0db21fa0b52c95de015ad61bc8b39d9955ea92defc8a1983133acf92",
       "glsl_sha256": "357f0742af145ffb1fed84d10c3fcc07f45903dba8f167a609afc7953cfd4a19",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -1712,10 +1921,10 @@
         "ShadowParam": 32,
         "InstanceData": 176
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_fragment_main.glsl",
-      "spirv_sha256": "af46396b8da8bc4045b8c922ddbbbf810dd6efd9c9185448e3280446dd9a5311",
+      "spirv_sha256": "4ccde3ed62b9ce19fd518a5c904d4e9d47ecf626487fa3eee80f6e67eec71616",
       "glsl_sha256": "4429dfcf51b34ddbfb275a14c622190dca9b6d49e05142f75ebb2637b64caa84",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -1788,10 +1997,10 @@
         "GradientStop": 32,
         "InstanceData": 176
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_body_fragment_main.glsl",
-      "spirv_sha256": "fd2f663bf54db0964fa4c7e4678d1a6547b88603e4f8e1378cad7b9928919320",
+      "spirv_sha256": "c112283b05ceb95d8525de83c5dfd1f02e8d3905b89ceba5237b8393534b4d99",
       "glsl_sha256": "c7f5ca10cbec1d51b0637d02ac6247d06814f549acbb795f6cd9af583dd47e63",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -1856,10 +2065,10 @@
         "ShadowParam": 32,
         "InstanceData": 176
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_outer_shadow_fragment_main.glsl",
-      "spirv_sha256": "e38ff9f756c87c8589ad03794334692936c3ec58ca09d06defdf3179f876401d",
+      "spirv_sha256": "af00dc4132e0f2796dd2d4c4c3ea527f863d35a0320b502e3be20000ceae13c8",
       "glsl_sha256": "dc8d694a4df319d2b694f3b631da36b4cc793fe636d97f9e8877637c93cecd46",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -1916,10 +2125,10 @@
       "storage_layouts": {
         "InstanceData": 176
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_inset_layer_fragment_main.glsl",
-      "spirv_sha256": "c5f6b468d3cb7420c16aae9389a7eb6d32cdb552b4e9c0c0b92837ad2af9aac4",
+      "spirv_sha256": "2f628abee8670df261da74f6034359db5f83a4e53f0108b841cbe2c4e2971147",
       "glsl_sha256": "8e352d749497cb19b32aa8942515660d609572c92e9fd3826aa26ad62ffdb608",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -1968,10 +2177,10 @@
       "storage_layouts": {
         "InstanceData": 176
       },
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_border_layer_fragment_main.glsl",
-      "spirv_sha256": "414e7163549d3f604b7c469a49c529f73ef4f4a148f26b9a92b6b702d546576d",
+      "spirv_sha256": "baee86dd391fb9c894740416c6cc46cdb2cc396179d7fd4011a5e84273106352",
       "glsl_sha256": "1e2e667eac6d89429b6c1eb2feff2e96b8a38e811632921cc5f9f4660a67e19d",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -2011,10 +2220,10 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_rounded_clip_rect_fragment_main.glsl",
-      "spirv_sha256": "fffcad5bda64fe36b00cf5e22d22e1d207894c011d6ab8befd1ffd38735c57a0",
+      "spirv_sha256": "661130c3a38c7faabec769bb695b73a7ec2926ae1155865b0d7676dcda7f7362",
       "glsl_sha256": "1984acd0feee9c8feef0a57c8aaae248a1c9022114eba8cda9052b97f8486bd3",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -2045,10 +2254,10 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_rect_fragment_main.glsl",
-      "spirv_sha256": "bcc114e06a6fc1b13c44b96ac429cb9d187662e9052bbd00fb2a310b879bd342",
+      "spirv_sha256": "58e63e13046dc18bb15610433e35288b23131f2b4db4fcb580646dd1fb53dc74",
       "glsl_sha256": "e2f69714938c911e73e917b7ccc68c78b1dd65556fc6aff9a4237223921f2822",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -2079,10 +2288,10 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_solid_fragment_main.glsl",
-      "spirv_sha256": "bedd9a928f75b6c55e0a2550ad73bbd4c6c99456fae3200a54cb15c63cd94aef",
+      "spirv_sha256": "e0d9b17d4adcdae7679210f5852713076afbf85d37e562e718393babcda7c66c",
       "glsl_sha256": "a67d1cd53b0f0e1719d46d6e63532941bfcaa3c5f5766305f3587fdc269bec0c",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -2113,10 +2322,10 @@
         }
       ],
       "storage_layouts": {},
-      "source_sha256": "e02199be78a7a3dd2911d70ba93b891759f675b95e9c3507ed8ca70e7435f180",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "486a47c4fd4a6a90f6ff2adb8e27d79b5c72d9e6fc96f795d9b98abeeac01859",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "sdf_plain_rect_fragment_main.glsl",
-      "spirv_sha256": "be7ce582862ef8740205cbc7e96393c13d1f79b51324da22f5e925837ceb663f",
+      "spirv_sha256": "ed4094831f96294da21a5bcbbaa3fbe94ca06a8caf318d6510c0d62492e3c1ea",
       "glsl_sha256": "2054a60ccff26d3095664f0a55853b95ff8198536e72d7df19de9edea7b81881",
       "first_instance_uniform": null,
       "texture_units": [],
@@ -2139,11 +2348,11 @@
       "stage": "vertex",
       "bindings": [],
       "storage_layouts": {},
-      "source_sha256": "a90696bfb7e92a108b69f313037fd705e5e6db4ff88a6152facac692101e2bd2",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "a796d82119c93b8af8088b1098d21653cd36607827a41ec2608543da18cbb06a",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "glass_vertex_main.glsl",
-      "spirv_sha256": "8cd83bb73facc14e1352ec3fdeb94bf5278d427ce82ddf132743a48553d53238",
-      "glsl_sha256": "54813f42f539f9e2901ef73e17861b6f8b4a885387a83a93c11a97aab5cc2b97",
+      "spirv_sha256": "a1238fbfde1a77e9b8433bd3f68472b17a6d0e314f259558b4cd7f9e6e201e27",
+      "glsl_sha256": "eb5b58d43495caae9057638d45b11563574514c7014208953b523143cc974bf5",
       "first_instance_uniform": null,
       "texture_units": [],
       "gl_resources": {
@@ -2160,7 +2369,7 @@
           "group": 0,
           "binding": 0,
           "kind": 0,
-          "min_size": 1664,
+          "min_size": 1728,
           "stride": 0
         },
         {
@@ -2216,11 +2425,11 @@
       "storage_layouts": {
         "float4": 16
       },
-      "source_sha256": "a90696bfb7e92a108b69f313037fd705e5e6db4ff88a6152facac692101e2bd2",
-      "compiler_sha256": "bb5bb31fad83ac2bf6695d93e55c058f59e1e2ec332a775bcf1740ff6af89b23",
+      "source_sha256": "a796d82119c93b8af8088b1098d21653cd36607827a41ec2608543da18cbb06a",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
       "source": "glass_fragment_main.glsl",
-      "spirv_sha256": "0bbc00a63f3e091a46b063521322698ae83474cfc6f55a8bee848c3dbe8b0874",
-      "glsl_sha256": "5990b6ec70833092c22d3496baf9eaeb1b94976c617eca94b9e6f8aebe100ef7",
+      "spirv_sha256": "83acfe7c006c46a4df962ff37e93d1a1650d3f98b3b8eea59d4f40f8b8a2b75e",
+      "glsl_sha256": "6d8174033f8bd2555a51e9cad1b45d6efc2dd255558d88392c6ccfe40805e3ee",
       "first_instance_uniform": null,
       "texture_units": [
         {
@@ -2233,6 +2442,14 @@
         },
         {
           "unit": 1,
+          "uniform": "SPIRV_Cross_Combinedcoarse_texsmp",
+          "texture_group": 1,
+          "texture_binding": 3,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        },
+        {
+          "unit": 2,
           "uniform": "SPIRV_Cross_Combinedsoft_texsmp",
           "texture_group": 1,
           "texture_binding": 2,
@@ -2240,7 +2457,7 @@
           "sampler_binding": 0
         },
         {
-          "unit": 2,
+          "unit": 3,
           "uniform": "SPIRV_Cross_Combinedsharp_texsmp",
           "texture_group": 1,
           "texture_binding": 1,
@@ -2248,18 +2465,10 @@
           "sampler_binding": 0
         },
         {
-          "unit": 3,
+          "unit": 4,
           "uniform": "SPIRV_Cross_Combinedalternate_main_texsmp",
           "texture_group": 1,
           "texture_binding": 4,
-          "sampler_group": 2,
-          "sampler_binding": 0
-        },
-        {
-          "unit": 4,
-          "uniform": "SPIRV_Cross_Combinedcoarse_texsmp",
-          "texture_group": 1,
-          "texture_binding": 3,
           "sampler_group": 2,
           "sampler_binding": 0
         }
@@ -2267,9 +2476,9 @@
       "gl_resources": {
         "ubos": [
           {
-            "type": "_1467",
+            "type": "_1475",
             "name": "GlassUniformsBuffer",
-            "block_size": 1664,
+            "block_size": 1728,
             "set": 0,
             "binding": 0
           }
@@ -2284,6 +2493,208 @@
             "binding": 1
           }
         ]
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_points_vs",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 144,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 0,
+          "min_size": 80,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 16
+        }
+      ],
+      "storage_layouts": {
+        "PlPoint": 16
+      },
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_points_vs.glsl",
+      "spirv_sha256": "ca239937aef8856f5221cb3dfa9c73ccb1e9553a1a2d2736fc30bca099f6e2a5",
+      "glsl_sha256": "d4dfc355b7fc39e5af4e19dbdfcb37d62ffdc4b8011cf76e55c3ab89c13f87c5",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_116",
+            "name": "PlLayerBlock",
+            "block_size": 144,
+            "set": 0,
+            "binding": 0
+          },
+          {
+            "type": "_316",
+            "name": "PlDrawBlock",
+            "block_size": 80,
+            "set": 0,
+            "binding": 1
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_485",
+            "name": "pl_points",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          }
+        ]
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_points_fs",
+      "stage": "fragment",
+      "bindings": [],
+      "storage_layouts": {},
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_points_fs.glsl",
+      "spirv_sha256": "308c99f1ab7b18f934d17b083a15350b82fde66ee2345e3bef195b074b2f9c15",
+      "glsl_sha256": "be44fbf7e18f5b86230cde64b698a6e040400c3b1a47fb39c336ac42bebc0c44",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_points_round_fs",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 0,
+          "min_size": 80,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_points_round_fs.glsl",
+      "spirv_sha256": "2944caee2e2724df511abb8a5d28ecd5bfe339864f6a61e72b7c431ceb049a49",
+      "glsl_sha256": "a98b4ce5fc1f7b7d3466ab89e9a032381f88bc22d880c590ab1d94f5ae1da6ff",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_54",
+            "name": "PlDrawBlock",
+            "block_size": 80,
+            "set": 0,
+            "binding": 1
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_arrows_vs",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 144,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 0,
+          "min_size": 80,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 16
+        }
+      ],
+      "storage_layouts": {
+        "PlPoint": 16
+      },
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_arrows_vs.glsl",
+      "spirv_sha256": "9b607e04efa5f96f5242d20d944cab5a70d272632aec8777a9f8067c18d1a1e9",
+      "glsl_sha256": "1b5cc10eccb0078a1840bdf2294ca1ef0ef501eff8d491975db4f4a6b5b871e0",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_117",
+            "name": "PlLayerBlock",
+            "block_size": 144,
+            "set": 0,
+            "binding": 0
+          },
+          {
+            "type": "_317",
+            "name": "PlDrawBlock",
+            "block_size": 80,
+            "set": 0,
+            "binding": 1
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_497",
+            "name": "pl_points",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          }
+        ]
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_arrows_fs",
+      "stage": "fragment",
+      "bindings": [],
+      "storage_layouts": {},
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_arrows_fs.glsl",
+      "spirv_sha256": "e6dac2c89624faecae1f8838b0fa6a2b0c3d7d850197ddc1962ce1bceb1a754e",
+      "glsl_sha256": "d66c11afb68c9db6a0a787027c34267d02aa5c2921c8b65e1f7a8732c1ab6814",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
       }
     }
   ],
@@ -2321,6 +2732,10 @@
       "gaussian_downsample_gamma"
     ],
     [
+      "kawase_vertex_main",
+      "gaussian_variable_gamma"
+    ],
+    [
       "blend_vertex_main",
       "blend_fragment_main"
     ],
@@ -2351,6 +2766,10 @@
     [
       "sdf_vertex_main",
       "sdf_shadow_ring_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_shadow_gradient_fragment_main"
     ],
     [
       "sdf_vertex_main",
@@ -2407,6 +2826,18 @@
     [
       "glass_vertex_main",
       "glass_fragment_main"
+    ],
+    [
+      "pl_points_vs",
+      "pl_points_fs"
+    ],
+    [
+      "pl_points_vs",
+      "pl_points_round_fs"
+    ],
+    [
+      "pl_arrows_vs",
+      "pl_arrows_fs"
     ],
     [
       "sdf_tiled_rect_vertex_main",

@@ -50,7 +50,7 @@ const Rig = struct {
         const root = try ui.box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } }, .{});
         cx.root = root;
         // A 100px clip viewport over a 300px column: translate_y on `content` is a scroll offset.
-        const clip = try ui.box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 }, .overflow_hidden = true }, .{});
+        const clip = try ui.box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 }, .overflow = .hidden }, .{});
         try root.appendChild(cx.allocator, clip);
         const content = try ui.box(cx, .{ .width = .{ .px = 200 }, .height = .{ .fit = .{} } }, .{});
         try clip.appendChild(cx.allocator, content);
@@ -106,7 +106,7 @@ const Rig = struct {
 test "hover: stationary pointer follows programmatically scrolled content in the next frame" {
     var rig = try Rig.init(0);
     defer rig.deinit();
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     try testing.expectEqual(@as(?usize, 0), rig.hovered());
     const moves_before = rig.log.moves;
 
@@ -126,7 +126,7 @@ test "hover: stationary pointer follows programmatically scrolled content in the
 test "hover: every frame of an animated scroll re-resolves once" {
     var rig = try Rig.init(0);
     defer rig.deinit();
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     // A momentum/spring scroll moves content a little every frame.
     var y: f32 = 0;
     var expected_hits: u64 = rig.reconcileHitTests();
@@ -150,7 +150,7 @@ test "hover: every frame of an animated scroll re-resolves once" {
 test "hover: layout shift and unmount under a stationary pointer re-resolve hover" {
     var rig = try Rig.init(0);
     defer rig.deinit();
-    rig.cx.handleMouseMove(50, 45);
+    rig.cx.handleMouseMoveEx(50, 45, .{});
     try testing.expectEqual(@as(?usize, 1), rig.hovered());
 
     // Content above grows: every row moves down by one row height.
@@ -176,7 +176,7 @@ test "hover: no hit test while the scene is unchanged" {
     const hits_before_move = rig.reconcileHitTests();
     // A pointer move resolves hover against the committed scene; the frame after it must not
     // re-resolve the same point again.
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     try rig.settle();
     try testing.expectEqual(hits_before_move, rig.reconcileHitTests());
     const hits = rig.reconcileHitTests();
@@ -189,10 +189,72 @@ test "hover: no hit test while the scene is unchanged" {
     try testing.expectEqual(@as(?usize, 0), rig.hovered());
 }
 
+test "hover: unchanged target after a render hook does not request a trailing frame" {
+    var rig = try Rig.init(0);
+    defer rig.deinit();
+    rig.cx.handleMouseMoveEx(50, 15, .{});
+    try rig.settle();
+    const Probe = struct {
+        row: *ui.Node,
+        fired: bool = false,
+        fn hook(node: *ui.Node) void {
+            const self: *@This() = @ptrCast(@alignCast(node.behavior.events.event_context.?));
+            if (self.fired) return;
+            self.fired = true;
+            self.row.style.width = .{ .px = 190 };
+            self.row.markLayoutDirty();
+        }
+    };
+    var probe: Probe = .{ .row = rig.rows[0] };
+    rig.cx.root.?.behavior.events.event_context = &probe;
+    rig.cx.root.?.meta.per_frame.hooks.before_render.main = Probe.hook;
+    const moves = rig.log.moves;
+    rig.cx.needs_redraw = true;
+    rig.frame();
+    try testing.expect(probe.fired);
+    try testing.expectEqual(@as(?usize, 0), rig.hovered());
+    try testing.expectEqual(@as(u32, 1), rig.log.enters[0]);
+    try testing.expectEqual(@as(u32, 0), rig.log.leaves[0]);
+    try testing.expectEqual(moves, rig.log.moves);
+    try testing.expect(!rig.cx.hasPendingSceneWork());
+    try testing.expect(!rig.cx.wantsFrame());
+}
+
+test "hover: a changed target in a render hook keeps its next-frame transition" {
+    var rig = try Rig.init(0);
+    defer rig.deinit();
+    rig.cx.handleMouseMoveEx(50, 45, .{});
+    try rig.settle();
+    try testing.expectEqual(@as(?usize, 1), rig.hovered());
+    const Probe = struct {
+        row: *ui.Node,
+        fired: bool = false,
+        fn hook(node: *ui.Node) void {
+            const self: *@This() = @ptrCast(@alignCast(node.behavior.events.event_context.?));
+            if (self.fired) return;
+            self.fired = true;
+            self.row.style.height = .{ .px = 60 };
+            self.row.markLayoutDirty();
+        }
+    };
+    var probe: Probe = .{ .row = rig.rows[0] };
+    rig.cx.root.?.behavior.events.event_context = &probe;
+    rig.cx.root.?.meta.per_frame.hooks.before_render.main = Probe.hook;
+    rig.cx.needs_redraw = true;
+    rig.frame();
+    try testing.expectEqual(@as(?usize, 1), rig.hovered());
+    try testing.expectEqual(@as(u32, 0), rig.log.leaves[1]);
+    try testing.expect(rig.cx.wantsFrame());
+    rig.frame();
+    try testing.expectEqual(@as(?usize, 0), rig.hovered());
+    try testing.expectEqual(@as(u32, 1), rig.log.leaves[1]);
+    try testing.expectEqual(@as(u32, 1), rig.log.enters[0]);
+}
+
 test "hover: pointer capture and an active press hold hover until the sequence ends" {
     var rig = try Rig.init(0);
     defer rig.deinit();
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     // Press without capture: AppKit tracking areas and browsers do not re-resolve hover mid-press.
     rig.cx.handleMouseDown(50, 15, .{});
     const hits = rig.reconcileHitTests();
@@ -202,7 +264,7 @@ test "hover: pointer capture and an active press hold hover until the sequence e
     try testing.expectEqual(hits, rig.reconcileHitTests());
     try testing.expectEqual(@as(u32, 0), rig.log.leaves[0]);
     // Release over the moved content: the deferred re-resolution lands in the next frame.
-    rig.cx.handleMouseUp(50, 15);
+    rig.cx.handleMouseUpEx(50, 15, .left, .{});
     try testing.expect(rig.cx.wantsFrame());
     try rig.settle();
     try testing.expectEqual(@as(?usize, 2), rig.hovered());
@@ -224,7 +286,7 @@ test "hover: pointer capture and an active press hold hover until the sequence e
     rig.scrollTo(30);
     try rig.settle();
     try testing.expectEqual(@as(?usize, 4), rig.hovered());
-    rig.cx.handleMouseUp(50, 15);
+    rig.cx.handleMouseUpEx(50, 15, .left, .{});
     try testing.expectEqual(@as(?usize, 1), rig.hovered());
     const hits_after_up = rig.reconcileHitTests();
     try rig.settle();
@@ -236,8 +298,8 @@ test "hover: pointer outside the window or after a platform leave is not re-reso
     var rig = try Rig.init(0);
     defer rig.deinit();
     // Outside the content area (a drag or release can report positions outside).
-    rig.cx.handleMouseMove(50, 15);
-    rig.cx.handleMouseMove(-10, -10);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
+    rig.cx.handleMouseMoveEx(-10, -10, .{});
     try testing.expectEqual(@as(?usize, null), rig.hovered());
     var hits = rig.reconcileHitTests();
     rig.scrollTo(60);
@@ -247,7 +309,7 @@ test "hover: pointer outside the window or after a platform leave is not re-reso
 
     // Platform leave (macOS tracking-area exit, Windows WM_MOUSELEAVE, Wayland
     // wl_pointer.leave): the last position is stale.
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     try testing.expectEqual(@as(?usize, 2), rig.hovered());
     rig.cx.handlePointerLeave();
     try testing.expectEqual(@as(?usize, null), rig.hovered());
@@ -266,7 +328,7 @@ test "hover: an inactive window keeps following content scrolled under the point
     // inactive windows scroll under the pointer. Activation must not freeze hover.
     var rig = try Rig.init(0);
     defer rig.deinit();
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     try testing.expectEqual(@as(?usize, 0), rig.hovered());
     rig.cx.window_active = false;
     try testing.expect(rig.cx.pointerLive());
@@ -279,7 +341,7 @@ test "hover: an inactive window keeps following content scrolled under the point
     try testing.expectEqual(@as(u32, 1), rig.log.leaves[0]);
     try testing.expectEqual(@as(u32, 1), rig.log.enters[2]);
     // A hover move in the inactive window is a hover move.
-    rig.cx.handleMouseMove(50, 95);
+    rig.cx.handleMouseMoveEx(50, 95, .{});
     try testing.expectEqual(@as(?usize, 5), rig.hovered());
     try rig.settle();
 }
@@ -287,7 +349,7 @@ test "hover: an inactive window keeps following content scrolled under the point
 test "hover: covered by another window, then uncovered under a resting pointer" {
     var rig = try Rig.init(0);
     defer rig.deinit();
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     try testing.expectEqual(@as(?usize, 0), rig.hovered());
     // Another window is ordered over the resting pointer: the platform reports a leave while the
     // position is unchanged and still inside the content.
@@ -302,7 +364,7 @@ test "hover: covered by another window, then uncovered under a resting pointer" 
     try testing.expectEqual(hits, rig.reconcileHitTests());
     // The window moves away: the platform re-delivers the unchanged position as a move, which
     // hovers what is under it now and resumes re-resolution.
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     try testing.expectEqual(@as(?usize, 1), rig.hovered());
     try testing.expectEqual(@as(u32, 1), rig.log.enters[1]);
     rig.scrollTo(60);
@@ -316,8 +378,8 @@ test "hover: windows reconcile independently" {
     defer a.deinit();
     var b = try Rig.init(1);
     defer b.deinit();
-    a.cx.handleMouseMove(50, 15);
-    b.cx.handleMouseMove(50, 15);
+    a.cx.handleMouseMoveEx(50, 15, .{});
+    b.cx.handleMouseMoveEx(50, 15, .{});
     const b_hits = b.reconcileHitTests();
     a.scrollTo(60);
     a.frame();
@@ -339,7 +401,7 @@ test "hover: a leave callback that moves content again converges" {
             r.scrollTo(90);
         }
     };
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     Bump.target = &rig;
     rig.rows[0].behavior.events.on_leave = ui.Cx.simpleHandler(Bump.onLeave, @ptrCast(&rig));
     rig.scrollTo(30);
@@ -352,7 +414,7 @@ test "hover: a leave callback that moves content again converges" {
 test "hover: a platform drag session over the window suspends re-resolution until it ends" {
     var rig = try Rig.init(0);
     defer rig.deinit();
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     // OS drag enters (kind 0) and moves (kind 1): no pointer motion is delivered meanwhile.
     rig.cx.handleDrag(50, 15, 0, "");
     rig.cx.handleDrag(50, 15, 1, "");
@@ -363,18 +425,65 @@ test "hover: a platform drag session over the window suspends re-resolution unti
     try testing.expectEqual(@as(?usize, 0), rig.hovered());
     // The session leaves the window (kind 2): the next pointer event re-establishes the position.
     rig.cx.handleDrag(50, 15, 2, "");
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     try testing.expectEqual(@as(?usize, 2), rig.hovered());
 }
 
 test "hover: a full hit-scene rebuild also re-resolves hover" {
     var rig = try Rig.init(0);
     defer rig.deinit();
-    rig.cx.handleMouseMove(50, 15);
+    rig.cx.handleMouseMoveEx(50, 15, .{});
     // A structural change that forces the full (not partial) index rebuild path. (The partial
     // path bumps the epoch separately; disabling the bump in HitRuntime.clear fails only this.)
     rig.scrollTo(60);
     rig.content.markRuntimeIndexFullRebuild();
     rig.frame();
     try testing.expectEqual(@as(?usize, 2), rig.hovered());
+}
+
+test "hover: a missed hit keeps hover only while the pointer is inside the node's window rect" {
+    const cx = try ui.Cx.init(testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 200);
+    try cx.setTestFrameStep(16);
+    // The target sits inside an offset parent: its layout rect (0, 0, 40, 20) is not where it is
+    // in the window (100, 60, 40, 20). Nothing else here is a hit target.
+    const root = try ui.box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 200 }, .padding = .{ .left = 100, .top = 60 } }, .{});
+    cx.root = root;
+    const holder = try ui.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .{});
+    try root.appendChild(cx.allocator, holder);
+    const target = try ui.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .{});
+    const Probe = struct {
+        fn onEvent(_: ui.Event, _: ?*anyopaque) ui.EventResult {
+            return .ignored;
+        }
+    };
+    target.behavior.events.on_event = Probe.onEvent;
+    try holder.appendChild(cx.allocator, target);
+    for (0..3) |_| {
+        cx.advanceFrameClock();
+        cx.layout();
+        _ = cx.render();
+    }
+    try testing.expectEqual(@as(f32, 100), target.globalRect().x);
+    try testing.expectEqual(@as(f32, 0), target.rectFromWorldOrFallback().x);
+
+    cx.handleMouseMoveEx(110, 65, .{});
+    try testing.expect(cx.hovered_node == target);
+    // A real leave to a point that happens to lie inside the parent-relative rect: hover ends.
+    cx.handleMouseMoveEx(5, 5, .{});
+    try testing.expect(cx.hovered_node == null);
+
+    // A miss at a point still inside the node in the window (its hit proxy is gone for now): kept.
+    cx.handleMouseMoveEx(110, 65, .{});
+    try testing.expect(cx.hovered_node == target);
+    target.setHitTestVisible(false);
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    cx.handleMouseMoveEx(112, 66, .{});
+    try testing.expect(cx.hovered_node == target);
+    // And released once the pointer is outside it.
+    cx.handleMouseMoveEx(200, 150, .{});
+    try testing.expect(cx.hovered_node == null);
 }

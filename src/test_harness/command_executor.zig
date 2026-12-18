@@ -13,6 +13,7 @@ const command_queue = @import("command_queue.zig");
 const CommandQueue = command_queue.CommandQueue;
 const TestCommand = command_queue.TestCommand;
 const tree_serializer = @import("tree_serializer.zig");
+const ui_tree_serializer = @import("ui_tree_serializer.zig");
 const JsonWriter = @import("json_writer.zig").JsonWriter;
 
 // Bounded observation on the UI thread. Keep IDs, never pointers to removable nodes.
@@ -180,6 +181,13 @@ pub const FrameStatsSnapshot = struct {
     retained_hits: u32 = 0,
     retained_misses: u32 = 0,
     retained_partial_repaints: u32 = 0,
+    /// Anchor-transition picture textures (cumulative): frames whose cached texture was reused
+    /// (composite only), rasterized (first frame / content changed), or not cacheable (drawn
+    /// from its commands every frame); and genie mesh cells drawn.
+    transition_texture_hits: u64 = 0,
+    transition_texture_rasters: u64 = 0,
+    transition_texture_uncached: u64 = 0,
+    genie_mesh_cells: u64 = 0,
     /// Cumulative count of complete offscreen texture pool acquire failures. > 0 = silent
     /// degradation appeared on screen (blur fewer levels / composite layer not drawn),
     /// direct indicator of 'multiple glass islands flickering together'.
@@ -246,6 +254,9 @@ pub const FrameStatsSnapshot = struct {
     /// Previous frame total time.
     total_frame_us: u64 = 0,
     stage_totals: ?StageTotals = null,
+    /// Work counters of the harness-bound window (`cx.work_counters.report()`): deterministic
+    /// per-frame work since the last /stats/reset. null = the host does not publish them.
+    work: ?ui.devtools.work_counters.Sampler.Report = null,
 
     // **Cross-frame P95** (gate assertion anti-noise statistic; ~120 recent render frames):
     gpu_p95_us: u64 = 0,
@@ -279,6 +290,26 @@ pub fn setCommandBoundaryCallbacks(begin: ?*const fn () void, end: ?*const fn ()
     command_begin = begin;
     command_end = end;
 }
+
+/// Told about each injected discrete input just before it runs, with a name like the platform
+/// event the runtime traces for input latency. Harness input
+/// calls the Cx directly and never passes the runtime's event dispatch, so without this a
+/// background run has no input records to measure.
+var input_observer: ?*const fn (kind: []const u8) void = null;
+pub fn setInputObserver(observer: ?*const fn (kind: []const u8) void) void {
+    input_observer = observer;
+}
+
+fn inputKind(cmd: TestCommand) ?[]const u8 {
+    return switch (cmd) {
+        .click, .click_test_id, .mouse_down, .mouse_up => "harness_mouse_button",
+        .key_down, .key_up => "harness_key",
+        .text_input => "harness_text_input",
+        .ime_commit => "harness_ime_commit",
+        .scroll => "harness_mouse_wheel",
+        else => null,
+    };
+}
 var g_capture_screenshot_fn: ?CaptureScreenshotFn = null;
 var g_start_recording_fn: ?StartRecordingFn = null;
 var g_recording_status_fn: ?RecordingStateFn = null;
@@ -290,6 +321,12 @@ pub const WindowCommandFn = *const fn (command_queue.WindowCommand) ?command_que
 var g_window_command_fn: ?WindowCommandFn = null;
 pub fn setWindowCommandFn(f: WindowCommandFn) void {
     g_window_command_fn = f;
+}
+pub const UiJsonMeta = ui_tree_serializer.RuntimeInfo;
+pub const GetUiJsonMetaFn = *const fn () UiJsonMeta;
+var g_get_ui_json_meta_fn: ?GetUiJsonMetaFn = null;
+pub fn setUiJsonMetaFn(f: GetUiJsonMetaFn) void {
+    g_get_ui_json_meta_fn = f;
 }
 var g_quit_app_fn: ?*const fn () bool = null;
 pub fn setQuitAppFn(f: *const fn () bool) void {
@@ -431,6 +468,16 @@ fn writeTrackSamples(w: *std.Io.Writer, samples: []const TrackSample, truncated:
     try w.writeAll("]}");
 }
 
+/// Bring layout and paint-derived state (rects, hit index, a11y) up to date
+/// for a query or a harness mutation. This paint is never presented, so it
+/// cannot satisfy a redraw request: one pending before it still asks the host
+/// for a frame (a click before a query, a scroll command's own request).
+fn flushUnpresented(ctx: *ui.Cx) void {
+    const pending = ctx.needs_redraw;
+    _ = ctx.render();
+    if (pending) ctx.needs_redraw = true;
+}
+
 test "逐帧追踪：样本序列化带 truncated 标记，缓冲写不下时返回错误而不是半截 JSON" {
     const samples = [_]TrackSample{
         .{ .t_ms = 0, .x = 1, .y = 2, .w = 3, .h = 4, .found = true },
@@ -521,6 +568,7 @@ fn pumpStream(queue: *CommandQueue) void {
         const forward = (s.sent / span) % 2 == 0;
         const in_span = s.sent % span;
         const phase: ui.events.ScrollPhase = if (!s.spec.phased) .none else if (in_span == 0) .began else .changed;
+        if (input_observer) |observe| observe("harness_mouse_wheel");
         ctx.handleScroll(.{ .x = s.spec.x, .y = s.spec.y, .dx = 0, .dy = if (forward) s.spec.step else -s.spec.step, .phase = phase });
         if (s.spec.phased and (in_span + 1 == span or s.sent + 1 == s.spec.count)) {
             ctx.handleScroll(.{ .x = s.spec.x, .y = s.spec.y, .dx = 0, .dy = 0, .phase = .ended });
@@ -543,10 +591,14 @@ pub fn drainCommandsRequestFrame(queue: *CommandQueue) bool {
             const end = command_end;
             if (command_begin) |begin| begin();
             defer if (end) |finish| finish();
+            if (input_observer) |observe| if (inputKind(cmd)) |kind| observe(kind);
             break :blk executeCommand(queue, cmd);
         };
         if (handled) {
             queue.signalDone();
+            // The callback may already have told the host to exit. Keep the
+            // main loop alive until File RPC completes its response write.
+            if (cmd == .quit_app_after_reply) queue.waitForQuitReply();
         }
     }
     return request_frame;
@@ -559,6 +611,8 @@ fn commandRequestsFrame(cmd: TestCommand) bool {
         .health,
         .windows,
         .query_tree,
+        .query_tree_scoped,
+        .query_ui_json,
         .query_selector,
         .get_focused,
         .screen_pos,
@@ -568,6 +622,7 @@ fn commandRequestsFrame(cmd: TestCommand) bool {
         .reset_timing,
         .console_query,
         .quit_app,
+        .quit_app_after_reply,
         => false,
         // A wheel event requests a frame through what it changes (Cx.handleScroll), as a
         // platform wheel event does: a wheel against a pinned end renders nothing.
@@ -602,6 +657,8 @@ fn setScreenshotError(queue: *CommandQueue, code: []const u8) void {
 }
 
 fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
+    // Release any previous heap-backed response before a command writes inline into result.buf.
+    queue.result.clearHeap();
     var cmd = cmd_in;
     defer {
         switch (cmd) {
@@ -629,10 +686,10 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
                 // breaks.
                 for (0..c.count) |_| {
                     if (ctx.close_requested) break;
-                    ctx.handleMouseDown(c.x, c.y, c.modifiers());
+                    ctx.handleMouseDownEx(c.x, c.y, c.button, c.modifiers());
                     if (ctx.close_requested) break;
                     ctx.updateAutomationCursor(c.x, c.y, true);
-                    ctx.handleMouseUpEx(c.x, c.y, .left, c.modifiers());
+                    ctx.handleMouseUpEx(c.x, c.y, c.button, c.modifiers());
                     ctx.updateAutomationCursor(c.x, c.y, false);
                 }
                 queue.result.setJson("{\"ok\":true}");
@@ -679,7 +736,7 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
                         if (!ctx.close_requested) ctx.handleMouseDown(x, y, .{});
                         if (!ctx.close_requested) {
                             ctx.updateAutomationCursor(x, y, true);
-                            ctx.handleMouseUp(x, y);
+                            ctx.handleMouseUpEx(x, y, .left, .{});
                             ctx.updateAutomationCursor(x, y, false);
                         }
                         var buf: [256]u8 = undefined;
@@ -718,7 +775,7 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
         },
         .mouse_down => |c| {
             if (getCtx()) |ctx| {
-                ctx.handleMouseDown(c.x, c.y, c.modifiers());
+                ctx.handleMouseDownEx(c.x, c.y, c.button, c.modifiers());
                 ctx.updateAutomationCursor(c.x, c.y, true);
                 queue.result.setJson("{\"ok\":true}");
             } else {
@@ -759,7 +816,7 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
             if (getCtx()) |ctx| {
                 // Must use Ex with modifiers: handleMouseUp hardcodes `.{}`, e2e can never cover
                 // 'modifiers on up' path (mouse_up modifiers=false bug hidden this way).
-                ctx.handleMouseUpEx(c.x, c.y, .left, c.modifiers());
+                ctx.handleMouseUpEx(c.x, c.y, c.button, c.modifiers());
                 ctx.updateAutomationCursor(c.x, c.y, false);
                 queue.result.setJson("{\"ok\":true}");
             } else {
@@ -870,7 +927,7 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
             if (getCtx()) |ctx| {
                 // Force frame flush: preceding mutating commands (imeCommit / text_input /
                 // key_down) complete before_render hook + layout, rect/world up-to-date.
-                _ = ctx.render();
+                flushUnpresented(ctx);
                 if (ctx.root) |root| {
                     // Write direct to result buffer (no 128KB stack intermediate then truncate);
                     // fail explicit if doesn't fit, never return partial JSON.
@@ -888,9 +945,101 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
             }
             return true;
         },
+        .query_tree_scoped => |payload| {
+            if (getCtx()) |ctx| {
+                flushUnpresented(ctx);
+                if (ctx.root) |root| {
+                    const id = payload.root.getText();
+                    const json = tree_serializer.serializeTreeQuery(root, &ctx.overlay_stack, .{
+                        .root_test_id = if (id.len == 0) null else id,
+                        .visible_only = payload.visible_only,
+                    }, &queue.result.buf) catch |err| {
+                        queue.result.setError(switch (err) {
+                            error.TreeTooLarge => "tree too large for RESULT_BUF_SIZE",
+                            error.NotFound => "tree root test_id not found",
+                        });
+                        return true;
+                    };
+                    queue.result.len = json.len;
+                    queue.result.success = true;
+                } else {
+                    queue.result.setError("no root");
+                }
+            } else {
+                queue.result.setError("no context");
+            }
+            return true;
+        },
+        .query_ui_json => |payload| {
+            if (getCtx()) |ctx| {
+                flushUnpresented(ctx);
+                const root_id = payload.root.getText();
+                const meta: ui_tree_serializer.RuntimeInfo = if (g_get_ui_json_meta_fn) |f| f() else .{};
+                var out = ui_tree_serializer.serializeUITree(queue.allocator, ctx, meta, .{
+                    .root_test_id = if (root_id.len == 0) null else root_id,
+                    .visible_only = payload.visible_only,
+                    .flatten = payload.flatten,
+                }) catch |err| {
+                    queue.result.setError(switch (err) {
+                        error.NoRoot => "no root",
+                        error.NotFound => "ui_json root test_id not found",
+                        error.EmptyTree => "ui_json root is empty or hidden",
+                        error.OutOfMemory => "ui_json out of memory",
+                    });
+                    return true;
+                };
+                const out_path = payload.path.getPath();
+                if (out_path.len > 0) {
+                    defer out.deinit(queue.allocator);
+                    std.Io.Dir.cwd().writeFile(queue.io, .{
+                        .sub_path = out_path,
+                        .data = out.json,
+                    }) catch {
+                        queue.result.setError("failed to write ui_json file");
+                        return true;
+                    };
+                    var meta_jw = ui_tree_serializer.DynJsonWriter.init(queue.allocator);
+                    defer meta_jw.deinit();
+                    const wrote_ok = blk: {
+                        meta_jw.beginObject() catch break :blk false;
+                        meta_jw.key("ok") catch break :blk false;
+                        meta_jw.boolValue(true) catch break :blk false;
+                        meta_jw.key("path") catch break :blk false;
+                        meta_jw.stringValue(out_path) catch break :blk false;
+                        meta_jw.key("bytes") catch break :blk false;
+                        meta_jw.intValue(out.json.len) catch break :blk false;
+                        meta_jw.key("stats") catch break :blk false;
+                        ui_tree_serializer.writeStatsJson(&meta_jw, out.stats) catch break :blk false;
+                        meta_jw.endObject() catch break :blk false;
+                        break :blk true;
+                    };
+                    if (!wrote_ok) {
+                        queue.result.setError("ui_json out of memory");
+                        return true;
+                    }
+                    queue.result.setJson(meta_jw.buf.items);
+                    return true;
+                }
+                const max_inline_wire: usize = 32 * 1024 * 1024;
+                if (out.json.len > max_inline_wire) {
+                    out.deinit(queue.allocator);
+                    queue.result.setError("ui_json exceeds 32MB inline limit; pass path to write to disk");
+                    return true;
+                }
+                if (out.json.len <= queue.result.buf.len) {
+                    defer out.deinit(queue.allocator);
+                    queue.result.setJson(out.json);
+                } else {
+                    queue.result.setOwnedHeap(queue.allocator, out.json);
+                }
+            } else {
+                queue.result.setError("no context");
+            }
+            return true;
+        },
         .query_selector => |payload| {
             if (getCtx()) |ctx| {
-                _ = ctx.render();
+                flushUnpresented(ctx);
                 if (ctx.root) |root| {
                     const json = tree_serializer.queryByTestId(root, &ctx.overlay_stack, payload.getText(), &queue.result.buf) catch {
                         queue.result.setError("query result too large for RESULT_BUF_SIZE");
@@ -910,8 +1059,8 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
             if (g_get_frame_stats_fn) |f| {
                 const st = f();
                 // 16 numeric fields, 512B insufficient (JsonWriter silent truncate produces invalid
-                // JSON, client sees parse error not clear failure).
-                var buf: [8192]u8 = undefined;
+                // JSON, client sees parse error not clear failure). `work` adds six counter sets.
+                var buf: [16384]u8 = undefined;
                 var jw = JsonWriter.init(&buf);
                 jw.beginObject();
                 jw.key("retained_hits");
@@ -920,6 +1069,10 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
                 jw.numberValue(@intCast(st.retained_misses));
                 jw.key("retained_partial_repaints");
                 jw.numberValue(@intCast(st.retained_partial_repaints));
+                inline for (.{ "transition_texture_hits", "transition_texture_rasters", "transition_texture_uncached", "genie_mesh_cells" }) |field| {
+                    jw.key(field);
+                    jw.numberValue(@intCast(@field(st, field)));
+                }
                 jw.key("offscreen_pool_exhausted");
                 jw.numberValue(@intCast(st.offscreen_pool_exhausted));
                 jw.key("text_uniform_overflow");
@@ -974,8 +1127,25 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
                     jw.numberValue(@intCast(ps.max_frames));
                     jw.endObject();
                 } else jw.nullValue();
+                // System Liquid Glass tint amount the glass resolves with (macOS 27 NSGlassTintAmount,
+                // pinned per run by the e2e runner); null = this OS has no such setting, so the glass
+                // keeps its fixed (macOS 26.4) coating. Glass assertions pick their native baseline by it.
+                jw.key("glass_tint_amount");
+                if (ui.a11y.preferences.glassTintAmount()) |amount| jw.floatValue(amount) else jw.nullValue();
                 // Hover state: nearest test_id on the hovered path and stationary-pointer
                 // re-resolution counters (core/cx_hover.zig).
+                // Anchor transitions (ui.fx.anchor_transition.flight_stats, cumulative; subtree
+                // counters with ZENIT_ANCHOR_FLIGHT_PROBE=1).
+                jw.key("anchor_flight");
+                {
+                    const fs = ui.fx.anchor_transition.flight_stats;
+                    jw.beginObject();
+                    inline for (@import("zenit_reflection").fields(@TypeOf(fs))) |field| {
+                        jw.key(field.name);
+                        jw.numberValue(@intCast(@field(fs, field.name)));
+                    }
+                    jw.endObject();
+                }
                 jw.key("hover");
                 if (getCtx()) |ctx| {
                     jw.beginObject();
@@ -983,7 +1153,7 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
                     var hovered_test_id: ?[]const u8 = null;
                     var cur = ctx.hovered_node;
                     while (cur) |n| : (cur = n.parent) {
-                        if (n.meta.ownership.meta.test_id) |tid| {
+                        if (n.testId()) |tid| {
                             hovered_test_id = tid;
                             break;
                         }
@@ -1055,6 +1225,8 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
                 jw.numberValue(@intCast(st.gpu_timing_pending_queries));
                 jw.key("gpu_timing_query_supported");
                 if (st.gpu_timing_query_supported) |supported| jw.booleanValue(supported) else jw.nullValue();
+                jw.key("work");
+                if (st.work) |w| writeWorkReport(&jw, w) else jw.nullValue();
                 jw.endObject();
                 if (jw.hasOverflowed()) queue.result.setError("frame_stats JSON exceeds its buffer") else queue.result.setJson(jw.getWritten());
             } else {
@@ -1423,11 +1595,11 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
                     jw.numberValue(@intCast(focused.id));
                     jw.key("tag");
                     jw.stringValue(@tagName(focused.tag));
-                    if (focused.meta.ownership.meta.test_id) |tid| {
+                    if (focused.testId()) |tid| {
                         jw.key("test_id");
                         jw.stringValue(tid);
                     }
-                    if (focused.meta.ownership.meta.component_name) |cn| {
+                    if (focused.component_name) |cn| {
                         jw.key("component");
                         jw.stringValue(cn);
                     }
@@ -1448,7 +1620,7 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
         },
         .screen_pos => |payload| {
             if (getCtx()) |ctx| {
-                _ = ctx.render();
+                flushUnpresented(ctx);
                 if (ctx.root) |root| {
                     if (tree_serializer.findByTestId(root, payload.getText())) |node| {
                         scrollNodeIntoView(ctx, node, false);
@@ -1487,7 +1659,7 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
         .input_state => |payload| {
             // Query input/textarea internal state (event_context is *TextInputState).
             if (getCtx()) |ctx| {
-                _ = ctx.render();
+                flushUnpresented(ctx);
                 if (ctx.root) |root| {
                     if (tree_serializer.findByTestId(root, payload.getText())) |node| {
                         // Find input_container with inputEventHandler in wrapper subtree.
@@ -1712,7 +1884,7 @@ fn executeCommand(queue: *CommandQueue, cmd_in: TestCommand) bool {
             } else queue.result.setError("native window operations unsupported");
             return true;
         },
-        .quit_app => {
+        .quit_app, .quit_app_after_reply => {
             if (g_quit_app_fn) |f| {
                 queue.result.setJson(if (f()) "{\"ok\":true}" else "{\"ok\":false}");
             } else queue.result.setError("quit callback unavailable");
@@ -1860,7 +2032,7 @@ fn scrollNodeIntoView(ctx: *Cx, node: *Node, align_top: bool) void {
         content.markRenderDirty();
         ctx.needs_redraw = true;
         ctx.layout();
-        _ = ctx.render();
+        flushUnpresented(ctx);
     }
 }
 
@@ -1880,6 +2052,8 @@ fn parseKeyName(name: []const u8) KeyCode {
     if (std.mem.eql(u8, name, "down")) return .down;
     if (std.mem.eql(u8, name, "home")) return .home;
     if (std.mem.eql(u8, name, "end")) return .end;
+    // Any other KeyCode tag (f1..f12, page_up, forward_delete, ...) by name.
+    if (std.meta.stringToEnum(KeyCode, name)) |code| return code;
     // Character key.
     if (name.len == 1) {
         const c = name[0];
@@ -1981,7 +2155,7 @@ test "test-id click rejects an occluding sibling without dispatching to it" {
     cx.root = root;
     const target = try ui.box(cx, .{ .position = .absolute, .width = .{ .px = 100 }, .height = .{ .px = 40 } }, .{});
     const cover = try ui.box(cx, .{ .position = .absolute, .width = .{ .px = 100 }, .height = .{ .px = 40 } }, .{});
-    target.meta.ownership.meta.test_id = "covered-control";
+    target.setTestId("covered-control");
     var target_clicked = false;
     var cover_clicked = false;
     const Callback = struct {
@@ -2014,6 +2188,105 @@ test "test-id click rejects an occluding sibling without dispatching to it" {
     try std.testing.expect(target_clicked and !cover_clicked);
 }
 
+test "harness queries leave the host's pending frame request in place" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setWindowMetrics(200, 200, 1);
+    const root = try ui.box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } }, .{});
+    cx.root = root;
+    root.setTestId("query-root");
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(!cx.wantsFrame());
+    g_console_test_ctx = cx;
+    setGetCtxFn(getConsoleTestCtx);
+    defer {
+        g_console_test_ctx = null;
+        setGetCtxFn(getNoTestCtx);
+    }
+    var payload = command_queue.TestIdPayload{ .len = "query-root".len };
+    @memcpy(payload.buf[0..payload.len], "query-root");
+    var text = try command_queue.TextPayload.initFromText(std.testing.allocator, "query-root");
+    defer text.deinit(std.testing.allocator);
+    var queue = CommandQueue{ .io = std.testing.io, .allocator = std.testing.allocator };
+    // A click (or any event) asks the host for a frame; a query that flushes
+    // state before the host paints must not consume that request.
+    cx.requestRedraw();
+    try std.testing.expect(executeCommand(&queue, .{ .query_selector = text }));
+    try std.testing.expect(queue.result.success);
+    try std.testing.expect(cx.wantsFrame());
+    try std.testing.expect(executeCommand(&queue, .{ .screen_pos = payload }));
+    try std.testing.expect(cx.wantsFrame());
+    // Without a pending request the flush leaves the host idle.
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(!cx.wantsFrame());
+    try std.testing.expect(executeCommand(&queue, .{ .query_selector = text }));
+    try std.testing.expect(!cx.wantsFrame());
+}
+
+test "key names resolve function and editing keys through KeyCode" {
+    try std.testing.expectEqual(KeyCode.f1, parseKeyName("f1"));
+    try std.testing.expectEqual(KeyCode.f12, parseKeyName("f12"));
+    try std.testing.expectEqual(KeyCode.page_up, parseKeyName("page_up"));
+    try std.testing.expectEqual(KeyCode.page_down, parseKeyName("page_down"));
+    try std.testing.expectEqual(KeyCode.forward_delete, parseKeyName("forward_delete"));
+    try std.testing.expectEqual(KeyCode.insert, parseKeyName("insert"));
+    // Existing aliases keep their meaning.
+    try std.testing.expectEqual(KeyCode.delete, parseKeyName("backspace"));
+    try std.testing.expectEqual(KeyCode.@"return", parseKeyName("enter"));
+    try std.testing.expectEqual(KeyCode.a, parseKeyName("a"));
+    try std.testing.expectEqual(KeyCode.unknown, parseKeyName("no_such_key"));
+}
+
+test "mouse commands dispatch the requested button on down, up and click" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setWindowMetrics(200, 200, 1);
+    const root = try ui.box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } }, .{});
+    cx.root = root;
+    const Seen = struct {
+        down: ?ui.events.MouseButton = null,
+        up: ?ui.events.MouseButton = null,
+        downs: u32 = 0,
+        fn onEvent(event: ui.events.Event, context: ?*anyopaque) ui.events.EventResult {
+            const seen: *@This() = @ptrCast(@alignCast(context.?));
+            switch (event) {
+                .mouse_down => |e| {
+                    seen.down = e.button;
+                    seen.downs += 1;
+                },
+                .mouse_up => |e| seen.up = e.button,
+                else => {},
+            }
+            return .ignored;
+        }
+    };
+    var seen: Seen = .{};
+    root.behavior.events.event_context = &seen;
+    root.behavior.events.on_event = Seen.onEvent;
+    cx.layout();
+    _ = cx.render();
+    g_console_test_ctx = cx;
+    setGetCtxFn(getConsoleTestCtx);
+    defer {
+        g_console_test_ctx = null;
+        setGetCtxFn(getNoTestCtx);
+    }
+    var queue = CommandQueue{ .io = std.testing.io, .allocator = std.testing.allocator };
+    try std.testing.expect(executeCommand(&queue, .{ .mouse_down = .{ .x = 10, .y = 10, .button = .right } }));
+    try std.testing.expectEqual(ui.events.MouseButton.right, seen.down.?);
+    try std.testing.expect(executeCommand(&queue, .{ .mouse_up = .{ .x = 10, .y = 10, .button = .right } }));
+    try std.testing.expectEqual(ui.events.MouseButton.right, seen.up.?);
+    seen = .{};
+    try std.testing.expect(executeCommand(&queue, .{ .click = .{ .x = 10, .y = 10, .button = .middle } }));
+    try std.testing.expectEqual(ui.events.MouseButton.middle, seen.down.?);
+    try std.testing.expectEqual(ui.events.MouseButton.middle, seen.up.?);
+    try std.testing.expectEqual(@as(u32, 1), seen.downs);
+}
+
 test "recording state serialization exposes cadence and artifact metadata" {
     var queue: CommandQueue = .{ .io = std.testing.io };
     var state: RecordingState = .{
@@ -2043,7 +2316,7 @@ test "submitted frame observation is bounded, window-specific and stops on read"
     var other = try Cx.init(std.testing.allocator, std.testing.io);
     defer other.deinit();
     const root = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } }, .{});
-    root.meta.ownership.meta.test_id = "observed";
+    root.setTestId("observed");
     cx.root = root;
     cx.layout();
     g_console_test_ctx = cx;
@@ -2067,7 +2340,7 @@ test "submitted frame observation is bounded, window-specific and stops on read"
     try std.testing.expectEqual(@as(usize, 128), frame_count);
     try std.testing.expect(frame_overflow);
     // Removing the ID must be detected without dereferencing a saved node.
-    root.meta.ownership.meta.test_id = "replaced";
+    root.setTestId("replaced");
     observeSubmittedFrame(cx);
     try std.testing.expectEqual(@as(usize, 1), frame_missing);
     var queue = CommandQueue{ .io = std.testing.io, .allocator = std.testing.allocator };
@@ -2078,7 +2351,7 @@ test "submitted frame observation is bounded, window-specific and stops on read"
     try std.testing.expectEqual(@as(usize, 128), parsed.value.object.get("frames").?.array.items.len);
     try std.testing.expect(parsed.value.object.get("overflow").?.bool);
     try std.testing.expect(frame_target == null);
-    root.meta.ownership.meta.test_id = "observed";
+    root.setTestId("observed");
     observeSubmittedFrame(cx);
     try std.testing.expectEqual(@as(usize, 128), frame_count);
 }
@@ -2089,7 +2362,7 @@ test "frame Escape action fires once on visible entrance and ignores other windo
     const other = try Cx.init(std.testing.allocator, std.testing.io);
     defer other.deinit();
     const root = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } }, .{});
-    root.meta.ownership.meta.test_id = "action-target";
+    root.setTestId("action-target");
     cx.root = root;
     cx.layout();
     g_console_test_ctx = cx;
@@ -2230,7 +2503,7 @@ test "timed capture reads one submitted frame after deadline and disarms on read
     const cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     const root = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } }, .{});
-    root.meta.ownership.meta.test_id = "sample";
+    root.setTestId("sample");
     cx.root = root;
     cx.layout();
     g_console_test_ctx = cx;
@@ -2287,6 +2560,80 @@ test "timed capture reads one submitted frame after deadline and disarms on read
     try std.testing.expect(frame_capture_path == null);
 }
 
+/// `/stats` `work`: scope, frames, window, then one object per statistic keyed by counter name
+/// (src/trace/work_counters.zig). The counters are process-wide: with several windows a
+/// frame value includes the other windows' work.
+fn writeWorkReport(jw: *JsonWriter, report: ui.devtools.work_counters.Sampler.Report) void {
+    jw.beginObject();
+    jw.key("scope");
+    jw.stringValue("process");
+    jw.key("frames");
+    jw.numberValue(@intCast(report.intervals));
+    jw.key("window");
+    jw.numberValue(@intCast(report.window));
+    inline for (.{ "totals", "last", "p50", "p95", "max" }) |name| {
+        jw.key(name);
+        jw.beginObject();
+        const counts: ui.devtools.work_counters.Counts = @field(report, name);
+        for (ui.devtools.work_counters.counters) |counter| {
+            jw.key(@tagName(counter));
+            jw.numberValue(@intCast(counts.get(counter)));
+        }
+        jw.endObject();
+    }
+    jw.endObject();
+}
+
+test "frame_stats serializes the work counters of the bound window" {
+    const wc = ui.devtools.work_counters;
+    const Fake = struct {
+        var sampler: wc.Sampler = .{};
+        fn stats() FrameStatsSnapshot {
+            return .{ .work = sampler.report() };
+        }
+    };
+    Fake.sampler = wc.Sampler.init();
+    wc.add(.text_layout_bytes, 4096);
+    wc.bump(.after_layout_rounds);
+    Fake.sampler.commit();
+    const previous = g_get_frame_stats_fn;
+    defer g_get_frame_stats_fn = previous;
+    setGetFrameStatsFn(Fake.stats);
+    var queue = CommandQueue{ .io = std.testing.io, .allocator = std.testing.allocator };
+    try std.testing.expect(executeCommand(&queue, .{ .frame_stats = {} }));
+    try std.testing.expect(queue.result.success);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, queue.result.getData(), .{});
+    defer parsed.deinit();
+    const work = parsed.value.object.get("work").?.object;
+    try std.testing.expectEqualStrings("process", work.get("scope").?.string);
+    try std.testing.expectEqual(@as(i64, 1), work.get("frames").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), work.get("window").?.integer);
+    inline for (.{ "totals", "last", "p50", "p95", "max" }) |name| {
+        const set = work.get(name).?.object;
+        // Every counter is present by name, untouched ones as 0.
+        for (wc.counters) |counter| try std.testing.expect(set.get(@tagName(counter)) != null);
+        try std.testing.expectEqual(@as(i64, 4096), set.get("text_layout_bytes").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), set.get("after_layout_rounds").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), set.get("md_scanned_bytes").?.integer);
+    }
+}
+
+test "frame_stats reports work as null when the host does not publish it" {
+    const Fake = struct {
+        fn stats() FrameStatsSnapshot {
+            return .{};
+        }
+    };
+    const previous = g_get_frame_stats_fn;
+    defer g_get_frame_stats_fn = previous;
+    setGetFrameStatsFn(Fake.stats);
+    var queue = CommandQueue{ .io = std.testing.io, .allocator = std.testing.allocator };
+    try std.testing.expect(executeCommand(&queue, .{ .frame_stats = {} }));
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, queue.result.getData(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("work").? == .null);
+}
+
 pub const VisualQualityCommand = @import("command_queue.zig").VisualQualityCommand;
 pub const VisualQualityFn = *const fn (VisualQualityCommand) ?[]const u8;
 var g_visual_quality_fn: ?VisualQualityFn = null;
@@ -2296,10 +2643,10 @@ pub fn setVisualQualityFn(f: VisualQualityFn) void {
 
 test "harness pacing: readonly queries do not force an animation submission" {
     const commands = [_]TestCommand{
-        .{ .health = {} },         .{ .query_tree = {} },  .{ .query_selector = .{} },
-        .{ .get_focused = {} },    .{ .screen_pos = .{} }, .{ .recording_status = {} },
-        .{ .input_state = .{} },   .{ .frame_stats = {} }, .{ .reset_timing = {} },
-        .{ .console_query = .{} },
+        .{ .health = {} },             .{ .query_tree = {} },       .{ .query_selector = .{} },
+        .{ .query_tree_scoped = .{} }, .{ .query_ui_json = .{} },   .{ .get_focused = {} },
+        .{ .screen_pos = .{} },        .{ .recording_status = {} }, .{ .input_state = .{} },
+        .{ .frame_stats = {} },        .{ .reset_timing = {} },     .{ .console_query = .{} },
     };
     for (commands) |cmd| try std.testing.expect(!commandRequestsFrame(cmd));
 }
@@ -2447,4 +2794,84 @@ test "targeted screenshot executor preserves compatible success and structured e
     try std.testing.expectEqualStrings("{\"error\":\"window-not-found\",\"code\":\"window-not-found\"}", queue.result.getData());
     try std.testing.expect(executeCommand(&queue, .{ .windows = {} }));
     try std.testing.expect(std.mem.indexOf(u8, queue.result.getData(), "\"window_id\":\"7b-1\"") != null);
+}
+
+test "query_ui_json executor: inline, >256KB heap overflow cleanup, file export, and structured errors" {
+    const allocator = std.testing.allocator;
+    var ctx = try ui.Cx.init(allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(800, 2000);
+
+    const root = try ui.box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 2000 }, .direction = .column, .gap = 4 }, .{});
+    ctx.root = root;
+    const header = try ui.box(ctx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 36 }, .background = ui.Color.hex(0x2563EB) }, .{});
+    header.setTestId("ui_json.header");
+    try header.appendChild(allocator, try ui.text(ctx, "Header Title", .{ .color = ui.Color.WHITE }));
+    try root.appendChild(allocator, header);
+    ctx.layout();
+    _ = ctx.render();
+
+    const old_get = g_get_ctx_fn;
+    const old_meta = g_get_ui_json_meta_fn;
+    g_console_test_ctx = ctx;
+    setGetCtxFn(getConsoleTestCtx);
+    defer {
+        g_console_test_ctx = null;
+        g_get_ctx_fn = old_get;
+        g_get_ui_json_meta_fn = old_meta;
+    }
+
+    var queue = CommandQueue{ .io = std.testing.io, .allocator = allocator };
+    defer queue.result.clearHeap();
+
+    // 1. Inline small ui_json
+    try std.testing.expect(executeCommand(&queue, .{ .query_ui_json = .{} }));
+    try std.testing.expect(queue.result.success);
+    try std.testing.expect(queue.result.heap == null);
+    try std.testing.expect(std.mem.indexOf(u8, queue.result.getData(), "\"schema\":\"ui-tree/v1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, queue.result.getData(), "Header Title") != null);
+
+    // 2. Scoped unknown root -> explicit error
+    var bad_req = command_queue.UiJsonQueryPayload{};
+    const bad_id = "does.not.exist";
+    @memcpy(bad_req.root.buf[0..bad_id.len], bad_id);
+    bad_req.root.len = bad_id.len;
+    try std.testing.expect(executeCommand(&queue, .{ .query_ui_json = bad_req }));
+    try std.testing.expect(!queue.result.success);
+    try std.testing.expect(std.mem.indexOf(u8, queue.result.getData(), "not found") != null);
+
+    // 3. File export via path
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const out_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/ui-tree-out.json", .{tmp_dir.sub_path});
+    var file_req = command_queue.UiJsonQueryPayload{};
+    @memcpy(file_req.path.path[0..out_path.len], out_path);
+    file_req.path.path_len = @intCast(out_path.len);
+    try std.testing.expect(executeCommand(&queue, .{ .query_ui_json = file_req }));
+    try std.testing.expect(queue.result.success);
+    try std.testing.expect(std.mem.indexOf(u8, queue.result.getData(), "\"ok\":true") != null);
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, out_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(written);
+    try std.testing.expect(std.mem.indexOf(u8, written, "\"schema\":\"ui-tree/v1\"") != null);
+
+    // 4. >256KB heap overflow path + automatic cleanup on subsequent inline command (zero leaks under testing.allocator)
+    var row_names: [600][20]u8 = undefined;
+    for (0..600) |i| {
+        const row = try ui.box(ctx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 16 }, .background = ui.Color.hex(0x1E293B) }, .{});
+        const nm = try std.fmt.bufPrint(&row_names[i], "item-{d}", .{i});
+        try row.appendChild(allocator, try ui.text(ctx, nm, .{ .color = ui.Color.WHITE }));
+        try root.appendChild(allocator, row);
+    }
+    ctx.layout();
+    _ = ctx.render();
+    try std.testing.expect(executeCommand(&queue, .{ .query_ui_json = .{ .visible_only = false } }));
+    try std.testing.expect(queue.result.success);
+    try std.testing.expect(queue.result.heap != null);
+    try std.testing.expect(queue.result.getData().len > command_queue.RESULT_BUF_SIZE);
+
+    // Next command must clear heap automatically and return its own inline result
+    try std.testing.expect(executeCommand(&queue, .{ .health = {} }));
+    try std.testing.expect(queue.result.heap == null);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\"}", queue.result.getData());
 }

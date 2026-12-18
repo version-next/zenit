@@ -266,7 +266,7 @@ pub const c_heap = struct {
 };
 
 test "c_heap maps large blocks, keeps small ones in libc, and moves blocks across the threshold" {
-    if (!c_heap.enabled) return error.SkipZigTest;
+    if (!c_heap.enabled) return error.SkipZigTest; // SKIP-REASON: c_heap large-block mapping is macOS only
     const t = c_heap.threshold;
     const small: [*]u8 = @ptrCast(c_heap.malloc(64).?);
     try std.testing.expect(c_heap.mappedLen(small) == null);

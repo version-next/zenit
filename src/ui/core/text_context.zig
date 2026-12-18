@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const text_module = @import("text");
-const text_core_module = @import("text_core");
+const text_primitives = @import("text_primitives");
 const i18n = @import("i18n");
 
 const shaping_cache_mod = @import("shaping_cache.zig");
@@ -120,6 +120,7 @@ pub const TextContext = struct {
     /// Mount FontSystem to enable cx.shapeText to find Font and invoke TextShaper.
     /// Called by zenit_app after init (same sequence as setSystemSdk).
     pub fn setFontSystem(self: *TextContext, fs: *FontSystem) void {
+        if (self.font_system != fs) self.resetShapingCache();
         self.font_system = fs;
     }
 
@@ -128,6 +129,7 @@ pub const TextContext = struct {
     }
 
     pub fn resetShapingCache(self: *TextContext) void {
+        text_layout.invalidateMeasureCache();
         const capacity = self.shaping_cache.capacity;
         self.shaping_cache.deinit();
         self.shaping_cache = shaping_cache_mod.ShapingCache.init(self.allocator, capacity);
@@ -234,6 +236,7 @@ pub const TextContext = struct {
         const ranged_base = try rangeBaseFont(font, opts.font_size, ranges);
         defer if (ranged_base) |owned| owned.deinit();
         const native_font = ranged_base orelse font;
+        @import("trace").work_counters.add(.text_shape_bytes, opts.text.len);
         const shaped = if (@hasDecl(TextShaper, "shapeWithRanges"))
             try shaper.shapeWithRanges(opts.text, native_font, opts.use_italic, ranges)
         else
@@ -275,7 +278,7 @@ pub const TextContext = struct {
     /// Build a CoreText-authoritative single visual line. Grapheme boundaries
     /// come from text_core; glyph/bidi caret x positions come from the same
     /// platform line object used for shaping and measurement.
-    pub fn shapeVisualLine(self: *TextContext, opts: ShapeTextOpts) !text_core_module.OwnedVisualLine {
+    pub fn shapeVisualLine(self: *TextContext, opts: ShapeTextOpts) !text_primitives.OwnedVisualLine {
         const fs = self.font_system orelse return error.NoFontProvider;
         const desc = FontDescriptor{
             .family = opts.font_family,
@@ -298,7 +301,7 @@ pub const TextContext = struct {
 
         var boundary_count: usize = 1;
         var byte: usize = 0;
-        var count_cursor = text_core_module.grapheme.BoundaryCursor.init(opts.text);
+        var count_cursor = text_primitives.grapheme.BoundaryCursor.init(opts.text);
         while (byte < opts.text.len) : (boundary_count += 1) {
             byte = count_cursor.next(byte);
         }
@@ -307,7 +310,7 @@ pub const TextContext = struct {
         boundaries[0] = 0;
         byte = 0;
         var boundary_index: usize = 1;
-        var fill_cursor = text_core_module.grapheme.BoundaryCursor.init(opts.text);
+        var fill_cursor = text_primitives.grapheme.BoundaryCursor.init(opts.text);
         while (byte < opts.text.len) : (boundary_index += 1) {
             byte = fill_cursor.next(byte);
             boundaries[boundary_index] = @intCast(byte);
@@ -323,13 +326,13 @@ pub const TextContext = struct {
         for (native_stops) |stop| if (stop.has_secondary) {
             stop_count += 1;
         };
-        const stops = try self.allocator.alloc(text_core_module.text_coordinates.CaretStop, stop_count);
+        const stops = try self.allocator.alloc(text_primitives.text_coordinates.CaretStop, stop_count);
         errdefer self.allocator.free(stops);
         var write: usize = 0;
         // CoreText owns glyph and caret geometry, while paragraph direction is
         // a Unicode text property.  The first CTRun is not authoritative here:
         // leading isolates/controls can make its run direction differ from P2/P3.
-        const base_direction: text_core_module.text_coordinates.Direction = switch (i18n.detectParagraphDirection(opts.text)) {
+        const base_direction: text_primitives.text_coordinates.Direction = switch (i18n.detectParagraphDirection(opts.text)) {
             .ltr => .ltr,
             .rtl => .rtl,
         };
@@ -349,8 +352,8 @@ pub const TextContext = struct {
                 write += 1;
             }
         }
-        std.mem.sort(text_core_module.text_coordinates.CaretStop, stops, {}, struct {
-            fn lessThan(_: void, a: text_core_module.text_coordinates.CaretStop, b: text_core_module.text_coordinates.CaretStop) bool {
+        std.mem.sort(text_primitives.text_coordinates.CaretStop, stops, {}, struct {
+            fn lessThan(_: void, a: text_primitives.text_coordinates.CaretStop, b: text_primitives.text_coordinates.CaretStop) bool {
                 if (a.x.value != b.x.value) return a.x.value < b.x.value;
                 if (a.position.byte.value != b.position.byte.value) return a.position.byte.value < b.position.byte.value;
                 return a.position.affinity == .upstream and b.position.affinity == .downstream;
@@ -378,7 +381,7 @@ pub const TextContext = struct {
             stop.strong_direction = direction;
         }
 
-        const line = text_core_module.VisualLine{
+        const line = text_primitives.VisualLine{
             .source_start = .{ .value = 0 },
             .source_end = .{ .value = opts.text.len },
             .caret_stops = stops,
@@ -394,7 +397,7 @@ pub const TextContext = struct {
 
     /// Cached production entry point for consumers that only need a borrowed
     /// immutable line during the current context lifetime.
-    pub fn visualLine(self: *TextContext, opts: ShapeTextOpts) !text_core_module.VisualLine {
+    pub fn visualLine(self: *TextContext, opts: ShapeTextOpts) !text_primitives.VisualLine {
         const key = text_shaping.shapingKey(opts);
         if (self.shaping_cache.lookupVisual(key)) |line| return line;
         var owned = try self.shapeVisualLine(opts);
@@ -506,7 +509,7 @@ test "TextContext selected baseline uses cached line and clears with provider or
     tc.setFontRangesProvider(&tc, Bridge.ranges);
     const props = @import("types.zig").TextProps{ .content = "A", .font_size = 20, .line_height = 1 };
     const opts = ShapeTextOpts{ .text = "A", .font_family = "system", .font_size = 20 };
-    const stops = [_]text_core_module.text_coordinates.CaretStop{
+    const stops = [_]text_primitives.text_coordinates.CaretStop{
         .{ .position = .{ .byte = .{ .value = 0 }, .affinity = .downstream }, .x = .{ .value = 0 }, .strong_direction = .ltr },
         .{ .position = .{ .byte = .{ .value = 1 }, .affinity = .downstream }, .x = .{ .value = 10 }, .strong_direction = .ltr },
     };
@@ -631,6 +634,41 @@ test "TextContext: host face and logical size govern mixed input caret and glyph
     try std.testing.expectApproxEqAbs(expected, run.total_advance, 0.01);
     const caret = try line.positionToCaret(.{ .byte = .{ .value = content.len }, .affinity = .downstream });
     try std.testing.expectApproxEqAbs(expected, caret.x.value, 0.01);
+}
+
+test "TextContext: family 字体经 resolver 拿到原始数值字重（450 不被量化），塑形缓存按数值区分" {
+    // FontRegistry.setExactWeight relies on this: the numeric weight must reach the registry
+    // untouched through resolveDefaultFont for both shapeText and shapeVisualLine.
+    var fs = try FontSystem.init(std.testing.allocator, @import("std").testing.io);
+    defer fs.deinit();
+    const font = try fs.findFont(.{ .family = "Helvetica Neue", .size = 14 });
+    defer font.deinit();
+    const Bridge = struct {
+        var seen: [4]u16 = undefined;
+        var count: usize = 0;
+        fn resolve(raw: *anyopaque, _: []const u8, _: f32, weight: u16, _: bool, _: bool, family: u16) ?*text_module.Font {
+            if (family == 7 and count < seen.len) {
+                seen[count] = weight;
+                count += 1;
+            }
+            return @ptrCast(@alignCast(raw));
+        }
+    };
+    Bridge.count = 0;
+    layout_engine.setShapeFontResolver(&Bridge.resolve, @ptrCast(font));
+    defer layout_engine.setShapeFontResolver(null, null);
+    var tc = TextContext.init(std.testing.allocator, 64);
+    defer tc.deinit();
+    tc.setFontSystem(&fs);
+    const opts = ShapeTextOpts{ .text = "Weight", .font_family = "", .font_family_id = 7, .font_size = 14, .font_weight = 450 };
+    _ = try tc.shapeText(opts);
+    var medium = opts;
+    medium.font_weight = 500;
+    _ = try tc.shapeText(medium); // distinct cache key: resolver consulted again
+    var line = try tc.shapeVisualLine(opts);
+    line.deinit();
+    try std.testing.expectEqual(@as(usize, 3), Bridge.count);
+    try std.testing.expectEqualSlices(u16, &.{ 450, 500, 450 }, Bridge.seen[0..3]);
 }
 
 test "TextContext: 无字体后端时连空文本也报错（取后端在长度短路之前）" {

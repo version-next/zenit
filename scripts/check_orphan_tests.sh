@@ -63,11 +63,14 @@ fi
 
 # Test files intentionally hung on other build step (not orphans).
 # Each must document which step it actually hangs on, else can't tell exempt vs escaped.
-EXCLUDE_RE='^(src/render/(metal_integration_tests|glass_material_tests|sdf_gpu_bench|tab_lens_gpu_bench|packed_glyph_tests)\.zig|src/ui/(style_reload_manifest|style_reload_tests|template_reload_tests|wasm_smoke)\.zig|src/platform/unsupported/|src/system_sdk/backends/(linux|windows)\.zig|src/system_sdk/windows_test\.zig)'
+EXCLUDE_RE='^(src/render/(metal_integration_tests|glass_material_tests|sdf_gpu_bench|tab_lens_gpu_bench|packed_glyph_tests|text_ink_tests)\.zig|src/ui/(style_reload_manifest|style_reload_tests|template_reload_tests|wasm_smoke)\.zig|src/platform/unsupported/|src/platform/linux/(wake|window)\.zig|src/system_sdk/backends/(linux|windows)\.zig|src/system_sdk/windows_test\.zig)'
 #            ^ test-metal (needs real Metal device); glass_material_tests / sdf_gpu_bench /
 #            tab_lens_gpu_bench / packed_glyph_tests (probe-verified on host 2026-10-18,
 #            tab_lens_gpu_bench 2026-11-01) @imported
 #            by metal_integration_tests.zig, same test-metal
+#            text_ink_tests likewise (@imported by metal_integration_tests.zig, test-metal)
+#            ^ src/platform/linux/{wake,window}.zig: Linux-only (eventfd); scripts/run_linux_wake_tests.sh
+#            runs them natively on Linux or as a musl binary in a container elsewhere
 #            ^ cross-compile target, not compiled on macOS
 #            ^ system_sdk Linux / Windows backends: check-system-sdk-cross cross-compile (compile
 #            only no run)

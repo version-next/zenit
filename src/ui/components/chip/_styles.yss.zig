@@ -1,8 +1,8 @@
 // GENERATED FILE, do not edit: generated from styles.yss; after editing the source run `zig build gen-yix` (yix-lsp regenerates it on save).
 //! Chip styles (COMPONENTS Chip / *): the look stacks on ControlShell's root as the chip
 //! element's style; ControlShell supplies structure, slots and interaction states.
-const ui = @import("../../ui.zig");
-const core = @import("../../core.zig");
+const ui = @import("../component_ui.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const shell = @import("../control_shell/mod.zig");
 

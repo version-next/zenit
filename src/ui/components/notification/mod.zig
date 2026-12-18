@@ -14,28 +14,31 @@
 //!    Expand state is frozen during exit; after exit it is re-judged by the pointer's real coords.
 //! 5. z order is reversed from layer order: layer 0 (newest, closest to anchor) has highest z.
 //!
-//! Hint text (16.13) is a lightweight card form (kind=.hint): one-line glass capsule, same
-//! stack as cards; see hint.zig and Notifier.hint.
+//! Hint text (16.13) is a lightweight card form (kind=.hint): compact glass capsule in the
+//! same stack as cards. A truncated hint wraps when directly hovered.
 //!
 //! Notification center (history, do-not-disturb, bell entry) is app layer: the host logs history
 //! at its own show site, decides whether to popup, and learns close/expire/button via Listener
 //! events.
 const std = @import("std");
+const zenit_time = @import("zenit_time");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
-const Scope = @import("../../reactive.zig").Scope;
-const svg_assets = @import("../../svg_assets.zig");
-const overlay_stack_mod = @import("../../overlay_stack.zig");
+const Scope = @import("core").internal.reactive.Scope;
+const svg_assets = @import("icons").assets;
+const overlay_stack_mod = @import("core").internal.overlay_stack;
 const icons = @import("zenit_system_icons");
-const drag = @import("../../interaction/drag.zig");
-const events = @import("../../events.zig");
+const drag = @import("core").internal.drag;
+const events = @import("core").internal.events;
 
 pub const model = @import("model.zig");
+/// In-place text-hint capsule: `W.HintCapsule`.
+pub const inline_hint = @import("inline_hint.zig");
 pub const styles = @import("styles.zig");
 const card_mod = @import("card.zig");
 const glass_box = @import("../glass_box/mod.zig");
@@ -51,8 +54,17 @@ pub const Lead = card_mod.Lead;
 pub const Action = card_mod.Action;
 pub const Progress = card_mod.Progress;
 pub const Strings = card_mod.Strings;
+pub const TestIds = card_mod.TestIds;
+pub const max_actions = card_mod.max_actions;
 pub const NotificationCard = Card;
 pub const Hint = hint_mod.Hint;
+
+/// Template form: `W.NotificationHost` (see host.zig).
+const host_mod = @import("host.zig");
+pub const NotificationHost = host_mod.NotificationHost;
+pub const NotificationHostProps = host_mod.NotificationHostProps;
+pub const NotificationHostResult = host_mod.NotificationHostResult;
+pub const NotificationPost = host_mod.NotificationPost;
 pub const HintMark = hint_mod.Mark;
 pub const HintKeycap = hint_mod.Keycap;
 
@@ -66,13 +78,20 @@ pub const Notification = struct {
     tone: Tone = .info,
     title: []const u8 = "",
     body: []const u8 = "",
+    /// Expandable details (empty = none): the card shows a disclosure button ("Show details" /
+    /// "Hide details", `Strings`) that reveals them in a bounded scroll area. While the user has a
+    /// card's details open, the stack's timers hold (details shown via `detail_expanded` do not).
+    detail: []const u8 = "",
+    /// Details start expanded. An in-place transform keeps the current state unless this is set.
+    detail_expanded: bool = false,
     /// Override semantic tone default glyph (check/X/triangle ...).
     glyph: ?svg_assets.Asset = null,
     /// Override leading icon position default presentation (derived from kind/tone/avatar).
     lead: ?Lead = null,
     /// Personnel message avatar initials.
     avatar: []const u8 = "",
-    /// Monospace buttons below divider (max 2). undo type defaults to "undo".
+    /// Buttons below the divider (at most `card.max_actions` = 3, one row). undo type
+    /// defaults to "undo".
     actions: []const Action = &.{},
     /// Inline reply box (Enter or "send" button submits).
     reply: bool = false,
@@ -89,6 +108,8 @@ pub const Notification = struct {
     /// Notifier.hint.
     hint_mark: HintMark = .none,
     keycap: ?HintKeycap = null,
+    /// Test ids for the card's parts (`TestIds`); copied, reapplied on in-place transforms.
+    test_ids: TestIds = .{},
 };
 
 pub const EventKind = enum {
@@ -102,6 +123,11 @@ pub const EventKind = enum {
     dismissed,
     /// Expired auto-dismiss.
     expired,
+    /// Left without a user action or expiry: the host dismissed it (`dismiss` / `dismissAll`) or
+    /// the on-screen limit pushed it out. Reported on the next frame, so a host can settle what
+    /// the card stood for (an undo window that closes commits) whichever way it left. An id
+    /// re-shown in the meantime is a new card; its own events follow.
+    removed,
 };
 
 pub const Event = struct {
@@ -142,6 +168,8 @@ const PendingOp = union(enum) {
     close: struct { id: Id, seq: u64, revision: u64 },
     /// Badge-adjacent "clear all": all on-screen alerts exit by user close.
     clear_all,
+    /// A card left without a user action or expiry (host dismiss, on-screen limit): `.removed`.
+    removed: Id,
 };
 
 pub const Notifier = struct {
@@ -150,7 +178,6 @@ pub const Notifier = struct {
     allocator: Allocator,
     /// Transparent portal root over full window; only children receive hits.
     container: *Node,
-    portaled: bool = false,
     pill: *Node,
     /// Badge/clear button glass state: read family_dark to decide text and icon color
     pill_glass: *glass_box.AdaptiveGlassBoxState,
@@ -183,6 +210,9 @@ pub const Notifier = struct {
 
     hovered: bool = false,
     paused: bool = false,
+    /// Host-requested suppression (`setSuppressed`): the stack is invisible, not hittable, and its
+    /// timers hold; cards stay where they are and come back unchanged.
+    suppressed: bool = false,
     expand_value: f32 = 0,
     expand_from: f32 = 0,
     expand_to: f32 = 0,
@@ -205,6 +235,27 @@ pub const Notifier = struct {
     container_alive: bool = false,
     layer_removed: bool = false,
     closed: bool = false,
+    /// Cx timer for the earliest card expiry (Card.expire_at_ns), so a card expires on time
+    /// when no frame runs: a card whose life is not drawn asks for no frames, and an occluded
+    /// window runs none but still fires timers. null: none armed.
+    expiry_timer: ?u64 = null,
+    /// Awake-clock instant `expiry_timer` was armed for (re-armed only when it changes).
+    expiry_timer_at_ns: ?i128 = null,
+    /// Whether the last frame asked for the next one (isAnimating): the expiry timer then
+    /// trails the deadline by `expiry_frame_grace_ns`, so the frame that sees the expiry runs
+    /// first and the timer adds no wakeup to a visible window.
+    ticking: bool = false,
+    /// The expiry timer changed cards outside a frame: until a tick runs on an advanced clock,
+    /// every tick at the old clock asks for the next frame. A timer that comes due wakes a
+    /// frame the clock finds idle (it fires inside render, after the clock step), so that
+    /// frame ticks at the same time as the last one; skipped silently, nothing would ask for
+    /// the exit's frames. Run at that clock instead, a hit-test refresh before the first frame
+    /// of a long-occluded window would stamp new cards with a clock long past.
+    kick: bool = false,
+    /// The clock mode (clockLocked) the last tick ran under. A tick that finds it changed runs
+    /// even at an unchanged clock (setTestFrameStep restarts the clock where it stood): it is
+    /// the tick that arms or drops the deadlines, and a still stack asks for no other.
+    ran_locked: bool = false,
 
     // --------
     // Lifecycle
@@ -248,7 +299,7 @@ pub const Notifier = struct {
                     .width = core.Sizing.fixed(0),
                     .height = pill_h,
                     .align_items = .center,
-                    .overflow_hidden = true,
+                    .overflow = .hidden,
                     .flex_shrink = 0,
                 } }, view.capture(&parts.clear_label, card_mod.styledText(
                     options.strings.clear_all,
@@ -258,7 +309,7 @@ pub const Notifier = struct {
             })),
         }));
         errdefer cx.freeNode(container);
-        container.meta.ownership.meta.component_name = "NotificationViewport";
+        container.component_name = "NotificationViewport";
         // Capsule absolutely positioned at z-index 200; body horizontal center, fills capsule
         // (padding on body; event and hit cover entire capsule).
         const pill = parts.pill.box;
@@ -267,7 +318,7 @@ pub const Notifier = struct {
         pill_body.style.gap = 6;
         pill_body.style.padding = core.Padding.symmetric(0, 11);
         (try pill.style.ensureExtFallible(allocator)).hit_behavior = .pass_through;
-        pill.meta.ownership.meta.component_name = "Notification.pill";
+        pill.component_name = "Notification.pill";
         const icon_more = parts.icon_more;
         const icon_paused = parts.icon_paused;
         const pill_label = parts.pill_label;
@@ -278,11 +329,11 @@ pub const Notifier = struct {
         clear_body.style.justify = .center;
         clear_body.style.padding = core.Padding.symmetric(0, (M.pill_height - M.pill_icon) / 2);
         (try clear_btn.style.ensureExtFallible(allocator)).min_width = M.pill_height;
-        parts.clear.state.surface.style.overflow_hidden = true;
+        parts.clear.state.surface.style.overflow = .hidden;
         clear_body.style.cursor = .pointer;
         clear_btn.setOpacityRaw(0);
         clear_btn.setHitTestVisible(false);
-        clear_btn.meta.ownership.meta.component_name = "Notification.clearAll";
+        clear_btn.component_name = "Notification.clearAll";
         clear_body.behavior.interaction.a11y = .{ .role = .button, .label = options.strings.clear_all };
         const clear_reveal = parts.clear_reveal;
         const clear_label = parts.clear_label;
@@ -324,6 +375,9 @@ pub const Notifier = struct {
             .ran_once = true,
         };
         self.options.max_visible = std.math.clamp(options.max_visible, 2, 6);
+        const portal = try cx.ensurePopoverPortalRoot();
+        try portal.children.ensureUnusedCapacity(allocator, 1);
+
         try my_scope.registerResource(@ptrCast(self), struct {
             fn cleanup(ptr: *anyopaque, _: Allocator) void {
                 const n: *Notifier = @ptrCast(@alignCast(ptr));
@@ -334,10 +388,7 @@ pub const Notifier = struct {
         registered = true;
         layer_owned = false;
 
-        if (cx.popover_portal_root) |portal| {
-            try portal.appendChild(allocator, container);
-            self.portaled = true;
-        }
+        portal.appendChild(allocator, container) catch unreachable;
         // scope and container each hold a reference; either can be destroyed first safely.
         self.refs += 1;
         self.container_alive = true;
@@ -346,13 +397,21 @@ pub const Notifier = struct {
                 const n: *Notifier = @ptrCast(@alignCast(ptr));
                 n.container_alive = false;
                 n.closed = true;
+                n.clearExpiryTimer();
                 n.removeLayer();
                 n.releaseCards(false);
                 n.release();
             }
         }.cleanup, @ptrCast(self));
         container.meta.per_frame.hooks.slots.anim_state = @ptrCast(self);
-        container.meta.per_frame.hooks.before_render.main = frameHook;
+        // frame() writes the container's descendants only through dirty-marking entries (raw
+        // translate / scale / opacity / size writes followed by markCompositeAnimFrameDirty /
+        // markCompositePropDirty / markSizingDirty / markRenderDirty, text and tint setters,
+        // appendChild / detachChildRetained / freeNode); fresh card nodes are written raw before
+        // they are attached. Declared `.dirty_marking`: the overlay root stays cache-trusted
+        // without per-frame raw-state verification.
+        container.addBeforeRenderScoped(frameHook, .dirty_marking);
+        if (!container.hasScopedBeforeRender(frameHook)) container.meta.per_frame.hooks.before_render.main = frameHook;
         clear_body.behavior.events.on_event = clearAllEvent;
         clear_body.behavior.events.event_context = @ptrCast(self);
         return self;
@@ -368,6 +427,8 @@ pub const Notifier = struct {
         std.debug.assert(self.refs > 0);
         self.refs -= 1;
         if (self.refs == 0) {
+            // Both close paths cleared it; a timer left armed would fire into freed memory.
+            self.clearExpiryTimer();
             self.cards.deinit(self.allocator);
             self.pending.deinit(self.allocator);
             self.allocator.destroy(self);
@@ -377,15 +438,15 @@ pub const Notifier = struct {
     fn closeFromScope(self: *Notifier) void {
         if (self.closed and !self.container_alive) return;
         self.closed = true;
+        self.clearExpiryTimer();
         self.removeLayer();
         if (!self.container_alive) return;
         self.container.meta.per_frame.hooks.slots.anim_state = null;
-        self.container.meta.per_frame.hooks.before_render.main = null;
+        self.container.removeBeforeRender(frameHook);
+        if (self.container.meta.per_frame.hooks.before_render.main == frameHook) self.container.meta.per_frame.hooks.before_render.main = null;
         self.releaseCards(true);
-        if (self.portaled) {
-            if (self.container.parent) |parent| self.cx.detachChildRetained(parent, self.container);
-            self.cx.freeNode(self.container);
-        }
+        if (self.container.parent) |parent| self.cx.detachChildRetained(parent, self.container);
+        self.cx.freeNode(self.container);
     }
 
     /// Free all card state. When free_nodes=false, nodes reclaimed with container (container
@@ -429,7 +490,7 @@ pub const Notifier = struct {
     pub fn setProgress(self: *Notifier, id: Id, value: f32, label: ?[]const u8, count_text: ?[]const u8) void {
         const card = self.findLive(id) orelse return;
         const fill = card.content.progress_fill orelse return;
-        fill.setStyle(self.allocator, .width, core.Sizing.pct(model.clamp01(value) * 100));
+        fill.setStyleInline(self.allocator, .{ .width = core.Sizing.pct(model.clamp01(value) * 100) });
         const block = card.content.progress_block orelse return;
         const meta = block.children.items[block.children.items.len - 1];
         if (label) |l| meta.children.items[0].setTextContent(self.allocator, l) catch {};
@@ -440,10 +501,22 @@ pub const Notifier = struct {
     pub fn dismiss(self: *Notifier, id: Id) void {
         const card = self.findLive(id) orelse return;
         self.beginLeave(card, false);
+        self.reportRemoved(card.id);
     }
 
     pub fn dismissAll(self: *Notifier) void {
-        for (self.cards.items) |card| if (!card.leaving) self.beginLeave(card, false);
+        for (self.cards.items) |card| if (!card.leaving) {
+            self.beginLeave(card, false);
+            self.reportRemoved(card.id);
+        };
+    }
+
+    /// Queue `.removed` for a card that left without its own event (emitted next frame: the
+    /// caller may be inside a listener or `show`).
+    fn reportRemoved(self: *Notifier, id: Id) void {
+        self.pending.append(self.allocator, .{ .removed = id }) catch return;
+        self.container.markRenderDirty();
+        self.cx.requestRedraw();
     }
 
     /// Position switch without rebuild; changes anchor parameters only; exiting card continues exit
@@ -454,6 +527,38 @@ pub const Notifier = struct {
         // baseline to prevent next frame mistaking anchor-type switch for window-size change pan.
         self.last_anchor_ref = null;
         self.container.markRenderDirty();
+    }
+
+    /// The window chrome around the stack was laid out anew (a title bar that grew or shrank):
+    /// the stack area follows it. Like `setPosition`, this is a reflow, not a viewport pan.
+    pub fn setContentInsets(self: *Notifier, insets: Insets) void {
+        if (std.meta.eql(self.options.content_insets, insets)) return;
+        self.options.content_insets = insets;
+        self.last_anchor_ref = null;
+        self.container.markRenderDirty();
+    }
+
+    /// Hide the whole stack without dismissing anything (e.g. while a host surface covers the
+    /// stack's corner): cards fade to invisible, take no pointer input and their timers hold;
+    /// `false` brings them back with the remaining time they had.
+    pub fn setSuppressed(self: *Notifier, on: bool) void {
+        if (self.suppressed == on) return;
+        self.suppressed = on;
+        // The timers hold (or resume) now, not on the next frame: an occluded window runs none
+        // before the expiry timer.
+        self.syncPause(self.eventNow());
+        self.container.markRenderDirty();
+        self.cx.requestRedraw();
+    }
+
+    /// The frame clock "now" outside a tick: the event-time clock the next frame will run at;
+    /// inside one, that tick's clock.
+    fn eventNow(self: *const Notifier) f64 {
+        return if (self.in_frame) self.last_now_ms else self.cx.eventTimeMs();
+    }
+
+    pub fn isSuppressed(self: *const Notifier) bool {
+        return self.suppressed;
     }
 
     pub fn setListener(self: *Notifier, listener: ?Listener) void {
@@ -501,6 +606,7 @@ pub const Notifier = struct {
             .duration_ms = h.duration_ms,
             .hint_mark = h.mark,
             .keycap = h.keycap,
+            .test_ids = h.test_ids,
         });
     }
 
@@ -517,6 +623,19 @@ pub const Notifier = struct {
         onButton(card, 0);
         self.cx.requestRedraw();
         return true;
+    }
+
+    /// Inspect a captured action before the next frame dispatches it. A host
+    /// may need to check for a user cancellation before publishing a result.
+    pub fn hasPendingAction(self: *Notifier, id: Id) bool {
+        const card = self.findLive(id) orelse return false;
+        for (self.pending.items) |operation| {
+            if (operation != .button) continue;
+            const button = operation.button;
+            if (button.id == id and button.seq == card.seq and button.revision == card.revision and
+                button.index < card.spec.actions.len) return true;
+        }
+        return false;
     }
 
     /// Fetch card (for test ids, telemetry, screenshot assertions).
@@ -568,13 +687,14 @@ pub const Notifier = struct {
         };
 
         // Capsule holds one button only.
-        const owned_actions = try arena.alloc(Action, @min(actions.len, @as(usize, if (is_hint) 1 else 2)));
+        const owned_actions = try arena.alloc(Action, @min(actions.len, @as(usize, if (is_hint) 1 else card_mod.max_actions)));
         for (owned_actions, actions[0..owned_actions.len]) |*dst, src| {
             dst.* = .{
                 .label = try arena.dupe(u8, src.label),
                 .primary = src.primary,
                 .tag = try arena.dupe(u8, src.tag),
                 .shortcut = try arena.dupe(u8, src.shortcut),
+                .on_capture = src.on_capture,
             };
         }
         var keycap = n.keycap;
@@ -599,6 +719,7 @@ pub const Notifier = struct {
                 .avatar = try arena.dupe(u8, n.avatar),
                 .title = try arena.dupe(u8, n.title),
                 .body = try arena.dupe(u8, n.body),
+                .detail = if (is_hint) "" else try arena.dupe(u8, n.detail),
                 .actions = owned_actions,
                 .reply = n.reply,
                 .quote = if (n.quote) |q| try arena.dupe(u8, q) else null,
@@ -606,6 +727,18 @@ pub const Notifier = struct {
                 .life_bar = !is_hint and (n.life_bar orelse (!sticky and n.kind != .progress)),
                 .hint_mark = n.hint_mark,
                 .keycap = keycap,
+                .test_ids = .{
+                    .root = try arena.dupe(u8, n.test_ids.root),
+                    .title = try arena.dupe(u8, n.test_ids.title),
+                    .body = try arena.dupe(u8, n.test_ids.body),
+                    .detail = try arena.dupe(u8, n.test_ids.detail),
+                    .detail_frame = try arena.dupe(u8, n.test_ids.detail_frame),
+                    .detail_toggle = try arena.dupe(u8, n.test_ids.detail_toggle),
+                    .footer = try arena.dupe(u8, n.test_ids.footer),
+                    .life_bar = try arena.dupe(u8, n.test_ids.life_bar),
+                    .close = try arena.dupe(u8, n.test_ids.close),
+                    .action = try arena.dupe(u8, n.test_ids.action),
+                },
             },
             .sticky = sticky,
             .duration_ms = duration,
@@ -655,6 +788,7 @@ pub const Notifier = struct {
             .close_sink = onClose,
             .strings = &self.strings,
             .full_width = self.options.width,
+            .detail_open = n.detail_expanded and n.detail.len > 0 and n.kind != .hint,
         };
         self.next_seq +%= 1;
         const params = self.buildParams();
@@ -666,6 +800,7 @@ pub const Notifier = struct {
         complete = true;
         errdefer self.destroyCard(card, true);
         card_mod.rebindButtons(card);
+        card_mod.applyTestIds(card, .{});
         card.positioner.meta.ownership.hooks.on_cleanup = null;
         card.positioner.behavior.interaction.a11y = .{
             .role = if (r.spec.tone == .@"error" or r.spec.tone == .warning) .alert else .status,
@@ -700,6 +835,14 @@ pub const Notifier = struct {
         const old_spec = card.spec;
         card.spec = r.spec;
         const params = self.buildParams();
+        const old_detail_open = card.detail_open;
+        const old_detail_held = card.detail_held;
+        card.detail_open = r.spec.detail.len > 0 and (n.detail_expanded or card.detail_open);
+        card.detail_held = card.detail_open and card.detail_held;
+        errdefer {
+            card.detail_open = old_detail_open;
+            card.detail_held = old_detail_held;
+        }
         const form_changed = (old_spec.kind == .hint) != (r.spec.kind == .hint);
         if (form_changed) card_mod.applyShellForm(card, params);
         const new_content = card_mod.buildContent(card, params) catch |err| {
@@ -711,6 +854,7 @@ pub const Notifier = struct {
         card.content = new_content;
         card.revision +%= 1;
         card_mod.rebindButtons(card);
+        card_mod.applyTestIds(card, old_spec.test_ids);
         card_mod.destroyContent(self.cx, card.surface, &old_content);
         old_arena.deinit();
 
@@ -718,6 +862,7 @@ pub const Notifier = struct {
         // Life and new content layer measure happens in frame step 1: update() may be called
         // outside frame, frame clock may not be fresh.
         card.life = model.Life.sticky();
+        card.expire_at_ns = null;
         card.life_pending_ms = if (r.sticky) null else @floatFromInt(r.duration_ms);
         card.positioner.behavior.interaction.a11y.?.live_text = card.spec.title;
         // Icon swap: 460ms spring-in; other content: 200ms cross-fade. Begin after measuring new
@@ -758,7 +903,9 @@ pub const Notifier = struct {
                 if (card.leaving) continue;
                 if (oldest == null or card.seq < oldest.?.seq) oldest = card;
             }
-            self.beginLeave(oldest orelse return, false);
+            const card = oldest orelse return;
+            self.beginLeave(card, false);
+            self.reportRemoved(card.id);
         }
     }
 
@@ -788,6 +935,10 @@ pub const Notifier = struct {
 
     fn onButton(card: *Card, index: u8) void {
         const self = notifierOf(card) orelse return;
+        if (self.closed or card.leaving or card.destroying) return;
+        if (index < card.spec.actions.len) {
+            if (card.spec.actions[index].on_capture) |capture| capture.callback(capture.context);
+        } else if (index != card_mod.send_index) return;
         self.pending.append(self.allocator, .{ .button = .{ .id = card.id, .seq = card.seq, .revision = card.revision, .index = index } }) catch return;
         self.container.markRenderDirty();
     }
@@ -883,6 +1034,10 @@ pub const Notifier = struct {
                         if (self.closed) return;
                     }
                 },
+                .removed => |id| {
+                    self.emit(.{ .id = id, .kind = .removed });
+                    if (self.closed) return;
+                },
                 .button => |b| if (self.findLive(b.id)) |card| {
                     if (card.seq != b.seq or card.revision != b.revision) continue;
                     if (b.index == card_mod.send_index) {
@@ -931,6 +1086,7 @@ pub const Notifier = struct {
             .body = body,
             .quote = owned,
             .duration_ms = model.Durations.reply_settle,
+            .test_ids = card.spec.test_ids,
         }) catch return;
         self.emit(.{ .id = card.id, .kind = .reply, .text = owned });
     }
@@ -944,6 +1100,7 @@ pub const Notifier = struct {
             .title = title,
             .body = body,
             .reply = true,
+            .test_ids = card.spec.test_ids,
         }) catch return;
         if (card.last_reply) |text| {
             if (card.content.reply_value) |v| v.set(text);
@@ -958,6 +1115,7 @@ pub const Notifier = struct {
             .title = card.spec.title,
             .body = card.spec.body,
             .duration_ms = model.Durations.undo_settle,
+            .test_ids = card.spec.test_ids,
         }) catch {};
     }
 
@@ -975,6 +1133,8 @@ pub const Notifier = struct {
             if (nd == card.positioner) break;
             if (nd == card.close) return false;
             if (card.content.footer) |f| if (nd == f) return false;
+            if (card.content.detail_toggle) |t| if (nd == t) return false;
+            if (card.content.detail_frame) |f| if (nd == f) return false;
         }
         return true;
     }
@@ -1076,6 +1236,11 @@ pub const Notifier = struct {
     // Per-frame driving
     // --------
 
+    /// The viewport's before_render hook (tests check its registration).
+    pub fn frameHookForTest() *const fn (*Node) void {
+        return frameHook;
+    }
+
     fn frameHook(node: *Node) void {
         const self: *Notifier = @ptrCast(@alignCast(node.meta.per_frame.hooks.slots.anim_state orelse return));
         if (self.closed) return;
@@ -1087,7 +1252,23 @@ pub const Notifier = struct {
         // Only act when clock truly advances: hit-test reentry runs hook with stale clock
         // (measured: close during idle pause, exit timestamped 470ms old, next real frame jumps
         // gap in one step). All timestamps set here.
-        if (self.ran_once and now == self.last_now_ms) return;
+        const locked = self.clockLocked();
+        if (self.ran_once and now == self.last_now_ms and locked == self.ran_locked) {
+            // The expiry timer changed cards since the last tick, and this is the frame it
+            // woke (fired inside render after the clock step: an unchanged clock) or a hit-test
+            // refresh before the next frame. Either way the clock is the one of the last tick:
+            // stamp nothing with it (a card shown since would start its life in the past), ask
+            // for the next frame instead. That frame advances the clock (an active frame does,
+            // unless locked; a lock change runs the tick above and clears this), so it is asked
+            // for once per stale call and never spins.
+            if (self.kick) {
+                self.cx.requestRedraw();
+                self.container.markRenderDirty();
+            }
+            return;
+        }
+        self.kick = false;
+        self.ran_locked = locked;
         self.ran_once = true;
         self.last_now_ms = now;
         self.in_frame = true;
@@ -1113,6 +1294,7 @@ pub const Notifier = struct {
                 card.born_ms = now;
                 if (!card.sticky) card.life = model.Life.start(card.life.duration_ms, now);
                 if (self.paused) card.life.pause(now);
+                self.armCardExpiry(card, now);
                 card.icon_pop_at_ms = now;
             }
             if (card.content_pending) {
@@ -1121,11 +1303,13 @@ pub const Notifier = struct {
                     card.life = model.Life.start(d, now);
                     if (self.paused) card.life.pause(now);
                     card.life_pending_ms = null;
+                    self.armCardExpiry(card, now);
                 }
                 card.icon_pop_at_ms = now;
                 card.crossfade_at_ms = now;
             }
             card.natural_height = h;
+            self.fitDetails(card, h);
             card.natural_width = if (card.spec.kind == .hint) card.content.root.rectFromWorldOrFallback().w else self.options.width;
         }
 
@@ -1141,27 +1325,12 @@ pub const Notifier = struct {
             if (want != self.hovered) self.setHovered(want, now);
         }
         if (self.hovered and self.count() == 0 and !any_leaving) self.setHovered(false, now);
+        self.syncPause(now);
 
-        // 3. Expiration: dismiss by remaining lifetime. Collect first, then callback:
-        // callback may show(), appending to self.cards invalidates active slice.
-        if (!self.paused) {
-            var expired_ids: [64]Id = undefined;
-            var n_expired: usize = 0;
-            for (self.cards.items) |card| {
-                if (!card.measured or card.leaving) continue;
-                if (card.life.expired(now)) {
-                    self.beginLeave(card, false);
-                    if (n_expired < expired_ids.len) {
-                        expired_ids[n_expired] = card.id;
-                        n_expired += 1;
-                    }
-                }
-            }
-            for (expired_ids[0..n_expired]) |id| {
-                self.emit(.{ .id = id, .kind = .expired });
-                if (self.closed) return;
-            }
-        }
+        // 3. Expiration: dismiss by remaining lifetime (also run by the expiry timer).
+        self.syncClockMode(now);
+        _ = self.expireDue(now, null);
+        if (self.closed) return;
 
         // 4. Expand progress (540ms, reposition curve).
         const expanding = self.stepExpand(now);
@@ -1193,15 +1362,202 @@ pub const Notifier = struct {
             self.cx.requestRedraw();
             self.container.markRenderDirty();
         }
-        if (self.isAnimating(now)) {
+        self.ticking = self.isAnimating(now);
+        if (self.ticking) {
             self.cx.requestRedraw();
             // Container under portal root (not in cx.root): before_render gating follows portal's
             // dirty flag, unmarked means hook doesn't run, animation freezes (measured: exit card
             // freezes mid-fade). Container doesn't render, children cached, low overhead.
             self.container.markRenderDirty();
-        } else if (self.cards.items.len > 0) {
-            self.cx.scheduleRedrawAfterNs(std.time.ns_per_s);
+        } else if (self.nextTimestampChangeNs()) |delay| {
+            // A still stack only changes when a "now" / "N min ago" label rolls over: a
+            // visual deadline (scheduled redraw, which an occluded window does not wake for;
+            // its first visible frame relabels).
+            self.cx.scheduleRedrawAfterNs(delay);
         }
+        // A logical deadline: expiry must happen on time with or without frames.
+        self.syncExpiryTimer();
+    }
+
+    /// Expire every timed card whose life ran out, on the frame clock (`frame_now`, frames) or
+    /// on its awake-clock deadline (`expire_at_ns`, frames and the expiry timer); both paths
+    /// run this, and an expired card is leaving, so each card expires once. `left_at`: the
+    /// exit's start when called outside a frame (the timer), else the frame stamps it.
+    /// Collect first, then callback: a listener may show(), appending to self.cards
+    /// invalidates the slice. Returns how many expired.
+    fn expireDue(self: *Notifier, frame_now: ?f64, left_at: ?f64) usize {
+        if (self.paused) return 0;
+        const locked = self.clockLocked();
+        const awake_now = zenit_time.monotonicTimestamp(self.cx.io);
+        var expired_ids: [64]Id = undefined;
+        var n_expired: usize = 0;
+        var total: usize = 0;
+        for (self.cards.items) |card| {
+            if (!card.measured or card.leaving) continue;
+            const by_frame = if (frame_now) |now| card.life.expired(now) else false;
+            // A locked test clock: frames are the only time (a deadline armed before the lock is
+            // void; syncClockMode drops it on the next frame).
+            const by_deadline = if (card.expire_at_ns) |at| !locked and at <= awake_now else false;
+            if (!by_frame and !by_deadline) continue;
+            self.beginLeave(card, false);
+            if (left_at) |t| card.left_at_ms = t;
+            total += 1;
+            if (n_expired < expired_ids.len) {
+                expired_ids[n_expired] = card.id;
+                n_expired += 1;
+            }
+        }
+        for (expired_ids[0..n_expired]) |id| {
+            self.emit(.{ .id = id, .kind = .expired });
+            if (self.closed) return total;
+        }
+        return total;
+    }
+
+    /// Card life just (re)started or resumed on the frame clock at `frame_now`: its expiry
+    /// as an awake-clock deadline (the clock timers run on, which keeps running while frames
+    /// stop). null while paused, sticky, unmeasured or leaving.
+    fn armCardExpiry(self: *Notifier, card: *Card, frame_now: f64) void {
+        card.expire_at_ns = null;
+        if (self.clockLocked()) return;
+        if (!card.measured or card.leaving or card.life.isSticky()) return;
+        if (card.life.frozen_remaining_ms != null) return;
+        const remaining = card.life.remaining(frame_now);
+        if (!std.math.isFinite(remaining)) return;
+        const ns: i128 = @intFromFloat(@min(remaining, max_life_ms) * std.time.ns_per_ms);
+        card.expire_at_ns = zenit_time.monotonicTimestamp(self.cx.io) + ns;
+    }
+
+    /// A locked test clock (Cx.test_frame_step_ms, fixed-step e2e): time is the frame clock
+    /// alone, which only moves on frames. No deadline then: lives expire on frames, as before
+    /// deadlines, and keep their frames coming (isAnimating).
+    fn clockLocked(self: *const Notifier) bool {
+        return self.cx.test_frame_step_ms != null;
+    }
+
+    /// Follow a clock locked or unlocked since the last frame: locked, the deadlines armed on
+    /// the awake clock are dropped; unlocked, every running life arms one again from what the
+    /// frame clock says is left.
+    fn syncClockMode(self: *Notifier, now: f64) void {
+        const locked = self.clockLocked();
+        for (self.cards.items) |card| {
+            if (locked) {
+                card.expire_at_ns = null;
+            } else if (card.expire_at_ns == null) {
+                self.armCardExpiry(card, now);
+            }
+        }
+    }
+
+    /// Longest life a deadline is armed for (a day); longer lives still expire on frames.
+    const max_life_ms: f64 = 24 * 3600 * 1000;
+    /// See `ticking`: more than one refresh at 60 Hz.
+    const expiry_frame_grace_ns: i128 = 20 * std.time.ns_per_ms;
+
+    /// Keep one Cx timer at the earliest card expiry. Prepare then publish: the new timer is
+    /// armed before the old one is cleared, so an allocation failure leaves the old one (or
+    /// none) and falls back to polling by scheduled redraw, as before deadlines.
+    fn syncExpiryTimer(self: *Notifier) void {
+        var want: ?i128 = null;
+        if (!self.closed and !self.paused and !self.clockLocked()) {
+            for (self.cards.items) |card| {
+                if (!card.measured or card.leaving) continue;
+                const at = card.expire_at_ns orelse continue;
+                want = if (want) |w| @min(w, at) else at;
+            }
+        }
+        if (want) |w| {
+            if (self.ticking) want = w + expiry_frame_grace_ns;
+        }
+        if (want == null) return self.clearExpiryTimer();
+        if (self.expiry_timer != null and self.expiry_timer_at_ns != null and self.expiry_timer_at_ns.? == want.?) return;
+        const now = zenit_time.monotonicTimestamp(self.cx.io);
+        const delay: u64 = if (want.? <= now) 0 else @intCast(@min(want.? - now, std.math.maxInt(u64)));
+        const id = self.cx.setTimer(delay, onExpiryTimer, @ptrCast(self)) catch {
+            self.cx.scheduleRedrawAfterNs(@min(delay, std.time.ns_per_s));
+            return;
+        };
+        self.clearExpiryTimer();
+        self.expiry_timer = id;
+        self.expiry_timer_at_ns = want;
+    }
+
+    fn clearExpiryTimer(self: *Notifier) void {
+        const id = self.expiry_timer orelse return;
+        self.expiry_timer = null;
+        self.expiry_timer_at_ns = null;
+        self.cx.clearTimer(id);
+    }
+
+    /// The expiry timer: expire due cards now, frame or not. Exits start at the event-time
+    /// frame clock, so a window that was occluded meanwhile sees them finished on its first
+    /// frame instead of replaying them.
+    fn onExpiryTimer(raw: ?*anyopaque) void {
+        const self: *Notifier = @ptrCast(@alignCast(raw.?));
+        self.expiry_timer = null;
+        self.expiry_timer_at_ns = null;
+        if (self.closed) return;
+        // A listener may close the stack (dispose its scope): keep self alive until we return.
+        self.refs += 1;
+        defer self.release();
+        // What holds the timers may have changed since the last frame with no call to say so
+        // (focus moved into a card, details held): no frame has paused the lives for it, so
+        // pause them here first. Held, the deadline is withdrawn (syncPause), nothing expires;
+        // the hold is seen only now, so the life it keeps is what was left at this deadline.
+        self.syncPause(self.eventNow());
+        if (self.paused) return;
+        const expired = self.expireDue(null, self.eventNow());
+        if (self.closed) return;
+        if (expired > 0) {
+            self.kick = true;
+            self.cx.requestRedraw();
+            self.container.markRenderDirty();
+        }
+        self.syncExpiryTimer();
+    }
+
+    /// Time until the earliest card timestamp label ("now", "N min ago", "N h ago") changes:
+    /// labels count whole minutes (then hours, then days) of wall time since the card
+    /// appeared, so the next change is at the next whole unit. null: no labelled card.
+    fn nextTimestampChangeNs(self: *const Notifier) ?u64 {
+        const now_ms = @as(i64, @intCast(@divFloor(zenit_time.nanoTimestamp(self.cx.io), std.time.ns_per_ms)));
+        var best: ?u64 = null;
+        for (self.cards.items) |card| {
+            if (card.leaving or card.content.timestamp == null) continue;
+            const elapsed = @max(now_ms - card.born_wall_ms, 0);
+            const unit: i64 = if (elapsed < std.time.ms_per_hour)
+                std.time.ms_per_min
+            else if (elapsed < std.time.ms_per_day)
+                std.time.ms_per_hour
+            else
+                std.time.ms_per_day;
+            const left_ms: i64 = unit - @mod(elapsed, unit);
+            const left: u64 = @as(u64, @intCast(left_ms)) * std.time.ns_per_ms;
+            best = if (best) |b| @min(b, left) else left;
+        }
+        return best;
+    }
+
+    /// A card with open details never outgrows the stack area: the detail frame's max height
+    /// shrinks (to `detail_min_height`) so the title, body and action row stay on screen.
+    fn fitDetails(self: *Notifier, card: *Card, card_h: f32) void {
+        const detail = card.content.detail_frame orelse return;
+        if (!card.detail_open) return;
+        const vp = self.container.rectFromWorldOrFallback();
+        const ins = self.options.content_insets;
+        const area_h = vp.h - ins.top - ins.bottom - 2 * Spec.edge_inset;
+        if (area_h <= 0) return;
+        const others = card_h - detail.rectFromWorldOrFallback().h;
+        const allowed = std.math.clamp(area_h - others, M.detail_min_height, M.detail_max_height);
+        const ext = detail.style.ensureExtFallible(self.allocator) catch return;
+        if (@abs(ext.max_height - allowed) <= 0.5) return;
+        ext.max_height = allowed;
+        detail.markSizingDirty();
+        if (card.content.detail_area) |area| {
+            (area.style.ensureExtFallible(self.allocator) catch return).max_height = allowed;
+            area.markSizingDirty();
+        }
+        self.cx.requestRedraw();
     }
 
     fn isAnimating(self: *const Notifier, now: f64) bool {
@@ -1218,8 +1574,11 @@ pub const Notifier = struct {
             if (card.follow_y.active) return true;
             if (card.close_alpha > 0.001 and card.close_alpha < 0.999) return true;
             // Spinner always spins; life bar / countdown ring advances per frame while timing.
+            // A life nothing draws needs no frame: its expiry is a deadline (expiry timer). On a
+            // locked clock there is none: every timed life runs on frames.
             if (!self.reducedMotion() and card.content.spinner != null) return true;
-            if (!self.paused and !card.sticky) return true;
+            const drawn = card.spec.life_bar or card.spec.lead == .ring;
+            if (!self.paused and !card.sticky and (drawn or self.clockLocked())) return true;
         }
         return false;
     }
@@ -1229,16 +1588,50 @@ pub const Notifier = struct {
         return false;
     }
 
+    /// Timers hold without hover: a card with its details open, or keyboard focus inside a card
+    /// (a keyboard user reading or reaching an action must not lose the card; WCAG 2.2.1).
+    fn holdsTimers(self: *const Notifier) bool {
+        if (self.suppressed) return true;
+        const focused = self.cx.focus_manager.getFocused();
+        for (self.cards.items) |card| {
+            if (card.leaving) continue;
+            if (card.detail_held) return true;
+            if (focused) |f| if (f == card.positioner or f.isDescendantOf(card.positioner)) return true;
+        }
+        return false;
+    }
+
+    /// Pause / resume every card's life together (life bar and ring stop at the same point and
+    /// resume from it): paused while hovered or while something holds the timers.
+    fn syncPause(self: *Notifier, now: f64) void {
+        const want = self.hovered or self.holdsTimers();
+        if (want and !self.paused) {
+            self.paused = true;
+            const awake_now = zenit_time.monotonicTimestamp(self.cx.io);
+            for (self.cards.items) |card| {
+                card.life.pause(now);
+                // The frame clock stands still across idle frames, the deadline does not: hold
+                // what is really left.
+                if (card.expire_at_ns) |at| if (card.life.frozen_remaining_ms) |*r| {
+                    const left_ms: f64 = if (at <= awake_now) 0 else @as(f64, @floatFromInt(at - awake_now)) / std.time.ns_per_ms;
+                    r.* = @min(r.*, left_ms);
+                };
+                card.expire_at_ns = null;
+            }
+            self.syncExpiryTimer();
+        } else if (!want and self.paused) {
+            self.paused = false;
+            for (self.cards.items) |card| {
+                card.life.@"resume"(now);
+                self.armCardExpiry(card, now);
+            }
+            self.syncExpiryTimer();
+        }
+    }
+
     fn setHovered(self: *Notifier, hovered: bool, now: f64) void {
         self.hovered = hovered;
-        // Hit pauses all timing; life bar and ring stop together, resume from stop when moved.
-        if (hovered and !self.paused) {
-            self.paused = true;
-            for (self.cards.items) |card| card.life.pause(now);
-        } else if (!hovered and self.paused) {
-            self.paused = false;
-            for (self.cards.items) |card| card.life.@"resume"(now);
-        }
+        self.syncPause(now);
         const target: f32 = if (hovered and self.options.expand_on_hover) 1 else 0;
         if (target != self.expand_to) {
             self.expand_from = self.expand_value;
@@ -1330,9 +1723,24 @@ pub const Notifier = struct {
             }
         }.newerFirst);
 
+        const ptr = self.pointerInWindow();
+        // Use the geometry the pointer actually reached, before reflow changes card positions.
+        var hovered_card: ?*Card = null;
+        if (self.options.expand_on_hover and !self.suppressed and !self.cx.hover_sync.pointer_from_touch) {
+            if (ptr) |p| for (order[0..n]) |card| {
+                if (card.rect_visible and !card.leaving and p.x >= card.rect_x and p.x <= card.rect_x + card.rect_w and
+                    p.y >= card.rect_y and p.y <= card.rect_y + card.rect_h)
+                {
+                    hovered_card = card;
+                    break;
+                }
+            };
+        }
+
         var inputs: [64]model.StackInput = undefined;
         var outs: [64]model.StackOutput = undefined;
         for (order[0..n], 0..) |card, i| {
+            if (card.spec.kind == .hint) hint_mod.setHovered(card, card == hovered_card);
             const exit = if (card.leaving) model.exitMotion(if (self.reducedMotion()) Spec.exit_ms else card.exitElapsed(now)) else null;
             inputs[i] = .{
                 .height = card.natural_height,
@@ -1373,7 +1781,6 @@ pub const Notifier = struct {
         self.last_anchor_ref = anchor_ref;
 
         var ptr_card: ?*Card = null;
-        const ptr = self.pointerInWindow();
 
         var stack_min_y: f32 = std.math.inf(f32);
         var stack_max_y: f32 = -std.math.inf(f32);
@@ -1400,7 +1807,7 @@ pub const Notifier = struct {
             var dx: f32 = entry_offset.x * enter.offset;
             var dy: f32 = entry_offset.y * enter.offset;
             var scale = enter.scale;
-            var alpha = enter.alpha * o.visibility;
+            var alpha = if (self.suppressed) 0 else enter.alpha * o.visibility;
             if (exit) |x| {
                 dy += sign * x.drift;
                 scale *= x.scale;
@@ -1639,9 +2046,12 @@ fn applyCard(card: *Card, pal: *const styles.Palette, f: Frame) void {
     // alpha==1 and scale==1, zero overhead.
     const p = card.positioner;
     // Only mark dirty if changed: static cards shouldn't regenerate every frame.
+    // Write only a marked move: a sub-0.001 px step left unmarked would be a raw write.
     var moved = @abs(p.style.translate_x - f.x) > 0.001 or @abs(p.style.translate_y - f.y) > 0.001;
-    p.style.translate_x = f.x;
-    p.style.translate_y = f.y;
+    if (moved) {
+        p.style.translate_x = f.x;
+        p.style.translate_y = f.y;
+    }
     if (p.style.ext) |e| {
         const z = @as(i16, 100) - @as(i16, f.rank);
         if (e.z_index != z) {
@@ -1690,7 +2100,7 @@ fn applyCard(card: *Card, pal: *const styles.Palette, f: Frame) void {
             break :icon;
         };
         const dur: f64 = if (t0 == card.born_ms) Spec.enter_ms else Spec.icon_pop_ms;
-        const reduced = @import("../../core/render_engine/mod.zig").current_reduced_motion;
+        const reduced = @import("core").internal.render_engine.current_reduced_motion;
         const pop = model.iconPop(if (reduced) dur else f.now - t0, dur);
         if (lead.style.ext) |e| {
             e.scale_x = pop.scale;
@@ -1878,6 +2288,7 @@ test {
     _ = @import("model.zig");
     _ = @import("styles.zig");
     _ = @import("hint.zig");
+    _ = @import("inline_hint.zig");
 }
 
 const testing = std.testing;
@@ -1902,7 +2313,6 @@ const TestRig = struct {
         ctx.cursor_state.pointer_valid = true;
         ctx.hover_sync.pointer_over_content = true;
         const n = try Notifier.init(scope, ctx, .{ .position = position });
-        if (!n.portaled) try root.appendChild(testing.allocator, n.container);
         return .{ .ctx = ctx, .scope = scope, .root = root, .n = n };
     }
 
@@ -2063,7 +2473,7 @@ test "Notifier: a pointer that leaves the window (or is covered) stops hovering 
     rig.step(1200);
     try testing.expect(!rig.n.hovered and !rig.n.paused);
     // The next pointer event at the same point hovers again.
-    rig.ctx.handleMouseMove(c.rect_x + 20, c.rect_y + 20);
+    rig.ctx.handleMouseMoveEx(c.rect_x + 20, c.rect_y + 20, .{});
     rig.step(1300);
     try testing.expect(rig.n.hovered and rig.n.paused);
 }
@@ -2103,6 +2513,75 @@ test "Notifier: expiry, screen limit of 6 and upsert-by-id" {
     try testing.expect(!rig.card(target).sticky);
 }
 
+test "Notifier: a card that leaves without its own event reports .removed on the next frame" {
+    var rig = try TestRig.init(.bottom_center);
+    defer rig.deinit();
+    const Sink = struct {
+        var removed: [8]Id = undefined;
+        var removed_n: usize = 0;
+        var expired_n: usize = 0;
+        var action_n: usize = 0;
+        fn cb(_: ?*anyopaque, _: *Notifier, e: Event) void {
+            switch (e.kind) {
+                .removed => {
+                    removed[removed_n] = e.id;
+                    removed_n += 1;
+                },
+                .expired => expired_n += 1,
+                .action => action_n += 1,
+                else => {},
+            }
+        }
+    };
+    Sink.removed_n = 0;
+    Sink.expired_n = 0;
+    Sink.action_n = 0;
+    rig.n.setListener(.{ .callback = Sink.cb });
+    // Host dismiss: reported once, on the next frame (not inside the call).
+    const a = try rig.n.hint(.{ .text = "Deleted host", .action = .{ .label = "Undo" } });
+    rig.step(0);
+    rig.step(100);
+    rig.n.dismiss(a);
+    try testing.expectEqual(@as(usize, 0), Sink.removed_n);
+    rig.step(116);
+    try testing.expectEqual(@as(usize, 1), Sink.removed_n);
+    try testing.expectEqual(a, Sink.removed[0]);
+    // Dismissing a card that already left reports nothing more.
+    rig.n.dismiss(a);
+    rig.step(132);
+    try testing.expectEqual(@as(usize, 1), Sink.removed_n);
+    // Pushed out by the on-screen limit.
+    var ids: [7]Id = undefined;
+    for (ids[0..6]) |*slot| slot.* = try rig.n.show(.{ .title = "x", .sticky = true });
+    rig.step(200);
+    ids[6] = try rig.n.show(.{ .title = "x", .sticky = true });
+    rig.step(216);
+    try testing.expectEqual(@as(usize, 2), Sink.removed_n);
+    try testing.expectEqual(ids[0], Sink.removed[1]);
+    // dismissAll reports every live card.
+    rig.n.dismissAll();
+    rig.step(232);
+    try testing.expectEqual(@as(usize, 8), Sink.removed_n);
+    // Expiry and the action button keep their own events (no .removed).
+    rig.step(2000);
+    const e = try rig.n.hint(.{ .text = "Saved", .duration_ms = 500 });
+    _ = e;
+    rig.step(2016);
+    rig.step(2100);
+    rig.step(2700);
+    try testing.expectEqual(@as(usize, 1), Sink.expired_n);
+    const b = try rig.n.hint(.{ .text = "Deleted", .action = .{ .label = "Undo" } });
+    rig.step(2800);
+    rig.step(2900);
+    try testing.expect(rig.n.triggerHintAction());
+    rig.step(2916);
+    rig.step(2932);
+    try testing.expectEqual(@as(usize, 1), Sink.action_n);
+    try testing.expect(rig.card(b).leaving);
+    try testing.expectEqual(@as(usize, 8), Sink.removed_n);
+    try testing.expectEqual(@as(usize, 1), Sink.expired_n);
+}
+
 test "Notifier: undo action settles in place and reports the event" {
     var rig = try TestRig.init(.bottom_center);
     defer rig.deinit();
@@ -2113,7 +2592,7 @@ test "Notifier: undo action settles in place and reports the event" {
         }
     };
     rig.n.setListener(.{ .callback = Sink.cb });
-    const id = try rig.n.show(.{ .kind = .undo, .tone = .info, .title = "Moved 4 items to Trash" });
+    const id = try rig.n.show(.{ .kind = .undo, .tone = .info, .title = "Moved 4 items to Trash", .test_ids = .{ .root = "toast.undo", .action = "toast.undo.action" } });
     rig.step(0);
     rig.step(100);
     try testing.expectEqual(Lead.ring, rig.card(id).spec.lead);
@@ -2121,11 +2600,291 @@ test "Notifier: undo action settles in place and reports the event" {
     Notifier.onButton(rig.card(id), 0);
     rig.step(200);
     try testing.expectEqual(@as(?EventKind, .undo), Sink.last);
+    try testing.expectEqualStrings("toast.undo", rig.card(id).positioner.testId().?);
     try testing.expectEqual(Lead.chip, rig.card(id).spec.lead);
     try testing.expect(rig.card(id).content.buttons[0] == null);
     // New lifetime starts when new content layer measures height.
     rig.step(220);
     try testing.expectApproxEqAbs(@as(f64, 2400), rig.card(id).life.remaining(220), 1e-6);
+}
+
+test "Notifier: a card shows up to three action buttons in one row; extra actions are dropped" {
+    var rig = try TestRig.init(.bottom_center);
+    defer rig.deinit();
+    const Sink = struct {
+        var index: u8 = 0xff;
+        var tag: [16]u8 = undefined;
+        var tag_len: usize = 0;
+        fn cb(_: ?*anyopaque, _: *Notifier, e: Event) void {
+            if (e.kind != .action) return;
+            index = e.index;
+            tag_len = @min(e.tag.len, tag.len);
+            @memcpy(tag[0..tag_len], e.tag[0..tag_len]);
+        }
+    };
+    rig.n.setListener(.{ .callback = Sink.cb });
+    const id = try rig.n.show(.{ .title = "Transfer stopped", .sticky = true, .actions = &.{
+        .{ .label = "Retry", .primary = true, .tag = "retry" },
+        .{ .label = "Show", .tag = "show" },
+        .{ .label = "Copy log", .tag = "log" },
+        .{ .label = "Dropped", .tag = "dropped" },
+    } });
+    rig.step(0);
+    rig.step(700);
+    const c = rig.card(id);
+    try testing.expectEqual(@as(usize, 3), c.spec.actions.len);
+    const card_rect = c.glass_root.rectFromWorldOrFallback();
+    var widths: [3]f32 = undefined;
+    for (c.content.buttons, 0..) |maybe, i| {
+        const b = maybe orelse return error.TestUnexpectedResult;
+        const r = b.rectFromWorldOrFallback();
+        widths[i] = r.w;
+        try testing.expect(r.w > 40);
+        try testing.expect(r.x >= card_rect.x and r.x + r.w <= card_rect.x + card_rect.w + 0.5);
+    }
+    // Left to right in declaration order, no overlap.
+    try testing.expect(c.content.buttons[0].?.rectFromWorldOrFallback().x + widths[0] <= c.content.buttons[1].?.rectFromWorldOrFallback().x + 0.5);
+    try testing.expect(c.content.buttons[1].?.rectFromWorldOrFallback().x + widths[1] <= c.content.buttons[2].?.rectFromWorldOrFallback().x + 0.5);
+    Notifier.onButton(c, 2);
+    rig.step(720);
+    try testing.expectEqual(@as(u8, 2), Sink.index);
+    try testing.expectEqualStrings("log", Sink.tag[0..Sink.tag_len]);
+    // Long labels truncate inside the card instead of pushing the row past it.
+    const long_label = "View the complete retained operation result with its original owner and verification details";
+    const long_id = try rig.n.show(.{ .title = "Long", .sticky = true, .actions = &.{ .{ .label = long_label }, .{ .label = long_label }, .{ .label = long_label } } });
+    rig.step(760);
+    rig.step(1500);
+    const lc = rig.card(long_id);
+    const long_rect = lc.glass_root.rectFromWorldOrFallback();
+    for (lc.content.buttons) |maybe| {
+        const r = maybe.?.rectFromWorldOrFallback();
+        try testing.expect(r.x >= long_rect.x - 0.5 and r.x + r.w <= long_rect.x + long_rect.w + 0.5);
+    }
+    // A text hint still holds a single button.
+    const h = try rig.n.hint(.{ .text = "Deleted", .action = .{ .label = "Undo" } });
+    rig.step(740);
+    try testing.expect(rig.card(h).content.buttons[1] == null);
+}
+
+/// Click the center of `node` inside a settled card (cards are placed by translate, so the window
+/// point is the card's visual rect plus the node's layout offset in the positioner).
+fn clickOnCard(rig: *TestRig, c: *Card, node: *Node) void {
+    const base = c.positioner.globalRect();
+    const r = node.globalRect();
+    const x = c.rect_x + (r.x - base.x) + r.w / 2;
+    const y = c.rect_y + (r.y - base.y) + r.h / 2;
+    _ = rig.ctx.render();
+    rig.ctx.handleMouseMoveEx(x, y, .{});
+    rig.ctx.handleMouseDown(x, y, .{});
+    rig.ctx.handleMouseUpEx(x, y, .left, .{});
+}
+
+test "Notifier: details disclose in a bounded scroll area, hold the timers while open, survive an in-place update" {
+    var rig = try TestRig.init(.top_right);
+    defer rig.deinit();
+    var long: [1600]u8 = undefined;
+    for (&long, 0..) |*b, i| b.* = if (i % 9 == 8) ' ' else 'x';
+    const id = try rig.n.show(.{ .tone = .warning, .title = "Upload failed", .body = "prod-web-01 · backup.tar.gz", .detail = &long, .duration_ms = 3000 });
+    rig.step(0);
+    rig.step(700);
+    const c = rig.card(id);
+    const toggle = c.content.detail_toggle orelse return error.TestUnexpectedResult;
+    const frame = c.content.detail_frame.?;
+    try testing.expect(!c.detail_open);
+    try testing.expectEqual(core.Display.none, frame.style.display);
+    try testing.expectEqualStrings("Show details", c.content.detail_label.?.peek());
+    const collapsed_h = c.natural_height;
+    // Click the disclosure (pointer over the card hovers the stack; then move away).
+    clickOnCard(&rig, c, toggle);
+    rig.step(720);
+    try testing.expect(c.detail_open);
+    try testing.expectEqual(core.Display.flex, frame.style.display);
+    try testing.expectEqualStrings("Hide details", c.content.detail_label.?.peek());
+    rig.ctx.mouse_x = 5;
+    rig.ctx.mouse_y = 790;
+    rig.step(740);
+    rig.step(760);
+    try testing.expect(!rig.n.hovered);
+    try testing.expect(c.natural_height > collapsed_h + 40);
+    try testing.expect(frame.rectFromWorldOrFallback().h <= styles.Metrics.detail_max_height + 0.5);
+    // The scroll area itself is bounded by the frame (so the text scrolls inside it); a scroll area as
+    // tall as its content would leave everything past the frame clipped and unreachable.
+    const area = frame.children.items[0];
+    try testing.expect(area.rectFromWorldOrFallback().h <= frame.rectFromWorldOrFallback().h + 0.5);
+    try testing.expect(c.content.detail_text.?.rectFromWorldOrFallback().h > area.rectFromWorldOrFallback().h + 40);
+    // Held while open: no expiry long after the deadline.
+    try testing.expect(rig.n.paused);
+    rig.step(20_000);
+    try testing.expect(!c.leaving);
+    // An in-place update without detail_expanded keeps the open state.
+    _ = try rig.n.show(.{ .id = id, .tone = .warning, .title = "Upload failed (2)", .detail = "short", .duration_ms = 3000 });
+    rig.step(20_020);
+    try testing.expect(c.detail_open);
+    try testing.expectEqual(core.Display.flex, c.content.detail_frame.?.style.display);
+    // Collapsing releases the hold (after the morph's cross-fade makes the new content hittable).
+    rig.step(20_400);
+    clickOnCard(&rig, c, c.content.detail_toggle.?);
+    // The click focused the disclosure button; focus inside a card also holds (G51).
+    rig.ctx.focus_manager.clearFocus();
+    rig.ctx.mouse_x = 5;
+    rig.ctx.mouse_y = 790;
+    rig.step(20_420);
+    rig.step(20_440);
+    try testing.expect(!c.detail_open and !rig.n.paused);
+    // detail_expanded opens on show without holding the timers; a hint has no details.
+    const open_id = try rig.n.show(.{ .title = "Failed", .detail = "cause", .detail_expanded = true, .duration_ms = 3000 });
+    const hint_id = try rig.n.hint(.{ .text = "Copied" });
+    rig.step(20_460);
+    try testing.expect(rig.card(open_id).detail_open);
+    try testing.expect(rig.card(hint_id).content.detail_toggle == null);
+    try testing.expect(!rig.n.paused);
+    rig.step(20_460 + 3100);
+    try testing.expect(rig.card(open_id).leaving);
+}
+
+test "Notifier: keyboard focus inside a card holds the timers; moving focus out resumes" {
+    var rig = try TestRig.init(.top_right);
+    defer rig.deinit();
+    const outside = try box(rig.ctx, .{ .width = .fixed(40), .height = .fixed(20) }, .{});
+    outside.behavior.interaction.focusable = true;
+    try rig.root.appendChild(testing.allocator, outside);
+    const id = try rig.n.show(.{ .title = "Disconnected", .duration_ms = 3000, .actions = &.{.{ .label = "Show" }} });
+    rig.step(0);
+    rig.step(700);
+    const c = rig.card(id);
+    rig.ctx.mouse_x = 5;
+    rig.ctx.mouse_y = 790;
+    rig.ctx.setFocus(c.content.buttons[0].?);
+    rig.step(720);
+    try testing.expect(!rig.n.hovered);
+    try testing.expect(rig.n.paused);
+    const frozen = c.life.remaining(720);
+    rig.step(9000);
+    try testing.expect(!c.leaving);
+    try testing.expectApproxEqAbs(frozen, c.life.remaining(9000), 1e-6);
+    rig.ctx.setFocus(outside);
+    rig.step(9020);
+    try testing.expect(!rig.n.paused);
+    try testing.expectApproxEqAbs(frozen, c.life.remaining(9020), 1e-6);
+}
+
+test "Notifier: suppression hides the stack, blocks input and holds timers; lifting it restores the cards" {
+    var rig = try TestRig.init(.top_right);
+    defer rig.deinit();
+    const id = try rig.n.show(.{ .title = "Saved", .duration_ms = 3000 });
+    rig.step(0);
+    rig.step(700);
+    const c = rig.card(id);
+    rig.ctx.mouse_x = 5;
+    rig.ctx.mouse_y = 790;
+    const before = c.life.remaining(700);
+    rig.n.setSuppressed(true);
+    rig.step(720);
+    try testing.expect(rig.n.isSuppressed() and rig.n.paused);
+    try testing.expectApproxEqAbs(@as(f32, 0), c.draw_alpha, 1e-3);
+    try testing.expect(!c.rect_visible);
+    try testing.expect(!c.positioner.frame_state.state_bits.flags.hit_test_visible);
+    // Pointer over the (invisible) card does not hover it.
+    rig.ctx.mouse_x = c.rect_x + 20;
+    rig.ctx.mouse_y = c.rect_y + 20;
+    rig.step(9000);
+    try testing.expect(!rig.n.hovered and !c.leaving);
+    // The timers hold from the call itself, not from the next frame (20 ms later): an occluded
+    // window runs no frame before its expiry timer.
+    try testing.expectApproxEqAbs(before, c.life.remaining(9000), 1);
+    rig.ctx.mouse_x = 5;
+    rig.ctx.mouse_y = 790;
+    rig.n.setSuppressed(false);
+    rig.step(9020);
+    rig.step(9040);
+    try testing.expect(!rig.n.paused);
+    try testing.expectApproxEqAbs(@as(f32, 1), c.draw_alpha, 1e-3);
+    try testing.expect(c.positioner.frame_state.state_bits.flags.hit_test_visible);
+    rig.step(9040 + before);
+    try testing.expect(c.leaving);
+}
+
+test "Notifier: part test ids land on the card and survive an in-place transform" {
+    var rig = try TestRig.init(.top_right);
+    defer rig.deinit();
+    var root_id = "toast.0".*;
+    const id = try rig.n.show(.{ .title = "Disconnected", .body = "prod-web-01", .detail = "timeout", .sticky = true, .actions = &.{ .{ .label = "Show" }, .{ .label = "Retry" } }, .test_ids = .{
+        .root = &root_id,
+        .title = "toast.title",
+        .body = "toast.body",
+        .detail = "toast.detail",
+        .detail_toggle = "toast.expand",
+        .detail_frame = "toast.detail.frame",
+        .footer = "toast.footer",
+        .life_bar = "toast.life",
+        .close = "toast.close",
+        .action = "toast.action",
+    } });
+    // Copied: the caller's buffer may change.
+    root_id[0] = 'X';
+    rig.step(0);
+    rig.step(700);
+    const c = rig.card(id);
+    try testing.expectEqualStrings("toast.0", c.positioner.testId().?);
+    try testing.expectEqualStrings("toast.close", c.close.testId().?);
+    try testing.expectEqualStrings("toast.title", c.content.title.testId().?);
+    try testing.expectEqualStrings("toast.body", c.content.body.?.testId().?);
+    try testing.expectEqualStrings("toast.detail", c.content.detail_text.?.testId().?);
+    try testing.expectEqualStrings("toast.expand", c.content.detail_toggle.?.testId().?);
+    for (c.content.buttons[0..2]) |b| try testing.expectEqualStrings("toast.action", b.?.testId().?);
+    try testing.expectEqualStrings("toast.detail.frame", c.content.detail_frame.?.testId().?);
+    try testing.expectEqualStrings("toast.footer", c.content.footer.?.testId().?);
+    try testing.expectEqualStrings("toast.life", c.lifebar.testId().?);
+    _ = try rig.n.show(.{ .id = id, .title = "Recovered", .sticky = true, .test_ids = .{ .root = "toast.0", .title = "toast.title.2" } });
+    rig.step(720);
+    try testing.expectEqualStrings("toast.0", c.positioner.testId().?);
+    try testing.expectEqualStrings("toast.title.2", c.content.title.testId().?);
+    try testing.expect(c.close.testId() == null);
+    const h = try rig.n.hint(.{ .text = "Copied", .action = .{ .label = "Undo" }, .test_ids = .{ .root = "local", .title = "local.text", .action = "local.undo" } });
+    rig.step(740);
+    try testing.expectEqualStrings("local", rig.card(h).positioner.testId().?);
+    try testing.expectEqualStrings("local.text", rig.card(h).content.title.testId().?);
+    try testing.expectEqualStrings("local.undo", rig.card(h).content.buttons[0].?.testId().?);
+}
+
+test "Notifier: a long unbroken token in the body or details wraps inside the card" {
+    var rig = try TestRig.init(.top_right);
+    defer rig.deinit();
+    const token: [512]u8 = @splat('x');
+    const id = try rig.n.show(.{ .title = "Copy failed", .body = &token, .detail = "/very/long/path/" ++ token, .detail_expanded = true, .sticky = true });
+    rig.step(0);
+    rig.step(700);
+    const c = rig.card(id);
+    const card_rect = c.glass_root.rectFromWorldOrFallback();
+    for ([_]*Node{ c.content.body.?, c.content.detail_frame.?, c.content.detail_text.? }) |node| {
+        const r = node.rectFromWorldOrFallback();
+        try testing.expect(r.w <= card_rect.w);
+    }
+    try testing.expect(c.content.detail_text.?.rectFromWorldOrFallback().h > styles.Metrics.detail_max_height);
+}
+
+test "Notifier: in a short window open details shrink so the card and its actions stay on screen" {
+    var rig = try TestRig.init(.top_right);
+    defer rig.deinit();
+    rig.ctx.setViewport(1200, 300);
+    rig.root.style.height = .fixed(300);
+    rig.root.markSizingDirty();
+    var long: [1600]u8 = undefined;
+    for (&long, 0..) |*b, i| b.* = if (i % 9 == 8) ' ' else 'x';
+    const id = try rig.n.show(.{ .title = "Upload failed", .body = "prod-web-01", .detail = &long, .detail_expanded = true, .sticky = true, .actions = &.{ .{ .label = "Retry" }, .{ .label = "Show" } } });
+    var t: f64 = 0;
+    while (t <= 800) : (t += 16) rig.step(t);
+    const c = rig.card(id);
+    try testing.expect(c.rect_y + c.rect_h <= 300 - Spec.edge_inset + 0.5);
+    const frame = c.content.detail_frame.?.rectFromWorldOrFallback();
+    try testing.expect(frame.h < styles.Metrics.detail_max_height);
+    try testing.expect(frame.h >= styles.Metrics.detail_min_height - 0.5);
+    // Taller window: back to the full detail height.
+    rig.ctx.setViewport(1200, 800);
+    rig.root.style.height = .fixed(800);
+    rig.root.markSizingDirty();
+    while (t <= 1600) : (t += 16) rig.step(t);
+    try testing.expectApproxEqAbs(styles.Metrics.detail_max_height, c.content.detail_frame.?.rectFromWorldOrFallback().h, 0.5);
 }
 
 test "Notifier: hint 胶囊与卡片进同一个堆叠，宽度随内容并居中于卡片列" {
@@ -2152,9 +2911,113 @@ test "Notifier: hint 胶囊与卡片进同一个堆叠，宽度随内容并居�
     var t: f64 = 1016;
     while (t < 1600) : (t += 16) rig.step(t);
     try testing.expect(rig.n.hovered);
+    try testing.expectApproxEqAbs(styles.HintMetrics.height, h.natural_height, 0.5);
     // Close button appears on card hover, not on pill.
     try testing.expect(c.close_alpha > 0.99);
     try testing.expectEqual(@as(f32, 0), h.close_alpha);
+}
+
+test "Notifier: hovering a truncated hint reveals its full text until the pointer leaves" {
+    var rig = try TestRig.init(.bottom_center);
+    defer rig.deinit();
+    const filename: [90]u8 = @splat('W');
+    const message = "Could not create the document package for " ++ filename ++ ". Your original document and edits are intact.";
+    const id = try rig.n.hint(.{
+        .text = message,
+        .mark = .@"error",
+        .action = .{ .label = "Retry" },
+        .duration_ms = 4000,
+    });
+    rig.step(0);
+    rig.step(1000);
+    const card = rig.card(id);
+    const bottom = card.rect_y + card.rect_h;
+    const width = card.rect_w;
+    try testing.expectEqual(.ellipsized, rig.ctx.textTruncation(card.content.title).?);
+    try testing.expectApproxEqAbs(styles.HintMetrics.height, card.rect_h, 0.5);
+
+    rig.ctx.mouse_x = card.rect_x + card.rect_w / 2;
+    rig.ctx.mouse_y = bottom - 4;
+    rig.step(1016);
+    try testing.expect(card.rect_h > styles.HintMetrics.height);
+    try testing.expectApproxEqAbs(bottom, card.rect_y + card.rect_h, 0.5);
+    try testing.expectApproxEqAbs(width, card.rect_w, 0.5);
+    const layout = card.content.title.layoutTextLayout() orelse return error.MissingTextLayout;
+    const lines = layout.lines();
+    try testing.expect(lines.len > 1);
+    try testing.expectEqual(message.len, lines[lines.len - 1].byte_end);
+    try testing.expect(layout.max_line_width <= card.content.title.rectFromWorldOrFallback().w + 0.1);
+    try testing.expectEqualStrings(message, card.content.title.getText().?.content);
+    const button = card.content.buttons[0].?.globalRect();
+    try testing.expect(button.w > 0 and button.x + button.w <= card.rect_x + card.rect_w);
+
+    // The new portion of the capsule also keeps it expanded and pauses expiration.
+    rig.ctx.mouse_y = card.rect_y + 4;
+    rig.step(6000);
+    try testing.expect(rig.n.paused);
+    try testing.expect(card.rect_h > styles.HintMetrics.height);
+
+    rig.ctx.mouse_x = 20;
+    rig.ctx.mouse_y = 20;
+    rig.step(6016);
+    try testing.expect(!rig.n.paused);
+    try testing.expectApproxEqAbs(styles.HintMetrics.height, card.rect_h, 0.5);
+    try testing.expectEqual(.ellipsized, rig.ctx.textTruncation(card.content.title).?);
+}
+
+test "Notifier: long hint stays centered and keeps its action inside the capsule" {
+    var rig = try TestRig.init(.bottom_center);
+    defer rig.deinit();
+    const Sink = struct {
+        fn capture(raw: *anyopaque) void {
+            const latched: *bool = @ptrCast(@alignCast(raw));
+            latched.* = true;
+        }
+
+        fn onEvent(raw: ?*anyopaque, _: *Notifier, event: Event) void {
+            if (event.kind != .action) return;
+            const count: *usize = @ptrCast(@alignCast(raw.?));
+            count.* += 1;
+        }
+    };
+    var calls: usize = 0;
+    var latched = false;
+    rig.n.setListener(.{ .context = &calls, .callback = Sink.onEvent });
+    const long_name: [300]u8 = @splat('W');
+    const id = try rig.n.hint(.{
+        .text = "Waiting for " ++ long_name,
+        .mark = .loading,
+        .keycap = .{ .prefix = "Press", .key = "Esc", .suffix = "to close" },
+        .action = .{ .label = "Cancel", .shortcut = "⌘Z", .on_capture = .{ .callback = Sink.capture, .context = &latched } },
+    });
+    rig.step(0);
+    rig.step(700);
+    const c = rig.card(id);
+    const capsule = c.content.root.globalRect();
+    const button = c.content.buttons[0].?;
+    const rect = button.globalRect();
+    try testing.expect(capsule.w <= styles.HintMetrics.max_width + 0.5);
+    try testing.expect(rect.x + rect.w <= capsule.x + capsule.w - styles.HintMetrics.pad_action + 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 600), c.rect_x + c.rect_w / 2, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 800 - 22), c.rect_y + c.rect_h, 0.5);
+    try testing.expectApproxEqAbs(capsule.y + capsule.h / 2, rect.y + rect.h / 2, 0.5);
+
+    rig.ctx.setViewport(720, 540);
+    rig.root.style.width = .fixed(720);
+    rig.root.style.height = .fixed(540);
+    rig.root.markLayoutDirty();
+    rig.step(720);
+    try testing.expectApproxEqAbs(@as(f32, 360), c.rect_x + c.rect_w / 2, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 540 - 22), c.rect_y + c.rect_h, 0.5);
+    try testing.expect(!rig.n.hasPendingAction(id));
+    try testing.expect(!latched);
+    clickOnCard(&rig, c, button);
+    try testing.expect(rig.n.hasPendingAction(id));
+    try testing.expect(latched);
+    try testing.expectEqual(@as(usize, 0), calls);
+    rig.step(740);
+    try testing.expectEqual(@as(usize, 1), calls);
+    try testing.expect(!rig.n.hasPendingAction(id));
 }
 
 test "Notifier: hint 按钮点过即收起；宿主原地转换时保留；triggerHintAction 转发 ⌘Z" {
@@ -2286,7 +3149,6 @@ test "Notifier: teardown with container first (window closing) is also clean" {
     ctx.root = root;
     const scope = try Scope.init(testing.allocator, null, ctx.owner);
     const n = try Notifier.init(scope, ctx, .{});
-    if (!n.portaled) try root.appendChild(testing.allocator, n.container);
     _ = try n.show(.{ .tone = .violet, .title = "Invite", .actions = &.{ .{ .label = "Accept", .primary = true }, .{ .label = "Ignore" } } });
     ctx.frame_time_ms = 0;
     ctx.layout();
@@ -2714,6 +3576,50 @@ test "Notifier: init/show 逐分配点 OOM sweep 无泄漏无二次释放" {
     try testing.expectEqual(@as(usize, 0), res.leaked);
 }
 
+test "Notifier: an expiry timer that cannot be armed keeps the old one or polls, leaks nothing" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const ctx = try Cx.init(failing.allocator(), std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(800, 600);
+    ctx.root = try box(ctx, .{ .width = .fixed(800), .height = .fixed(600) }, .{});
+    const scope = try Scope.init(failing.allocator(), null, ctx.owner);
+    defer scope.dispose();
+    const n = try Notifier.init(scope, ctx, .{ .position = .bottom_right });
+    const id = try n.show(.{ .title = "Saved", .duration_ms = 3000, .life_bar = false });
+    const card = n.cardForId(id).?;
+    card.measured = true;
+    card.life = model.Life.start(3000, 0);
+    n.armCardExpiry(card, 0);
+    try testing.expect(card.expire_at_ns != null);
+    // No room for a timer and the next allocation fails: nothing is published, the stack
+    // falls back to a scheduled redraw (the old poll) instead of losing its expiry.
+    ctx.timers.clearAndFree(ctx.allocator);
+    ctx.next_redraw_delay_ns = null;
+    ctx.next_redraw_scheduled_at = null;
+    failing.fail_index = failing.alloc_index;
+    n.syncExpiryTimer();
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(n.expiry_timer == null);
+    try testing.expect(n.expiry_timer_at_ns == null);
+    try testing.expectEqual(@as(usize, 0), ctx.timers.items.len);
+    try testing.expect(ctx.next_redraw_delay_ns.? <= std.time.ns_per_s);
+    // Armed on the next try.
+    n.syncExpiryTimer();
+    const first = n.expiry_timer.?;
+    try testing.expectEqual(@as(usize, 1), ctx.timers.items.len);
+    // A later deadline that cannot be armed keeps the armed one (prepare, then publish).
+    card.life = model.Life.start(5000, 0);
+    n.armCardExpiry(card, 0);
+    ctx.timers.shrinkAndFree(ctx.allocator, ctx.timers.items.len);
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    n.syncExpiryTimer();
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try testing.expectEqual(first, n.expiry_timer.?);
+    try testing.expectEqual(@as(usize, 1), ctx.timers.items.len);
+}
+
 test "Notifier: reduced motion preserves lifetime and immediately reclaims dismissed cards" {
     var rig = try TestRig.init(.bottom_center);
     defer rig.deinit();
@@ -2742,7 +3648,7 @@ fn findReviewSendText(node: *Node) ?*Node {
 
 /// Text color as painted: the Send label inherits the button's foreground (ControlShell tone).
 fn paintedTextColor(n: *Node) Color {
-    return @import("../../core/render_engine/text_render.zig").resolveNodeLogicalTextProps(n).?.color;
+    return @import("core").internal.text_render.resolveNodeLogicalTextProps(n).?.color;
 }
 
 test "Notifier: the reply field keeps its frame through focus, hover and theme changes (acceptance)" {

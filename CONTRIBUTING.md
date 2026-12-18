@@ -17,7 +17,7 @@ applications; it is pre-1.0 and the public API is still moving.
 ```bash
 git clone <your-fork>
 cd zenit
-zig build test        # deterministic suite, ~25s
+zig build test        # deterministic suite, a few minutes from a cold cache
 zig build hello-button && open "zig-out/Hello Button.app"
 ```
 
@@ -72,6 +72,19 @@ Two of these are **ratchets**: `check_zig_format.sh` and
 the allowlist to make your change pass; format the file, or use the documented
 `ui.arb.px()` / `ui.arb.hex()` escape hatch for intentionally off-token values
 (see [`docs/STYLING.md`](docs/STYLING.md)).
+
+`zig build test` (an alias of `test-headless`) runs every deterministic test
+once per build configuration, and checks that it does: a test reachable from
+two test roots of the same configuration fails the `check test-headless test
+overlap` step, which names the test and both binaries. Give a new test file
+one root that runs it; a smaller root of its own (a `test-*` step for quick
+iteration) belongs in test-headless as a compile-only dependency.
+`zig build test-headless-manifest` writes `zig-out/test-headless.tsv`, every
+test the suite runs by configuration and source file, to diff between
+revisions. The largest suites run as parallel shards (`-Dtest-shards=N`,
+default 8; each test always lands in the shard its name hashes to). For one
+area, use its own step with a filter, e.g.
+`zig build test-ui-suite -Dtest-filter=Select`.
 
 The real-window E2E suite needs `bun` and a live WindowServer:
 

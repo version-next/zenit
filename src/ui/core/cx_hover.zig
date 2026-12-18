@@ -33,6 +33,7 @@ pub const HoverSync = struct {
     /// of activation: every platform keeps hover tracking in inactive windows (measured; see
     /// docs/UI_FRAMEWORK_CORE.md "Hover Under a Stationary Pointer").
     pointer_over_content: bool = false,
+    pointer_from_touch: bool = false,
     /// A platform drag-and-drop session is over the window: the OS owns the pointer and sends no
     /// motion, so the last position is stale until the session ends.
     platform_drag_active: bool = false,
@@ -42,7 +43,43 @@ pub const HoverSync = struct {
     /// re-resolutions that changed the hovered node.
     reconcile_hit_tests: u64 = 0,
     reconcile_changes: u64 = 0,
+    /// Content that an AnchorTransition just landed under a stationary pointer (`holdLanded`).
+    /// Until the pointer moves away from `x`/`y`, hits inside this subtree resolve as if the
+    /// subtree were not there: a panel expanding under a resting cursor does not hover (and
+    /// open the tooltip of) whatever control happens to land beneath it. Only this landing case
+    /// is held; any other scene change under a stationary pointer still re-resolves hover.
+    landed: ?LandedHold = null,
 };
+
+pub const LandedHold = struct {
+    handle: core.NodeHandle,
+    x: f32,
+    y: f32,
+};
+
+/// An AnchorTransition brought `node` to rest expanded. If the pointer is live and resting over
+/// the window, hover stays outside `node`'s subtree until the pointer moves.
+pub fn holdLanded(self: *Cx, node: *Node) void {
+    if (!pointerLive(self)) return;
+    const handle = self.node_registry.handleFor(node);
+    self.hover_sync.landed = .{ .handle = handle, .x = self.mouse_x, .y = self.mouse_y };
+}
+
+/// A pointer event at (`x`, `y`): a position other than the landing one ends the hold.
+pub fn notePointerAt(self: *Cx, x: f32, y: f32) void {
+    const hold = self.hover_sync.landed orelse return;
+    if (x != hold.x or y != hold.y) self.hover_sync.landed = null;
+}
+
+/// The node currently held from hover, if the hold is still in force and the node alive.
+fn heldLanded(self: *Cx) ?*Node {
+    const hold = self.hover_sync.landed orelse return null;
+    const node = self.node_registry.resolve(hold.handle, &self.perf) orelse {
+        self.hover_sync.landed = null;
+        return null;
+    };
+    return node;
+}
 
 /// The last pointer position still describes where the pointer is: the platform delivered it,
 /// has not reported a leave since, no OS drag session owns the pointer, and it lies inside the
@@ -51,7 +88,7 @@ pub const HoverSync = struct {
 /// AppKit's own hover controls use), Windows and Wayland, and wheel-scroll under the pointer.
 pub fn pointerLive(self: *const Cx) bool {
     const sync = self.hover_sync;
-    if (!self.cursor_state.pointer_valid or !sync.pointer_over_content or sync.platform_drag_active) return false;
+    if (!self.cursor_state.pointer_valid or !sync.pointer_over_content or sync.pointer_from_touch or sync.platform_drag_active) return false;
     return self.mouse_x >= 0 and self.mouse_y >= 0 and
         self.mouse_x < self.viewport.width and self.mouse_y < self.viewport.height;
 }
@@ -78,17 +115,22 @@ pub fn noteResolved(self: *Cx) void {
 /// MISS, if the previous hovered node is still alive and geometrically still contains the
 /// pointer, keep hover; otherwise the cursor flickers between pointer and default (seen near
 /// file-tab close buttons). On a real leave the old node's rect no longer contains the pointer
-/// and hover is cleared as usual.
+/// and hover is cleared as usual. The rect is the node's window rect (`globalRect`): the pointer
+/// is in window coordinates, and a node's layout rect is relative to its parent.
 pub fn hoverTargetForHit(self: *Cx, hit: ?HitResult, x: f32, y: f32) ?*Node {
     var raw = if (hit) |result| self.node_registry.resolve(result.handle, &self.perf) else null;
     if (raw == null) {
         if (self.hovered_handle) |h| {
             if (self.node_registry.resolve(h, &self.perf)) |prev| {
-                const r = prev.rectFromWorldOrFallback();
+                const r = prev.globalRect();
                 if (r.w > 0 and r.h > 0 and r.contains(x, y)) raw = prev;
             }
         }
     }
+    if (raw) |hit_node| if (heldLanded(self)) |held| {
+        // Landed under a resting pointer: hover what the pointer was over outside the subtree.
+        if (hit_node.isDescendantOf(held)) raw = held.parent;
+    };
     return cx_hit_target.resolveInteractionTarget(raw);
 }
 
@@ -118,6 +160,28 @@ pub fn reconcile(self: *Cx) void {
     cx_cursor.updateCursorShape(self);
 }
 
+/// A render hook may rebuild the hit scene after the ordinary hover pass.
+/// When hover is the only remaining work and the target is unchanged, finish
+/// that validation now. No user callback runs here. Changed targets keep the
+/// ordinary next-frame transition, including capture and retirement handling.
+pub fn acknowledgeUnchanged(self: *Cx) void {
+    if (self.tick_depth > 0 or self.draining_deferred_frees or self.dispatcher.dispatch_depth > 0) return;
+    if (self.needs_redraw or !pending(self) or self.hasPendingSceneWork()) return;
+    const hit = self.interaction_index.hitTestQuery(.{
+        .kind = .pointer,
+        .world_x = self.mouse_x,
+        .world_y = self.mouse_y,
+    }, &self.node_registry, &self.perf);
+    self.hover_sync.reconcile_hit_tests += 1;
+    const target = hoverTargetForHit(self, hit, self.mouse_x, self.mouse_y);
+    const handle = if (target) |node| self.node_registry.handleFor(node) else null;
+    if (!std.meta.eql(handle, self.hovered_handle) or !std.meta.eql(handle, self.dispatcher.hovered_handle)) return;
+    self.interaction_index.setHoveredResult(hit);
+    self.hovered_node = target;
+    noteResolved(self);
+    cx_cursor.updateCursorShape(self);
+}
+
 /// The platform reports that the pointer is no longer over this window's visible content (it
 /// left the window, or another window now covers it). Its last position no longer describes the
 /// pointer: drop hover (mouse_leave / on_leave along the hovered path, like a browser's mouseout
@@ -126,6 +190,15 @@ pub fn reconcile(self: *Cx) void {
 /// re-resolves.
 pub fn handlePointerLeave(self: *Cx) void {
     self.hover_sync.pointer_over_content = false;
+    self.hover_sync.landed = null;
+    if (self.inspector.enabled) {
+        self.inspector.pointer_inside = false;
+        if (self.inspector.hover_node_id != null or self.inspector.measure_hover_id != null) {
+            self.inspector.hover_node_id = null;
+            self.inspector.measure_hover_id = null;
+            self.needs_redraw = true;
+        }
+    }
     if (self.root == null or !self.dispatcher.hoverFollowsScene()) return;
     self.needs_redraw = true;
     self.interaction_index.setHoveredResult(null);

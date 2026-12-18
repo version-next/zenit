@@ -119,8 +119,8 @@ static int surface_idle(ZenitD12Surface *s,uint32_t timeout) {
         if (s->buffers[i] && s->buffers[i]->refs!=1) return 5;
     return 0;
 }
-extern "C" int zenit_d12_surface_create(ZenitD12Queue *q,void *hwnd,uint32_t w,uint32_t h,
-    uint32_t format,uint32_t count,ZenitD12Surface **out) {
+static int surface_create(ZenitD12Queue *q,void *hwnd,uint32_t w,uint32_t h,
+    uint32_t format,uint32_t count,bool sequential,ZenitD12Surface **out) {
     if (!out) return 1;
     *out=nullptr;
     if (!q || !IsWindow((HWND)hwnd) || !w || !h || w>16384 || h>16384 || count<2 || count>16 ||
@@ -139,7 +139,7 @@ extern "C" int zenit_d12_surface_create(ZenitD12Queue *q,void *hwnd,uint32_t w,u
     if (allocation_format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) allocation_format=DXGI_FORMAT_R8G8B8A8_UNORM;
     DXGI_SWAP_CHAIN_DESC1 desc={}; desc.Width=w; desc.Height=h; desc.Format=allocation_format;
     desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT|DXGI_USAGE_SHADER_INPUT;
-    desc.BufferCount=count; desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.BufferCount=count; desc.SwapEffect=sequential?DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL:DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
     // Never stretch an older buffer over a resized client (composition: stretch only).
     desc.Scaling=DXGI_SCALING_NONE;
@@ -169,6 +169,14 @@ extern "C" int zenit_d12_surface_create(ZenitD12Queue *q,void *hwnd,uint32_t w,u
     if (result) { surface_release_composition(s); s->raw->Release(); free(s); return result; }
     *out=s; return 0;
 }
+extern "C" int zenit_d12_surface_create(ZenitD12Queue *q,void *hwnd,uint32_t w,uint32_t h,
+    uint32_t format,uint32_t count,ZenitD12Surface **out) {
+    return surface_create(q,hwnd,w,h,format,count,false,out);
+}
+extern "C" int zenit_d12_surface_create_sequential(ZenitD12Queue *q,void *hwnd,uint32_t w,uint32_t h,
+    uint32_t format,uint32_t count,ZenitD12Surface **out) {
+    return surface_create(q,hwnd,w,h,format,count,true,out);
+}
 extern "C" int zenit_d12_surface_resize(ZenitD12Surface *s,uint32_t w,uint32_t h,uint32_t timeout) {
     if (!s || !w || !h || w>16384 || h>16384) return 1;
     int result=surface_idle(s,timeout); if (result) return result;
@@ -188,20 +196,39 @@ extern "C" int zenit_d12_surface_acquire(ZenitD12Surface *s,ZenitD12Texture **ou
     s->acquired=s->buffers[index]; zenit_d12_texture_retain(s->acquired);
     *out=s->acquired; return 0;
 }
-extern "C" int zenit_d12_surface_present(ZenitD12Surface *s,ZenitD12Texture *t,uint32_t interval,int *occluded) {
+static int surface_present(ZenitD12Surface *s,ZenitD12Texture *t,uint32_t interval,RECT *dirty,int *occluded) {
     if (!s || !t || s->acquired!=t || interval>4 || !occluded) return 1;
     *occluded=0;
     zenit_d12_debug_drain(s->queue->owner->raw);
     HRESULT hr=surface_update_composition(s);
     const bool composition_failed=FAILED(hr);
-    if (SUCCEEDED(hr)) hr=s->raw->Present(interval,0);
+    if (SUCCEEDED(hr)) {
+        if (dirty) {
+            DXGI_PRESENT_PARAMETERS parameters={};
+            parameters.DirtyRectsCount=1;
+            parameters.pDirtyRects=dirty;
+            hr=s->raw->Present1(interval,0,&parameters);
+        } else hr=s->raw->Present(interval,0);
+    }
     if (FAILED(hr)) {
         fprintf(stderr,"[d3d12-present] %s failed hr=0x%08lx removed=0x%08lx\n",composition_failed?"composition update":"Present",
             (unsigned long)hr,(unsigned long)s->queue->owner->raw->GetDeviceRemovedReason());
         zenit_d12_debug_drain(s->queue->owner->raw);
-        return FAILED(s->queue->owner->raw->GetDeviceRemovedReason())?4:2;
+        return d12_device_check_removed(s->queue->owner)?4:2;
     }
     *occluded=hr==DXGI_STATUS_OCCLUDED; s->acquired=nullptr; s->present_pending=true; return 0;
+}
+extern "C" int zenit_d12_surface_present(ZenitD12Surface *s,ZenitD12Texture *t,uint32_t interval,int *occluded) {
+    return surface_present(s,t,interval,nullptr,occluded);
+}
+extern "C" int zenit_d12_surface_present_dirty(ZenitD12Surface *s,ZenitD12Texture *t,uint32_t interval,
+    uint32_t x,uint32_t y,uint32_t w,uint32_t h,int *occluded) {
+    if (!s || !t || s->acquired!=t || !w || !h || s->composition) return 1;
+    DXGI_SWAP_CHAIN_DESC1 desc={};
+    if (FAILED(s->raw->GetDesc1(&desc)) || desc.SwapEffect!=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL ||
+        x>=desc.Width || y>=desc.Height || w>desc.Width-x || h>desc.Height-y) return 1;
+    RECT dirty={(LONG)x,(LONG)y,(LONG)(x+w),(LONG)(y+h)};
+    return surface_present(s,t,interval,&dirty,occluded);
 }
 extern "C" int zenit_d12_surface_discard(ZenitD12Surface *s,ZenitD12Texture *t) {
     if (!s || !t || s->acquired!=t) return 1;

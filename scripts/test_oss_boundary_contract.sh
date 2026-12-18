@@ -5,7 +5,10 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 fixture=$(mktemp -d -t zenit_boundary_contract.XXXXXX)
 trap 'rm -rf "$fixture"' EXIT
 mkdir -p "$fixture/scripts" "$fixture/src/ui" "$fixture/bin" "$fixture/.zig-cache/o"
-cp "$repo/scripts/check_oss_boundary.sh" "$fixture/scripts/"
+cp "$repo/scripts/check_oss_boundary.sh" "$repo/scripts/check_package_imports.py" "$fixture/scripts/"
+mkdir -p "$fixture/tools"
+printf '.{\n    .paths = .{\n        "build.zig.zon",\n        "src/ui",\n    },\n}\n' >"$fixture/build.zig.zon"
+printf 'pub const unpackaged = true;\n' >"$fixture/tools/helper.zig"
 printf '@import("std")\n@import("zenit_reflection")\n@import("zenit_time")\n@import("zenit_corner_radii")\n@import("zenit_environment")\n@import("calendar_time")\n' >"$fixture/src/ui/root.zig"
 printf 'developer cache\n' >"$fixture/.zig-cache/o/sentinel"
 cat >"$fixture/bin/zig" <<'MOCK'
@@ -43,8 +46,15 @@ cat >"$fixture/bin/strings" <<'MOCK'
 exit 0
 MOCK
 chmod +x "$fixture/bin/"*
-for scenario in success build-failure no-modules missing-binary nm-failure strings-failure forbidden static-forbidden symbol-leak string-leak; do
-  printf '@import("%s")\n' "$([[ "$scenario" == static-forbidden ]] && echo workspace || echo std)" >"$fixture/src/ui/extra.zig"
+printf '@import("std")\n' >"$fixture/src/ui/extra.zig"
+git -C "$fixture" init -q
+git -C "$fixture" add build.zig.zon src tools
+for scenario in success build-failure no-modules missing-binary nm-failure strings-failure forbidden static-forbidden symbol-leak string-leak package-import; do
+  case "$scenario" in
+    static-forbidden) printf '@import("workspace")\n' ;;
+    package-import) printf '@import("std")\nconst helper = @import("../../tools/helper.zig");\n' ;;
+    *) printf '@import("std")\n' ;;
+  esac >"$fixture/src/ui/extra.zig"
   status=0
   CASE="$scenario" PATH="$fixture/bin:$PATH" bash "$fixture/scripts/check_oss_boundary.sh" >"$fixture/result" 2>&1 || status=$?
   if [[ "$scenario" == success ]]; then

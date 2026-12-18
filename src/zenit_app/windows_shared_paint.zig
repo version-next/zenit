@@ -34,7 +34,7 @@ extern fn zenit_windows_desktop_observer_capture(*anyopaque, u32, u32, i64) c_in
 /// interval zero lets DWM prefer the latest completed frame; no tearing flag is
 /// enabled. Hardware adapters keep FIFO pacing.
 fn surfaceConfig(device: *gpu.Backend.Device, width: u32, height: u32) gpu.Backend.SurfaceConfiguration {
-    return .{
+    var config: gpu.Backend.SurfaceConfiguration = .{
         .format = gpu.color_format,
         .width = width,
         .height = height,
@@ -42,6 +42,15 @@ fn surfaceConfig(device: *gpu.Backend.Device, width: u32, height: u32) gpu.Backe
         .present_mode = if (device.isSoftware()) .immediate else .fifo,
         .maximum_frame_latency = surfaceFrameLatency(),
     };
+    if (comptime @hasField(gpu.Backend.SurfaceConfiguration, "swap_strategy")) {
+        if (!device.isSoftware()) {
+            var buf: [16]u8 = undefined;
+            if (@import("zenit_environment").getInto("ZENIT_D3D12_SWAP_STRATEGY", &buf)) |value| {
+                config.swap_strategy = std.meta.stringToEnum(@TypeOf(config.swap_strategy), value) orelse .discard;
+            }
+        }
+    }
+    return config;
 }
 
 /// A flip-model swap chain holds latency + 1 window-sized buffers for the
@@ -183,6 +192,8 @@ pub const Painter = struct {
         return changed;
     }
     pub fn update(self: *Painter, cx: *ui.Cx, window: *platform.Window) !void {
+        const frame_scope = @import("windows_accessibility.zig").enterFrame();
+        defer frame_scope.leave();
         self.recording_window = window;
         self.state.renderer.setRecordingContextCallback(self, recordingFrame);
         self.state.renderer.setRecordingActive(window.windowRecordingStatus().active != 0);
@@ -198,6 +209,7 @@ pub const Painter = struct {
         // The encoder applies the per-renderer stack override without mutating
         // the caller-owned selector (which may be shared by multiple Apps).
         if (self.desktop_observer != null) self.desktop_before = zenit_windows_desktop_observer_clock();
+        if (self.capture_directory != null) self.state.renderer.invalidatePresentedPaint();
         const render_start = traceNow(self.state.renderer.io, self.trace_frames);
         try self.state.renderer.frame(cx, logical[0], logical[1], window.getScaleFactor());
         const render_end = traceNow(self.state.renderer.io, self.trace_frames);

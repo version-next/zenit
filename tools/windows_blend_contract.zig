@@ -6,7 +6,7 @@ const bg = ui.Color.rgba(128, 192, 64, 255);
 const fg = ui.Color.rgba(192, 64, 128, 255);
 fn box(cx: *ui.Cx, parent: *ui.Node, id: []const u8, color: ui.Color, opacity: f32) !*ui.Node {
     const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .background = color, .opacity = opacity }, .{});
-    node.meta.ownership.meta.test_id = id;
+    node.setTestId(id);
     try parent.appendChild(cx.allocator, node);
     return node;
 }
@@ -48,13 +48,13 @@ pub fn mount(cx: *ui.Cx) !*ui.Node {
     try foreground(cx, nested, ui.Color.rgba(0, 255, 255, 255), .multiply, 1);
     const round = try box(cx, row, "blend.rounded", bg, 1);
     (try round.style.ensureExtFallible(cx.allocator)).corner_radius = .{ .all = 30 };
-    round.style.overflow_hidden = true;
+    round.style.overflow = .hidden;
     try foreground(cx, round, fg, .multiply, 1);
     const rotated = try box(cx, row, "blend.rotated", bg, 1);
     const child = try box(cx, rotated, "", fg, 1);
     child.setRotate(cx.allocator, std.math.pi / 2.0);
     (try child.style.ensureExtFallible(cx.allocator)).corner_radius = .{ .all = 30 };
-    child.style.overflow_hidden = true;
+    child.style.overflow = .hidden;
     (try child.style.ensureExtFallible(cx.allocator)).blend_mode = .multiply;
     const clip = try box(cx, row, "blend.clip-translucent", ui.Color.TRANSPARENT, 1);
     clip.setCustomDraw(clipped, null);

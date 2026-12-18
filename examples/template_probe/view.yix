@@ -12,10 +12,10 @@ const S = struct {
     pub const A = ui.css(.{ .gap = 3 });
     pub const B = ui.css(.{ .gap = 11 });
     const Unused = ui.css(.{ .gap = 19 });
-    pub const Title = ui.css(.{ .font_size = 13 });
+    pub const Title = ui.css(.{ .font_size = ui.arb.px(13) });
     pub const TextOnly = ui.css(.{ .line_height = 1.9 });
     pub const HoverBox = ui.css(.{ ._hover = .{ .gap = 4 } });
-    pub const UnusedTitle = ui.css(.{ .font_size = 21 });
+    pub const UnusedTitle = ui.css(.{ .font_size = ui.arb.px(21) });
 };
 
 pub fn Probe(start: u32 = 0, countId: []const u8 = "lp4.count", buttonId: []const u8 = "lp4.increment", labelId: []const u8 = "lp4.label", styleId: []const u8 = "lp4.style") View {

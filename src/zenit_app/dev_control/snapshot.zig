@@ -64,7 +64,17 @@ pub const Registry = struct {
     /// null version/data means missing. A version mismatch is deliberately delivered
     /// to the application, which can migrate or ignore it. Errors discard this key.
     pub const Decode = *const fn (*anyopaque, ?u32, ?[]const u8) anyerror!void;
-    const Binding = struct { active: bool = true, key: []const u8, version: u32, ctx: *anyopaque, encode: Encode, decode: Decode };
+    const Binding = struct {
+        active: bool = true,
+        key: []const u8,
+        version: u32,
+        ctx: *anyopaque,
+        encode: Encode,
+        decode: Decode,
+        /// false: the dev file command `set_persist` may not write it (dev_control.keepSignal
+        /// bindings restore only from the snapshot, at the UI safe point).
+        rpc_settable: bool = true,
+    };
     allocator: A,
     bindings: std.ArrayList(Binding) = .empty,
     busy: bool = false,
@@ -87,16 +97,45 @@ pub const Registry = struct {
         };
         dec(ctx, null, null) catch {};
     }
+    /// Register without restoring: the caller restores at a time of its choosing (keepSignal
+    /// applies at the UI safe point, never inside the registering call).
+    pub fn register(self: *Registry, key: []const u8, version: u32, ctx: *anyopaque, enc: Encode, dec: Decode, rpc_settable: bool) !void {
+        if (self.busy) return error.RegistryBusy;
+        for (self.bindings.items) |b| if (b.active and std.mem.eql(u8, key, b.key)) return error.DuplicatePersistKey;
+        if (key.len == 0) return error.EmptyPersistKey;
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        try self.bindings.append(self.allocator, .{ .key = owned, .version = version, .ctx = ctx, .encode = enc, .decode = dec, .rpc_settable = rpc_settable });
+    }
     /// Dev file-command navigation uses the same application decoder as startup.
     /// Callback removal is supported; no borrowed binding is used after decode.
     pub fn apply(self: *Registry, entry: Entry) !void {
         if (self.busy) return error.RegistryBusy;
         for (self.bindings.items) |b| if (b.active and std.mem.eql(u8, b.key, entry.key)) {
+            if (!b.rpc_settable) return error.PersistNotSettable;
             self.busy = true;
             defer self.busy = false;
             return b.decode(b.ctx, entry.schema_version, entry.data);
         };
         return error.UnknownPersistKey;
+    }
+    /// Remove `key` only while it is still bound to `ctx`: a later registration of the same key
+    /// by someone else is left alone. Same tombstone rule as `remove`.
+    pub fn removeOwned(self: *Registry, key: []const u8, ctx: *anyopaque) void {
+        for (self.bindings.items, 0..) |b, i| if (b.active and b.ctx == ctx and std.mem.eql(u8, key, b.key)) {
+            if (self.busy) {
+                self.bindings.items[i].active = false;
+            } else {
+                self.allocator.free(b.key);
+                _ = self.bindings.orderedRemove(i);
+            }
+            return;
+        };
+    }
+    /// Whether `key` is bound and may be removed by key alone (not a keepSignal binding).
+    pub fn removableByKey(self: *const Registry, key: []const u8) bool {
+        for (self.bindings.items) |b| if (b.active and std.mem.eql(u8, key, b.key)) return b.rpc_settable;
+        return true;
     }
     /// Call before destroying callback context (normally from scope cleanup).
     pub fn remove(self: *Registry, key: []const u8) !void {
@@ -123,7 +162,13 @@ pub const Registry = struct {
             const b = self.bindings.items[i];
             if (!b.active) continue;
             const key = try arena.dupe(u8, b.key);
-            const data = try b.encode(b.ctx, arena);
+            // One binding that cannot encode is left out, not the whole snapshot (memory is the
+            // exception: the snapshot cannot be built at all).
+            const data = b.encode(b.ctx, arena) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                std.log.warn("dev_control: persist key '{s}' not captured: {s}", .{ b.key, @errorName(err) });
+                continue;
+            };
             if (!self.bindings.items[i].active) continue;
             entries[count] = .{ .key = key, .schema_version = b.version, .data = data };
             count += 1;

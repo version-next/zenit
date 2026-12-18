@@ -16,6 +16,7 @@ def main():
     ap.add_argument('--spirv-cross', required=True)
     ap.add_argument('--input', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--app', action='store_true', help='an application program: no renderer pipeline table')
     a = ap.parse_args()
     entries = json.loads((a.input / 'manifest.json').read_text())
     a.out.mkdir(parents=True, exist_ok=True)
@@ -69,8 +70,12 @@ def main():
         dst.write_text(code)
         records.append(dict(entry, source=name + '.glsl', spirv_sha256=hashlib.sha256(src.read_bytes()).hexdigest(), glsl_sha256=hashlib.sha256(code.encode()).hexdigest(), first_instance_uniform='zenit_first_instance' if 'zenit_first_instance' in code else None, texture_units=texture_units, gl_resources={k: reflected.get(k, []) for k in ('ubos', 'ssbos')}))
     aliases = {'blur': 'kawase', 'composite': 'blend', 'sdf_primitives': 'sdf'}
-    pairs = [[aliases.get(e['program'], e['program']) + '_vertex_main', e['name']] for e in entries if e['stage'] == 'fragment']
+    explicit = {'point_layer': [['pl_points_vs', 'pl_points_fs'], ['pl_points_vs', 'pl_points_round_fs'], ['pl_arrows_vs', 'pl_arrows_fs']]}
+    pairs = [[aliases.get(e['program'], e['program']) + '_vertex_main', e['name']] for e in entries if e['stage'] == 'fragment' and e['program'] not in explicit]
+    pairs += [pair for program in explicit.values() for pair in program]
     pairs += [['sdf_tiled_rect_vertex_main', 'sdf_rect_fragment_main'], ['sdf_shadow_ring_vertex_main', 'sdf_shadow_ring_fragment_main'], ['sdf_dual_shadow_vertex_main', 'sdf_dual_shadow_fragment_main']]
+    if a.app:
+        pairs = []
     if any(v not in names or f not in names for v, f in pairs):
         raise ValueError('UI pipeline entry missing')
     manifest = dict(schema=1, glsl_version=430, clip_z_fixup=True, zero_initialized_variables=True, first_instance='explicit-uniform', entries=records, pipelines=pairs, excluded_entries=excluded)

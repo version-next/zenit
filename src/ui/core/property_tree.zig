@@ -114,7 +114,15 @@ pub const EffectNode = struct {
     blend_mode: types.BlendMode = .normal,
     /// Lens warp of the composited surface (opacity / composited_group kinds).
     warp: types.ContentWarp = .{},
-    /// Liquid glass effect parameters (GPU-ready format).
+    /// Per-edge alpha feather mask (opacity / composited_group kinds).
+    edge_fade: types.EdgeFade = .{},
+    /// Owner's border/viewport box in unwarped owner-local coordinates for `edge_fade`
+    /// (independent of padded/aligned `local_bounds` and ancestor clip rects).
+    edge_fade_rect: ComputedRect = ComputedRect.init(0, 0, 0, 0),
+    /// Liquid glass effect parameters (GPU-ready format). `glass.group` is the group's style
+    /// handle (the live shape table, owned by the group component): read it while the frame is
+    /// being built only. The layer plan built from this effect holds its own copy of the table
+    /// (LayerTree.plan_glass_tables), and that is what is read once the frame is displayed.
     glass: types.ResolvedGlassParams = .{},
     corner_radius: [4]f32 = .{ 0, 0, 0, 0 },
     requires_offscreen: bool = false,

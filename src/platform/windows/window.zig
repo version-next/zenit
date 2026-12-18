@@ -14,8 +14,6 @@ pub const WindowsWindow = struct {
     key_sequence: u64 = 0,
     text_sequence: u64 = 0,
     ime_sequence: u64 = 0,
-    titlebar_drag_height: f32 = 0,
-    titlebar_drag_right_inset: f32 = 0,
 
     extern fn zenit_win_blocking_alert(owner: ?*anyopaque, title: [*:0]const u8, message: [*:0]const u8) c_int;
     extern fn zenit_windows_init_application() c_int;
@@ -256,6 +254,7 @@ pub const WindowsWindow = struct {
         /// WM_MOUSELEAVE marker in the ordered move stream: the pointer left the client area
         /// (x/y repeat the last position). The backend reports it as `pointer_left`.
         left: bool = false,
+        from_touch: bool = false,
     };
 
     pub const InputQueueMetrics = struct {
@@ -493,14 +492,16 @@ pub const WindowsWindow = struct {
     }
 
     pub const hasOrderedMouseMoveEvents = true;
-    extern fn zenit_windows_move(*anyopaque, *f32, *f32, *f32, *f32, *u32, *u64, *c_int) c_int;
+    extern fn zenit_windows_move(*anyopaque, *f32, *f32, *f32, *f32, *u32, *u64, *c_int, *c_int) c_int;
     extern fn zenit_windows_input_metrics(*u64) void;
     pub fn getMouseMoveEvent(self: *WindowsWindow) ?MouseMoveEvent {
         var event: MouseMoveEvent = .{ .sequence = 0, .x = 0, .y = 0, .dx = 0, .dy = 0, .modifiers = .{} };
         var raw: u32 = 0;
         var left: c_int = 0;
-        if (zenit_windows_move(self.native, &event.x, &event.y, &event.dx, &event.dy, &raw, &event.sequence, &left) == 0) return null;
+        var from_touch: c_int = 0;
+        if (zenit_windows_move(self.native, &event.x, &event.y, &event.dx, &event.dy, &raw, &event.sequence, &left, &from_touch) == 0) return null;
         event.left = left != 0;
+        event.from_touch = from_touch != 0;
         event.modifiers = Modifiers.fromRaw(raw);
         return event;
     }
@@ -695,26 +696,18 @@ pub const WindowsWindow = struct {
         return zenit_win_titlebar_height(self.getNativeSurfaceHandle());
     }
 
-    extern fn zenit_win_custom_frame(owner: *anyopaque, enabled: c_int, height: f32, right_inset: f32) c_int;
     extern fn zenit_win_titlebar_height(owner: *anyopaque) f32;
-
-    pub fn setCustomTitlebar(self: *WindowsWindow, height: f32, right_inset: f32) !void {
-        if (zenit_win_custom_frame(self.getNativeSurfaceHandle(), 1, height, right_inset) == 0) return error.CustomTitlebarFailed;
-        self.titlebar_drag_height = height;
-        self.titlebar_drag_right_inset = right_inset;
-    }
-
     extern fn zenit_win_window_drag(owner: *anyopaque) c_int;
-    extern fn zenit_win_titlebar_region(owner: *anyopaque, height: f32, right_inset: f32) c_int;
     extern fn zenit_win_set_title(owner: *anyopaque, title: [*:0]const u8) c_int;
-    extern fn zenit_win_titlebar_hit_callback(owner: *anyopaque, callback: ?*const fn (?*anyopaque, f32, f32) callconv(.c) c_int, context: ?*anyopaque) c_int;
 
     pub fn performWindowDrag(self: *WindowsWindow) void {
         _ = zenit_win_window_drag(self.getNativeSurfaceHandle());
     }
 
-    pub fn setTitlebarHitCallback(self: *WindowsWindow, callback: ?*const fn (?*anyopaque, f32, f32) callconv(.c) c_int, context: ?*anyopaque) void {
-        _ = zenit_win_titlebar_hit_callback(self.getNativeSurfaceHandle(), callback, context);
+    /// Native traffic-light button height (logical px); null where there are none.
+    pub fn trafficLightsButtonHeight(self: *WindowsWindow) ?f32 {
+        _ = self;
+        return null;
     }
 
     pub fn setTrafficLightsInset(self: *WindowsWindow, inset_x: f32, inset_y: f32) void {
@@ -726,14 +719,6 @@ pub const WindowsWindow = struct {
     /// Change the window title after creation.
     pub fn setTitle(self: *WindowsWindow, title: [:0]const u8) void {
         _ = zenit_win_set_title(self.getNativeSurfaceHandle(), title.ptr);
-    }
-
-    pub fn setTitlebarDragHeight(self: *WindowsWindow, height: f32) void {
-        if (zenit_win_titlebar_region(self.getNativeSurfaceHandle(), height, self.titlebar_drag_right_inset) != 0) self.titlebar_drag_height = height;
-    }
-
-    pub fn setTitlebarDragRightInset(self: *WindowsWindow, inset: f32) void {
-        if (zenit_win_titlebar_region(self.getNativeSurfaceHandle(), self.titlebar_drag_height, inset) != 0) self.titlebar_drag_right_inset = inset;
     }
 
     /// Consume the process FIFO into caller storage. Insufficient capacity
@@ -778,6 +763,8 @@ pub const WindowsWindow = struct {
     pub fn postEmptyEvent() void {
         zenit_windows_post_empty_event();
     }
+    /// No POSIX termination signals to watch on Windows.
+    pub fn wakeOnSignal(_: c_int) void {}
 
     pub fn appShouldQuit() bool {
         return zenit_windows_app_should_quit() != 0;

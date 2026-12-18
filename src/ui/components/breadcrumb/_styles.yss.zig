@@ -2,7 +2,7 @@
 //! Breadcrumb styles: link (accent) / current page (primary text) / divider (disabled), all colors
 //! reference tokens.
 //! View in breadcrumb.yix; BreadcrumbItem is public API defined in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 
 pub const root = ui.previewCss("src/ui/components/breadcrumb/styles.yss", "root", @embedFile("styles.yss"), .{ .width = .fit, .height = .fit, .align_items = .center, .gap = 4, });
 pub const crumb = ui.previewCss("src/ui/components/breadcrumb/styles.yss", "crumb", @embedFile("styles.yss"), .{ .width = .fit, .height = .fit, .align_items = .center, .gap = 4, });

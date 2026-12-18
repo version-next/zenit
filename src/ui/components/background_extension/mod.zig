@@ -11,11 +11,11 @@
 //! edge (no clipping, overflow is a sharp mirror), with the extension region capped by `.blur_only`
 //! glass for blur.
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const glass_box = @import("../glass_box/mod.zig");
 
@@ -46,7 +46,7 @@ pub fn BackgroundExtension(scope: *Scope, cx: *Cx, props: BackgroundExtensionPro
         .position = .relative,
     }, .{});
     errdefer cx.freeNode(root);
-    root.meta.ownership.meta.component_name = "BackgroundExtension";
+    root.component_name = "BackgroundExtension";
 
     // Mirror copy colocated with content, horizontal flip around the edge touching extend region:
     // flipped copy lands exactly in extend region. Don't place copy in extend region then flip

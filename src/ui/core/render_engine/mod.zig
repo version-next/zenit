@@ -5,6 +5,7 @@ const types = @import("../types.zig");
 const node_mod = @import("../node.zig");
 const node_render_cache_mod = @import("../node_render_cache.zig");
 const retained_memo = @import("retained_memo.zig");
+const raw_shadow = @import("raw_shadow.zig");
 const text_layout = @import("../text_layout.zig");
 const property_tree_mod = @import("../property_tree.zig");
 const layer_tree_mod = @import("../layer_tree.zig");
@@ -182,6 +183,11 @@ pub var current_frame_monotonic_ms: f64 = 0;
 pub var current_frame_dt_ms: f32 = 16.667;
 
 pub var current_reduced_motion: bool = false;
+/// Whether a transition whose start lies after `current_frame_time_ms` is re-anchored to it
+/// (tick.tickTransitions). False while an event-time hit refresh ticks at the window's frame
+/// clock: an idle window froze that clock at its last active frame, so the starts the event
+/// itself stamped lie ahead of it legitimately and the next frame reaches them.
+pub var current_tick_anchors_future_starts: bool = true;
 pub var current_frame_io: ?std.Io = null;
 
 pub const FrameClock = struct {
@@ -263,7 +269,7 @@ fn shouldCacheOverflowSubtree(node: *Node) bool {
 
 fn disableSpannedTextRetainedEnabled() bool {
     if (disable_spanned_text_retained_cache) |v| return v;
-    const raw = @import("zenit_environment").getNative("ZENIT_DISABLE_SPANNED_TEXT_RETAINED");
+    const raw = @import("zenit_environment").getRaw("ZENIT_DISABLE_SPANNED_TEXT_RETAINED");
     if (raw == null) {
         disable_spanned_text_retained_cache = false;
         return false;
@@ -315,6 +321,34 @@ pub fn tickBeforeRender(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
     return tick_mod.tickBeforeRender(node, offset_x, offset_y, clip_opt, allocator, dt_ms, current_frame_time_ms);
 }
 
+/// Bring the colour transitions running in `node`'s subtree (background, border colour, text
+/// colour: hover / focus / theme looks) to their end value now, as their own tick would on
+/// completion (exact end value, completion callbacks). Geometry, opacity and transform
+/// transitions are left running. For a picture taken of content that is not painted meanwhile
+/// (an AnchorTransition expand flies a snapshot while its live subtree keeps ticking): the picture
+/// then shows the look the live node lands with, not a colour caught halfway (a focus frame that
+/// had just begun to change when the picture was taken would switch colour at the landing).
+pub fn finishColorTransitionsIn(node: *Node, allocator: Allocator) void {
+    if (node.pending_free_cx != null or node.freeing) return;
+    if (node.frame_state.frame_local.runtime.transitions) |slots| if (slots.any_active) {
+        var any = false;
+        for (slots.slots[0..slots.count]) |*slot| {
+            if (!slot.active) continue;
+            switch (slot.prop) {
+                .background, .border_color, .text_color => {
+                    // Started long enough ago that this tick completes it.
+                    slot.start_time_ms = current_frame_time_ms - @as(f64, slot.spec.duration_ms) - 1;
+                    any = true;
+                },
+                else => {},
+            }
+        }
+        if (any) _ = tick_mod.tickTransitions(node, slots, allocator, current_frame_time_ms);
+    };
+    var i: usize = 0;
+    while (i < node.children.items.len) : (i += 1) finishColorTransitionsIn(node.children.items[i], allocator);
+}
+
 // -- Frame initialization --
 
 fn beginRetainedFrame(cx: *RenderContext) void {
@@ -324,9 +358,6 @@ fn beginRetainedFrame(cx: *RenderContext) void {
     cx.layer_tree.planClear();
     cx.display_list.clear();
     cx.text_blob_store.clear();
-    // Previous frame blob borrow invalidates: reclaim text switched out between
-    // frames
-    cx.world.content.releaseRetired();
     _ = cx.property_tree.appendTransform(.{
         .parent = 0,
         .node_id = 0,
@@ -369,6 +400,9 @@ fn updateNodeSubtreeDisplayPayloadRanges(
     if (cx.scene_runtime.nodes.getPtr(node_id)) |runtime| {
         runtime.subtree_display_item_start = @intCast(display_start);
         runtime.subtree_display_item_count = @intCast(cx.display_list.items.items.len - display_start);
+        // One range. A split is recorded by finishNodeSubtreeDisplayPayloadRanges alone.
+        runtime.subtree_prefix_display_item_start = 0;
+        runtime.subtree_prefix_display_item_count = 0;
         runtime.subtree_text_blob_start = @intCast(blob_start);
         runtime.subtree_text_blob_count = @intCast(cx.text_blob_store.blobs.items.len - blob_start);
     }
@@ -376,9 +410,10 @@ fn updateNodeSubtreeDisplayPayloadRanges(
 
 /// Subtree range of a node the paint pass visited (entered at `display_start`). A node the prebuild
 /// pass already put in the display list prefix (fallback path, or a prebuilt subtree whose fresh
-/// copy was truncated) carries that range: when the paint pass appended nothing for it, the prefix
-/// range is the subtree and is kept, otherwise the subtree is split between the prefix and the
-/// tail and the range below covers only the tail (subtree_display_split).
+/// copy was truncated) carries that range. When the paint pass appended nothing for it, the prefix
+/// range is the subtree and is kept. Otherwise the subtree is split: the prefix range is kept as
+/// its prefix part and the range of this visit is recorded next to it (SceneNodeRuntime
+/// .subtreeDisplaySegments), so the two together are everything the frame displays for the node.
 fn finishNodeSubtreeDisplayPayloadRanges(
     cx: *RenderContext,
     node_id: u32,
@@ -388,7 +423,17 @@ fn finishNodeSubtreeDisplayPayloadRanges(
     const runtime = cx.scene_runtime.nodes.getPtr(node_id) orelse return;
     if (runtime.subtree_display_item_count > 0 and runtime.subtree_display_item_start < display_start) {
         if (cx.display_list.items.items.len == display_start) return;
-        runtime.subtree_display_split = true;
+        const prefix_start = runtime.subtree_display_item_start;
+        const prefix_count = runtime.subtree_display_item_count;
+        // The list is in paint order and the prefix part was recorded before the paint pass
+        // entered the node: it ends before this visit starts. One paint visit per node per
+        // frame: there is no earlier split to merge.
+        std.debug.assert(@as(usize, prefix_start) + prefix_count <= display_start);
+        std.debug.assert(runtime.subtree_prefix_display_item_count == 0);
+        updateNodeSubtreeDisplayPayloadRanges(cx, node_id, display_start, blob_start);
+        runtime.subtree_prefix_display_item_start = prefix_start;
+        runtime.subtree_prefix_display_item_count = prefix_count;
+        return;
     }
     updateNodeSubtreeDisplayPayloadRanges(cx, node_id, display_start, blob_start);
 }
@@ -875,8 +920,9 @@ fn hookScopeIsSelfOnly(node: *Node, exec_state: *const NodeExecutionState, paren
 /// tick.zig (see hookScopeIsSelfOnly).
 fn beforeRenderHookTaintsSubtree(node: *Node, exec_state: *const NodeExecutionState, parent_effect_id: u32) bool {
     if (!beforeRenderHookBreaksPrefix(node, exec_state, parent_effect_id)) return false;
-    // Declared contract (audited): the hook leaves its node and subtree cache-safe.
-    return !(node.beforeRenderHooksCacheTrusted() and
+    // Declared contract (audited), or this frame's raw-state verification covered the hook
+    // (raw_shadow.zig): the hook leaves its node and subtree cache-safe.
+    return !(raw_shadow.hookTrustedThisFrame(node) and
         !exec_state.retained_runtime.is_overlay_candidate);
 }
 
@@ -956,8 +1002,8 @@ fn nodeEligibleForSubtreePayloadCache(cx: *const RenderContext, node: *Node, run
     if (flags.disable_render_cache) return false;
     if (flags.has_custom_draw_subtree) return false;
     if (flags.manual_transform_animation_active or flags.manual_opacity_animation_active) return false;
-    if (!node.beforeRenderHooksCacheTrusted()) return false;
-    if (flags.has_untrusted_before_render_subtree) return false;
+    if (!raw_shadow.hookTrustedThisFrame(node)) return false;
+    if (raw_shadow.untrustedHookSubtreeThisFrame(node)) return false;
     if (node.tag == .scroll or node.tag == .input) return false;
     if (runtime.is_overlay_candidate) return false;
     if (runtime.has_active_composite_animation or
@@ -977,6 +1023,9 @@ fn dropSubtreePayloadCache(node: *Node) void {
     node.meta.per_frame.caches.commands.subtree_payload = null;
 }
 
+/// `pipeline.transform` (translate-only move of the root) is not dirt here: items are node-local
+/// and re-lowered under this frame's property tree. trySpliceSubtreePayloadCache refuses a moved
+/// root whose cache was recorded with a culled node inside (culling depends on placement).
 fn nodeCleanForSubtreePayloadSplice(node: *Node) bool {
     const dirty = node.frame_state.state_bits.dirty;
     return !dirty.core.render and !dirty.core.subtree_render and
@@ -1037,6 +1086,14 @@ fn trySpliceSubtreePayloadCache(cx: *RenderContext, node: *Node, inherited_force
         dropSubtreePayloadCache(node);
         return false;
     }
+    // A cache recorded while some node inside was culled lacks that node's items; the move may
+    // have brought it into view (descendants keep their placement relative to the root, but the
+    // clip they were culled against did not move with them).
+    if (node.frame_state.state_bits.dirty.pipeline.transform and cache.cached_subtree_has_culled) {
+        dropSubtreePayloadCache(node);
+        cx.perf.translate_splice_culled_refusals += 1;
+        return false;
+    }
 
     if (trace_node != 0) for (cache.commands) |*c| if (c.header().node_id == trace_node) {
         std.debug.print("[trace] epoch={d} splice root={d} contains {d}\n", .{ cx.scene_runtime.frame_epoch, node.id, trace_node });
@@ -1057,6 +1114,8 @@ fn trySpliceSubtreePayloadCache(cx: *RenderContext, node: *Node, inherited_force
         rt.text_blob_count = 0;
         rt.subtree_display_item_start = @intCast(start);
         rt.subtree_display_item_count = appended;
+        rt.subtree_prefix_display_item_start = 0;
+        rt.subtree_prefix_display_item_count = 0;
         rt.subtree_text_blob_start = 0;
         rt.subtree_text_blob_count = 0;
         rt.display_payload_own_prebuilt = true;
@@ -1097,19 +1156,11 @@ fn maybeWriteSubtreePayloadCache(cx: *RenderContext, node: *Node, subtree_displa
 
     const buf = cx.frame_allocator.alloc(DisplayItem, count) catch return;
     @memcpy(buf, cx.display_list.items.items[subtree_display_start..end]);
-    // Cross-frame self-containment (same as assembleCacheCommands): blob-backed text_run
-    // materialize in-place, sever id reference to per-frame rebuilt text_blob_store
-    // (blob_id cross-frame expiry trap).
+    // Cross-frame self-containment (same as assembleCacheCommands): a cached text_run keeps its
+    // bytes (deep-copied with the cache) and drops its number in the per-frame blob store.
     for (buf) |*item| {
         switch (item.*) {
-            .text_run => |*t| {
-                if (t.blob_id != INVALID_ID) {
-                    t.content = display_list_mod.resolveTextRunContent(cx.text_blob_store, t.*);
-                    t.blob_id = INVALID_ID;
-                    t.blob_byte_start = 0;
-                    t.blob_byte_end = 0;
-                }
-            },
+            .text_run => |*t| display_list_mod.detachTextRunFromFrame(t),
             else => {},
         }
     }
@@ -1128,6 +1179,7 @@ fn maybeWriteSubtreePayloadCache(cx: *RenderContext, node: *Node, subtree_displa
         cache.content_version = runtime.content_version;
         cache.cached_force_linear_text = force_linear_text;
         cache.cached_owner_signature = ownerSignature(cx, node.id, runtime);
+        cache.cached_subtree_has_culled = runtime.content_flags.subtree_has_culled;
     }
     cx.perf.subtree_payload_cache_write_count += 1;
     if (trace_node != 0) if (node.meta.per_frame.caches.commands.subtree_payload) |c| for (c.commands) |*it| if (it.header().node_id == trace_node) {
@@ -1532,7 +1584,7 @@ fn tryResumePrebuildAtPaintCursor(
         cx.perf.subtree_payload_paint_resume_count += 1;
         return .spliced;
     }
-    if (!node.beforeRenderHooksCacheTrusted()) return .none;
+    if (!raw_shadow.hookTrustedThisFrame(node)) return .none;
     // O(1) copies of the first rejects of shouldUseDisplayListForSimpleSubtree. Without them a
     // node whose subtree holds a hook / custom draw re-runs the recursive prepass check, and so
     // does each child the paint pass then visits: quadratic in depth on the common failure.
@@ -1610,8 +1662,9 @@ fn computeNodeRenderState(
     const node_opacity = std.math.clamp(node.getOpacity(), 0.0, 1.0);
     const has_rotation = @abs(node.style.rotate()) > 0.0001;
     const has_scale = @abs(node.style.scale_x() - 1.0) > 0.0001 or @abs(node.style.scale_y() - 1.0) > 0.0001;
-    const prepromote_composite = node.style.z_index() > 0 and
-        (node.style.will_change_transform() or node.style.will_change_opacity());
+    const prepromote_composite = (node.style.z_index() > 0 and
+        (node.style.will_change_transform() or node.style.will_change_opacity())) or
+        (animation_checks.promotesForTextMotion(node) and captureAncestorCount(cx, node) < max_motion_capture_nesting);
     const use_opacity_layer = computeUseOpacityLayer(node, has_rotation, has_scale, prepromote_composite, needs_clip, blur_radius, node_opacity);
     const opacity_bounds = if (use_opacity_layer)
         geometry.computeOpacityLayerBounds(node, world_transform, world_rect, scale_x_abs, scale_y_abs, scale_min)
@@ -1689,6 +1742,29 @@ fn computeNodeRenderState(
     };
 }
 
+/// Capture surfaces the encoder may stack (opacity_layer.beginOpacityLayer refuses past 8) minus
+/// headroom for the ones it opens on its own (glass capture, retained repaint): a motion capture
+/// past this stays direct (animation_checks.promotesForTextMotion), because a refused layer has
+/// already had its content localized to the owner's frame and would draw it misplaced.
+const max_motion_capture_nesting = 6;
+
+/// Capturing effects (offscreen, not backdrop blur, which samples in place) above `node`: its
+/// parent's effect chain this frame.
+fn captureAncestorCount(cx: *RenderContext, node: *Node) u32 {
+    const parent = node.parent orelse return 0;
+    const runtime = cx.scene_runtime.getPtr(parent.id) orelse return 0;
+    const effects = cx.property_tree.effects.items;
+    var count: u32 = 0;
+    var id = runtime.effect_id;
+    var guard: u32 = 0;
+    while (id != scene_runtime_mod.INVALID_ID and id < effects.len and guard < 64) : (guard += 1) {
+        const effect = effects[id];
+        if (effect.requires_offscreen and effect.kind != .backdrop_blur) count += 1;
+        id = effect.parent;
+    }
+    return count;
+}
+
 /// Single truth table: "does this node open offscreen opacity/composited surface".
 /// Once duplicated in computeNodeRenderState / computeNodeContentRenderState, P6.3
 /// converged to single point (first step of lifting judgment normalization).
@@ -1701,7 +1777,7 @@ fn computeUseOpacityLayer(
     blur_radius: f32,
     node_opacity: f32,
 ) bool {
-    return node.style.composited_group() or node.style.contentWarp() != null or
+    return node.style.composited_group() or node.style.contentWarp() != null or node.style.hasActiveEdgeFade() or
         // Non-normal blend must independently rasterize to src then W3C-blend with
         // background.
         node.style.blendMode() != .normal or
@@ -1758,8 +1834,9 @@ fn computeNodeContentRenderState(
     const pad_top = node.style.contentInsets().top * scale_y_abs;
     const pad_bottom = node.style.contentInsets().bottom * scale_y_abs;
     const node_opacity = std.math.clamp(node.getOpacity(), 0.0, 1.0);
-    const prepromote_composite = node.style.z_index() > 0 and
-        (node.style.will_change_transform() or node.style.will_change_opacity());
+    const prepromote_composite = (node.style.z_index() > 0 and
+        (node.style.will_change_transform() or node.style.will_change_opacity())) or
+        (animation_checks.promotesForTextMotion(node) and captureAncestorCount(cx, node) < max_motion_capture_nesting);
     const use_opacity_layer = computeUseOpacityLayer(node, has_rotation, has_scale, prepromote_composite, needs_clip, blur_radius, node_opacity);
     const opacity_bounds = if (use_opacity_layer)
         geometry.computeOpacityLayerBounds(node, content_transform, content_rect, scale_x_abs, scale_y_abs, scale_min)
@@ -1839,14 +1916,16 @@ fn shouldUseRoundedClipBridge(node: *Node, clip_shape_kind: display_list_mod.Cli
     // Any rounded corner needs the mask (attached group items round only their outer corners).
     if (@max(@max(radii[0], radii[1]), @max(radii[2], radii[3])) <= 0.5) return false;
     if (node.frame_state.state_bits.flags.manual_opacity_animation_active or node.frame_state.state_bits.flags.manual_transform_animation_active) return false;
-    if (use_blur) return true;
     // rounded_clip effect (and the Stage 3 fold into the opacity layer rounded mask) is
     // **node-level**: the owner's own shadow / background / border and descendants are clipped
     // by the same mask, so the shadow keeps only the border-box part (Popover rectangle gray
     // outside the radius) and stroke/edge content shares the layer and gets covered by content.
     // When the owner has such content, switch to a children-enclosing node-local push_clip
     // (shader SDF radius, emitScrollClipBegin) that clips descendants only.
+    // Glass owners too (a capsule with a drop shadow and a hairline border): the mask would cut
+    // the shadow to the border box; their glass composite carries its own shape.
     if (clip_mod.ownerPaintsOutsideChildClip(node)) return false;
+    if (use_blur) return true;
     if (use_opacity_layer) return true;
     // Conservative: z>0 creates a rounded_clip effect only during animation/will_change (keeps
     // the shouldPromoteLayer surface promote vehicle). Static z>0 rounded containers use
@@ -1884,7 +1963,17 @@ fn buildRetainedSubtree(
         .surface_inverse = surface_inverse,
     };
     const memo_on = cx.retained_memo_enabled and !cx.subtree_payload_reference_mode;
-    if (memo_on and cx.retained_hook_owned_depth == 0 and node.meta.per_frame.caches.commands.retained_memo != null) {
+    // Trust is per frame (raw_shadow.zig): decide hook ownership before any replay. A memo of a
+    // hook-owned node or of a volatile one (an untrusted hook below this frame, an animation) may
+    // hold what was recorded while verified.
+    const hook_owned_here = raw_shadow.untrustedHookOwnerThisFrame(node);
+    // A dirty node's memo is stale even when this frame does not try to replay it (below an
+    // untrusted hook, volatile): drop it now, or a later frame where it is clean again (bits
+    // cleared, trust back) would replay what it held before the change.
+    if (node.meta.per_frame.caches.commands.retained_memo != null and !retained_memo.subtreeClean(node)) retained_memo.dropMemo(node);
+    if (memo_on and cx.retained_hook_owned_depth == 0 and !hook_owned_here and
+        node.meta.per_frame.caches.commands.retained_memo != null and !retained_memo.nodeVolatile(node))
+    {
         if (retained_memo.tryReplay(cx, node, memo_inputs)) |_| {
             const memo = retained_memo.memoOf(node).?;
             // A replayed subtree is clean and complete: an enclosing memo may include it.
@@ -1893,7 +1982,6 @@ fn buildRetainedSubtree(
     }
     // An undeclared hook may write its descendants raw (hook-owned subtree, like the paint pass):
     // nothing below it is memoizable on its own either.
-    const hook_owned_here = node.hasBeforeRenderHooks() and !node.beforeRenderHooksCacheTrusted();
     if (hook_owned_here) cx.retained_hook_owned_depth += 1;
     defer if (hook_owned_here) {
         cx.retained_hook_owned_depth -= 1;
@@ -1910,7 +1998,7 @@ fn buildRetainedSubtree(
     // here makes retained metadata disagree with the render path and causes promoted
     // surfaces to mix "panel frame" animation with "content relayout" jumps.
     const content_state = computeNodeContentRenderState(cx, node, parent_transform, parent_clip) orelse
-        return .{ .memoizable = false };
+        return .{ .memoizable = false, .has_culled = true };
 
     // Surface owner's content transform: whether to fold self.world.invert() depends on whether
     // surface composite **re-applies** the owner's world transform (must align with
@@ -2025,6 +2113,10 @@ fn buildRetainedSubtree(
             }
         }
     }
+    // Placement-dependent culling below this node (see trySpliceSubtreePayloadCache).
+    if (summary.has_culled) if (cx.scene_runtime.nodes.getPtr(node.id)) |rt| {
+        rt.content_flags.subtree_has_culled = true;
+    };
     if (memo_on and !summary.memoizable) {
         for (child_marks.items) |m| {
             retained_memo.record(cx, m.child, m.inputs, .{ .t0 = m.t0, .c0 = m.c0, .e0 = m.e0, .o0 = m.o0, .t1 = m.range.t1, .c1 = m.range.c1, .e1 = m.range.e1, .o1 = m.range.o1 }, m.summary);
@@ -2139,7 +2231,9 @@ fn buildNodeExecutionState(
     parent_clip: ?ComputedRect,
     inherited_force_linear_text: bool,
 ) ?NodeExecutionState {
-    const retained_runtime = cx.scene_runtime.get(node.id) orelse return null;
+    // Borrowed (no scene_runtime put until the copy into the result below): the record is a few
+    // hundred bytes and this runs for every painted node.
+    const retained_runtime = cx.scene_runtime.getPtr(node.id) orelse return null;
     const retained_ids = RetainedIds{
         .transform_id = retained_runtime.transform_id,
         .clip_id = retained_runtime.clip_id,
@@ -2163,8 +2257,10 @@ fn buildNodeExecutionState(
     const is_promoted_layer = promoted_layer_id != scene_runtime_mod.INVALID_ID;
     // Text under a transform animation leaves the static raster (per-glyph device-pixel snap)
     // because the animation moves it across the pixel grid. A node that captures its content
-    // into a surface is the exception for its own scale/rotate and anchored (overlay) motion:
-    // the composite applies those, the texture-local frame is anchored at the rest pose
+    // into a surface is the exception for its own scale/rotate and anchored motion (an overlay
+    // slide, a single-run translate transition or node animation: their transient part is
+    // scene_runtime content_motion): the composite applies those, the texture-local frame is
+    // anchored at the rest pose
     // (opacity_layer.alignTranslationSurface), so the content stays on one grid for the whole
     // animation and keeps the exact raster it has at rest. Switching it to the animated raster
     // made every glyph jump on its own the frame the animation ended.
@@ -2180,7 +2276,7 @@ fn buildNodeExecutionState(
     const auto_stabilize_text = own_motion_moves_content and retained_runtime.content_flags.has_text;
 
     return .{
-        .retained_runtime = retained_runtime,
+        .retained_runtime = retained_runtime.*,
         .retained_ids = retained_ids,
         .content_state = content_state,
         .plan_state = plan_state,
@@ -2222,13 +2318,14 @@ fn buildNodeExecutionState(
 /// Some hook in the subtree may write paint state without marking it (see
 /// Node.beforeRenderHooksCacheTrusted). Cache-trusted hooks behave like event handlers: every
 /// change they make reaches the dirty bits, so they do not block cross-frame caching.
+/// Frame-aware: minus the hooks this frame's raw-state verification covered (raw_shadow.zig).
 fn hasUntrustedBeforeRenderHookSubtree(node: *Node) bool {
-    return node.frame_state.state_bits.flags.has_untrusted_before_render_subtree;
+    return raw_shadow.untrustedHookSubtreeThisFrame(node);
 }
 
 fn hasUntrustedBeforeRenderHookDescendants(node: *Node) bool {
     for (node.children.items) |child| {
-        if (child.frame_state.state_bits.flags.has_untrusted_before_render_subtree) return true;
+        if (raw_shadow.untrustedHookSubtreeThisFrame(child)) return true;
     }
     return false;
 }
@@ -2242,7 +2339,7 @@ fn buildNodeExecutionPlan(
     active_parent_effect_id: u32,
 ) NodeExecutionPlan {
     // Only hooks that may write without dirty marking make content frame-variant for caching.
-    const has_self_before_render_hooks = !node.beforeRenderHooksCacheTrusted();
+    const has_self_before_render_hooks = !raw_shadow.hookTrustedThisFrame(node);
     const has_descendant_before_render_hooks = hasUntrustedBeforeRenderHookDescendants(node);
     const has_manual_overlay_animation = node.frame_state.state_bits.flags.manual_transform_animation_active or node.frame_state.state_bits.flags.manual_opacity_animation_active;
     // Overlay roots such as PopoverContent legitimately use a root-level before_render
@@ -2250,10 +2347,27 @@ fn buildNodeExecutionPlan(
     // but it does not make the subtree content itself frame-variant. Treat descendant
     // hooks as cache-unsafe, while allowing root-only overlay hooks to keep a promoted
     // surface stable across scale/opacity animation frames.
+    // Only when this frame's raw-state verification covered the root's `main` hook
+    // (raw_shadow.zig hookExcluded: overlay roots are verified): its raw writes are dirty bits
+    // then. An unverified frame (aborted pass, retry window, verification disabled) keeps no
+    // cache: the hook may write the subtree raw, and the promoted command cache
+    // (caches.commands.promoted, tryReplayPromotedCacheHit) replayed such writes stale (before
+    // P2 too: an untrusted overlay root kept it; its surface still reports a raster rebuild, so
+    // promoted_surface_flags.reused_this_frame stays false while stale commands replay).
+    // A root hook declared cache-trusted (`.dirty_marking` / `.self`, Popover's and the
+    // Notification viewport's) qualifies the same way, verified or not: its writes are marked.
     const overlay_root_before_render_cache_safe = exec_state.retained_runtime.is_overlay_candidate and
-        has_self_before_render_hooks and
+        node.hasBeforeRenderHooks() and
+        raw_shadow.hookTrustedThisFrame(node) and
         !has_descendant_before_render_hooks;
-    const has_before_render_hooks = has_descendant_before_render_hooks or
+    // Below a hook that is not cache-trusted this frame (it may write this node raw) the content
+    // is frame-variant as well: no promoted / legacy overflow cache of it may replay. Those two
+    // caches used to be the exception and replayed raw-written descendants stale (pre-existing;
+    // reachable every frame inside nested `main`-hook subtrees and after an aborted verification
+    // pass). Trusted hooks on overlay roots (which taint the subtree for other reasons) do not
+    // count here.
+    const inside_hook_owned = cx.untrusted_hook_depth != 0;
+    const has_before_render_hooks = inside_hook_owned or has_descendant_before_render_hooks or
         (has_self_before_render_hooks and !overlay_root_before_render_cache_safe);
     const has_surface_transform = @abs(node.style.rotate()) > 0.0001 or
         @abs(node.style.scale_x() - 1.0) > 0.0001 or
@@ -2390,6 +2504,15 @@ fn renderChildWithParentClip(
 }
 
 fn clearSkippedInvisibleSubtreeDirty(node: *Node) void {
+    // Once an invisible branch is clean it cannot contribute paint or keep
+    // the frame gate awake. Do not walk its entire retained content on every
+    // unrelated update. A dirty isolation island below a clean hidden
+    // ancestor may remain dirty: revealing that ancestor invalidates its
+    // paint, and the island is rebuilt when it can actually contribute.
+    const dirty = node.frame_state.state_bits.dirty;
+    if (!dirty.core.render and !dirty.core.subtree_render and
+        !dirty.core.layout and !dirty.core.subtree_layout and
+        !dirty.pipeline.composite and !dirty.pipeline.subtree_composite) return;
     // Cleaned without being rendered (invisible): drop cross-frame copies recorded before the
     // change, or they are spliced as clean once the subtree shows again (a popover reopening
     // showed a button's mid-transition color).
@@ -2398,6 +2521,7 @@ fn clearSkippedInvisibleSubtreeDirty(node: *Node) void {
     node.frame_state.state_bits.dirty.core.subtree_render = false;
     node.frame_state.state_bits.dirty.pipeline.composite = false;
     node.frame_state.state_bits.dirty.pipeline.subtree_composite = false;
+    node.frame_state.state_bits.dirty.pipeline.transform = false;
     for (node.children.items) |child| {
         clearSkippedInvisibleSubtreeDirty(child);
     }
@@ -2700,7 +2824,7 @@ fn tryReplayPromotedCacheHit(
     if (shouldDebugOverlayNode(node)) {
         std.debug.print(
             "[overlay-debug] frame={d} stage=try-replay component={s} id={d} subtree_render_dirty={any} valid={any}\n",
-            .{ cx.scene_runtime.frame_epoch, node.meta.ownership.meta.component_name orelse "?", node.id, node.frame_state.state_bits.dirty.core.subtree_render, exec_state.promoted_surface_valid },
+            .{ cx.scene_runtime.frame_epoch, node.component_name orelse "?", node.id, node.frame_state.state_bits.dirty.core.subtree_render, exec_state.promoted_surface_valid },
         );
     }
     if (node.frame_state.state_bits.dirty.core.subtree_render) {
@@ -2844,7 +2968,7 @@ fn emitScrollClipBegin(cx: *RenderContext, node: *Node, exec_state: *const NodeE
         // clip and paint share a header, so they relocate together on cache replay.
         try cx.display_list.append(token);
         const transform = cx.property_tree.transforms.items[exec_state.retained_ids.transform_id].content;
-        try display_list_lowering_mod.appendLoweredBoth(cx, try display_list_lowering_mod.lowerNodeClip(cx.frame_allocator, token, transform));
+        try display_list_lowering_mod.appendLoweredBoth(cx, &try display_list_lowering_mod.lowerNodeClip(cx.frame_allocator, token, transform));
     }
     return on;
 }
@@ -2858,7 +2982,7 @@ fn emitScrollClipEnd(cx: *RenderContext, exec_state: *const NodeExecutionState, 
     if (!elideEmptyScrollClipScope(cx, exec_state)) try cx.display_list.append(token);
     // The paint-pass lowered streams keep their pair: descendants replayed from prebuilt ranges
     // are lowered between the two tokens without appending to display_list.
-    try display_list_lowering_mod.appendLoweredBoth(cx, token);
+    try display_list_lowering_mod.appendLoweredBoth(cx, &token);
 }
 
 /// Closing a scroll clip scope that holds nothing: drop its push token from display_list instead
@@ -2902,7 +3026,7 @@ fn scrollClipWanted(node: *Node, exec_state: *const NodeExecutionState) bool {
     // after the token falls outside the blur/opacity layer (tests.zig "same-frame two
     // blur+rounded_clip islands": content ranks after end_blur).
     //
-    // But if an opacity / composited_group owner has self-content painted outside the children
+    // But if an opacity / composited_group / blur owner has self-content painted outside the children
     // clip (shadow / stroke, clip_mod.ownerPaintsOutsideChildClip), do **not** exclude: the
     // compositor's apply_clip right after begin_layer push covers the entire surface content and
     // would clip the owner's own shadow to a rectangle and press edge content against the stroke
@@ -2912,7 +3036,11 @@ fn scrollClipWanted(node: *Node, exec_state: *const NodeExecutionState) bool {
     // it doesn't cut the effect group; the promoted cache also writes this pair into the cache
     // (CachedRenderSlice.descendant_clip_open_count).
     if (!exec_state.needs_clip or !(exec_state.clip_rect.w > 0 and exec_state.clip_rect.h > 0)) return false;
-    if (exec_state.use_rounded_clip or effectiveBackdropBlurRadius(node) > 0) return false;
+    if (exec_state.use_rounded_clip) return false;
+    // Glass / opacity owners: the plan's apply_clip bears their overflow clip, unless their own
+    // paint (shadow / stroke) lies outside the children clip; then this token clips the children
+    // and apply_clip retreats to the parent clip (ClipNode.owner_wraps_children).
+    if (effectiveBackdropBlurRadius(node) > 0 and !clip_mod.ownerPaintsOutsideChildClip(node)) return false;
     if (exec_state.use_opacity_layer and !clip_mod.ownerPaintsOutsideChildClip(node)) return false;
     return !@import("zenit_environment").flag("ZENIT_DISABLE_SCROLL_CLIP");
 }
@@ -3121,6 +3249,8 @@ fn appendNodeOwnContent(
 /// Own items are small; a node with more (custom content) is not worth duplicating.
 const own_payload_cache_max_items: usize = 64;
 
+/// `pipeline.transform` (translate-only move) is not dirt: the node's own items are node-local and
+/// the stamp below still checks size and linear transform.
 fn nodeCleanForOwnPayloadReuse(node: *Node) bool {
     const dirty = node.frame_state.state_bits.dirty;
     return !(dirty.core.render or dirty.core.layout or dirty.pipeline.composite);
@@ -3137,8 +3267,8 @@ fn ownPayloadCacheEligible(cx: *const RenderContext, node: *Node, exec_state: *c
     // A hook may rewrite its own node without marking it; only a node whose hook declared the
     // cache-safe contract (which covers the node itself) may reuse its own content. Overlay roots
     // with a hook relocate / animate themselves every frame: never.
-    if (node.hasBeforeRenderHooks() and
-        (!node.beforeRenderHooksCacheTrusted() or runtime.is_overlay_candidate)) return false;
+    if (!raw_shadow.hookTrustedThisFrame(node) or
+        (node.hasBeforeRenderHooks() and runtime.is_overlay_candidate)) return false;
     if (runtime.has_active_composite_animation or
         runtime.has_active_transform_animation or
         runtime.has_active_opacity_animation) return false;
@@ -3197,14 +3327,7 @@ fn maybeWriteOwnPayloadCache(cx: *RenderContext, node: *Node, exec_state: *const
     @memcpy(buf, cx.display_list.items.items[display_start..end]);
     for (buf) |*item| {
         switch (item.*) {
-            .text_run => |*t| {
-                if (t.blob_id != INVALID_ID) {
-                    t.content = display_list_mod.resolveTextRunContent(cx.text_blob_store, t.*);
-                    t.blob_id = INVALID_ID;
-                    t.blob_byte_start = 0;
-                    t.blob_byte_end = 0;
-                }
-            },
+            .text_run => |*t| display_list_mod.detachTextRunFromFrame(t),
             else => {},
         }
     }
@@ -3313,7 +3436,7 @@ fn appendNodeDescendantContent(
 fn childPassHasDirtyDescendant(node: *Node, use_opacity_layer: bool, pass: ChildRenderPass) bool {
     for (node.children.items) |child| {
         if (!shouldRenderChildInPass(child, use_opacity_layer, pass)) continue;
-        if (child.frame_state.state_bits.dirty.core.render or child.frame_state.state_bits.dirty.core.subtree_render or child.frame_state.state_bits.dirty.pipeline.composite or child.frame_state.state_bits.dirty.pipeline.subtree_composite) {
+        if (child.frame_state.state_bits.dirty.core.render or child.frame_state.state_bits.dirty.core.subtree_render or child.frame_state.state_bits.dirty.pipeline.composite or child.frame_state.state_bits.dirty.pipeline.subtree_composite or child.frame_state.state_bits.dirty.pipeline.transform) {
             return true;
         }
     }
@@ -3323,7 +3446,7 @@ fn childPassHasDirtyDescendant(node: *Node, use_opacity_layer: bool, pass: Child
 fn childPassHasCleanDescendant(node: *Node, use_opacity_layer: bool, pass: ChildRenderPass) bool {
     for (node.children.items) |child| {
         if (!shouldRenderChildInPass(child, use_opacity_layer, pass)) continue;
-        if (!(child.frame_state.state_bits.dirty.core.render or child.frame_state.state_bits.dirty.core.subtree_render or child.frame_state.state_bits.dirty.pipeline.composite or child.frame_state.state_bits.dirty.pipeline.subtree_composite)) {
+        if (!(child.frame_state.state_bits.dirty.core.render or child.frame_state.state_bits.dirty.core.subtree_render or child.frame_state.state_bits.dirty.pipeline.composite or child.frame_state.state_bits.dirty.pipeline.subtree_composite or child.frame_state.state_bits.dirty.pipeline.transform)) {
             return true;
         }
     }
@@ -3338,6 +3461,9 @@ fn setChildSpliceRange(cx: *RenderContext, child_id: u32, start: usize, len: usi
     if (cx.scene_runtime.nodes.getPtr(child_id)) |runtime| {
         runtime.subtree_display_item_start = @intCast(start);
         runtime.subtree_display_item_count = @intCast(len);
+        // The spliced section is the child's whole subtree this frame.
+        runtime.subtree_prefix_display_item_start = 0;
+        runtime.subtree_prefix_display_item_count = 0;
     }
 }
 
@@ -3452,68 +3578,37 @@ fn appendNodeOverflowFade(
     const inner_w = @max(@as(f32, 0), local_rect.w - bw_left - bw_right);
     const inner_h = @max(@as(f32, 0), local_rect.h - bw_top - bw_bottom);
 
-    if (edges.top and extent.min_y < pad.top) {
-        try cx.display_list.append(.{
-            .gradient_rect = .{
-                .header = header,
-                .x = inner_x,
-                .y = inner_y,
-                .w = inner_w,
-                .h = size,
-                .from = solid,
-                .to = transparent,
-                .direction = .vertical,
-                .radius = .{ 0, 0, 0, 0 },
-            },
-        });
+    // Each edge: a solid band of the container colour (`fade.solid`, the clip edge stays
+    // fully covered) then the gradient to transparent over `fade.size`.
+    const se = fade.solid_edges;
+    const Band = struct {
+        fn add(c: *RenderContext, h: anytype, x: f32, y: f32, w: f32, hh: f32, from: types.Color, to: types.Color, dir: anytype) !void {
+            if (w <= 0 or hh <= 0) return;
+            try c.display_list.append(.{ .gradient_rect = .{ .header = h, .x = x, .y = y, .w = w, .h = hh, .from = from, .to = to, .direction = dir, .radius = .{ 0, 0, 0, 0 } } });
+        }
+    };
+    // Overflow below half a pixel is invisible (fractional field heights, whole-pixel
+    // browser scroll offsets): it must not switch a fade on.
+    const eps: f32 = 0.5;
+    if (edges.top and extent.min_y < pad.top - eps) {
+        const s: f32 = if (se.top) fade.solid else 0;
+        try Band.add(cx, header, inner_x, inner_y, inner_w, s, solid, solid, .vertical);
+        try Band.add(cx, header, inner_x, inner_y + s, inner_w, size, solid, transparent, .vertical);
     }
-
-    if (edges.bottom and extent.max_y > local_rect.h - pad.bottom) {
-        try cx.display_list.append(.{
-            .gradient_rect = .{
-                .header = header,
-                .x = inner_x,
-                .y = inner_y + inner_h - size,
-                .w = inner_w,
-                .h = size,
-                .from = transparent,
-                .to = solid,
-                .direction = .vertical,
-                .radius = .{ 0, 0, 0, 0 },
-            },
-        });
+    if (edges.bottom and extent.max_y > local_rect.h - pad.bottom + eps) {
+        const s: f32 = if (se.bottom) fade.solid else 0;
+        try Band.add(cx, header, inner_x, inner_y + inner_h - s, inner_w, s, solid, solid, .vertical);
+        try Band.add(cx, header, inner_x, inner_y + inner_h - s - size, inner_w, size, transparent, solid, .vertical);
     }
-
-    if (edges.left and extent.min_x < pad.left) {
-        try cx.display_list.append(.{
-            .gradient_rect = .{
-                .header = header,
-                .x = inner_x,
-                .y = inner_y,
-                .w = size,
-                .h = inner_h,
-                .from = solid,
-                .to = transparent,
-                .direction = .horizontal,
-                .radius = .{ 0, 0, 0, 0 },
-            },
-        });
+    if (edges.left and extent.min_x < pad.left - eps) {
+        const s: f32 = if (se.left) fade.solid else 0;
+        try Band.add(cx, header, inner_x, inner_y, s, inner_h, solid, solid, .horizontal);
+        try Band.add(cx, header, inner_x + s, inner_y, size, inner_h, solid, transparent, .horizontal);
     }
-
-    if (edges.right and extent.max_x > local_rect.w - pad.right) {
-        try cx.display_list.append(.{
-            .gradient_rect = .{
-                .header = header,
-                .x = inner_x + inner_w - size,
-                .y = inner_y,
-                .w = size,
-                .h = inner_h,
-                .from = transparent,
-                .to = solid,
-                .direction = .horizontal,
-                .radius = .{ 0, 0, 0, 0 },
-            },
-        });
+    if (edges.right and extent.max_x > local_rect.w - pad.right + eps) {
+        const s: f32 = if (se.right) fade.solid else 0;
+        try Band.add(cx, header, inner_x + inner_w - s, inner_y, s, inner_h, solid, solid, .horizontal);
+        try Band.add(cx, header, inner_x + inner_w - s - size, inner_y, size, inner_h, transparent, solid, .horizontal);
     }
 }
 
@@ -3615,7 +3710,7 @@ fn renderNodeDescendantScopedPromotedRebuild(
             if (existing_cache) |cache| {
                 for (node.children.items) |child| {
                     if (!shouldRenderChildInPass(child, exec_state.use_opacity_layer, pass)) continue;
-                    const child_dirty = child.frame_state.state_bits.dirty.core.render or child.frame_state.state_bits.dirty.core.subtree_render or child.frame_state.state_bits.dirty.pipeline.composite or child.frame_state.state_bits.dirty.pipeline.subtree_composite;
+                    const child_dirty = child.frame_state.state_bits.dirty.core.render or child.frame_state.state_bits.dirty.core.subtree_render or child.frame_state.state_bits.dirty.pipeline.composite or child.frame_state.state_bits.dirty.pipeline.subtree_composite or child.frame_state.state_bits.dirty.pipeline.transform;
                     if (!child_dirty and try replayCachedRegularChild(cx, exec_state, cache, child.id)) {
                         target.appendAssumeCapacity(child.id);
                         continue;
@@ -3700,6 +3795,7 @@ fn markNodeRenderedClean(node: *Node) void {
     node.frame_state.state_bits.dirty.core.subtree_render = false;
     node.frame_state.state_bits.dirty.pipeline.composite = false;
     node.frame_state.state_bits.dirty.pipeline.subtree_composite = false;
+    node.frame_state.state_bits.dirty.pipeline.transform = false;
 }
 
 // -- Public entry points --
@@ -3781,6 +3877,7 @@ pub fn renderNode(cx: *RenderContext, node: *Node) anyerror!void {
     }
     cx.paint_resume_suppress_depth = 0;
     cx.hook_owned_depth = 0;
+    cx.untrusted_hook_depth = 0;
     cx.paint_resume_enabled = paint_resume_test_override orelse !@import("zenit_environment").flag("ZENIT_DISABLE_PAINT_RESUME");
     cx.own_payload_cache_enabled = !@import("zenit_environment").flag("ZENIT_DISABLE_OWN_PAYLOAD_CACHE");
     cx.subtree_splice_disabled = @import("zenit_environment").flag("ZENIT_DISABLE_SUBTREE_SPLICE");
@@ -3912,6 +4009,9 @@ fn renderNodeTransform(
     // whole list afterwards) the ordinary subtree replay below would only rebuild its execution
     // state and plan, then walk the subtree clearing bits that are already clear.
     if (resumed == .spliced and !cx.paint_pass_lowering) {
+        // Only the splice root may carry a translate-only bit (a moved descendant bubbles
+        // subtree_render, which refuses the splice); the rest of the subtree is clean.
+        node.frame_state.state_bits.dirty.pipeline.transform = false;
         cx.perf.display_list_subtree_replay_count += 1;
         cx.perf.rn_paint_subtree_replays += 1;
         cx.perf.rn_paint_splice_fast += 1;
@@ -3929,15 +4029,30 @@ fn renderNodeTransform(
 
     // Descendants may not resume a prebuild when this subtree is hook-owned, or when it was
     // already prebuilt this frame and is being re-rendered (that fresh output is truncated).
-    const hook_owned = beforeRenderHookTaintsSubtree(node, &exec_state, parent_effect_id);
+    // A hook that went away unverified this frame (raw_shadow.formerRootUnverified) owns its
+    // subtree like a present one.
+    const hook_owned = beforeRenderHookTaintsSubtree(node, &exec_state, parent_effect_id) or
+        raw_shadow.formerRootUnverified(node);
     const suppress_resume = hook_owned or
         (exec_state.retained_runtime.display_payload_subtree_prebuilt and
             exec_state.retained_runtime.display_payload_subtree_prebuilt_epoch == cx.scene_runtime.frame_epoch);
     if (suppress_resume) cx.paint_resume_suppress_depth += 1;
     if (hook_owned) cx.hook_owned_depth += 1;
+    const untrusted_here = raw_shadow.untrustedHookOwnerThisFrame(node);
+    // Below an untrusted hook (the hook node's own caches follow its plan: an overlay root keeps
+    // its promoted surface, buildNodeExecutionPlan overlay_root_before_render_cache_safe).
+    const below_untrusted_hook = cx.untrusted_hook_depth != 0;
+    if (untrusted_here) cx.untrusted_hook_depth += 1;
     defer {
         if (suppress_resume) cx.paint_resume_suppress_depth -= 1;
         if (hook_owned) cx.hook_owned_depth -= 1;
+        if (untrusted_here) cx.untrusted_hook_depth -= 1;
+    }
+    // Re-recorded without its promoted / legacy overflow cache (the plan neither replays nor
+    // writes them here): a copy recorded before the hook appeared must not replay once it is gone.
+    if (below_untrusted_hook and !cx.subtree_payload_reference_mode) {
+        node_render_cache_mod.invalidateRenderCache(node);
+        node_render_cache_mod.invalidatePromotedRenderCache(node);
     }
 
     if (exec_plan.has_descendant_scoped_promoted_rebuild_candidate) {
@@ -3979,21 +4094,11 @@ fn renderNodeTransform(
     if (cx.scene_runtime.getPtr(node.id)) |rt| {
         if (rt.display_payload_subtree_prebuilt and rt.subtree_display_item_count > 0) {
             cx.display_list.items.shrinkRetainingCapacity(subtree_display_start);
-            // WARNING: only display_list can be truncated, never text_blob_store.
-            //
-            // The kept prebuild display items' text_run still reference blobs indirectly by blob_id
-            // (prebuildSimpleDisplayPayloadSubtree doesn't materialize, it only records a range),
-            // and
-            // prebuild's blobs fall in [subtree_blob_start, ...); truncating would truncate exactly
-            // the
-            // data they reference. The slot is then reused by later nodes' text, and
-            // resolveTextRunContent
-            // slices the new blob's bytes by the old offset (e.g. status bar "plaintext" becomes
-            // "plainte", tab name garbled or empty).
-            //
-            // Blobs only grow and are cleared per frame; keeping extras costs some memory this
-            // frame,
-            // while truncating wrongly renders wrong.
+            // Only the display list is truncated, never text_blob_store: the kept prebuild
+            // items still name their blobs by number (prebuildSimpleDisplayPayloadSubtree
+            // records a range, it does not detach them), and the scene runtime's blob ranges of
+            // the prebuilt subtree lie in [subtree_blob_start, ...). Truncating would hand those
+            // numbers to later text. Blobs only grow and are cleared per frame.
         }
     }
     finishNodeSubtreeDisplayPayloadRanges(cx, node.id, subtree_display_start, subtree_blob_start);

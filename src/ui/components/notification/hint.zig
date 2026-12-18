@@ -3,18 +3,18 @@
 //! Same glass as card, 36-high full-round capsule: no title / timestamp / close button / progress.
 //! Same stack as card (fold/peek, hover expands + pause timer, swipe close, in-place convert all
 //! shared);
-//! width fits content (max 480; overflow single-line truncate + ellipsis).
+//! Width fits content (max 480). Long text ellipsizes at rest and wraps on hover.
 //! This file: capsule content layer only; shell in card.applyShellForm; stack/timer in mod.zig.
 const std = @import("std");
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
-const Scope = @import("../../reactive.zig").Scope;
+const Scope = @import("core").internal.reactive.Scope;
 const icons = @import("zenit_system_icons");
-const render_engine = @import("../../core/render_engine/mod.zig");
+const render_engine = @import("core").internal.render_engine;
 const DrawContext = render_engine.DrawContext;
 
 const model = @import("model.zig");
@@ -56,6 +56,8 @@ pub const Hint = struct {
     /// Override default duration (text/success 2s; error/keycap 3s; with button 4s; in-progress
     /// stays).
     duration_ms: ?u32 = null,
+    /// Part test ids (`root` = capsule, `title` = text, `action` = the button).
+    test_ids: card_mod.TestIds = .{},
 };
 
 /// Default duration; null = persistent (in-progress).
@@ -88,15 +90,8 @@ pub fn buildContent(card: *Card, p: card_mod.BuildParams) !card_mod.Content {
     const scope = try Scope.init(p.scope.allocator, null, p.scope.owner);
     errdefer scope.dispose();
 
-    // Text limit = 480 - padding - icon: overflow single-line truncate + ellipsis
-    // (fit-width container with max_width doesn't compress children; must limit text).
     const pad_l: f32 = if (marked) H.pad_marked else H.pad_plain;
     const pad_r: f32 = if (action != null) H.pad_action else H.pad_plain;
-    const mark_w: f32 = switch (spec.hint_mark) {
-        .none => 0,
-        .loading => H.spinner + H.gap,
-        .success, .@"error" => H.chip + H.gap,
-    };
     const tone = pal.tone(toneOf(spec.hint_mark));
     const chip = spec.hint_mark == .success or spec.hint_mark == .@"error";
 
@@ -109,8 +104,8 @@ pub fn buildContent(card: *Card, p: card_mod.BuildParams) !card_mod.Content {
             .align_items = .center,
             .gap = if (spec.keycap != null) H.keycap_gap else H.gap,
             .padding = core.Padding{ .top = 0, .bottom = 0, .left = pad_l, .right = pad_r },
-            // Max width 480: overflow text single-line truncate + ellipsis.
             .max_width = H.max_width,
+            .min_height = H.height,
             .flex_shrink = 0,
         },
     }, .{
@@ -134,13 +129,15 @@ pub fn buildContent(card: *Card, p: card_mod.BuildParams) !card_mod.Content {
             .height = fixed(H.spinner),
             .flex_shrink = 0,
         } }, {}), card, setSpinnerDraw)) else null,
+        // Let the message yield space to the mark, keycaps and action. Its
+        // min-content width can be a whole filename, so allow ellipsizing it.
         view.capture(&content.title, card_mod.styledText(spec.title, .{
             .color = pal.ink,
             .font_size = H.font,
             .font_weight = H.weight,
             .line_height = 1.4,
             .text_overflow = .ellipsis,
-        }, .{ .flex_shrink = 0, .max_width = H.max_width - pad_l - pad_r - mark_w })),
+        }, .{ .min_width = 0, .flex_shrink = 1 })),
         // Keycap line: "text · press [Esc] to close".
         if (has_keycap) shrinkless("·", pal.ink_3, H.font, 400) else null,
         if (has_keycap and keycap.prefix.len > 0) shrinkless(keycap.prefix, pal.ink_2, H.font, H.weight) else null,
@@ -185,17 +182,54 @@ pub fn buildContent(card: *Card, p: card_mod.BuildParams) !card_mod.Content {
         })) else null,
     }));
     errdefer cx.freeNode(root);
-    root.meta.ownership.meta.component_name = "Notification.hint";
+    root.component_name = "Notification.hint";
     content.root = root;
 
     if (btn) |b| {
         // Raw event: hover tint + click/Enter/Space (DSL has on_click only).
         // Context routed by card.rebindButtons to stable addr inside card after content placed.
         b.behavior.events.on_event = actionEvent;
-        b.meta.ownership.meta.component_name = "Notification.hint.action";
+        b.component_name = "Notification.hint.action";
         content.buttons[0] = b;
     }
     return content;
+}
+
+/// Keep the same text node and controls when a truncated hint opens for reading.
+pub fn setHovered(card: *Card, hovered: bool) void {
+    if (card.leaving or card.dragging or card.content_pending) return;
+    const title = card.content.title;
+    var text = title.getText() orelse return;
+    if ((text.wrap != .none) == hovered) return;
+    if (hovered and std.mem.indexOfScalar(u8, text.content, '\n') == null) {
+        const truncation = card.cx.textTruncation(title) orelse return;
+        if (truncation == .none) return;
+    }
+
+    text.wrap = if (hovered) .word_break else .none;
+    text.text_overflow = if (hovered) .clip else .ellipsis;
+    title.setText(text);
+    title.style.width = if (hovered) .fill() else fit;
+    const root = card.content.root;
+    const padding: f32 = if (hovered) H.expanded_pad_y else 0;
+    root.style.width = if (hovered) fixed(card.natural_width) else fit;
+    root.style.height = if (hovered) fit else fixed(H.height);
+    root.style.padding.top = padding;
+    root.style.padding.bottom = padding;
+    root.markSizingDirty();
+
+    // Supply the new height before the stack positions the expanded capsule. Its text has the
+    // same horizontal space as before, so the next layout can reuse the measured line breaks.
+    card.natural_height = H.height;
+    if (hovered) {
+        const label_height = core.layout_engine.measureNode(title, .{
+            .definite_width = title.rectFromWorldOrFallback().w,
+        }).height;
+        const control_height = if (card.content.buttons[0] != null) H.action_height else H.keycap_height;
+        card.natural_height = @max(H.height, @max(label_height, control_height) + 2 * padding);
+    }
+    card.follow_y.initialized = false;
+    card.cx.requestRedraw();
 }
 
 fn setSpinnerDraw(card: *Card, node: *Node) void {

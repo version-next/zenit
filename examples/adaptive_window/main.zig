@@ -399,7 +399,7 @@ var pending_try: ?M.Preset = null;
 var try_preset: ?M.Preset = null;
 fn tryWindowConfig(p: M.Preset, header_policy: app.window_chrome.HeaderVisibility) app.WindowConfig {
     // A native titlebar has no hosted fullscreen Header; requesting one is rejected.
-    return .{ .width = 1100, .height = 720, .min_width = 480, .min_height = 320, .title = p.label, .titlebar_height = 38, .fullscreen_header = if (p.native) .hidden else header_policy, .chrome = if (p.native) .native else .{ .custom = .{ .controls = if (app.build_environment.os == .macos) .automatic else .application } } };
+    return .{ .width = 1100, .height = 720, .min_width = 480, .min_height = 320, .title = p.label, .fullscreen_header = if (p.native) .hidden else header_policy, .chrome = if (p.native) .native else .{ .custom = .{ .height = 38, .controls = if (app.build_environment.os == .macos) .automatic else .application } } };
 }
 pub fn main(init: std.process.Init) !void {
     var gpa = std.heap.DebugAllocator(.{}){};
@@ -413,7 +413,7 @@ pub fn main(init: std.process.Init) !void {
         rebuild = false;
         var application = app.MultiWindowApp.init(gpa.allocator(), .{});
         defer application.deinit();
-        const w = try application.createWindowWith(.{ .io = init.io, .window = .{ .width = 1500, .height = 1040, .min_width = 480, .min_height = 320, .title = "Adaptive Window — Zenit", .titlebar_height = 38, .fullscreen_header = header_policy, .chrome = if (native_preference) .native else .{ .custom = .{ .controls = if (app.build_environment.os == .macos) .automatic else .application } } } }, mount);
+        const w = try application.createWindowWith(.{ .io = init.io, .window = .{ .width = 1500, .height = 1040, .min_width = 480, .min_height = 320, .title = "Adaptive Window — Zenit", .fullscreen_header = header_policy, .chrome = if (native_preference) .native else .{ .custom = .{ .height = 38, .controls = if (app.build_environment.os == .macos) .automatic else .application } } } }, mount);
         window = w;
         if (comptime app.test_harness.enabled) app.setTestRouteHandler(route);
         defer window = null;

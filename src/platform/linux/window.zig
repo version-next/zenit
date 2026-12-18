@@ -4,6 +4,7 @@
 const std = @import("std");
 const wl = @import("wayland/window.zig");
 const common = @import("../unsupported/window.zig").UnsupportedWindow;
+const wake = @import("wake.zig");
 var next_window_id: u32 = 1;
 var live_windows: u32 = 0;
 pub const LinuxWindow = struct {
@@ -94,7 +95,7 @@ pub const LinuxWindow = struct {
         return self.pollEventsWithTimeout(0);
     }
     pub fn poll(self: *LinuxWindow, timeout_ms: u31) !bool {
-        const alive = try self.native.poll(timeout_ms);
+        const alive = try self.native.pollWake(timeout_ms, wake.fd());
         if (!alive) self.closed = true;
         self.refreshMetrics();
         if (self.display_link_running) _ = self.native.requestFrameClock() catch {
@@ -110,7 +111,7 @@ pub const LinuxWindow = struct {
     }
     pub fn pollEventsWithTimeout(self: *LinuxWindow, timeout_ms: u32) bool {
         if (self.closed) return false;
-        const alive = self.native.poll(@intCast(@min(timeout_ms, std.math.maxInt(u31)))) catch false;
+        const alive = self.native.pollWake(@intCast(@min(timeout_ms, std.math.maxInt(u31))), wake.fd()) catch false;
         if (!alive) self.closed = true;
         self.refreshMetrics();
         if (self.display_link_running) _ = self.native.requestFrameClock() catch {
@@ -194,7 +195,13 @@ pub const LinuxWindow = struct {
         self.native.cancelFrame();
     }
     pub fn pumpAppEvents() void {}
-    pub fn postEmptyEvent() void {}
+    /// Any thread: end the pump's wait (process-wide eventfd, see wake.zig).
+    pub fn postEmptyEvent() void {
+        wake.post();
+    }
+    /// The Linux loop is not affected by the macOS idle wait; a handler can call postEmptyEvent
+    /// itself (an eventfd write is async-signal-safe).
+    pub fn wakeOnSignal(_: c_int) void {}
     pub fn appShouldQuit() bool {
         return false;
     }
@@ -225,6 +232,12 @@ pub const LinuxWindow = struct {
         _ = self;
         return null;
     }
+    /// Native traffic-light button height (logical px); null where there are none.
+    pub fn trafficLightsButtonHeight(self: *LinuxWindow) ?f32 {
+        _ = self;
+        return null;
+    }
+
     pub fn setTrafficLightsInset(self: *LinuxWindow, x: f32, y: f32) void {
         _ = self;
         _ = x;
@@ -235,14 +248,6 @@ pub const LinuxWindow = struct {
         self.native.setTitle(title);
     }
 
-    pub fn setTitlebarDragHeight(self: *LinuxWindow, height: f32) void {
-        _ = self;
-        _ = height;
-    }
-    pub fn setTitlebarDragRightInset(self: *LinuxWindow, inset: f32) void {
-        _ = self;
-        _ = inset;
-    }
     pub fn getTitlebarHeight(self: *LinuxWindow) f32 {
         _ = self;
         return 0;
@@ -428,3 +433,7 @@ pub const LinuxWindow = struct {
         return unsupportedRecording();
     }
 };
+
+test {
+    _ = wake;
+}

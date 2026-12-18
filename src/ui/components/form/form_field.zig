@@ -17,8 +17,8 @@
 /// ```
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -26,8 +26,8 @@ const Scope = core.Scope;
 const form_data = @import("form_data.zig");
 const FormOf = form_data.FormOf;
 const input_mod = @import("../input/mod.zig");
-const reactive = @import("../../reactive.zig");
-const bind_mod = @import("../../bind.zig");
+const reactive = @import("core").internal.reactive;
+const bind_mod = @import("core").internal.bind;
 
 /// FormField mount result.
 pub const FormFieldResult = struct {
@@ -117,7 +117,7 @@ pub fn FormFieldOf(comptime T: type) type {
                 // synchronously, then followed by effect tracking error/helper
                 view.capture(&parts.helper, view.text(.{ .style = @import("../input/styles.zig").helperTextStyle(t, false) }, config.helper.peek())),
             }));
-            wrapper.meta.ownership.meta.component_name = "FormField";
+            wrapper.component_name = "FormField";
             // sweep: wrapper lifetime until return (also disposes attached my_scope)
             errdefer cx.freeNode(wrapper);
             try core.bindScopeToNode(my_scope, wrapper);
@@ -221,7 +221,7 @@ pub fn FormFieldOf(comptime T: type) type {
                 }
             }.invalid));
 
-            try view.mount(result.scope, cx, result.control_slot, input_mod.Input(props));
+            try view.mountScoped(result.scope, cx, result.control_slot, input_mod.Input(props));
 
             return result.wrapper;
         }
@@ -353,7 +353,7 @@ test "FormField: error signal updates helper" {
 }
 
 test "a11y: FormField 的 required/invalid 到达 a11y 树且跟随校验结果" {
-    const a11y_tree_mod = @import("../../a11y/tree.zig");
+    const a11y_tree_mod = @import("core").internal.a11y_tree;
     const TestForm = struct { name: []const u8 };
 
     const allocator = std.testing.allocator;

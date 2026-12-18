@@ -10,6 +10,15 @@ const builtin = @import("builtin");
 const std = @import("std");
 
 pub const rhi = @import("rhi.zig");
+/// Glass pass trace (metal/glass_trace.zig; docs/WEB_GLASS_DESIGN.md P0).
+pub const glass_trace = if (backend_kind == .metal) @import("metal/glass_trace.zig") else if (backend_kind == .record) Backend.glass_events else struct {
+    pub fn enter(_: u32, _: [4]f32) void {}
+    pub fn leave() void {}
+    pub fn onComposite(_: anytype, _: f32, _: f32, _: [4]f32, _: [4]f32, _: [4]f32, _: [6]f32, _: f32, _: f32, _: u32, _: bool, _: [4]f32) void {}
+    pub fn active() bool {
+        return false;
+    }
+};
 pub const DriverInfo = @import("driver_info.zig").DriverInfo;
 pub const driver_bugs = @import("driver_bugs.zig");
 pub const DriverBugs = driver_bugs.DriverBugs;
@@ -26,7 +35,7 @@ pub const backend_contract = @import("backend_contract.zig");
 /// deterministic reference, **falsify abstraction**: only second implementation
 /// truly compiling confirms `Backend.*` backend-neutral, Metal semantics not
 /// baked in.
-pub const BackendKind = enum { metal, null_backend, d3d12, d3d11, vulkan, opengl };
+pub const BackendKind = enum { metal, null_backend, d3d12, d3d11, vulkan, opengl, record };
 
 /// Selected backend kind.
 ///
@@ -37,6 +46,8 @@ pub const backend_kind: BackendKind = blk: {
     const opts = @import("build_options");
     if (@hasDecl(opts, "gpu_backend")) {
         if (std.mem.eql(u8, opts.gpu_backend, "null")) break :blk .null_backend;
+        // Web: the renderer's GPU work as a command stream the browser replays.
+        if (std.mem.eql(u8, opts.gpu_backend, "record")) break :blk .record;
         if (std.mem.eql(u8, opts.gpu_backend, "metal")) break :blk .metal;
         if (std.mem.eql(u8, opts.gpu_backend, "d3d12")) {
             if (builtin.target.os.tag != .windows) @compileError("D3D12 backend requires Windows");
@@ -76,9 +87,15 @@ pub const shader_colors_encoded: bool = true;
 /// Both Direct3D versions share the renderer facade and HLSL, with distinct native implementations.
 pub const is_direct3d = backend_kind == .d3d12 or backend_kind == .d3d11;
 
+/// `RenderPass.drawPoints` exists: one vertex per point sprite. Direct3D has no
+/// sized points and Vulkan/OpenGL cap their size, so shaders for every other
+/// backend expand each point to a quad (two triangles).
+pub const has_point_sprites = backend_kind == .metal;
+
 pub const Backend = switch (backend_kind) {
     .metal => @import("metal/backend.zig"),
     .null_backend => @import("null/backend.zig"),
+    .record => @import("record/backend.zig"),
     .d3d12, .d3d11 => @import("d3d12/renderer_device.zig"),
     .vulkan => @import("vulkan/renderer_device.zig"),
     .opengl => @import("opengl/renderer_device.zig"),
@@ -108,6 +125,8 @@ pub const PassTag = enum(u32) {
     glass_ambient_gauss,
     glass_composite,
     glass_fallback,
+    /// Custom GPU layers' offscreen passes (zenit_app.gpu_layer).
+    gpu_layer,
 };
 pub var pass_tag_hook: ?*const fn (u32) callconv(.c) void = null;
 pub fn setPassTag(tag: PassTag) void {
@@ -325,6 +344,11 @@ pub const TextureDimension = enum {
 pub const TextureMemory = enum {
     device_local,
     host_upload,
+    /// Render attachment whose contents never outlive its pass (load clear /
+    /// store discard), e.g. a custom layer's depth buffer. Tile-based GPUs keep
+    /// it on chip (Metal memoryless on Apple GPUs: zero memory); every other
+    /// backend treats it as `device_local`.
+    transient,
 };
 
 /// CPU access pattern of a `host_upload` texture. `write_only` promises the
@@ -632,6 +656,17 @@ pub const BufferDescriptor = struct {
     size: u64,
     usage: BufferUsages,
     mapped_at_creation: bool = false,
+    /// Nonzero: a large mapped storage buffer bound in place, with the record
+    /// stride its shaders declare. Ordinary mapped buffers may be rewritten
+    /// right after a draw is recorded, so some backends snapshot their bytes
+    /// per draw; copying megabytes of records that way every frame is the cost
+    /// this opts out of. In exchange the caller promises two things: it never
+    /// writes a range that recorded or in-flight GPU work may still read (it
+    /// tracks submitted command buffers itself), and it calls
+    /// `Buffer.didWrite` on the render thread before the first draw that reads
+    /// new bytes. The mapping may be written from any thread. Requires
+    /// `storage` and `map_write`; binding offsets stay zero.
+    in_place_stride: u32 = 0,
 };
 
 /// Texture descriptor.
@@ -869,6 +904,14 @@ pub const DepthStencilState = struct {
     depth_bias_clamp: f32 = 0.0,
 };
 
+/// Depth test of a renderer pipeline (`RenderPipelineDescriptor.depth_state`).
+/// Clip-space z is 0..1 (near..far) on every backend. Pipelines that name a
+/// depth attachment format but no state neither test nor write depth.
+pub const DepthState = struct {
+    compare: CompareFunction = .less,
+    write_enabled: bool = true,
+};
+
 /// Stencil face state
 pub const StencilFaceState = struct {
     compare: CompareFunction = .always,
@@ -1015,6 +1058,7 @@ test {
         _ = @import("metal/bind_group.zig");
         _ = @import("metal/conv.zig");
         _ = @import("metal/surface.zig");
+        _ = @import("metal/cpu_flat.zig");
     }
 }
 
@@ -1026,6 +1070,7 @@ test "both backends satisfy the renderer contract" {
     // body itself needs no runtime assertions.
     backend_contract.verify(@import("metal/backend.zig"), "metal");
     backend_contract.verify(@import("null/backend.zig"), "null");
+    backend_contract.verify(@import("record/backend.zig"), "record");
 }
 
 test "backend selection is compile-time and matches the built backend" {
@@ -1038,6 +1083,7 @@ test "backend selection is compile-time and matches the built backend" {
         .d3d12, .d3d11 => try std.testing.expect(Backend == @import("d3d12/renderer_device.zig")),
         .vulkan => try std.testing.expect(Backend == @import("vulkan/renderer_device.zig")),
         .opengl => try std.testing.expect(Backend == @import("opengl/renderer_device.zig")),
+        .record => try std.testing.expect(Backend == @import("record/backend.zig")),
     }
 }
 

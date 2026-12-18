@@ -1023,6 +1023,49 @@ test "metal SDF icon and image overflow failures preserve owned buffers" {
     try checkOverflowAllocationFailure(&image, &dq.device, &dq.queue);
 }
 
+test "transparent caret SDF writes premultiplied BGRA8 ink" {
+    const a = std.testing.allocator;
+    const mtl = gpu.Backend.metal_bindings;
+    const raw = mtl.metal_create_system_default_device() orelse return error.MetalDeviceUnavailable;
+    var device = gpu.Backend.Device{ .raw_device = raw, .features = .{}, .limits = .{} };
+    defer device.deinit();
+    var queue = gpu.Backend.Queue{ .raw = mtl.metal_device_new_command_queue(raw) orelse return error.MetalQueueUnavailable };
+    defer queue.deinit();
+    var sdf = try @import("sdf_renderer.zig").SdfRenderer.init(a, &device);
+    defer sdf.deinit();
+    var target = try device.createTexture(a, .{
+        .size = .{ .width = 8, .height = 8 },
+        .format = .bgra8_unorm,
+        .memory = .host_upload,
+        .usage = .{ .render_attachment = true },
+    });
+    defer target.destroy();
+    var encoder = try gpu.Backend.CommandEncoder.init(&queue);
+    errdefer encoder.deinit();
+    var view = target.binding().createView();
+    defer view.destroy();
+    var pass = try encoder.beginRenderPass(.{ .color_attachments = &.{.{
+        .view = view,
+        .load_op = .clear,
+        .store_op = .store,
+        .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    }} });
+    sdf.beginFrame(8, 8, 1, 0);
+    try sdf.addRoundedRect(2, 2, 4, 4, .{ 1, 0.5, 0.25, 128.0 / 255.0 }, @splat(0));
+    try sdf.flush(&pass);
+    pass.end();
+    var command = try encoder.finish();
+    defer command.deinit();
+    command.submit();
+    command.waitUntilCompleted();
+    try std.testing.expect(command.completedSuccessfully());
+
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    try target.readBgra8(8, 8, &pixels, 8 * 4);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, pixels[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 32, 64, 128, 128 }, pixels[(4 * 8 + 4) * 4 ..][0..4]);
+}
+
 test "cropped main target retains raster mapping across nested shape isolation" {
     const a = std.testing.allocator;
     const ce = @import("command_encoder.zig");
@@ -1114,4 +1157,261 @@ test "cropped main target retains raster mapping across nested shape isolation" 
             };
         }
     }
+}
+
+test "rotated magnified retained layer hits with stable scale and exact content UV" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const ce = @import("command_encoder.zig");
+    const ol = @import("opacity_layer.zig");
+    const LayerCommand = struct {
+        kind: enum { control } = .control,
+        control_kind: enum { none, push_clip, pop_clip, begin_opacity_layer, end_opacity_layer, begin_rounded_clip, end_rounded_clip, begin_blur_layer, end_blur_layer },
+        geom: struct { x: f32, y: f32, w: f32, h: f32 } = .{ .x = -2.25, .y = 3.125, .w = 73.375, .h = 46.625 },
+        radii: struct {
+            tl: f32 = 0,
+            tr: f32 = 0,
+            br: f32 = 0,
+            bl: f32 = 0,
+            pub fn toArray(self: @This()) [4]f32 {
+                return .{ self.tl, self.tr, self.br, self.bl };
+            }
+        } = .{},
+        opacity: f32 = 1,
+        rotate: f32 = 0,
+        use_draw_transform: bool = true,
+        draw_transform: [6]f32 = .{ 1, 0, 0, 1, 0, 0 },
+        draw_x: f32 = std.math.nan(f32),
+        draw_y: f32 = std.math.nan(f32),
+        draw_w: f32 = std.math.nan(f32),
+        draw_h: f32 = std.math.nan(f32),
+        surface_rest_origin: ?[2]f32 = null,
+        surface_stable_id: u32 = 42,
+        surface_content_version: u64 = 0,
+        blend_mode: u8 = 0,
+        warp: [4]f32 = @splat(0),
+        clip_shape_kind: u8 = 0,
+        comptime clip_polygon_ptr: ?*const ce.ClipPolygon = null,
+        comptime glass_ptr: ?*const void = null,
+    };
+
+    const mtl = gpu.Backend.metal_bindings;
+    const raw = mtl.metal_create_system_default_device() orelse return error.MetalDeviceUnavailable;
+    var device = gpu.Backend.Device{ .raw_device = raw, .features = .{}, .limits = .{} };
+    defer device.deinit();
+    var queue = gpu.Backend.Queue{ .raw = mtl.metal_device_new_command_queue(raw) orelse return error.MetalQueueUnavailable };
+    defer queue.deinit();
+    var sdf = try @import("sdf_renderer.zig").SdfRenderer.init(a, &device);
+    defer sdf.deinit();
+    var tr = try text_renderer_mod.TextRenderer.init(a, &device);
+    defer tr.deinit();
+    var ir: @import("image_renderer.zig").ImageRenderer = undefined;
+    try ir.init(a, &device);
+    defer ir.deinit();
+    var pool = @import("offscreen_texture.zig").OffscreenTexturePool{};
+    defer pool.deinit();
+    var persistent = ce.PersistentGpuCache{};
+    defer persistent.deinit();
+    var enc = ce.RenderCommandEncoder.init(&sdf, &tr, &pool, &persistent);
+    defer enc.deinit();
+    enc.image_renderer = &ir;
+    enc.io = testing.io;
+
+    const base_scale = 1.5;
+    const pixel_w = 240;
+    const pixel_h = 192;
+    var texture = try device.createTexture(a, .{
+        .size = .{ .width = pixel_w, .height = pixel_h },
+        .format = .bgra8_unorm,
+        .memory = .host_upload,
+        .usage = .{ .render_attachment = true, .texture_binding = true },
+    });
+    defer texture.destroy();
+    var view = texture.binding().createView();
+    defer view.destroy();
+
+    const Frame = struct { angle: f32, retain: bool = true, hit: bool = false, fallback: bool = false, magnification: f32 = 1.03 };
+    const frames = [_]Frame{
+        .{ .angle = 0.06 },
+        .{ .angle = 0.125, .hit = true },
+        .{ .angle = 0.125, .retain = false },
+        .{ .angle = -0.25, .hit = true },
+        .{ .angle = -0.25, .retain = false },
+        .{ .angle = 0.41, .hit = true },
+        .{ .angle = 0.41, .retain = false },
+        // The changed scale needs a repaint in the same bucket. The retained texture is
+        // still protected by its reuse guard on the first attempt.
+        .{ .angle = 0.41, .magnification = 1.07, .fallback = true },
+        .{ .angle = 0.41, .magnification = 1.07 },
+    };
+    var cached_pixels: [pixel_w * pixel_h * 4]u8 = undefined;
+    var fresh_pixels: [pixel_w * pixel_h * 4]u8 = undefined;
+    for (frames) |frame| {
+        var commands = try gpu.Backend.CommandEncoder.init(&queue);
+        defer commands.deinit();
+        var pass = try commands.beginRenderPass(.{ .color_attachments = &.{.{
+            .view = view,
+            .load_op = .clear,
+            .store_op = .store,
+            .clear_value = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        }} });
+        enc.beginFrame(pixel_w / base_scale, pixel_h / base_scale, base_scale);
+        enc.gpu_command_encoder = &commands;
+        enc.main_render_target = texture.binding();
+        enc.render_pass = &pass;
+        enc.retained_enabled = frame.retain;
+        enc.applyOffscreenTargetViewport();
+
+        // The paint commands are identical on every frame. Supply their prescanned key.
+        enc.retained_hash_count = 1;
+        enc.retained_hashes[0] = 92;
+        const c = @cos(frame.angle) * frame.magnification;
+        const s = @sin(frame.angle) * frame.magnification;
+        const begin = LayerCommand{ .control_kind = .begin_opacity_layer, .rotate = frame.angle, .draw_transform = .{ c, s, -s, c, 35, 50 } };
+        const raster_scale: f32 = if (frame.magnification == 1.03) 99.0 / 64.0 else 103.0 / 64.0;
+        const used_w: u32 = @intFromFloat(@ceil(begin.geom.w * raster_scale));
+        const used_h: u32 = @intFromFloat(@ceil(begin.geom.h * raster_scale));
+        const hits = enc.retained_hits;
+        const misses = enc.retained_misses;
+        try enc.encodeControlItems(&[_]LayerCommand{begin});
+        try testing.expectEqual(hits + @intFromBool(frame.hit), enc.retained_hits);
+        try testing.expectEqual(misses + @intFromBool(frame.retain and !frame.hit and !frame.fallback), enc.retained_misses);
+        if (frame.hit) {
+            try testing.expectEqual(@as(u32, 1), enc.retained_skip_depth);
+            try testing.expectEqual(@as(usize, 0), enc.offscreen_depth);
+            const layer = enc.retained_pending[0];
+            try testing.expectEqual(@as(u32, @bitCast(raster_scale)), @as(u32, @bitCast(layer.raster_scale)));
+            try testing.expectEqual(used_w, layer.used_tex_w);
+            try testing.expectEqual(used_h, layer.used_tex_h);
+            try testing.expect(layer.alloc_tex_w > used_w and layer.alloc_tex_h > used_h);
+            try ol.compositeRetainedLayer(&enc);
+            try testing.expectEqual(@as(u32, 0), enc.pass_count);
+        } else {
+            try testing.expectEqual(@as(usize, 1), enc.offscreen_depth);
+            const layer = enc.offscreen_stack[0];
+            const retained_id = if (frame.retain and !frame.fallback) begin.surface_stable_id else ol.INVALID_SURFACE_ID;
+            try testing.expectEqual(retained_id, layer.retained_id);
+            try testing.expectEqual(@as(u32, @bitCast(raster_scale)), @as(u32, @bitCast(layer.raster_scale)));
+            try testing.expectEqual(used_w, layer.used_tex_w);
+            try testing.expectEqual(used_h, layer.used_tex_h);
+            const offset = enc.offscreenOffset();
+            const x = begin.geom.x + offset[0];
+            const y = begin.geom.y + offset[1];
+            try sdf.addRoundedRect(x, y, begin.geom.w, begin.geom.h, .{ 0.9, 0.1, 0.1, 1 }, @splat(0));
+            // Fine detail near the last texels makes an incorrect content UV visible.
+            try sdf.addRoundedRect(x + begin.geom.w - 3, y + 1, 1, begin.geom.h - 2, .{ 0.1, 0.1, 0.9, 1 }, @splat(0));
+            try enc.encodeControlItems(&[_]LayerCommand{.{ .control_kind = .end_opacity_layer }});
+        }
+        try testing.expectEqual(@as(f32, base_scale), enc.scale);
+        try testing.expectEqual(@as(usize, 0), enc.offscreen_depth);
+        const restored = enc.render_pass.?;
+        try enc.flush(restored);
+        restored.end();
+        var command = try commands.finish();
+        defer command.deinit();
+        command.submit();
+        command.waitUntilCompleted();
+        try testing.expect(command.completedSuccessfully());
+
+        if (frame.hit) {
+            try texture.readBgra8(pixel_w, pixel_h, &cached_pixels, pixel_w * 4);
+            try testing.expect(cached_pixels[(100 * pixel_w + 75) * 4] < 128);
+        } else if (!frame.retain) {
+            try texture.readBgra8(pixel_w, pixel_h, &fresh_pixels, pixel_w * 4);
+            try testing.expectEqualSlices(u8, &fresh_pixels, &cached_pixels);
+        }
+    }
+}
+
+/// Render one 120 x 80 two-tone layer (top half red, bottom half blue) at (40, 60) of a 200 x 160
+/// white target through `genie` (null = the plain affine composite) and read the pixels back.
+fn renderGenieLayer(a: std.mem.Allocator, genie: ?@import("zenit_genie_warp").Warp, out: []u8) !void {
+    const ce = @import("command_encoder.zig");
+    const ol = @import("opacity_layer.zig");
+    const raw = gpu.Backend.metal_bindings.metal_create_system_default_device() orelse return error.MetalDeviceUnavailable;
+    var device = gpu.Backend.Device{ .raw_device = raw, .features = .{}, .limits = .{} };
+    defer device.deinit();
+    var queue = gpu.Backend.Queue{ .raw = gpu.Backend.metal_bindings.metal_device_new_command_queue(raw) orelse return error.MetalQueueUnavailable };
+    defer queue.deinit();
+    var sdf = try @import("sdf_renderer.zig").SdfRenderer.init(a, &device);
+    defer sdf.deinit();
+    var tr = try text_renderer_mod.TextRenderer.init(a, &device);
+    defer tr.deinit();
+    var ir: @import("image_renderer.zig").ImageRenderer = undefined;
+    try ir.init(a, &device);
+    defer ir.deinit();
+    var pool = @import("offscreen_texture.zig").OffscreenTexturePool{};
+    defer pool.deinit();
+    var persistent = ce.PersistentGpuCache{};
+    defer persistent.deinit();
+    var enc = ce.RenderCommandEncoder.init(&sdf, &tr, &pool, &persistent);
+    enc.image_renderer = &ir;
+    enc.io = std.testing.io;
+    defer enc.deinit();
+    var texture = try device.createTexture(a, .{ .size = .{ .width = 200, .height = 160 }, .format = .bgra8_unorm, .memory = .host_upload, .usage = .{ .render_attachment = true, .texture_binding = true } });
+    defer texture.destroy();
+    var command_encoder = try gpu.Backend.CommandEncoder.init(&queue);
+    errdefer command_encoder.deinit();
+    var view = texture.binding().createView();
+    defer view.destroy();
+    var pass = try command_encoder.beginRenderPass(.{ .color_attachments = &.{.{ .view = view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 1, .g = 1, .b = 1, .a = 1 } }} });
+    enc.beginFrame(200, 160, 1);
+    enc.gpu_command_encoder = &command_encoder;
+    enc.main_render_target = texture.binding();
+    enc.render_pass = &pass;
+    enc.applyOffscreenTargetViewport();
+    // Layer-local content (0, 0, 120, 80) placed at (40, 60).
+    try std.testing.expect(try ol.beginOpacityLayer(&enc, 0, 0, 120, 80, 1, 0, 40, 60, 120, 80, true, .{ 1, 0, 0, 1, 40, 60 }, ce.BlendMode.normal, null));
+    const off = enc.offscreenOffset();
+    try sdf.addRoundedRect(0 + off[0], 0 + off[1], 120, 40, .{ 0.9, 0.1, 0.1, 1 }, @splat(0));
+    try sdf.addRoundedRect(0 + off[0], 40 + off[1], 120, 40, .{ 0.1, 0.1, 0.9, 1 }, @splat(0));
+    if (genie) |g| enc.offscreen_stack[enc.offscreen_depth - 1].genie = g;
+    try ol.endOpacityLayer(&enc);
+    const restored = enc.render_pass.?;
+    try enc.flush(restored);
+    restored.end();
+    var command = try command_encoder.finish();
+    defer command.deinit();
+    command.submit();
+    command.waitUntilCompleted();
+    try texture.readBgra8(200, 160, out, 200 * 4);
+}
+
+test "genie mesh composite: rest is pixel-identical to the affine composite; mid-run pinches toward the anchor" {
+    const a = std.testing.allocator;
+    const gw = @import("zenit_genie_warp");
+    var plain: [200 * 160 * 4]u8 = undefined;
+    var rest: [200 * 160 * 4]u8 = undefined;
+    var mid: [200 * 160 * 4]u8 = undefined;
+    const home = [4]f32{ 40, 60, 120, 80 };
+    const anchor = [4]f32{ 10, 4, 30, 12 };
+    var w: gw.Warp = .{ .active = 1, .direction = @backingInt(gw.chooseDirection(home, anchor)), .local = .{ 0, 0, 120, 80 }, .home = home, .anchor = anchor, .progress = 0 };
+    try renderGenieLayer(a, null, &plain);
+    try renderGenieLayer(a, w, &rest);
+    // Same texture, texel-for-pixel: no difference at all at rest.
+    var max_delta: u8 = 0;
+    for (plain, rest) |p, r| max_delta = @max(max_delta, if (p > r) p - r else r - p);
+    try std.testing.expectEqual(@as(u8, 0), max_delta);
+    w.progress = 0.35;
+    try renderGenieLayer(a, w, &mid);
+    const px = struct {
+        fn at(buf: []const u8, x: usize, y: usize) [4]u8 {
+            return buf[(y * 200 + x) * 4 ..][0..4].*;
+        }
+        fn white(p: [4]u8) bool {
+            return p[0] > 240 and p[1] > 240 and p[2] > 240;
+        }
+    };
+    // At rest the layer's top-right corner is red; mid-run the top edge has pinched toward the
+    // anchor (left, above), so that corner shows the white backdrop while the bottom edge, which
+    // trails, still covers its bottom-right corner.
+    try std.testing.expect(!px.white(px.at(&rest, 155, 62)));
+    try std.testing.expect(px.white(px.at(&mid, 155, 62)));
+    try std.testing.expect(!px.white(px.at(&mid, 100, 137)));
+    // Something of the picture moved above its home top edge (toward the anchor).
+    var above: usize = 0;
+    for (0..58) |y| for (0..200) |x| {
+        if (!px.white(px.at(&mid, x, y))) above += 1;
+    };
+    try std.testing.expect(above > 50);
 }

@@ -40,25 +40,24 @@ pub fn mount(owner: *App, cx: *ui.Cx, scope: *ui.Scope) !void {
     // Compare retained and full pixels at the same fixed transform. Opening
     // animation timing is covered separately from this cache correctness fixture.
     const modal = try ui.widgets.Modal(.{ .title = "Retained pixel contract", .width = 520, .open = visible, .enter_transition = .none, .exit_transition = .none }).mount(scope, cx);
-    if (!modal.portaled) try cx.root.?.appendChild(cx.allocator, modal.overlay);
-    modal.dialog.meta.ownership.meta.test_id = "retained.dialog";
+    modal.dialog.setTestId("retained.dialog");
     const actions = try cx.bindState(Actions, .{});
     const controls = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 34 }, .direction = .row, .gap = 8 }, .{});
     try modal.body.appendChild(cx.allocator, controls);
     const next = try ui.widgets.Button(.{ .label = "Change pixels", .on_click = cx.on(Actions, actions, Actions.next) }).mount(scope, cx);
-    next.meta.ownership.meta.test_id = "retained.change";
+    next.setTestId("retained.change");
     try controls.appendChild(cx.allocator, next);
     const full = try ui.widgets.Button(.{ .label = "Full", .on_click = cx.on(Actions, actions, Actions.full) }).mount(scope, cx);
-    full.meta.ownership.meta.test_id = "retained.full";
+    full.setTestId("retained.full");
     try controls.appendChild(cx.allocator, full);
     const retained = try ui.widgets.Button(.{ .label = "Retained", .on_click = cx.on(Actions, actions, Actions.retained) }).mount(scope, cx);
-    retained.meta.ownership.meta.test_id = "retained.enable";
+    retained.setTestId("retained.enable");
     try controls.appendChild(cx.allocator, retained);
     mode_label = try ui.text(cx, "retained", .{ .font_size = 12, .color = cx.tokens.tokens.color.fg_secondary });
-    mode_label.meta.ownership.meta.test_id = "retained.mode";
+    mode_label.setTestId("retained.mode");
     try modal.body.appendChild(cx.allocator, mode_label);
     sample = try ui.box(cx, .{ .width = .{ .px = 450 }, .height = .{ .px = 100 }, .background = ui.Color.rgba(220, 30, 70, 150), .corner_radius = 16, .position = .relative }, .{});
-    sample.meta.ownership.meta.test_id = "retained.sample";
+    sample.setTestId("retained.sample");
     try modal.body.appendChild(cx.allocator, sample);
     label = try ui.text(cx, "Long retained text: glyphs 中文", .{ .font_size = 20, .color = ui.Color.WHITE });
     try sample.appendChild(cx.allocator, label);

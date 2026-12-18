@@ -20,6 +20,209 @@ alters a public symbol.
 
 ---
 
+<a id="adopt-test-id-fallible"></a>
+
+## 2026-12-13: `Node.adoptTestId` is fallible (BREAKING)
+
+**What changed**: `node.adoptTestId(allocator, bytes)` returned `void`; it now returns
+`Allocator.Error!void`. `TestId.Storage.owned` is the identifier bytes (`[]u8`) instead of
+`{ bytes, allocator }`, and `TestId.adoptOwned` returns `Allocator.Error!void` too.
+
+**Why**: an owned test id now keeps its allocator at the head of its own heap block instead of
+inside every `Node` (16 bytes less per node). Adopting a caller's slice therefore copies it
+into such a block and frees the original, which can fail. On failure nothing changes: the
+previous test id stays and the caller still owns `bytes`. `setTestId`, `setTestIdOwned`,
+`setTestIdFmt` and `clearTestId` keep their signatures. Code that matched on
+`.owned => |o| o.bytes` reads `.owned => |bytes| bytes` (or uses `node.testId()`).
+
+```zig
+// before
+node.adoptTestId(allocator, bytes);
+// after
+node.adoptTestId(allocator, bytes) catch |err| {
+    allocator.free(bytes); // still the caller's on failure
+    return err;
+};
+```
+
+---
+
+<a id="ui-api-revamp-s1-s8"></a>
+
+## 2026-11-22: UI API Revamp (S1–S8) (BREAKING)
+
+- **S1 TestId lifecycle**: `Node.test_id` and `NodeFlags.test_id_owned` replaced by tagged `Node.TestId` (`.none` / `.borrowed` / `.owned`). Read via `node.testId()`; write via `node.setTestId(?[]const u8)`, `try node.setTestIdOwned(alloc, slice)`, `try node.setTestIdFmt(alloc, fmt, args)`, or `node.clearTestId()`.
+- **S2 Unified overflow**: `overflow_hidden` removed from `Style`, `BoxStyle`, `StyleField`, `GridStyle`, and YSS. Use `overflow: .hidden` / `.visible` / `.clip` / `.scroll` / `.auto` (`style.clipsOverflow()`).
+- **S3 Unified window chrome**: `TitlebarStyle`, `WindowConfig.titlebar`, `titlebar_height`, `titlebar_drag_right_inset`, `requestedChrome`, `Cx.legacyWindowControlAt`, and legacy platform titlebar drag methods removed. Use `WindowConfig.chrome = .{ .custom = .{ .height = H, ... } }` and mark drag/interactive regions via `window_region` (`WindowHeader` / `.drag` / `.interactive`).
+- **S4 Host-managed overlay portal**: `portaled: bool` removed from `ModalResult`, `SheetResult`, `PopoverResult`, `OverlayResult`, and `Notifier`. Overlays mount into the host portal unconditionally (cached while `cx.root == null` and attached via `cx.setRoot(root)` / `cx.attachPendingPortal()`). `PopoverProps.size_policy` now defaults to `.fit_content`.
+- **S5 Converged styles & runtime writes**: Imperative static constructors (`box`, `hstack`, `vstack`, `text`, `icon`, `iconTint`, `image`, `imageTint`, `svg`, `svgTint`) take concrete `BoxStyle` / `TextStyle`; theme-replayed constructors are `boxThemed`, `hstackThemed`, `vstackThemed`, `textThemed`, `iconThemed`, `iconTintThemed`, `imageThemed`, `imageTintThemed`, `svgThemed`, `svgTintThemed` (note `textThemed(cx, content, style)` order). Removed `*Styled` variants, `StyleOverride` (use `BoxStyle`), and `Node.setStyle` (use `setStyleInline` / `setStyleInlineFallible` / `unsetStyleInline` / `stageStyleInline`).
+- **S6 Explicit mount lifecycle, `public_parts`, uniform `test_id`/`testId`**: `ui.view.mount` → `ui.view.mountScoped`; `ui.view.append` → `ui.view.mountOwned`. `.parts` enforces each component's `public_parts` allowlist and `PartAccess` permissions at comptime. Element-level `testId` / `v.attrs(.{ .test_id = ... })` always lands on `ViewParts.root` (and rejects rootless overlays); use `.parts` (e.g. `Slider` `.track` / `.thumb`, `Modal` `.dialog`) to target sub-parts. Removed `SliderProps.test_id`.
+- **S7 Single-value `DatePicker` & `DateTimePicker`**: `DatePicker` uses `value: Model(?SimpleDate)` + `on_change: ?Handler(SimpleDate)`; `DateTimePicker` (re-exported on `ui.widgets`) uses `value: Model(?DateTime)` + `on_change: ?Handler(DateTime)` with atomic Apply commit. Removed `show_time`, `time_value`, `datetime_value`, and `error.NonAtomicDateTimeModels`.
+- **S8 Legacy compat cleanup**: Removed `Cx.allowMultipleContextsForTest`, `BatchContext` (`src/ui/reactive/batch.zig`), `TooltipProps.background` / `text_color` (use theme tokens or `.parts(.{ .content = .{ .style = ... } })`), `TextareaDocument.setTextChecked` (`TextareaDocument.setText` is now fallible `!void`), `Cx.handleMouseUp` / `Cx.handleMouseMove` and `Inspector.handleMouseDown` / `handleMouseMove` (use `handleMouseUpEx(x, y, button, modifiers)` / `handleMouseMoveEx(x, y, modifiers)`).
+
+---
+
+<a id="text-line-clamp-ellipsis"></a>
+
+## 2026-11-16: `text_overflow` marks multi-line text; newline-only text honours `max_lines`
+
+No API is added or removed; defaults are unchanged (`text_overflow = .clip`). Behaviour changes
+for text that already set these fields:
+
+- **Native, `wrap != .none` and `text_overflow = .ellipsis / .ellipsis_smart`**: the last visible
+  line of text cut short by `max_lines` now ends in "…", and any line wider than the box (an
+  unbreakable word, a long newline-only row) ends in "…". Before, `text_overflow` did nothing on
+  multi-line text and the cut had no mark.
+- **Web host, same combination**: the text stays multi-line (`white-space: pre-wrap`, or `pre`
+  for newline-only) with `-webkit-line-clamp`; before, an ellipsis forced it onto one line.
+- **`wrap = .newline_only` + `max_lines > 0`**: native now keeps at most `max_lines` rows (it
+  ignored the limit; the Web host already clamped).
+- **Web host, `wrap = .none` + `max_lines > 0`**: no `-webkit-line-clamp` / `-webkit-box` any
+  more (a single line has one row; native ignored `max_lines` there already).
+- **Soft wraps** in `break_all` / `char` no longer start a line with the space or tab they broke
+  at (every width-wrapping mode now skips them, as CSS `pre-wrap`).
+- **Tooltip**: a label longer than three lines ends its third line in "…".
+
+Migration: nothing to change to get the new behaviour. To keep a silent cut, leave
+`text_overflow = .clip`; to show more rows, raise `max_lines`:
+
+```zig
+// Before: wrapped text, max 2 rows, and an ellipsis that had no effect natively.
+.{ .wrap = .word, .max_lines = 2, .text_overflow = .ellipsis }
+// After: the same props show "…" at the end of row 2 when the text continues.
+// For the old silent cut:
+.{ .wrap = .word, .max_lines = 2, .text_overflow = .clip }
+```
+
+Known difference: on the Web host, `-webkit-line-clamp` shows an ellipsis even for `.clip`
+(browsers have no clamp without one); native `.clip` shows none.
+
+---
+
+<a id="text-layout-unbounded-lines"></a>
+
+## 2026-11-16: TextLayout keeps every line; lines are read through `lines()` (BREAKING)
+
+**What changed.** A text node's layout used to stop at 1024 lines
+(`text_layout.MAX_LINES`): longer text was neither laid out nor painted. The
+cap is gone:
+
+- `TextLayout.lines` (a fixed `[1024]LineInfo` field) is now the method
+  `lines() []const LineInfo`; `line_count` is `u32` (was `u16`);
+  `TextLayoutBlob.line_count` is `u32`. `MAX_LINES` is removed.
+- A `TextLayout` value is a borrow: lines beyond the inline capacity live in
+  storage owned by whoever owns the layout (the node's layout output) and are
+  valid until that node is laid out again. Keep a copy with `assign` into a
+  `TextLayout` you own, release it with `deinitStorage`.
+
+**Why.** Long code blocks, logs and documents were truncated at line 1024.
+Reading through `lines()` is what makes the variable-length table possible;
+the field rename turns any direct read into a compile error instead of a
+silent truncation.
+
+```zig
+// Before
+for (layout.lines[0..layout.line_count]) |line| use(line);
+const count: u16 = layout.line_count;
+
+// After
+for (layout.lines()) |line| use(line);
+const count: u32 = layout.line_count;
+// Keeping a node's layout past its next layout:
+var kept: ui.TextLayout = .{};
+defer kept.deinitStorage(allocator);
+try kept.assign(allocator, node.layoutTextLayout().?);
+```
+
+---
+
+<a id="overlay-within-area"></a>
+
+## 2026-11-16: Modal `center_in` replaced by `within`; overlay anchors move to overlay_stack (BREAKING)
+
+**What changed.** `ModalProps.center_in: Source(?ComputedRect)` and `center_in_margin: f32` are
+replaced by `within: Source(?overlay_stack.Anchor)` (a node, followed on every layout and tracked
+by identity, or a `VirtualAnchor`) and `within_padding: Source(f32) = 8`. The dialog is centred in
+the area and bounded by it (width / height at most the area less the padding). `ConfirmDialog`
+takes both. `Anchor` / `VirtualAnchor` / `AnchorRect` now live in `overlay_stack`
+(`popover.*` are aliases). A Popover anchored to a node that the caller frees while it is open no
+longer reads the freed node: the panel stays where it was.
+
+**Why.** The caller had to compute and push the area's rect (and clamp the dialog's size) from its
+own after-layout hook.
+
+**Migration.**
+
+```zig
+// before: an after-layout hook found the pane, wrote its rect and clamped width / height
+const m = try W.Modal(.{ .open = open, .width = width_sig, .height = height_sig, .center_in = area_sig }).mount(scope, cx);
+// after
+const pane_area = try scope.createSignal(?ui.widgets.modal.Anchor, null);
+const m = try W.Modal(.{ .open = open, .width = 520, .max_height = 10000, .within = pane_area, .within_padding = 12 }).mount(scope, cx);
+// when the owning pane changes:
+pane_area.set(.{ .node = pane });
+```
+
+<a id="modal-close-button-part"></a>
+
+## 2026-11-16: Modal close button is a native Button part; `close_test_id` removed (BREAKING)
+
+**What changed.** The title bar's close button is a native icon-only `Button` (focusable, keyboard
+activated, focus ring), placed after the body in the tree so a dialog's initial focus reaches the
+body first. `ModalResult` gains the parts `title: ?*Node` and `close_button: ?*Node`.
+`ModalProps.close_test_id` is removed (name the part instead); `close_label` becomes
+`Source([]const u8)` (followed); new `closable: Source(bool) = true`. The default glyph is the x
+icon. `ConfirmDialog` passes `close_label` / `closable` through, exposes `close_button` and takes
+`test_ids.close`. The dialog's children are now title bar, body, close button place.
+
+**Why.** A test id per internal node is what `parts` is for; the old button was not reachable by
+keyboard.
+
+**Migration.**
+
+```zig
+// before
+const m = try W.Modal(.{ .title = "Log", .open = open, .close_label = "关闭日志", .close_test_id = "log.close" }).mount(scope, cx);
+// after (imperative mount)
+const m = try W.Modal(.{ .title = "Log", .open = open, .close_label = "关闭日志" }).mount(scope, cx);
+if (m.close_button) |b| b.test_id = "log.close";
+// after (ui.view / Yix): parts={.{ .close_button = "log.close" }}
+```
+
+Code that found the title or the button by child index uses `m.title` / `m.close_button`.
+
+<a id="text-field-behavior-sources"></a>
+
+## 2026-11-16: Input / Textarea behaviour props follow sources; `Input.revealed` (BREAKING)
+
+**What changed.** `InputProps.input_type: Source(InputType)`, `readonly: Source(bool)`,
+`required: Source(bool)`; `TextareaProps.readonly: Source(bool)`, `required: Source(bool)` (were
+plain values read at mount). New `InputProps.revealed: Source(bool)`: a `.password` field shows its
+characters while staying a password field for the IME, the clipboard and accessibility. A static
+read-only Textarea now installs its handlers: it can be focused, selected and copied (editing is
+fenced event by event, like Input), and shows its focus ring.
+
+**Why.** Changing these after mount meant remounting (losing focus, caret, composition, undo) or
+writing the edit state / a11y / text client by hand.
+
+**Migration.** Literals through `W.Input(.{ … })` / `W.Textarea(.{ … })` are unchanged. Props
+structs built directly need a Source:
+
+```zig
+// before
+const p = ui.widgets.input.InputProps{ .required = true, .readonly = locked_now };
+// after
+const p = ui.widgets.input.InputProps{ .required = .of(true), .readonly = .{ .signal = locked } };
+```
+
+Show / hide a password with `revealed` instead of switching the type:
+
+```zig
+// before: state.input_type = if (shown) .text else .password; + a11y / text client by hand
+// after
+_ = try W.Input(.{ .value = pw, .input_type = .password, .revealed = shown }).mountResult(scope, cx);
+```
+
 ## 2026-10-19: Border-box, positioning, ratio and common Grid sizing (BREAKING)
 
 `border` now consumes space inside width/height, alongside padding. Transparent
@@ -541,7 +744,7 @@ return v.render(scope, cx, v.col(.{ .style = S.root }, .{
 | `ui.textFmt(cx, scope, fmt, args, style)` | `v.text(.{ .style = … }, v.fmt(fmt, args))` |
 | `Bindings` struct + `cx.bindState` + `cx.on` for one click | `ui.on.set / toggle / update / assign`; shared state: `ui.on.call(ptr, T.method)` |
 | `Widget(props).mount(scope, cx)` + `appendChild(result.container)` | `Widget(props)` as a child; `v.with(Widget(props), .{ children })` for slots |
-| `node.meta.ownership.meta.test_id = …` after mount | `v.attrs(.{ .test_id = … }, Widget(…))` (boxes and text take `.test_id` directly) |
+| `node.test_id = …` after mount | `v.attrs(.{ .test_id = … }, Widget(…))` (boxes and text take `.test_id` directly) |
 | `ui.Show(scope, parent, cond, cx, struct { fn build … })` | `v.show(cond, .{ … }).fallback(.{ … })` |
 | `ui.Match(T, …)` / `ui.For(T, …)` | `v.match(value, .{ .tag = … })` / `v.each(items, .id, row)` |
 | `inline for (specs) |s| appendChild(…)` | `v.list(&specs, f)` |

@@ -8,7 +8,7 @@
 /// - alignment: align, justify
 /// - reverse: reverse
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -18,7 +18,7 @@ const Direction = core.Direction;
 const Alignment = core.Alignment;
 const Justify = core.Justify;
 const Sizing = core.Sizing;
-const Scope = @import("../../reactive.zig").Scope;
+const Scope = @import("core").internal.reactive.Scope;
 const views = @import("_stack.yix.zig");
 
 /// Vertical stack: `ui.view.with(W.VStack(.{ .gap = 8 }), .{ ... })`. Props:
@@ -49,7 +49,7 @@ test "VStack: 信号驱动的间距与背景；静态 props 不建 effect" {
     gap.set(9);
     try std.testing.expectEqual(@as(f32, 9), b.style.gap);
     try std.testing.expectEqual(core.FlexWrap.wrap, b.style.flex_wrap());
-    try std.testing.expectEqualStrings("HStack", b.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("HStack", b.component_name.?);
 }
 
 test "VStack: basic" {

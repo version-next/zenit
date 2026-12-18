@@ -66,20 +66,20 @@ fn draw(_: ui.DrawContext, context: ?*anyopaque) anyerror!void {
 pub fn mount(app: *App, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
     const root = try ui.box(cx, .{ .display = .none, .width = .{ .grow = .{} }, .height = .{ .px = 180 }, .direction = .column, .gap = 12 }, .{});
     const status = try ui.text(cx, "ready", .{ .font_size = 14, .color = ui.Color.WHITE });
-    status.meta.ownership.meta.test_id = "dialog.status";
+    status.setTestId("dialog.status");
     const exe_dir = try std.process.executableDirPathAlloc(cx.io, cx.allocator);
     defer cx.allocator.free(exe_dir);
     const directory = try std.fmt.allocPrint(cx.allocator, "{s}\\dialog-fixtures", .{exe_dir});
     const state = try cx.bindState(State, .{ .app = app, .root = root, .status = status, .directory = directory });
     root.setCustomDraw(draw, state);
     const path = try ui.text(cx, directory, .{ .font_size = 12, .color = ui.Color.WHITE });
-    path.meta.ownership.meta.test_id = "dialog.directory";
+    path.setTestId("dialog.directory");
     try root.appendChild(cx.allocator, path);
     const row = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 40 }, .direction = .row, .gap = 12 }, .{});
     try root.appendChild(cx.allocator, row);
     inline for (.{ .{ "dialog.open", "Open", State.open }, .{ "dialog.save", "Save", State.save }, .{ "dialog.folder", "Folder", State.folder }, .{ "dialog.short", "Short buffer", State.short } }) |spec| {
         const button = try ui.widgets.Button(.{ .label = spec[1], .on_click = cx.on(State, state, spec[2]) }).mount(scope, cx);
-        button.meta.ownership.meta.test_id = spec[0];
+        button.setTestId(spec[0]);
         try row.appendChild(cx.allocator, button);
     }
     try root.appendChild(cx.allocator, status);

@@ -931,6 +931,16 @@ pub const AnimationController = struct {
     }
 
     /// Evaluate at progress [0, 1] (used for seek).
+    /// The value a single, unrepeated run comes to rest at in its current direction; null when the
+    /// run repeats (loops != 1 or yoyo), where the settling cycle is not known up front. The
+    /// renderer anchors a moving surface's pixel grid there (animation_checks.transientTranslate).
+    pub fn restValue(self: *const AnimationController) ?f32 {
+        if (self.loops != 1 or self.yoyo) return null;
+        if (self.driver == .keyframes and self.driver.keyframes.loops != 1) return null;
+        const v = self.evaluateAt(1);
+        return if (std.math.isFinite(v)) v else null;
+    }
+
     fn evaluateAt(self: *const AnimationController, progress: f32) f32 {
         return switch (self.driver) {
             .tween => |tw| {

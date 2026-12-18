@@ -89,7 +89,7 @@ test "render: 元素树结构、row/col 方向、字符串子元素、test_id / 
     const env = try Env.init();
     const clicks = try env.scope.createSignal(u32, 0);
     const root = try v.render(env.scope, env.cx, v.col(.{ .style = S.root, .test_id = "root" }, .{
-        v.text(.{ .style = S.title }, "Title"),
+        v.attrs(.{ .component_name = "Test.Title", .test_id = "title" }, v.text(.{ .style = S.title }, "Title")),
         v.row(.{ .style = .{ .gap = 4 }, .on_click = on.update(clicks, struct {
             fn inc(x: u32) u32 {
                 return x + 1;
@@ -100,7 +100,7 @@ test "render: 元素树结构、row/col 方向、字符串子元素、test_id / 
     }));
     defer env.deinit(root);
 
-    try testing.expectEqualStrings("root", root.meta.ownership.meta.test_id.?);
+    try testing.expectEqualStrings("root", root.testId().?);
     try testing.expectEqual(core.Direction.column, root.style.direction);
     try testing.expectEqual(theme.light.tokens.space.space200, root.style.gap);
     try testing.expect(Color.eql(theme.light.tokens.color.bg_primary, root.getBackground()));
@@ -108,6 +108,8 @@ test "render: 元素树结构、row/col 方向、字符串子元素、test_id / 
 
     const title = root.children.items[0];
     try testing.expectEqualStrings("Title", textOf(title));
+    try testing.expectEqualStrings("Test.Title", title.component_name.?);
+    try testing.expectEqualStrings("title", title.testId().?);
     try testing.expectEqual(theme.light.tokens.font_size.xxl, title.getText().?.font_size);
 
     const r = root.children.items[1];
@@ -680,7 +682,7 @@ test "attrs：给组件根补 test_id / 样式；条件撤销回到组件自己�
     defer env.deinit(root);
 
     const plain = root.children.items[0];
-    try testing.expectEqualStrings("plain", plain.meta.ownership.meta.test_id.?);
+    try testing.expectEqualStrings("plain", plain.testId().?);
     try testing.expectEqual(@as(f32, 80), plain.style.width.px);
     try testing.expectEqual(@as(f32, 7), plain.style.gap); // Component's own field unchanged
 
@@ -768,7 +770,7 @@ test "attrs / setup 包在控制流区域里也能找到正确的根节点" {
     defer env.deinit(root);
 
     const inner = content(root, 1);
-    try testing.expectEqualStrings("inner", inner.meta.ownership.meta.test_id.?);
+    try testing.expectEqualStrings("inner", inner.testId().?);
     try testing.expectEqual(inner, Seen.node.?);
     try testing.expectEqualStrings("x", textOf(inner));
 }
@@ -829,6 +831,156 @@ test ".visible：切 display 不卸载（子树与其 effect 保留）；v.dynam
     try testing.expectEqual(@as(usize, 2), contentLen(root));
 }
 
+// ---------- .visible reveal: content changed while hidden is laid out on the first layout ----------
+
+const RevealItem = struct { id: u32, name: []const u8 };
+const reveal_before = [_]RevealItem{ .{ .id = 1, .name = "alpha" }, .{ .id = 2, .name = "beta" } };
+const reveal_after = [_]RevealItem{ .{ .id = 3, .name = "gamma" }, .{ .id = 2, .name = "beta" }, .{ .id = 4, .name = "a considerably longer delta" }, .{ .id = 5, .name = "epsilon" } };
+
+const RevealState = struct {
+    shown: *reactive.Signal(bool),
+    n: *reactive.Signal(u32),
+    items: *reactive.Signal([]const RevealItem),
+    page: *reactive.Signal(u32),
+};
+
+const RevealView = struct {
+    fn row(it: RevealItem, scope: *Scope, cx: *Cx) !*Node {
+        return v.render(scope, cx, v.row(.{ .style = .{ .width = .{ .grow = .{} }, .gap = 8 } }, .{
+            v.text(.{}, it.name),
+            v.box(.{ .style = .{ .width = .{ .grow = .{} }, .height = .{ .px = 2 } } }, .{}),
+            v.text(.{}, "value"),
+        }));
+    }
+    fn detail(p: u32, scope: *Scope, cx: *Cx) !*Node {
+        var buf: [3][]const u8 = .{ "one", "two", "three" };
+        const lines: []const []const u8 = buf[0..@min(buf.len, p)];
+        const col = try v.render(scope, cx, v.col(.{ .style = .{ .width = .{ .grow = .{} }, .gap = 3 } }, .{}));
+        for (lines) |l| try col.appendChild(cx.allocator, try v.render(scope, cx, v.text(.{ .style = S.title }, l)));
+        return col;
+    }
+    /// Toggle button above the panel (pointer / keyboard path), then the `.visible` panel.
+    fn render(scope: *Scope, cx: *Cx, s: RevealState) !*Node {
+        return v.render(scope, cx, v.col(.{ .style = .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} } } }, .{
+            v.box(.{ .tag = .button, .focusable = true, .on_click = on.toggle(s.shown), .test_id = "toggle", .style = .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } } }, .{}),
+            v.col(.{ .visible = s.shown, .test_id = "panel", .style = .{ .width = .{ .grow = .{} }, .gap = 4 } }, .{
+                // Each changing part sits one level below a wrapper, as page sections do: the
+                // wrapper itself is untouched while its descendants change.
+                v.box(.{}, .{v.text(.{ .style = S.title }, v.fmt("count {d}", .{s.n}))}),
+                v.col(.{ .style = .{ .width = .{ .grow = .{} } } }, .{v.col(.{ .style = .{ .width = .{ .grow = .{} }, .gap = 2 } }, .{v.each(s.items, .id, row)})}),
+                v.col(.{ .style = .{ .width = .{ .grow = .{} } } }, .{v.dynamic(s.page, detail)}),
+            }),
+        }));
+    }
+};
+
+fn revealExpectSameLayout(actual: *Node, expected: *Node, depth: usize) !void {
+    const a = actual.globalRect();
+    const e = expected.globalRect();
+    if (actual.children.items.len != expected.children.items.len or
+        @abs(a.x - e.x) > 0.01 or @abs(a.y - e.y) > 0.01 or @abs(a.w - e.w) > 0.01 or @abs(a.h - e.h) > 0.01)
+    {
+        std.debug.print("layout mismatch at depth {d}: got ({d},{d} {d}x{d}) want ({d},{d} {d}x{d}), children {d} vs {d}\n", .{ depth, a.x, a.y, a.w, a.h, e.x, e.y, e.w, e.h, actual.children.items.len, expected.children.items.len });
+        return error.TestExpectedEqual;
+    }
+    for (actual.children.items, expected.children.items) |ac, ec| try revealExpectSameLayout(ac, ec, depth + 1);
+}
+
+fn revealState(scope: *Scope, shown: bool, n: u32, items: []const RevealItem, page: u32) !RevealState {
+    return .{
+        .shown = try scope.createSignal(bool, shown),
+        .n = try scope.createSignal(u32, n),
+        .items = try scope.createSignal([]const RevealItem, items),
+        .page = try scope.createSignal(u32, page),
+    };
+}
+
+/// Oracle: the final state rendered visible from scratch with the same theme, laid out once.
+fn expectRevealOracle(actual_root: *Node, tokens: *const ThemeTokens) !void {
+    const ref = try Env.init();
+    ref.cx.tokens = tokens;
+    ref.cx.setViewport(320, 400);
+    const s = try revealState(ref.scope, true, 42, &reveal_after, 3);
+    const root = try RevealView.render(ref.scope, ref.cx, s);
+    ref.cx.root = root;
+    defer {
+        ref.cx.root = null;
+        ref.deinit(root);
+    }
+    ref.cx.layout();
+    try revealExpectSameLayout(actual_root, root, 0);
+}
+
+const RevealTrigger = enum { programmatic, pointer, keyboard };
+
+fn revealToggle(cx: *Cx, s: RevealState, how: RevealTrigger) void {
+    switch (how) {
+        .programmatic => s.shown.set(!s.shown.peek()),
+        .pointer => {
+            cx.handleMouseMoveEx(10, 10, .{});
+            cx.handleMouseDown(10, 10, .{});
+            cx.handleMouseUpEx(10, 10, .left, .{});
+        },
+        .keyboard => _ = cx.handleKeyDown(.space, .{}),
+    }
+}
+
+test ".visible reveal: each / dynamic / bound text changes while hidden are laid out by the first layout" {
+    inline for (.{ RevealTrigger.programmatic, RevealTrigger.pointer, RevealTrigger.keyboard }) |how| {
+        const env = try Env.init();
+        env.cx.setViewport(320, 400);
+        const s = try revealState(env.scope, true, 1, &reveal_before, 1);
+        const root = try RevealView.render(env.scope, env.cx, s);
+        env.cx.root = root;
+        defer {
+            env.cx.root = null;
+            env.deinit(root);
+        }
+        env.cx.layout();
+        if (how == .keyboard) {
+            _ = env.cx.handleKeyDown(.tab, .{});
+            try testing.expectEqualStrings("toggle", env.cx.focus_manager.getFocused().?.testId().?);
+        }
+        revealToggle(env.cx, s, how);
+        try testing.expect(!s.shown.peek());
+        env.cx.layout();
+        // Background refresh while hidden: list rows replaced / reordered / added, a dynamic
+        // subtree rebuilt and bound text changed.
+        s.items.set(&reveal_after);
+        s.n.set(42);
+        s.page.set(3);
+        env.cx.layout();
+        env.cx.layout();
+        revealToggle(env.cx, s, how);
+        try testing.expect(s.shown.peek());
+        env.cx.layout();
+        try expectRevealOracle(root, &theme.light);
+    }
+}
+
+test ".visible reveal: a theme switch while hidden (text metrics change) is laid out by the first layout" {
+    const env = try Env.init();
+    env.cx.setViewport(320, 400);
+    const s = try revealState(env.scope, true, 42, &reveal_after, 3);
+    const root = try RevealView.render(env.scope, env.cx, s);
+    env.cx.root = root;
+    defer {
+        env.cx.root = null;
+        env.deinit(root);
+    }
+    env.cx.layout();
+    s.shown.set(false);
+    env.cx.layout();
+    var big = theme.light;
+    big.tokens.font_size.xxl = theme.light.tokens.font_size.xxl + 9;
+    env.cx.setTheme(&big);
+    env.cx.layout();
+    env.cx.layout();
+    s.shown.set(true);
+    env.cx.layout();
+    try expectRevealOracle(root, &big);
+}
+
 // ---------- Component protocol ----------
 
 const Leaf = struct {
@@ -842,6 +994,10 @@ const Panel = struct {
     const Result = struct {
         outer: *Node,
         inner: *Node,
+        pub const public_parts = .{
+            .outer = core.PartAccess{ .test_id = true, .style = true },
+            .inner = core.PartAccess{ .test_id = true, .style = true },
+        };
         pub fn viewParts(self: Result) ViewParts {
             return .{ .root = self.outer, .slot = self.inner };
         }
@@ -865,12 +1021,60 @@ test "attrs .parts：按 Result 字段名给组件内部部件设 test_id（组�
     defer env.deinit(root);
 
     const p1 = root.children.items[0];
-    try testing.expectEqualStrings("p1", p1.meta.ownership.meta.test_id.?);
-    try testing.expectEqualStrings("p1.inner", p1.children.items[0].meta.ownership.meta.test_id.?);
+    try testing.expectEqualStrings("p1", p1.testId().?);
+    try testing.expectEqualStrings("p1.inner", p1.children.items[0].testId().?);
     const p2 = root.children.items[1];
-    try testing.expectEqualStrings("p2.inner", p2.children.items[0].meta.ownership.meta.test_id.?);
+    try testing.expectEqualStrings("p2.inner", p2.children.items[0].testId().?);
     try testing.expectEqualStrings("x", textOf(p2.children.items[0].children.items[0]));
-    try testing.expectEqualStrings("p3", root.children.items[2].meta.ownership.meta.test_id.?);
+    try testing.expectEqualStrings("p3", root.children.items[2].testId().?);
+}
+
+test "attrs .parts：部件的 test_id 可以是字符串源（组件参数 / 信号，挂载时取值，同 testId）" {
+    const env = try Env.init();
+    const id = try env.scope.createSignal([]const u8, "row.field");
+    const from_param: reactive.Source([]const u8) = .{ .signal = id };
+    const root = try v.render(env.scope, env.cx, v.col(.{}, .{
+        v.attrs(.{ .parts = .{ .inner = from_param } }, Panel{}),
+        v.with(Panel{}, .{}).parts(.{ .inner = id }),
+        v.attrs(.{ .parts = .{ .inner = .{ .test_id = from_param } } }, Panel{}),
+    }));
+    defer env.deinit(root);
+    for (root.children.items) |panel| try testing.expectEqualStrings("row.field", panel.children.items[0].testId().?);
+    // Read at mount (structure, like testId): a later write does not move the id.
+    id.set("other");
+    try testing.expectEqualStrings("row.field", root.children.items[0].children.items[0].testId().?);
+}
+
+test "attrs .parts：部件值直接给样式 / 配方（同 .style），配方维度是源时随源重算；test_id 可以是 memo" {
+    const env = try Env.init();
+    const Gap = cva(.{
+        .base = .{ .gap = 2 },
+        .variants = .{ .wide = .{ .false = .{}, .true = .{ .gap = 30 } } },
+        .defaults = .{ .wide = false },
+    });
+    const wide = try env.scope.createSignal(bool, false);
+    const Id = struct {
+        fn read(c: anytype) []const u8 {
+            return if (c.w.get()) "wide" else "narrow";
+        }
+    };
+    const id = try env.scope.createMemo([]const u8, .{ .w = wide }, Id.read);
+    const root = try v.render(env.scope, env.cx, v.col(.{}, .{
+        v.attrs(.{ .parts = .{ .inner = Gap.of(.{ .wide = wide }) } }, Panel{}),
+        v.attrs(.{ .parts = .{ .inner = .{ Gap.of(.{ .wide = true }), css(.{ .padding = 4 }) } } }, Panel{}),
+        v.attrs(.{ .parts = .{ .inner = .{ .test_id = id } } }, Panel{}),
+    }));
+    defer env.deinit(root);
+    const a = root.children.items[0].children.items[0];
+    const b = root.children.items[1].children.items[0];
+    try testing.expectEqual(@as(f32, 2), a.style.gap);
+    try testing.expectEqual(@as(f32, 30), b.style.gap);
+    try testing.expectEqual(@as(f32, 4), b.style.padding.top);
+    try testing.expectEqualStrings("narrow", root.children.items[2].children.items[0].testId().?);
+    wide.set(true);
+    try testing.expectEqual(@as(f32, 30), a.style.gap);
+    // The test id was read at mount.
+    try testing.expectEqualStrings("narrow", root.children.items[2].children.items[0].testId().?);
 }
 
 test "组件：返回 *Node 直接挂；返回 Result 走 viewParts；with 把子元素放进 slot" {
@@ -951,10 +1155,10 @@ test "mount：往已有节点追加，失败时只回收本次追加" {
     defer env.deinit(parent);
     try parent.appendChild(testing.allocator, try core.text(env.cx, "existing", .{}));
 
-    try v.mount(env.scope, env.cx, parent, .{ "x", "y" });
+    try v.mountScoped(env.scope, env.cx, parent, .{ "x", "y" });
     try testing.expectEqual(@as(usize, 3), parent.children.items.len);
 
-    try testing.expectError(error.Boom, v.mount(env.scope, env.cx, parent, .{ "z", Boom{} }));
+    try testing.expectError(error.Boom, v.mountScoped(env.scope, env.cx, parent, .{ "z", Boom{} }));
     try testing.expectEqual(@as(usize, 3), parent.children.items.len);
     try testing.expectEqualStrings("y", textOf(parent.children.items[2]));
 }
@@ -1329,7 +1533,7 @@ test "v.ref：Input / Textarea 拿到编辑状态，.parts 标内部输入框" {
     try testing.expectEqual(content(root, 0), st.input.node);
     const area = st.area.?;
     try testing.expectEqual(content(root, 1), area.wrapper);
-    try testing.expectEqualStrings("area.input", area.input.meta.ownership.meta.test_id.?);
+    try testing.expectEqualStrings("area.input", area.input.testId().?);
 }
 
 fn partGap(_: *const ThemeTokens) BoxStyle {
@@ -1347,7 +1551,7 @@ test ".parts 叠样式：写到组件部件上，条件撤销回到组件原值"
     }));
     defer env.deinit(root);
 
-    try testing.expectEqualStrings("sa.content", st.sa.content.meta.ownership.meta.test_id.?);
+    try testing.expectEqualStrings("sa.content", st.sa.content.testId().?);
     try testing.expectEqual(@as(f32, 21), st.sa.content.style.gap);
     on_sig.set(false);
     try testing.expect(st.sa.content.style.gap != 21);
@@ -1446,7 +1650,7 @@ test "静态条件：可选元素与 v.branch 挂载时决定，不建锚点" {
     defer env.deinit(root);
     try testing.expectEqual(@as(usize, 2), root.children.items.len);
     try testing.expectEqualStrings("a", textOf(root.children.items[0]));
-    try testing.expectEqualStrings("d", root.children.items[1].meta.ownership.meta.test_id.?);
+    try testing.expectEqualStrings("d", root.children.items[1].testId().?);
 }
 
 test "core.text 的内容地址在节点生命周期内稳定（a11y label / live_text 可借用；文本表扩容不搬家）" {
@@ -1457,7 +1661,7 @@ test "core.text 的内容地址在节点生命周期内稳定（a11y label / liv
     const borrowed = first.getText().?.content;
     // Force text table to expand multiple times
     var i: usize = 0;
-    while (i < 300) : (i += 1) try v.mount(env.scope, env.cx, root, v.text(.{}, "tiny"));
+    while (i < 300) : (i += 1) try v.mountScoped(env.scope, env.cx, root, v.text(.{}, "tiny"));
     try testing.expectEqual(borrowed.ptr, first.getText().?.content.ptr);
     try testing.expectEqualStrings("short", borrowed);
 }
@@ -1475,7 +1679,7 @@ test "view.append：scope 绑在根节点上，清空重建不累积 scope" {
             env.cx.detachChild(root, c);
             env.cx.freeNode(c);
         }
-        _ = try v.append(env.scope, env.cx, root, v.text(.{}, v.fmt("n={d}", .{sig})));
+        _ = try v.mountOwned(env.scope, env.cx, root, v.text(.{}, v.fmt("n={d}", .{sig})));
     }
     try testing.expectEqual(@as(usize, 1), root.children.items.len);
     // render subscope + current line's scope; old line scopes freed with nodes
@@ -1495,7 +1699,7 @@ test "allocation campaign: 带 StyleExt 的图标 / grid 构造器任意分配�
         defer cx.deinit();
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
         cx.allocator = failing.allocator();
-        const icon = core.iconTintStyled(cx, icons.close, Color.WHITE, .{ .inset = .{ .top = .{ .px = 1 } }, .corner_radius = 2 });
+        const icon = core.iconTint(cx, icons.close, Color.WHITE, .{ .inset = .{ .top = .{ .px = 1 } }, .corner_radius = 2 });
         const grid = core.grid(cx, .{ .columns = &.{.{ .fr = 1 }}, .corner_radius = core.CornerRadius.uniform(2), .margin_spec = .{} }, .{});
         failing.fail_index = std.math.maxInt(usize);
         cx.allocator = allocator;
@@ -1516,7 +1720,7 @@ test "失败回滚：view.mount 收到的外部组件节点连同它绑定的 sc
     // Component node mounted outside: scope is subscope of env.scope, bound to node
     const btn = try W.Button(.{ .label = "x" }).mount(env.scope, env.cx);
     try testing.expectEqual(baseline + 1, env.scope.children.items.len);
-    try testing.expectError(error.Boom, v.mount(env.scope, env.cx, root, .{ btn, Boom{} }));
+    try testing.expectError(error.Boom, v.mountScoped(env.scope, env.cx, root, .{ btn, Boom{} }));
     try testing.expectEqual(@as(usize, 0), root.children.items.len);
     try testing.expectEqual(baseline, env.scope.children.items.len);
 }
@@ -1599,8 +1803,12 @@ test "运行期静态样式的主题重放：信号源仍走 effect" {
     const root = try v.render(env.scope, env.cx, v.box(.{ .style = ReplayRecipe.of(.{ .tone = tone }) }, .{}));
     defer env.deinit(root);
     try testing.expectEqual(before + 1, env.cx.owner.graph.countByKind().get(.effect));
-    try testing.expect(root.meta.per_frame.hooks.view_theme == null);
+    // The effect path also hangs a replay link: a branch replayed into a subtree with a fixed
+    // colour scheme re-resolves; a replay with the tokens the effect already used is a no-op.
+    try testing.expect(root.meta.per_frame.hooks.view_theme != null);
     tone.set(.loud);
+    try testing.expectEqual(theme.light.tokens.color.accent, root.getBackground());
+    env.cx.replaySubtreeTheme(root);
     try testing.expectEqual(theme.light.tokens.color.accent, root.getBackground());
 }
 
@@ -2247,11 +2455,11 @@ test "css _active：真实鼠标事件（移动 → 按下 → 松开）驱动�
     env.cx.layout();
     const btn = root.children.items[0];
     const t = theme.light.tokens.color;
-    env.cx.handleMouseMove(20, 20);
+    env.cx.handleMouseMoveEx(20, 20, .{});
     try testing.expect(Color.eql(t.bg_hover, btn.getBackground()));
     env.cx.handleMouseDown(20, 20, .{});
     try testing.expect(Color.eql(t.accent, btn.getBackground()));
-    env.cx.handleMouseUp(20, 20);
+    env.cx.handleMouseUpEx(20, 20, .left, .{});
     try testing.expect(Color.eql(t.bg_hover, btn.getBackground()));
 }
 
@@ -2333,7 +2541,7 @@ const MediaTint = struct {
 
 test "v.icon / v.image：资源可为源（挂载时取值），纹理图像同样支持 tintBy" {
     const env = try Env.init();
-    const svg = @import("svg_assets.zig");
+    const svg = @import("icons").assets;
     const Asset = svg.Asset;
     const lit = try env.scope.createSignal(bool, false);
     const asset = reactive.Source(?Asset).of(svg.common.star);
@@ -2351,7 +2559,7 @@ test "v.icon / v.image：资源可为源（挂载时取值），纹理图像同�
 
 test "v.icon：src 是会变的源时跟随（资源变化重建图标节点，变成 null 时不显示）" {
     const env = try Env.init();
-    const svg = @import("svg_assets.zig");
+    const svg = @import("icons").assets;
     const Asset = svg.Asset;
     const asset = try env.scope.createSignal(?Asset, svg.common.star);
     const root = try v.render(env.scope, env.cx, v.col(.{}, .{v.icon(.{ .test_id = "ic" }, asset)}));
@@ -2365,7 +2573,7 @@ test "v.icon：src 是会变的源时跟随（资源变化重建图标节点，�
 }
 
 fn findIcon(n: *Node) ?*Node {
-    if (n.meta.ownership.meta.test_id) |t| if (std.mem.eql(u8, t, "ic")) return n;
+    if (n.testId()) |t| if (std.mem.eql(u8, t, "ic")) return n;
     for (n.children.items) |c| if (findIcon(c)) |r| return r;
     return null;
 }
@@ -2720,6 +2928,306 @@ test "组件内联层：绕过宿主直接改写它管着的字段会被 Debug �
     try testing.expect(v.styleConflictReportedForTest(root));
 }
 
+// ---------- In-place inline translation write (StyleHost.writeTranslationInPlace) ----------
+
+/// The per-frame motion write of the S4 benchmark: a fixed border / shadow, moving translates.
+fn motionWrite(tx: ?f32, ty: ?f32) BoxStyle {
+    return .{
+        .border_width = 0,
+        .border_color = Color.TRANSPARENT,
+        .shadow = .{ .blur = 16, .offset_y = 4, .color = Color.rgba(0, 0, 0, 64) },
+        .translate_x = tx,
+        .translate_y = ty,
+    };
+}
+
+fn motionCardStyle(i: usize) BoxStyle {
+    return .{
+        .position = .absolute,
+        .inset = .{ .left = .{ .px = @as(f32, @floatFromInt(i % 4)) * 110 + 8 }, .top = .{ .px = @as(f32, @floatFromInt(i / 4)) * 80 + 8 } },
+        .flex_shrink = 0,
+        .width = .{ .px = 96 },
+        .height = .{ .px = 64 },
+        .corner_radius = 12,
+        .border_width = 0,
+        .background = Color.WHITE,
+        .gradient = .{ .from = Color.hex(0x4f7cff), .to = Color.hex(0x8a5cff), .direction = .diagonal },
+        .shadow = .{ .blur = 16, .offset_y = 4, .color = Color.rgba(0, 0, 0, 64) },
+    };
+}
+
+fn themedPanel(t: *const ThemeTokens) BoxStyle {
+    return .{ .background = t.tokens.color.bg_secondary, .border_color = t.tokens.color.accent, .padding = core.Padding.all(4) };
+}
+
+/// One tree per path: the same nodes, signals and history, written once with the in-place
+/// translation write and once through the full path only.
+const MotionRig = struct {
+    const node_count = 8;
+    env: Env,
+    root: *Node,
+    nodes: [node_count]*Node,
+    tone: *reactive.Signal(bool),
+    lift: *reactive.Signal(bool),
+    in_place: bool,
+
+    fn init(in_place: bool) !MotionRig {
+        const W = @import("components/mod.zig");
+        const env = try Env.init();
+        errdefer env.deinit(null);
+        const tone = try env.scope.createSignal(bool, false);
+        const lift = try env.scope.createSignal(bool, false);
+        const slide = comptime @import("recipe.zig").transition("translate-x 200ms");
+        const fade = comptime @import("recipe.zig").transition("background 200ms");
+        const root = try v.render(env.scope, env.cx, v.box(.{ .style = .{ .width = .{ .px = 480 }, .height = .{ .px = 200 } } }, .{
+            // 0, 1: the benchmark card (caller layer over a Card, a body child)
+            v.attrs(.{ .style = motionCardStyle(0) }, W.Card(.{ .width = 96, .height = 64, .padded = false })),
+            v.attrs(.{ .style = motionCardStyle(1) }, W.Card(.{ .width = 96, .height = 64, .padded = false })),
+            // 2: a caller layer that takes translate_y over while `lift` is on
+            v.attrs(.{ .style = .{ motionCardStyle(2), v.when(lift, BoxStyle{ .translate_y = 5 }) } }, W.Card(.{ .width = 96, .height = 64, .padded = false })),
+            // 3: a class toggled over a themed element style (theme switches replay it)
+            v.attrs(.{ .style = .{ motionCardStyle(3), v.when(tone, BoxStyle{ .background = Color.hex(0x112233), .border_color = Color.hex(0x445566) }) } }, W.Card(.{ .width = 96, .height = 64, .padded = false })),
+            // 4: translate_x transitions
+            v.box(.{ .style = .{ motionCardStyle(4), css(.{ .transition = slide }) } }, .{v.text(.{}, "slide")}),
+            // 5: a background transition the class toggle starts (in flight for a while)
+            v.box(.{ .style = .{ motionCardStyle(5), css(.{ .transition = fade }), v.when(tone, BoxStyle{ .background = Color.hex(0x00FF00) }) } }, .{v.text(.{}, "fade")}),
+            // 6: themed style function, nested children
+            v.box(.{ .style = .{ themedPanel, motionCardStyle(6) } }, .{v.row(.{}, .{ v.text(.{}, "a"), v.box(.{ .style = .{ .width = .{ .px = 8 }, .height = .{ .px = 8 } } }, .{}) })}),
+            // 7: a state class that declares translate_x itself (above the inline layer)
+            v.attrs(.{ .style = .{ motionCardStyle(7), v.when(lift, BoxStyle{ .translate_x = -3 }) } }, W.Card(.{ .width = 96, .height = 64, .padded = false })),
+        }));
+        env.cx.root = root;
+        env.cx.setViewport(480, 200);
+        var nodes: [node_count]*Node = undefined;
+        for (&nodes, 0..) |*n, i| n.* = content(root, i);
+        return .{ .env = env, .root = root, .nodes = nodes, .tone = tone, .lift = lift, .in_place = in_place };
+    }
+
+    fn deinit(self: *MotionRig) void {
+        self.env.cx.root = null;
+        self.env.deinit(self.root);
+    }
+
+    /// Run `op` with this rig's path selected.
+    fn select(self: *const MotionRig) void {
+        v.inline_translation_in_place_for_test = self.in_place;
+    }
+
+    /// A frame at the shared frame clock: tick (transitions advance), layout, paint, lowering.
+    fn frame(self: *MotionRig) []const @import("core/paint_table.zig").DisplayItem {
+        self.select();
+        self.env.cx.frame_time_ms = render_engine.current_frame_time_ms;
+        layoutAndRender(self.env.cx);
+        return self.env.cx.lowerForEncoderPaintTable();
+    }
+};
+
+fn expectSameNodeState(a: *Node, b: *Node) !void {
+    if (v.differingBoxStorageForTest(&a.style, &b.style)) |field| {
+        std.debug.print("node {d}: box storage differs at {s}\n", .{ a.id, field });
+        return error.TestUnexpectedResult;
+    }
+    try sameOn(a, "background", Color.eql(a.getBackground(), b.getBackground()));
+    try sameOn(a, "opacity", a.getOpacity() == b.getOpacity());
+    try sameOn(a, "dirty bits", std.meta.eql(a.frame_state.state_bits.dirty, b.frame_state.state_bits.dirty));
+    try sameOn(a, "versions", std.meta.eql(a.meta.per_frame.caches.versions, b.meta.per_frame.caches.versions));
+    try sameOn(a, "own cache", (a.meta.per_frame.caches.commands.own == null) == (b.meta.per_frame.caches.commands.own == null));
+    const sa = a.frame_state.frame_local.runtime.transitions;
+    const sb = b.frame_state.frame_local.runtime.transitions;
+    try sameOn(a, "transition slots", (sa == null) == (sb == null));
+    if (sa) |x| {
+        const y = sb.?;
+        try sameOn(a, "transition count", x.count == y.count and x.any_active == y.any_active);
+        for (x.slots[0..x.count], y.slots[0..y.count]) |p, q| {
+            try sameOn(a, "transition slot", p.prop == q.prop and p.active == q.active and p.from_value == q.from_value and
+                p.to_value == q.to_value and Color.eql(p.from_color, q.from_color) and Color.eql(p.to_color, q.to_color) and
+                p.start_time_ms == q.start_time_ms);
+        }
+    }
+    const ha = v.styleHostStateForTest(a);
+    const hb = v.styleHostStateForTest(b);
+    try sameOn(a, "host", (ha == null) == (hb == null));
+    if (ha) |x| {
+        const y = hb.?;
+        const eql = @import("style_decl.zig").valueEql;
+        try sameOn(a, "host target", eql(x.computed, y.computed) and x.computed_mask == y.computed_mask);
+        try sameOn(a, "host inline layer", eql(x.inline_decl, y.inline_decl) and x.inline_mask == y.inline_mask);
+        try sameOn(a, "host stale / layers", x.stale == y.stale and x.layer_count == y.layer_count and std.mem.eql(bool, &x.applied_once, &y.applied_once));
+    }
+    try sameOn(a, "children", a.children.items.len == b.children.items.len);
+    for (a.children.items, b.children.items) |ca, cb| try expectSameNodeState(ca, cb);
+}
+
+fn sameOn(n: *const Node, what: []const u8, ok: bool) !void {
+    if (ok) return;
+    std.debug.print("node {d}: {s} differs\n", .{ n.id, what });
+    return error.TestUnexpectedResult;
+}
+
+fn expectSamePaint(a: []const @import("core/paint_table.zig").DisplayItem, b: []const @import("core/paint_table.zig").DisplayItem) !void {
+    try testing.expectEqual(a.len, b.len);
+    for (a, b) |x, y| {
+        try testing.expectEqual(x.kind, y.kind);
+        try testing.expectEqual(x.paint_digest, y.paint_digest);
+        try testing.expect(std.meta.eql(x.geom, y.geom));
+        try testing.expect(std.meta.eql(x.color, y.color));
+        try testing.expect(std.meta.eql(x.radii, y.radii));
+        try testing.expect(std.meta.eql(x.local_bounds, y.local_bounds));
+        try testing.expectEqual(x.shadow_blur, y.shadow_blur);
+        try testing.expectEqual(x.shadow_offset_x, y.shadow_offset_x);
+        try testing.expectEqual(x.shadow_offset_y, y.shadow_offset_y);
+        try testing.expect(std.meta.eql(x.gradient_to_color, y.gradient_to_color));
+    }
+}
+
+test "组件内联层：只改 translate 的写入原地完成，与完整路径的节点状态、宿主状态、脏标记和绘制输出逐步一致" {
+    const saved_switch = v.inline_translation_in_place_for_test;
+    defer v.inline_translation_in_place_for_test = saved_switch;
+    const saved_time = render_engine.current_frame_time_ms;
+    defer render_engine.current_frame_time_ms = saved_time;
+    render_engine.current_frame_time_ms = 1000;
+
+    var full = try MotionRig.init(false);
+    defer full.deinit();
+    var fast = try MotionRig.init(true);
+    defer fast.deinit();
+    expectSameNodeState(full.root, fast.root) catch |err| {
+        std.debug.print("after mount\n", .{});
+        return err;
+    };
+    try expectSamePaint(full.frame(), fast.frame());
+
+    const hits_before = v.inline_translation_in_place_count_for_test;
+    var prng = std.Random.DefaultPrng.init(0x7a11_5a7e);
+    const r = prng.random();
+    var translate_writes: u64 = 0;
+    for (0..3000) |step| {
+        const i = r.uintLessThan(usize, MotionRig.node_count);
+        const tx: f32 = if (r.uintLessThan(u8, 8) == 0) 0 else @floatFromInt(@as(i32, r.intRangeAtMost(i32, -48, 48)));
+        const ty: f32 = @as(f32, @floatFromInt(r.intRangeAtMost(i32, -48, 48))) / 4;
+        const op = r.uintLessThan(u8, 100);
+        inline for (.{ &full, &fast }) |rig| {
+            rig.select();
+            const n = rig.nodes[i];
+            const a = rig.env.cx.allocator;
+            switch (op) {
+                // the motion write: both, only x, only y; repeats now and then
+                0...49 => n.setStyleInline(a, motionWrite(tx, ty)),
+                50...54 => n.setStyleInline(a, motionWrite(tx, null)),
+                55...59 => n.setStyleInline(a, motionWrite(null, ty)),
+                // a different fixed value with the move
+                60...62 => {
+                    var w = motionWrite(tx, ty);
+                    w.shadow.?.blur = 4;
+                    n.setStyleInline(a, w);
+                },
+                63...64 => n.setStyleInline(a, .{ .border = .{ .width = 1, .color = Color.hex(0x123456) }, .translate_x = tx }),
+                65...66 => n.setStyleInline(a, .{ .shadows = types.ShadowList.of(&.{.{ .blur = 2, .color = Color.hex(0x000000) }}), .translate_y = ty }),
+                // a field the inline layer doesn't hold yet
+                67...68 => n.setStyleInline(a, .{ .opacity = 0.75, .translate_x = tx }),
+                69...71 => n.unsetStyleInline(.{ .translate_x = 0 }),
+                72...73 => n.unsetStyleInline(.{ .shadow = .{}, .border_width = 0 }),
+                74...77 => rig.tone.set(!rig.tone.get()),
+                78...81 => rig.lift.set(!rig.lift.get()),
+                82...83 => rig.env.cx.setTheme(if (step % 2 == 0) &theme.dark else &theme.light),
+                84...86 => (try n.stageStyleInline(a, motionWrite(tx, ty))).commit(),
+                87...88 => (try n.stageStyleInline(a, motionWrite(ty, tx))).abort(),
+                // direct imperative setters routed into the inline layer
+                89...90 => n.setTranslateX(tx),
+                else => {},
+            }
+        }
+        if (op < 60) translate_writes += 1;
+        expectSameNodeState(full.root, fast.root) catch |err| {
+            std.debug.print("step {d}: op {d} on node {d}\n", .{ step, op, i });
+            return err;
+        };
+        if (step % 7 == 0) {
+            // long frames: transitions settle between class toggles
+            render_engine.current_frame_time_ms += 40;
+            try expectSamePaint(full.frame(), fast.frame());
+            try expectSameNodeState(full.root, fast.root);
+        }
+    }
+    const hits = v.inline_translation_in_place_count_for_test - hits_before;
+    // Most motion writes stay in place; the rest (transitions, a stale target after a class or
+    // layer change, a first declaration) took the full path.
+    try testing.expect(hits > translate_writes / 3);
+    try testing.expect(hits < translate_writes);
+    // Nothing was written around the hosts: the debug re-apply check stays quiet.
+    for (fast.nodes) |n| try testing.expect(!v.styleConflictReportedForTest(n));
+}
+
+test "组件内联层：稳态只改 translate 的写入不分配、不跑级联，500 张卡片每帧全部走原地写入" {
+    const W = @import("components/mod.zig");
+    const saved_switch = v.inline_translation_in_place_for_test;
+    defer v.inline_translation_in_place_for_test = saved_switch;
+    v.inline_translation_in_place_for_test = true;
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const cx = try Cx.init(counting.allocator(), std.testing.io);
+    cx.tokens = &theme.light;
+    const scope = try Scope.init(counting.allocator(), null, cx.owner);
+    const root = try v.render(scope, cx, v.box(.{ .style = .{ .width = .{ .px = 1280 }, .height = .{ .px = 720 } } }, .{}));
+    defer {
+        scope.dispose();
+        cx.freeNode(root);
+        cx.deinit();
+    }
+    var cards: [500]*Node = undefined;
+    for (&cards, 0..) |*c, i| c.* = try v.mountOwned(scope, cx, root, v.attrs(.{ .style = motionCardStyle(i) }, W.Card(.{ .width = 96, .height = 64, .padded = false })));
+    // First write declares the translates (full path), the second settles the target.
+    for (cards) |c| c.setStyleInline(cx.allocator, motionWrite(1, 1));
+    const allocations = counting.allocations;
+    const hits = v.inline_translation_in_place_count_for_test;
+    for (0..4) |frame| {
+        for (cards, 0..) |c, i| {
+            const phase = @as(f32, @floatFromInt(frame)) * 0.3 + @as(f32, @floatFromInt(i)) * 0.1;
+            c.setStyleInline(cx.allocator, motionWrite(@sin(phase) * 12, @cos(phase) * 12));
+        }
+    }
+    try testing.expectEqual(allocations, counting.allocations);
+    try testing.expectEqual(hits + 4 * cards.len, v.inline_translation_in_place_count_for_test);
+    const last_phase = @as(f32, @floatFromInt(@as(usize, 3))) * 0.3 + @as(f32, @floatFromInt(@as(usize, 499))) * 0.1;
+    try testing.expectEqual(@sin(last_phase) * 12, cards[499].style.translate_x);
+    // The full path allocates on every such write (inline + target encodings).
+    v.inline_translation_in_place_for_test = false;
+    cards[0].setStyleInline(cx.allocator, motionWrite(5, 5));
+    try testing.expect(counting.allocations > allocations);
+}
+
+test "组件内联层：原地 translate 写入不回写整份目标，Debug 仍报告绕过宿主改写的字段（含 checkConflicts 不查的 ext 字段）" {
+    if (!std.debug.runtime_safety) return error.SkipZigTest; // SKIP-REASON: the host-bypass report exists only with runtime safety
+    const W = @import("components/mod.zig");
+    const saved_switch = v.inline_translation_in_place_for_test;
+    defer v.inline_translation_in_place_for_test = saved_switch;
+    v.inline_translation_in_place_for_test = true;
+    const env = try Env.init();
+    const root = try v.render(env.scope, env.cx, v.box(.{}, .{
+        v.attrs(.{ .style = motionCardStyle(0) }, W.Card(.{ .width = 96, .height = 64, .padded = false })),
+        v.attrs(.{ .style = motionCardStyle(1) }, W.Card(.{ .width = 96, .height = 64, .padded = false })),
+    }));
+    defer env.deinit(root);
+    const plain = root.children.items[0];
+    const ext_written = root.children.items[1];
+    for ([_]*Node{ plain, ext_written }) |n| {
+        n.setStyleInline(env.cx.allocator, motionWrite(1, 1));
+        n.setStyleInline(env.cx.allocator, motionWrite(2, 2));
+        try testing.expect(!v.styleConflictReportedForTest(n));
+    }
+    const hits = v.inline_translation_in_place_count_for_test;
+    // A Style field (checkConflicts covers it) and an ext field (only the re-apply check does).
+    plain.style.width = .{ .px = 10 };
+    ext_written.style.ext.?.corner_radius = .{ .all = 3 };
+    plain.setStyleInline(env.cx.allocator, motionWrite(3, 3));
+    ext_written.setStyleInline(env.cx.allocator, motionWrite(3, 3));
+    try testing.expectEqual(hits + 2, v.inline_translation_in_place_count_for_test);
+    try testing.expect(v.styleConflictReportedForTest(plain));
+    try testing.expect(v.styleConflictReportedForTest(ext_written));
+    // The in-place write leaves such a write in place (the full path would have undone it).
+    try testing.expectEqual(@as(f32, 3), ext_written.style.ext.?.corner_radius.?.all);
+    try testing.expectEqual(@as(f32, 3), ext_written.style.translate_x);
+}
+
 fn expectSameBoxStorage(a: *Node, b: *Node) !void {
     var sa = a.style;
     var sb = b.style;
@@ -2769,7 +3277,7 @@ test "组件内联层：节点当前盒样式读成声明再写到新节点，�
             .padding = types.Padding.all(5),
             .margin_spec = .{ .left = 3, .auto_mask = 0b0010 },
             .flex = 1,
-            .overflow_hidden = true,
+            .overflow = .hidden,
             .cursor = .pointer,
             .translate_x = 4,
             .translate_y = -2,
@@ -3003,7 +3511,7 @@ test "继承的文字颜色：currentColor 图标跟随祖先 text_color 重画"
     const page = try inheritedColorPage(env, danger, v.icon(.{
         .style = .{ .width = .{ .px = 12 }, .height = .{ .px = 12 } },
         .tint = v.tintBy(@as(?Color, null), StarIcon.current),
-    }, @import("svg_assets.zig").common.star));
+    }, @import("icons").assets.common.star));
     defer closePage(env, page);
     try testing.expect(Color.eql(t.fg_primary, paintedIconTint(env.cx).?));
     danger.set(true);
@@ -3030,7 +3538,7 @@ test "currentColor 图标：没有祖先声明文字颜色时用 fg-primary；ti
     const t = theme.light.tokens.color;
     const tint = try env.scope.createSignal(?Color, null);
     const page = try v.render(env.scope, env.cx, v.box(.{ .style = .{ .width = .{ .px = 50 }, .height = .{ .px = 50 } } }, .{
-        v.icon(.{ .style = .{ .width = .{ .px = 12 }, .height = .{ .px = 12 } }, .tint = v.tintBy(tint, StarIcon.current) }, @import("svg_assets.zig").common.star),
+        v.icon(.{ .style = .{ .width = .{ .px = 12 }, .height = .{ .px = 12 } }, .tint = v.tintBy(tint, StarIcon.current) }, @import("icons").assets.common.star),
     }));
     env.cx.root = page;
     defer {
@@ -3175,7 +3683,7 @@ test "currentColor 图标 + cva .merge(layers) 的 hover 层 icon_color：悬停
         // Layers may carry any condition: the a11y props give the semantic states.
         .a11y = core.A11yProps{},
         .tint = v.tintBy(@as(?Color, null), StarIcon.current),
-    }, @import("svg_assets.zig").common.star));
+    }, @import("icons").assets.common.star));
     defer closePage(env, page);
     const icon = page.children.items[0].children.items[0].children.items[0];
     try testing.expect(icon.getIcon().?.tint_current_color);
@@ -3204,7 +3712,7 @@ test "currentColor 图标：悬停层生效期间 tintBy 源变化只改元素�
         // Layers may carry any condition: the a11y props give the semantic states.
         .a11y = core.A11yProps{},
         .tint = v.tintBy(tint, StarIcon.current),
-    }, @import("svg_assets.zig").common.star));
+    }, @import("icons").assets.common.star));
     defer closePage(env, page);
     const icon = page.children.items[0].children.items[0].children.items[0];
     icon.behavior.events.on_hover.?.invoke();
@@ -3231,7 +3739,7 @@ test "currentColor 图标 + 外部叠加层（v.attrs）的 hover icon_color：�
     const page = try inheritedColorPage(env, danger, v.attrs(.{ .style = css(.{ ._hover = .{ .icon_color = comptime Color.rgba(200, 0, 0, 255) } }) }, v.icon(.{
         .style = .{ .width = .{ .px = 12 }, .height = .{ .px = 12 } },
         .tint = v.tintBy(@as(?Color, null), StarIcon.current),
-    }, @import("svg_assets.zig").common.star)));
+    }, @import("icons").assets.common.star)));
     defer closePage(env, page);
     const icon = page.children.items[0].children.items[0].children.items[0];
     try testing.expect(Color.eql(t.fg_primary, paintedIconTint(env.cx).?));
@@ -3244,4 +3752,622 @@ test "currentColor 图标 + 外部叠加层（v.attrs）的 hover icon_color：�
     danger.set(true);
     layoutAndRender(env.cx);
     try testing.expect(Color.eql(t.danger, paintedIconTint(env.cx).?));
+}
+
+// Hand-written components that a Yix template uses as tags: the template passes
+// constants as values, attributes that read parameters / row variables as `ui.Source(T)`, and
+// `onX={…}` statements as a pending handler (`ui.on.AnyHandler`). `v.component` with
+// `props: anytype` converts all three to the declared Props fields.
+const TemplateProps = struct {
+    action: reactive.Source(TemplateAction) = .{ .value = .revert },
+    title: reactive.Source([]const u8) = .{ .value = "" },
+    count: reactive.Source(i32) = .{ .value = 0 },
+    field_id: reactive.Source([]const u8) = .{ .value = "" },
+    context: ?*anyopaque = null,
+    on_pick: ?core.Handler([]const u8) = null,
+    on_go: ?core.Handler(void) = null,
+};
+const TemplateAction = enum { revert, save };
+const TemplateLog = struct {
+    picked: []const u8 = "",
+    went: usize = 0,
+};
+fn mountTemplateComponent(props: TemplateProps, _: *Scope, cx: *Cx) anyerror!*Node {
+    const node = try core.text(cx, props.title.peek(), .{});
+    node.setTestId(props.field_id.peek());
+    node.behavior.events.on_click = if (props.on_go) |h| .{ .callback = h.callback, .context = h.context } else null;
+    if (props.on_pick) |h| h.call("picked");
+    return node;
+}
+fn TemplateComponent(props: anytype) v.ComponentOf(mountTemplateComponent) {
+    return v.component(mountTemplateComponent, props);
+}
+
+test "v.component: template-shaped props (constants, sources, pending handlers) reach Source / Handler fields" {
+    const env = try Env.init();
+    var log: TemplateLog = .{};
+    const count = try env.scope.createSignal(i32, 3);
+    const title: reactive.Source([]const u8) = .{ .value = "Overview" };
+    const pick = try on.bindAny(env.scope, .{ .log = &log }, struct {
+        fn f(c: anytype, value: []const u8) void {
+            c.log.picked = value;
+        }
+    }.f);
+    const go = try on.bindAny(env.scope, .{ .log = &log }, struct {
+        fn f(c: anytype) void {
+            c.log.went += 1;
+        }
+    }.f);
+    const element = TemplateComponent(.{ .action = .save, .title = title, .count = count, .field_id = "settings.field", .context = @as(*anyopaque, @ptrCast(&log)), .on_pick = pick, .on_go = go });
+    try testing.expectEqual(TemplateAction.save, element.props.action.peek());
+    try testing.expect(element.props.action.isStatic());
+    try testing.expectEqual(@as(i32, 3), element.props.count.peek());
+    count.set(4);
+    try testing.expectEqual(@as(i32, 4), element.props.count.peek());
+    const node = try element.mount(env.scope, env.cx);
+    defer env.deinit(node);
+    try testing.expectEqualStrings("Overview", node.getText().?.content);
+    try testing.expectEqualStrings("settings.field", node.testId().?);
+    try testing.expectEqualStrings("picked", log.picked);
+    const click = node.behavior.events.on_click.?;
+    click.callback(click.context);
+    try testing.expectEqual(@as(usize, 1), log.went);
+}
+
+test "yixFormat：值的格式不变；参数字段取到的响应式源不再格式化成结构体转储（编译报错见 tests/css_errors/interp_reactive_field.zig）" {
+    comptime {
+        std.debug.assert(std.mem.eql(u8, v.yixFormat(i32, ""), "{d}"));
+        std.debug.assert(std.mem.eql(u8, v.yixFormat(reactive.Source(i32), ".2"), "{d:.2}"));
+        std.debug.assert(std.mem.eql(u8, v.yixFormat(*reactive.Signal([]const u8), ""), "{s}"));
+        std.debug.assert(std.mem.eql(u8, v.yixFormat(reactive.Source([]const u8), ""), "{s}"));
+        std.debug.assert(std.mem.eql(u8, v.yixFormat(?u8, ""), "{any}"));
+    }
+}
+
+test "yixCallMayDerive：大结构体（?BoxStyle、ConditionalStyle）在默认 eval branch quota 内判定，生成代码不需要 @setEvalBranchQuota" {
+    // Generated code: `if (comptime !ui.view.yixCallMayDerive(__yix_Raw)) raw else derived` for a
+    // zero-argument call used as an attribute value (hoverStyle={hover()}).
+    try testing.expect(comptime v.yixCallMayDerive(?BoxStyle));
+    try testing.expect(comptime v.yixCallMayDerive(core.ConditionalStyle));
+    try testing.expect(comptime v.yixCallMayDerive(TextStyle));
+    try testing.expect(comptime !v.yixCallMayDerive(type));
+    try testing.expect(comptime !v.yixCallMayDerive(reactive.Source(i32)));
+}
+
+fn settleFrames(cx: *Cx) void {
+    for (0..20) |_| {
+        render_engine.current_frame_time_ms += 16.0;
+        render_engine.current_frame_dt_ms = 16.0;
+        cx.frame_time_ms = render_engine.current_frame_time_ms;
+        cx.layout();
+        _ = cx.render();
+    }
+}
+
+test ".parts 给 Input 的输入框叠 token 样式：聚焦描边、换主题都由框架重放（不需要 InputResult 句柄重绘）" {
+    const W = @import("components/mod.zig");
+    const env = try Env.init();
+    env.cx.setViewport(400, 200);
+    // A search pill: token fill, no frame until focused, larger radius (Yix: `parts={.{ .input_container = .{ .style = S.searchPill } }}`).
+    const pill = css(.{ .background = .bg_active, .border_color = .transparent, .corner_radius = 14, ._focus = .{ .border_color = .accent } });
+    const St = struct { input: W.input.InputResult = undefined };
+    const st = try env.scope.createState(St, .{});
+    const root = try v.render(env.scope, env.cx, v.col(.{ .style = .{ .width = 400, .height = 200 } }, .{
+        v.attrs(.{ .parts = .{ .input_container = .{ .style = pill, .test_id = "search" } } }, v.capture(&st.input, W.Input(.{ .placeholder = "Search", .size = .sm }))),
+    }));
+    defer env.deinit(root);
+    env.cx.root = root;
+    defer env.cx.root = null;
+    const field = st.input.input_container;
+    settleFrames(env.cx);
+    try testing.expectEqual(theme.light.tokens.color.bg_active, field.getBackground());
+    try testing.expectEqual(Color.TRANSPARENT, field.style.border.color);
+    try testing.expectEqual(@as(f32, 14), field.style.effectiveRadius());
+
+    env.cx.setFocus(field);
+    settleFrames(env.cx);
+    try testing.expectEqual(theme.light.tokens.color.accent, field.style.border.color);
+
+    env.cx.setTheme(&theme.dark);
+    settleFrames(env.cx);
+    try testing.expectEqual(theme.dark.tokens.color.bg_active, field.getBackground());
+    try testing.expectEqual(theme.dark.tokens.color.accent, field.style.border.color);
+    try testing.expect(st.input.state.tokens == &theme.dark);
+
+    env.cx.setFocus(null);
+    settleFrames(env.cx);
+    try testing.expectEqual(Color.TRANSPARENT, field.style.border.color);
+    try testing.expectEqual(theme.dark.tokens.color.bg_active, field.getBackground());
+}
+
+test "W.ScrollArea 的 scrollY + onScrollYChange（Yix 写法）：视图模型持有偏移，重挂恢复，无句柄" {
+    const W = @import("components/mod.zig");
+    const env = try Env.init();
+    env.cx.setViewport(400, 300);
+    const offset = try env.scope.createSignal(f32, 240);
+    const Vm = struct {
+        offset: *reactive.Signal(f32),
+        fn read(c: anytype) f32 {
+            return c.o.get();
+        }
+        fn remember(self: *@This(), y: f32) void {
+            self.offset.set(y);
+        }
+    };
+    var vm = Vm{ .offset = offset };
+    // What the template lowers to: a derived read plus the handler (props.coerce makes the split).
+    const shown = try env.scope.createMemo(f32, .{ .o = offset }, Vm.read);
+    const tall = BoxStyle{ .height = .{ .px = 100 } };
+    const root = try v.render(env.scope, env.cx, v.col(.{ .style = .{ .width = 400, .height = 300 } }, .{
+        v.attrs(.{ .test_id = "pages" }, v.with(W.ScrollArea(.{ .height = 200, .scroll_y = shown, .on_scroll_y_change = env.cx.on(Vm, &vm, Vm.remember) }), .{
+            v.box(.{ .style = tall }, {}), v.box(.{ .style = tall }, {}), v.box(.{ .style = tall }, {}),
+            v.box(.{ .style = tall }, {}), v.box(.{ .style = tall }, {}), v.box(.{ .style = tall }, {}),
+        })),
+    }));
+    defer env.deinit(root);
+    env.cx.root = root;
+    defer env.cx.root = null;
+    settleFrames(env.cx);
+    const area = content(root, 0);
+    const scrolled = area.children.items[0];
+    try testing.expectEqual(@as(f32, -240), scrolled.style.translate_y);
+    // Out of range from the view-model: clamped to 400 (600 content - 200 viewport), reported back.
+    offset.set(9999);
+    settleFrames(env.cx);
+    try testing.expectEqual(@as(f32, -400), scrolled.style.translate_y);
+    try testing.expectEqual(@as(f32, 400), offset.peek());
+}
+
+test "S5 regression: unified box/text/icon/image themed builders (fn & ui.css) replay on setTheme" {
+    const env = try Env.init();
+    env.cx.setTheme(&theme.dark);
+    const icons = @import("icons").assets.common;
+    const Styles = struct {
+        fn card(t: *const ThemeTokens) BoxStyle {
+            return .{ .background = t.tokens.color.bg_secondary, .padding = core.Padding.all(t.tokens.space.space200) };
+        }
+        fn label(t: *const ThemeTokens) core.TextStyle {
+            return .{ .color = t.tokens.color.fg_primary, .font_size = t.tokens.font_size.md };
+        }
+        fn glyph(t: *const ThemeTokens) BoxStyle {
+            return .{ .width = .{ .px = 16 }, .height = .{ .px = 16 }, .icon_color = t.tokens.color.accent, .opacity = 0.8 };
+        }
+        fn img(t: *const ThemeTokens) BoxStyle {
+            return .{ .width = .{ .px = 24 }, .height = .{ .px = 24 }, .background = t.tokens.color.bg_primary, .icon_color = t.tokens.color.fg_secondary };
+        }
+        const css_box = css(.{ .background = .bg_tertiary, .padding = .space300 });
+        const css_text = css(.{ .color = .accent });
+    };
+
+    const root = try core.boxThemed(env.cx, Styles.card, .{});
+    defer env.deinit(root);
+    env.cx.root = root;
+    defer env.cx.root = null;
+
+    const txt = try core.textThemed(env.cx, "hello", Styles.label);
+    const ic = try core.iconThemed(env.cx, icons.star, Styles.glyph);
+    const im = try core.imageThemed(env.cx, 7, Styles.img);
+    const cb = try core.boxThemed(env.cx, Styles.css_box, .{});
+    const ct = try core.textThemed(env.cx, "css", Styles.css_text);
+    // Static icon/image accept BoxStyle paint overrides directly (no *Styled compat needed).
+    const static_ic = try core.icon(env.cx, icons.star, .{ .width = .{ .px = 14 }, .height = .{ .px = 14 }, .opacity = 0.5, .icon_color = Color.hex(0x112233) });
+    try root.appendChild(env.cx.allocator, txt);
+    try root.appendChild(env.cx.allocator, ic);
+    try root.appendChild(env.cx.allocator, im);
+    try root.appendChild(env.cx.allocator, cb);
+    try root.appendChild(env.cx.allocator, ct);
+    try root.appendChild(env.cx.allocator, static_ic);
+
+    // Initial dark theme values + theme_decl wired on all box/icon/image themed nodes.
+    try testing.expect(root.meta.per_frame.hooks.theme_decl != null);
+    try testing.expect(ic.meta.per_frame.hooks.theme_decl != null);
+    try testing.expect(im.meta.per_frame.hooks.theme_decl != null);
+    try testing.expect(cb.meta.per_frame.hooks.theme_decl != null);
+    try testing.expectEqual(theme.dark.tokens.color.bg_secondary, root.getBackground());
+    try testing.expectEqual(theme.dark.tokens.color.fg_primary, txt.getText().?.color);
+    try testing.expectEqual(theme.dark.tokens.color.accent, ic.getIcon().?.tint);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), ic.getOpacity(), 0.001);
+    try testing.expectEqual(theme.dark.tokens.color.bg_primary, im.getBackground());
+    try testing.expectEqual(theme.dark.tokens.color.fg_secondary, im.getImage().?.tint);
+    try testing.expectEqual(theme.dark.tokens.color.bg_tertiary, cb.getBackground());
+    try testing.expectEqual(theme.dark.tokens.color.accent, ct.getText().?.color);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), static_ic.getOpacity(), 0.001);
+    try testing.expectEqual(Color.hex(0x112233), static_ic.getIcon().?.tint);
+
+    // Switch to light theme: all themed builders replay uniformly.
+    env.cx.setTheme(&theme.light);
+    try testing.expectEqual(theme.light.tokens.color.bg_secondary, root.getBackground());
+    try testing.expectEqual(theme.light.tokens.color.fg_primary, txt.getText().?.color);
+    try testing.expectEqual(theme.light.tokens.color.accent, ic.getIcon().?.tint);
+    try testing.expectEqual(theme.light.tokens.color.bg_primary, im.getBackground());
+    try testing.expectEqual(theme.light.tokens.color.fg_secondary, im.getImage().?.tint);
+    try testing.expectEqual(theme.light.tokens.color.bg_tertiary, cb.getBackground());
+    try testing.expectEqual(theme.light.tokens.color.accent, ct.getText().?.color);
+    // Static node stays fixed.
+    try testing.expectEqual(Color.hex(0x112233), static_ic.getIcon().?.tint);
+}
+
+test "S5 regression: cascade precedence across themed base, inline write, caller overlay, withdrawal and double theme replay" {
+    const env = try Env.init();
+    env.cx.setTheme(&theme.dark);
+    const override_bg = comptime Color.hex(0x224466);
+    const inline_bg = comptime Color.hex(0x993311);
+    const hover_bg = comptime Color.hex(0x11AA55);
+    const ThemedComp = struct {
+        fn base(t: *const ThemeTokens) BoxStyle {
+            return .{
+                .background = t.tokens.color.bg_primary,
+                .border_color = t.tokens.color.border,
+                .border_width = 1,
+                .width = .{ .px = 100 },
+                .height = .{ .px = 40 },
+            };
+        }
+        pub fn mount(_: @This(), _: *Scope, cx: *Cx) !*Node {
+            return core.boxThemed(cx, base, .{});
+        }
+    };
+
+    const show_overlay = try env.scope.createSignal(bool, true);
+    const root = try v.render(env.scope, env.cx, v.attrs(.{
+        .style = .{
+            v.when(show_overlay, BoxStyle{ .background = override_bg }),
+            v.hover(BoxStyle{ .background = hover_bg }),
+        },
+    }, v.with(ThemedComp{}, .{})));
+    defer env.deinit(root);
+    env.cx.root = root;
+    defer env.cx.root = null;
+
+    // 1. Caller overlay wins over themed base for background; border_color stays themed base.
+    try testing.expectEqual(override_bg, root.getBackground());
+    try testing.expectEqual(theme.dark.tokens.color.border, root.style.border.color);
+
+    // 2. Theme switch to light updates border_color (base layer) while caller overlay keeps background.
+    env.cx.setTheme(&theme.light);
+    try testing.expectEqual(override_bg, root.getBackground());
+    try testing.expectEqual(theme.light.tokens.color.border, root.style.border.color);
+
+    // 3. Component inline write sets background & corner_radius; caller overlay still wins background,
+    //    while inline corner_radius takes effect.
+    root.setStyleInline(env.cx.allocator, .{ .background = inline_bg, .corner_radius = 8 });
+    try testing.expectEqual(override_bg, root.getBackground());
+    try testing.expectEqual(@as(f32, 8), root.style.corner_radius().?.all);
+
+    // 4. Hover condition on caller layer overrides static overlay background; leave restores overlay.
+    root.behavior.events.on_hover.?.invoke();
+    try testing.expectEqual(hover_bg, root.getBackground());
+    root.behavior.events.on_leave.?.invoke();
+    try testing.expectEqual(override_bg, root.getBackground());
+
+    // 5. Withdraw caller overlay: background falls back to inline layer (`inline_bg`).
+    show_overlay.set(false);
+    try testing.expectEqual(inline_bg, root.getBackground());
+
+    // 6. Withdraw inline background: falls back to themed base (currently light theme).
+    root.unsetStyleInline(.{ .background = Color.TRANSPARENT });
+    try testing.expectEqual(theme.light.tokens.color.bg_primary, root.getBackground());
+    try testing.expectEqual(@as(f32, 8), root.style.corner_radius().?.all);
+
+    // 7. Second theme replay back to dark: base updates background & border_color, inline corner_radius stays.
+    env.cx.setTheme(&theme.dark);
+    try testing.expectEqual(theme.dark.tokens.color.bg_primary, root.getBackground());
+    try testing.expectEqual(theme.dark.tokens.color.border, root.style.border.color);
+    try testing.expectEqual(@as(f32, 8), root.style.corner_radius().?.all);
+}
+
+test "S5 regression: setStyleInlineFallible OOM preserves original style and inline writes mark exact invalidation" {
+    const a = testing.allocator;
+
+    // Part A: OOM rollback on hostless node leaves both hot and ext fields untouched.
+    {
+        var fa = testing.FailingAllocator.init(a, .{ .fail_index = std.math.maxInt(usize) });
+        const alloc = fa.allocator();
+        const cx = try Cx.init(alloc, std.testing.io);
+        defer cx.deinit();
+        const node = try core.box(cx, .{ .width = .{ .px = 50 }, .background = Color.hex(0x111111) }, .{});
+        defer cx.freeNode(node);
+
+        // Next allocation (StyleExt for z_index) fails: width + background + z_index must ALL roll back.
+        fa.fail_index = fa.alloc_index;
+        try testing.expectError(error.OutOfMemory, node.setStyleInlineFallible(alloc, .{
+            .width = .{ .px = 200 },
+            .background = Color.hex(0xEEEEEE),
+            .z_index = 42,
+        }));
+        fa.fail_index = std.math.maxInt(usize);
+
+        try testing.expectEqual(core.Sizing{ .px = 50 }, node.style.width);
+        try testing.expectEqual(Color.hex(0x111111), node.getBackground());
+        try testing.expect(node.style.ext == null);
+
+        // Subsequent fallible write succeeds atomically.
+        try node.setStyleInlineFallible(alloc, .{
+            .width = .{ .px = 200 },
+            .background = Color.hex(0xEEEEEE),
+            .z_index = 42,
+        });
+        try testing.expectEqual(core.Sizing{ .px = 200 }, node.style.width);
+        try testing.expectEqual(Color.hex(0xEEEEEE), node.getBackground());
+        try testing.expectEqual(@as(i16, 42), node.style.z_index());
+    }
+
+    // Part B: Fine-grained invalidation triggered by setStyleInline on hostless nodes.
+    {
+        const env = try Env.init();
+        const child = try core.box(env.cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, .{});
+        const root = try core.box(env.cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } }, .{child});
+        defer env.deinit(root);
+        env.cx.root = root;
+        defer env.cx.root = null;
+        env.cx.setViewport(200, 200);
+        settleFrames(env.cx);
+
+        // Pure translation does not dirty layout.
+        child.frame_state.state_bits.dirty.core.layout = false;
+        child.frame_state.state_bits.dirty.hit.geometry = false;
+        child.frame_state.state_bits.dirty.pipeline.transform = false;
+        child.setStyleInline(env.cx.allocator, .{ .translate_y = 12 });
+        try testing.expect(!child.frame_state.state_bits.dirty.core.layout);
+        try testing.expect(child.frame_state.state_bits.dirty.hit.geometry or child.frame_state.state_bits.dirty.pipeline.transform);
+
+        // Overflow change invalidates both layout and interaction.
+        settleFrames(env.cx);
+        child.frame_state.state_bits.dirty.core.layout = false;
+        child.frame_state.state_bits.dirty.pipeline.interaction = false;
+        child.setStyleInline(env.cx.allocator, .{ .overflow = .hidden });
+        try testing.expect(child.frame_state.state_bits.dirty.core.layout);
+        try testing.expect(child.frame_state.state_bits.dirty.pipeline.interaction);
+
+        // z_index change invalidates order and composite without dirtying layout.
+        settleFrames(env.cx);
+        child.frame_state.state_bits.dirty.core.layout = false;
+        child.frame_state.state_bits.dirty.pipeline.order = false;
+        child.frame_state.state_bits.dirty.pipeline.composite = false;
+        child.setStyleInline(env.cx.allocator, .{ .z_index = 9 });
+        try testing.expect(!child.frame_state.state_bits.dirty.core.layout);
+        try testing.expect(child.frame_state.state_bits.dirty.pipeline.order);
+        try testing.expect(child.frame_state.state_bits.dirty.pipeline.composite);
+    }
+}
+
+test "S6 regression: mountOwned disposes effects & clears ref on node free; mountScoped follows caller scope; failed insert rolls back only this round" {
+    const env = try Env.init();
+    const root = try core.box(env.cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    defer env.deinit(root);
+    env.cx.root = root;
+    defer env.cx.root = null;
+
+    // Existing child must survive rollback of later insertions.
+    const existing = try core.box(env.cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 } }, .{});
+    existing.setTestId("existing.child");
+    try root.appendChild(env.cx.allocator, existing);
+
+    // 1. mountOwned: freeing the returned node disposes its bound scope's effects and clears v.ref.
+    const sig = try env.scope.createSignal(u32, 0);
+    var effect_runs: usize = 0;
+    const Tracked = struct {
+        sig: *reactive.Signal(u32),
+        runs: *usize,
+        pub fn mount(self: @This(), scope: *Scope, cx: *Cx) !*Node {
+            const n = try core.box(cx, .{ .width = .{ .px = 30 }, .height = .{ .px = 30 } }, .{});
+            try scope.createEffect(.{ .s = self.sig, .r = self.runs }, struct {
+                fn run(c: anytype) void {
+                    _ = c.s.get();
+                    c.r.* += 1;
+                }
+            }.run);
+            return n;
+        }
+    };
+    const owned_ref = try v.createRef(env.scope, *Node);
+    const owned_node = try v.mountOwned(env.scope, env.cx, root, v.ref(owned_ref, v.with(Tracked{ .sig = sig, .runs = &effect_runs }, .{})));
+    try testing.expectEqual(@as(?*Node, owned_node), owned_ref.get());
+    try testing.expectEqual(@as(usize, 1), effect_runs);
+    sig.set(1);
+    try testing.expectEqual(@as(usize, 2), effect_runs);
+
+    // Removing & freeing the node disposes its node-owned scope -> ref cleared, effect stops running.
+    env.cx.detachChild(root, owned_node);
+    env.cx.freeNode(owned_node);
+    try testing.expect(owned_ref.get() == null);
+    sig.set(2);
+    try testing.expectEqual(@as(usize, 2), effect_runs);
+
+    // 2. mountScoped: lives until caller disposes the explicit scope.
+    const region_scope = try env.scope.childScope();
+    var scoped_runs: usize = 0;
+    const scoped_ref = try v.createRef(env.scope, *Node);
+    try v.mountScoped(region_scope, env.cx, root, v.ref(scoped_ref, v.with(Tracked{ .sig = sig, .runs = &scoped_runs }, .{})));
+    try testing.expect(scoped_ref.get() != null);
+    try testing.expectEqual(@as(usize, 1), scoped_runs);
+    sig.set(3);
+    try testing.expectEqual(@as(usize, 2), scoped_runs);
+    region_scope.dispose();
+    try testing.expect(scoped_ref.get() == null);
+    sig.set(4);
+    try testing.expectEqual(@as(usize, 2), scoped_runs);
+
+    // 3. Failed mountScoped rolls back only the failed round; prior children stay intact.
+    const count_before = root.children.items.len;
+    const Failing = struct {
+        pub fn mount(_: @This(), _: *Scope, _: *Cx) !*Node {
+            return error.SimulatedFailure;
+        }
+    };
+    const rollback_ref = try v.createRef(env.scope, *Node);
+    try testing.expectError(error.SimulatedFailure, v.mountScoped(env.scope, env.cx, root, .{
+        v.ref(rollback_ref, v.box(.{ .test_id = "should.rollback" }, .{})),
+        v.with(Failing{}, .{}),
+    }));
+    try testing.expectEqual(count_before, root.children.items.len);
+    try testing.expect(rollback_ref.get() == null);
+    try testing.expectEqualStrings("existing.child", root.children.items[0].testId().?);
+}
+
+test "S6 regression: Modal, Popover and Slider root/part IDs and Modal close/focus/a11y intact after part style/id overrides" {
+    const W = @import("components/mod.zig");
+    const env = try Env.init();
+    env.cx.setViewport(800, 600);
+    const root = try core.box(env.cx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
+    defer env.deinit(root);
+    try env.cx.setRoot(root);
+    defer env.cx.root = null;
+
+    // 1. Rootless overlay (Modal) rejects element-level test_id with ViewAttrsNoRoot.
+    try testing.expectError(error.ViewAttrsNoRoot, v.mountScoped(env.scope, env.cx, root, v.attrs(.{
+        .test_id = "modal.illegal.root",
+    }, W.Modal(.{ .title = "Bad", .open = false }))));
+
+    // 2. Modal with explicit public `.parts` (dialog, body, close_button) overrides style & test_id
+    //    while keeping close click action, focus trap, and dialog accessible name intact.
+    const modal_open = try env.scope.createSignal(bool, true);
+    var modal_res: W.modal.ModalResult = undefined;
+    try v.mountScoped(env.scope, env.cx, root, v.attrs(.{
+        .parts = .{
+            .dialog = .{ .test_id = "s6.modal.dialog", .style = BoxStyle{ .corner_radius = 18 } },
+            .body = .{ .test_id = "s6.modal.body", .style = BoxStyle{ .gap = 12 } },
+            .close_button = .{ .test_id = "s6.modal.close", .style = BoxStyle{ .opacity = 0.9 } },
+        },
+    }, v.capture(&modal_res, W.Modal(.{
+        .title = "Confirm Action",
+        .open = modal_open,
+        .enter_transition = .none,
+        .exit_transition = .none,
+    }))));
+    settleFrames(env.cx);
+
+    try testing.expectEqualStrings("s6.modal.dialog", modal_res.dialog.testId().?);
+    try testing.expectEqualStrings("s6.modal.body", modal_res.body.testId().?);
+    try testing.expectEqualStrings("s6.modal.close", modal_res.close_button.?.testId().?);
+    try testing.expectEqual(@as(f32, 18), modal_res.dialog.style.corner_radius().?.all);
+    try testing.expectEqual(@as(f32, 12), modal_res.body.style.gap);
+    // Accessible name on dialog and focus trap remain intact.
+    try testing.expect(modal_res.dialog.behavior.interaction.a11y != null);
+    try testing.expectEqualStrings("Confirm Action", modal_res.dialog.behavior.interaction.a11y.?.label.?);
+    try testing.expectEqual(@as(u8, 1), env.cx.focus_manager.scope_count);
+    // Close button click still closes modal.
+    modal_res.close_button.?.behavior.events.on_click.?.invoke();
+    try testing.expect(!modal_open.peek());
+
+    // 3. Popover: element-level test_id lands on wrapper root; parts targets trigger & content.
+    var pop_res: W.popover.PopoverResult = undefined;
+    try v.mountScoped(env.scope, env.cx, root, v.attrs(.{
+        .test_id = "s6.popover.root",
+        .parts = .{
+            .trigger = "s6.popover.trigger",
+            .content = "s6.popover.content",
+        },
+    }, v.capture(&pop_res, W.Popover(.{ .open = true, .enter_transition = .none, .exit_transition = .none }))));
+    try testing.expectEqualStrings("s6.popover.root", pop_res.wrapper.testId().?);
+    try testing.expectEqualStrings("s6.popover.trigger", pop_res.trigger.testId().?);
+    try testing.expectEqualStrings("s6.popover.content", pop_res.content.testId().?);
+
+    // 4. Slider: element-level test_id lands on wrapper root; parts targets track & thumb.
+    var slider_res: W.slider.SliderResult = undefined;
+    try v.mountScoped(env.scope, env.cx, root, v.attrs(.{
+        .test_id = "s6.slider.root",
+        .parts = .{
+            .track = "s6.slider.track",
+            .thumb = "s6.slider.thumb",
+        },
+    }, v.capture(&slider_res, W.Slider(.{ .value = 50 }))));
+    try testing.expectEqualStrings("s6.slider.root", slider_res.wrapper.testId().?);
+    try testing.expectEqualStrings("s6.slider.track", slider_res.track.testId().?);
+    try testing.expectEqualStrings("s6.slider.thumb", slider_res.thumb.testId().?);
+}
+
+test "EdgeFade end-to-end: 0 -> A -> B -> 0 invalidates cached wrappers, preserves content version on A->B, and carries unpadded mask rect" {
+    const env = try Env.init();
+    env.cx.setViewport(320, 120);
+    const root = try core.box(env.cx, .{ .width = .{ .px = 320 }, .height = .{ .px = 120 } }, .{});
+    defer env.deinit(root);
+    try env.cx.setRoot(root);
+    defer env.cx.root = null;
+
+    const strip = try env.cx.createNode(.box, .{});
+    strip.style.width = .{ .px = 200 };
+    strip.style.height = .{ .px = 40 };
+    strip.style.overflow = .hidden;
+    try root.appendChild(env.cx.allocator, strip);
+
+    const child = try env.cx.createNode(.box, .{});
+    child.style.width = .{ .px = 180 };
+    child.style.height = .{ .px = 28 };
+    child.setBackground(Color.rgb(40, 120, 240));
+    try strip.appendChild(env.cx.allocator, child);
+
+    const findBeginOpacity = struct {
+        fn find(items: []const @import("core/paint_table.zig").DisplayItem) ?@import("core/paint_table.zig").DisplayItem {
+            for (items) |it| {
+                if (it.kind == .control and it.control_kind == .begin_opacity_layer) return it;
+            }
+            return null;
+        }
+    }.find;
+
+    // 1. Inactive (zero): must NOT emit any opacity layer (zero offscreen cost).
+    settleFrames(env.cx);
+    try testing.expect(findBeginOpacity(env.cx.lowerForEncoderPaintTable()) == null);
+
+    // 2. 0 -> fade A: emits begin_opacity_layer with exact owner mask rect (0, 0, 200, 40)
+    //    even though raster geom includes the +2pt padding (-2, -2, 204, 44).
+    strip.setEdgeFade(env.cx.allocator, .{ .left = 28, .right = 48, .strength_left = 0.5, .strength_right = 1 });
+    settleFrames(env.cx);
+    const item_a = findBeginOpacity(env.cx.lowerForEncoderPaintTable()) orelse return error.MissingOpacityLayerA;
+    try testing.expectEqual(@as(f32, 28), item_a.edge_fade.left);
+    try testing.expectEqual(@as(f32, 48), item_a.edge_fade.right);
+    try testing.expectEqual(@as(f32, 0.5), item_a.edge_fade.strength_left);
+    try testing.expectEqual(@as(f32, 1), item_a.edge_fade.strength_right);
+    try testing.expectEqual([4]f32{ 0, 0, 200, 40 }, item_a.edge_fade_rect);
+    try testing.expectApproxEqAbs(@as(f32, -2), item_a.geom.x, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 204), item_a.geom.w, 0.5);
+
+    // Warm one more idle frame so retained_memo & surface caches are warm.
+    settleFrames(env.cx);
+    const content_ver_before = strip.meta.per_frame.caches.versions.content;
+
+    // 3. fade A -> fade B: MUST emit fresh fade B (no stale retained_memo replay!)
+    //    AND keep strip's content version unchanged so GPU retained pixels stay eligible.
+    strip.setEdgeFade(env.cx.allocator, .{ .left = 12, .right = 32, .clear_right = 13.5, .strength_left = 1, .strength_right = 0.75 });
+    try testing.expectEqual(content_ver_before, strip.meta.per_frame.caches.versions.content);
+    settleFrames(env.cx);
+    const item_b = findBeginOpacity(env.cx.lowerForEncoderPaintTable()) orelse return error.MissingOpacityLayerB;
+    try testing.expectEqual(@as(f32, 12), item_b.edge_fade.left);
+    try testing.expectEqual(@as(f32, 32), item_b.edge_fade.right);
+    try testing.expectEqual(@as(f32, 13.5), item_b.edge_fade.clear_right);
+    try testing.expectEqual(@as(f32, 0.75), item_b.edge_fade.strength_right);
+    try testing.expectEqual([4]f32{ 0, 0, 200, 40 }, item_b.edge_fade_rect);
+
+    // 4. fade B -> 0: removes opacity layer cleanly (back to zero offscreen cost).
+    strip.setEdgeFade(env.cx.allocator, null);
+    settleFrames(env.cx);
+    try testing.expect(findBeginOpacity(env.cx.lowerForEncoderPaintTable()) == null);
+}
+
+test "typed on_scroll makes a plain element a wheel target (canvas/map zoom)" {
+    const env = try Env.init();
+    const Zoom = struct {
+        calls: u32 = 0,
+        last_dy: f32 = 0,
+        fn onScroll(self: *@This(), e: v.Scroll) void {
+            self.calls += 1;
+            self.last_dy = e.dy;
+            e.consume();
+        }
+    };
+    var zoom: Zoom = .{};
+    // A plain box (not a ScrollArea) with a child covering it, like a map/canvas
+    // image inside a frame: the wheel over the child must reach the frame's handler.
+    const root = try v.render(env.scope, env.cx, v.box(.{ .style = .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } }, .on_scroll = on.call(&zoom, Zoom.onScroll) }, .{
+        v.box(.{ .style = .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } } }, .{}),
+    }));
+    defer env.deinit(root);
+    env.cx.root = root;
+    defer env.cx.root = null;
+    env.cx.setViewport(200, 100);
+    env.cx.layout();
+    env.cx.handleScroll(.{ .x = 50, .y = 50, .dx = 0, .dy = -12 });
+    try testing.expectEqual(@as(u32, 1), zoom.calls);
+    try testing.expectEqual(@as(f32, -12), zoom.last_dy);
 }

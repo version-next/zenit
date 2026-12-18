@@ -7,13 +7,13 @@
 /// - Status dot + connection line
 /// - Title + description + time.
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const theme = core.theme;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 
 // View in timeline.yix, styles in styles.yss.
@@ -108,7 +108,7 @@ test "Timeline: last item no line" {
     const last_row = tl.children.items[3];
     const last_indicator = last_row.children.items[0];
     try std.testing.expectEqual(@as(usize, 1), last_indicator.children.items.len);
-    try std.testing.expectEqualStrings("TimelineRow", last_row.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("TimelineRow", last_row.component_name.?);
     // Status spoken via a11y.
     try std.testing.expect(first_row.behavior.interaction.a11y.?.checked.?);
     try std.testing.expect(last_row.behavior.interaction.a11y.?.disabled);
@@ -168,7 +168,7 @@ test "timeline: mount 在任意分配点失败时不泄漏（sweep）" {
 fn rows(tl: *Node, out: []*Node) usize {
     var n: usize = 0;
     for (tl.children.items) |c| {
-        const name = c.meta.ownership.meta.component_name orelse continue;
+        const name = c.component_name orelse continue;
         if (!std.mem.eql(u8, name, "TimelineRow")) continue;
         out[n] = c;
         n += 1;

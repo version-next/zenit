@@ -44,7 +44,6 @@ pub const props = @import("reactive/props.zig");
 // Internal types (supply advanced user)
 pub const SignalBase = @import("reactive/signal_base.zig").SignalBase;
 pub const EffectBase = @import("reactive/effect_base.zig").EffectBase;
-pub const BatchContext = @import("reactive/batch.zig").BatchContext;
 
 // Phase 1: public-type-dispatch eq tool, component layer can use same semantic for prop diff
 pub const eqlValue = @import("reactive/eq.zig").eqlValue;
@@ -55,7 +54,6 @@ test {
     _ = @import("reactive/signal.zig");
     _ = @import("reactive/effect.zig");
     _ = @import("reactive/owner.zig");
-    _ = @import("reactive/batch.zig");
     _ = @import("reactive/memo.zig");
     _ = @import("reactive/context.zig");
     _ = @import("reactive/signal_base.zig");
@@ -386,10 +384,8 @@ test "Reactive System: owner.deinit cleans up graph nodes" {
     // (testing.allocator at test end report leak found)
 }
 
-// Regression: memo compute in updateIfNecessary recursion create reactive node,
-// let graph.nodes (ArrayListUnmanaged) realloc. Pre-fix updateIfNecessary
-// cache `*GraphNode` cross-recursion use, realloc after deref freed memory
-// n.seen_versions.items -> segfault (graph.zig:468).
+// Regression: a memo recompute can grow the node tables during updateIfNecessary
+// recursion. Any node pointer held across that call can point to freed storage.
 //
 // Trigger shape must be **two-tier memo chain**: memoB depend memoA enter .check branch
 // and recursion updateIfNecessary(memoA), thus run memoA compute inside recursion.

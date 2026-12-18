@@ -305,7 +305,7 @@ static NSToolbar *observeCapturedToolbar(NSWindow *window,SEL selector) {
 static void actualAppKitCaptureHook(void) {
     void *raw=macos_create_window(640,400,"Hidden native configuration capture");
     WindowWrapper *owner=(__bridge WindowWrapper *)raw;
-    assert(macos_chrome_configure(raw,1,1,38));assert(macos_fullscreen_header_configure(raw,2,38));
+    assert(macos_chrome_configure(raw,1,1,38,0));assert(macos_fullscreen_header_configure(raw,2,38));
     assert(!owner.window.toolbar && !owner.fullscreenHeader.header);
     __block unsigned willEnterNotifications=0;
     id token=[NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillEnterFullScreenNotification object:owner.window queue:nil usingBlock:^(NSNotification *n) {willEnterNotifications++;}];
@@ -519,7 +519,7 @@ static void closeDuringEntry(void) {
     void *raw=macos_create_window(640,400,"Hidden close during entry");
     WindowWrapper *w=(__bridge WindowWrapper *)raw;
     assertMiniActionDispatch(w,1); // Unordered but open windows still dispatch.
-    assert(macos_chrome_configure(raw,1,1,38));assert(macos_fullscreen_header_configure(raw,2,38));
+    assert(macos_chrome_configure(raw,1,1,38,0));assert(macos_fullscreen_header_configure(raw,2,38));
     [w windowWillEnterFullScreen:[NSNotification notificationWithName:NSWindowWillEnterFullScreenNotification object:w.window]];
     assert(w.fullscreenEntryStarted && w.nativeFullscreenEntering && w.chromeFullscreenTransition);
     assert(w.fullscreenHeader.observedButtons.count && w.trafficLightsObservedViews.count);
@@ -630,7 +630,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     actualAppKitCaptureHook();closeDuringEntry();detachedHeaderCallbacks();
     void *raw=macos_create_window(980,600,"Hidden header lifecycle");
     WindowWrapper *w=(__bridge WindowWrapper *)raw;
-    assert(macos_chrome_configure(raw,1,1,38));
+    assert(macos_chrome_configure(raw,1,1,38,0));
     snapshot(w,@"hidden-policy");
     id originalRadius=cornerRadius(w.window);
     NSToolbar *original=w.window.toolbar;NSWindowToolbarStyle originalStyle=w.window.toolbarStyle;

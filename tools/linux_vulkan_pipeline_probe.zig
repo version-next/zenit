@@ -16,6 +16,11 @@ pub fn main(init: std.process.Init) !void {
     for (shaders.entries) |fragment| {
         if (fragment.stage != .fragment) continue;
         var name: [128]u8 = undefined;
+        if (std.mem.eql(u8, fragment.program, "point_layer")) {
+            try createPair(&device, findEntry(if (std.mem.eql(u8, fragment.name, "pl_arrows_fs")) "pl_arrows_vs" else "pl_points_vs"), fragment, &diag);
+            pipelines += 1;
+            continue;
+        }
         const vertex_name = try std.fmt.bufPrint(&name, "{s}_vertex_main", .{if (std.mem.eql(u8, fragment.program, "blur")) "kawase" else if (std.mem.eql(u8, fragment.program, "composite")) "blend" else if (std.mem.eql(u8, fragment.program, "sdf_primitives")) "sdf" else fragment.program});
         try createPair(&device, findEntry(vertex_name), fragment, &diag);
         pipelines += 1;
@@ -77,6 +82,7 @@ const ImageUniforms = extern struct {
     clip_pad: u32 = 0,
     endpoints: [2][4]u32 = @splat(@splat(0)),
     points: [16][4]f32 = @splat(@splat(0)),
+    edge_fade: [5][4]f32 = @splat(@splat(0)),
 };
 const ImageInstance = extern struct {
     rect: [4]f32,
@@ -91,7 +97,7 @@ const ImageInstance = extern struct {
     clip: [4]f32 = .{ 0, 0, -1, -1 },
 };
 comptime {
-    if (@sizeOf(ImageUniforms) != 352 or @sizeOf(ImageInstance) != 128) @compileError("image CPU ABI mismatch");
+    if (@sizeOf(ImageUniforms) != 432 or @sizeOf(ImageInstance) != 128) @compileError("image CPU ABI mismatch");
 }
 
 fn verifyImageDraw(device: *vk.Device, diag: *vk.Diagnostic) !void {

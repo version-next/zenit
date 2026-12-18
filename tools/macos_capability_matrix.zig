@@ -6,6 +6,16 @@ const system_sdk = @import("system_sdk");
 // The native window bridge references the application's accessibility router.
 // This generator never creates a window, so inert exports keep the link honest
 // without pulling the entire UI module into a metadata tool.
+// The window bridge also calls two Metal bridge entry points (snapshot copies
+// for the fullscreen header and caret patches, and the compositor trace
+// switch). Without a window neither runs; the inert versions report failure
+// and "off" instead of linking the renderer.
+export fn metal_command_buffer_copy_texture_region_render(_: ?*anyopaque, _: ?*anyopaque, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: ?*anyopaque, _: c_uint, _: c_uint, _: c_int) c_int {
+    return 0;
+}
+export fn metal_glass_clock_trace_enabled() bool {
+    return false;
+}
 export fn zenit_a11y_set_size(_: u32, _: u64) u32 {
     return 0;
 }

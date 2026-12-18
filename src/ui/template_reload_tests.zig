@@ -60,7 +60,7 @@ test "LP4 supported text layout literals preserve setup across A B A" {
             try t.expect(text(cx.root.?, "Changed"));
             try t.expectEqual(@as(f32, 9), cx.root.?.style.gap);
             try t.expectEqual(@as(f32, 5), cx.root.?.style.padding.left);
-            try t.expectEqualStrings("inserted", cx.root.?.meta.ownership.meta.test_id.?);
+            try t.expectEqualStrings("inserted", cx.root.?.testId().?);
         } else {
             try t.expectEqual(a_nodes, cx.world.elements.count());
             try t.expectEqual(a_graph, cx.owner.graph.nodeCount());
@@ -566,7 +566,7 @@ test "LP4 interpolation fragments and factory literals retain typed holes" {
     p.fail_after = null;
     _ = try p.apply(&.{cx});
     try t.expectEqual(signal, count(instance));
-    try t.expectEqualStrings("literal.new", cx.root.?.meta.ownership.meta.test_id.?);
+    try t.expectEqualStrings("literal.new", cx.root.?.testId().?);
     try t.expectEqual(.none, cx.root.?.style.display);
     try t.expectEqual(@as(f32, 8), cx.root.?.style.gap);
     try t.expect(text(cx.root.?, "start 17 start"));
@@ -632,7 +632,7 @@ test "LP4 unchanged views own literals after their template arena retires" {
         const previous_root = other.root;
         _ = try p.apply(&.{ cx, other });
         if (n != 0) try t.expectEqual(previous_root, other.root);
-        try t.expectEqualStrings("persistent.id", other.root.?.meta.ownership.meta.test_id.?);
+        try t.expectEqualStrings("persistent.id", other.root.?.testId().?);
         count(instance).set(@intCast(n + 10));
         var buffer: [64]u8 = undefined;
         const expected = try std.fmt.bufPrint(&buffer, "retained {d} fragments", .{n + 10});
@@ -670,7 +670,7 @@ test "LP4 snapshots carry untouched modules across bounded generations" {
         try t.expectEqual(@as(usize, 2), reload.retainedVersionCount());
         try t.expectEqual(stable_root, other.root);
         try t.expect(text(other.root.?, "RetainedOther"));
-        try t.expectEqualStrings("other.retained", other.root.?.meta.ownership.meta.test_id.?);
+        try t.expectEqualStrings("other.retained", other.root.?.testId().?);
     }
     // A fresh mount must read the carried snapshot after the original arena
     // has been freed, even though that module did not participate in later saves.
@@ -679,7 +679,7 @@ test "LP4 snapshots carry untouched modules across bounded generations" {
     fresh.root_scope = try core.Scope.init(t.allocator, null, fresh.owner);
     fresh.root = try v.render(fresh.root_scope.?, fresh, fixture.Other(.{}));
     try t.expect(text(fresh.root.?, "RetainedOther"));
-    try t.expectEqualStrings("other.retained", fresh.root.?.meta.ownership.meta.test_id.?);
+    try t.expectEqualStrings("other.retained", fresh.root.?.testId().?);
 }
 
 test "LP4 style catalogs reject incompatible receivers without executing factories" {
@@ -765,7 +765,7 @@ fn r3Mount(cx: *core.Cx, a: std.mem.Allocator) !*v.ComponentInstance {
     return v.componentInstance(cx.root.?).?;
 }
 fn findId(n: *core.Node, id: []const u8) ?*core.Node {
-    if (n.meta.ownership.meta.test_id) |value| if (std.mem.eql(u8, id, value)) return n;
+    if (n.testId()) |value| if (std.mem.eql(u8, id, value)) return n;
     for (n.children.items) |child| if (findId(child, id)) |found| return found;
     return null;
 }
@@ -2094,7 +2094,7 @@ test "LP4 LP5 imperative attachment replay rejects without shared writes" {
         defer scope.dispose();
         cx.root = try v.render(scope, cx, v.box(.{}, .{}));
         var writes: usize = 0;
-        const node = try v.append(scope, cx, cx.root.?, v.setup(v.component(Child.builder, {}), &writes, Touch.apply));
+        const node = try v.mountOwned(scope, cx, cx.root.?, v.setup(v.component(Child.builder, {}), &writes, Touch.apply));
         const instance = v.componentInstance(node).?;
         const before = writes;
         const old = instance.parts.root;
@@ -2310,7 +2310,7 @@ test "LP4 LP5 retained captures reject borrowed view storage recursively" {
 fn mountExternalPortal(cx: *core.Cx, a: std.mem.Allocator) !*v.ComponentInstance {
     cx.root_scope = try core.Scope.init(a, null, cx.owner);
     cx.root = try v.render(cx.root_scope.?, cx, v.box(.{}, .{}));
-    try v.mount(cx.root_scope.?, cx, cx.root.?, .{
+    try v.mountScoped(cx.root_scope.?, cx, cx.root.?, .{
         v.portal(v.text(.{}, "before portal")),
         v.portal(fixture.regions.Row(.{ .id = "external.portal.value", .button = "external.portal.button" })),
         v.portal(v.text(.{}, "after portal")),
@@ -2473,9 +2473,9 @@ const unsupported_lp5_edits = [_][2][]const u8{
 
 fn mountFallbackFixture(cx: *core.Cx, a: std.mem.Allocator) !*v.ComponentInstance {
     const regions = try mountRegions(cx, a);
-    _ = try v.append(cx.root_scope.?, cx, cx.root.?, fixture.regions.Moves(.{}));
-    _ = try v.append(cx.root_scope.?, cx, cx.root.?, fixture.regions.Branchless(.{}));
-    _ = try v.append(cx.root_scope.?, cx, cx.root.?, fixture.regions.Cases(.{}));
+    _ = try v.mountOwned(cx.root_scope.?, cx, cx.root.?, fixture.regions.Moves(.{}));
+    _ = try v.mountOwned(cx.root_scope.?, cx, cx.root.?, fixture.regions.Branchless(.{}));
+    _ = try v.mountOwned(cx.root_scope.?, cx, cx.root.?, fixture.regions.Cases(.{}));
     return regions;
 }
 

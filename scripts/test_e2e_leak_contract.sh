@@ -4,21 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 TEST_DIR="$(mktemp -d /tmp/zenit-e2e-leak-contract.XXXXXX)"
 trap 'rm -rf "$TEST_DIR"' EXIT
-cat >"$TEST_DIR/app" <<'APP'
-#!/usr/bin/env bash
-trap 'printf "%s\n" "$LEAK_LINE" >&2; exit 0' TERM
-while true; do sleep 0.1 & wait "$!"; done
-APP
-cat >"$TEST_DIR/bun" <<'BUN'
-#!/bin/sh
-sleep 0.4
-exit 0
-BUN
-chmod +x "$TEST_DIR/app" "$TEST_DIR/bun"
 check() {
   local name="$1" line="$2" expected="$3" rc=0
-  LEAK_LINE="$line" ZENIT_E2E_SKIP_BUILD=1 \
-    ZENIT_E2E_APP="$TEST_DIR/app" ZENIT_E2E_BUN="$TEST_DIR/bun" \
+  FAKE_APP_TERM_LINE="$line" ZENIT_E2E_SKIP_BUILD=1 \
+    ZENIT_E2E_APP="$PWD/e2e/fixtures/fake_app.sh" ZENIT_E2E_BUN="$PWD/e2e/fixtures/fake_runner.sh" \
     ZENIT_E2E_APP_LOG="$TEST_DIR/$name.log" \
     ZENIT_E2E_EVIDENCE_DIR="$TEST_DIR/$name" \
     ZENIT_CRASH_REPORT_DIR="$TEST_DIR/no-crash-reports" \

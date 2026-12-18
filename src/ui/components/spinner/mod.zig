@@ -5,12 +5,12 @@
 /// in styles.yss.
 const std = @import("std");
 const math = std.math;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
-const Scope = @import("../../reactive.zig").Scope;
+const Scope = @import("core").internal.reactive.Scope;
 const styles = @import("_styles.yss.zig");
 
 /// Create Spinner: `W.Spinner(.{ .size = 24 })`
@@ -37,7 +37,7 @@ test "Spinner: basic mount" {
     try std.testing.expect(spinner.hasBeforeRenderHooks());
     try std.testing.expect(spinner.meta.per_frame.custom_hooks.draw != null);
     try std.testing.expectEqual(core.A11yRole.progressbar, spinner.behavior.interaction.a11y.?.role);
-    try std.testing.expectEqualStrings("Spinner", spinner.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("Spinner", spinner.component_name.?);
 }
 
 test "Spinner: custom size" {
@@ -176,7 +176,7 @@ test "Spinner: hands its loop to the compositor once stable, unoccluded and enab
 
     ctx.sprites.enabled = true;
     // Taken over only once still for settle_ms, not at the first pause.
-    const settle_ms = @import("../../core/compositor_sprite.zig").settle_ms;
+    const settle_ms = @import("core").internal.compositor_sprite.settle_ms;
     try ctx.setTestFrameStep(100);
     var placement: ?@TypeOf(ctx.sprites.placements.items[0]) = null;
     for (0..10) |_| {

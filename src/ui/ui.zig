@@ -1,9 +1,8 @@
 //! zenit, Zig GUI Framework
 //!
-//! **This file is the entire public API.** Consumers use `ui.*` and
-//! `ui.<group>.*` only, reaching into `core/`, `reactive/`, `i18n/` or any
-//! other internal module is unsupported. Breaking either namespace is an
-//! API break (see docs/API_STABILITY.md).
+//! The unified public UI facade. Its `ui.*` and `ui.<group>.*` names are
+//! covered by docs/API_STABILITY.md. Hosts can also select the named core,
+//! widget, asset, editor and diagnostics packages through the build graph.
 //!
 //! Public surface organized in two layers:
 //!
@@ -45,26 +44,27 @@
 //! when prototyping a fix to the framework itself.
 const std = @import("std");
 
-const core = @import("core.zig");
-const reactive_mod = @import("reactive.zig");
-const bind_mod = @import("bind.zig");
-const events_mod = @import("events.zig");
-const theme_mod = @import("theme.zig");
-const hooks_mod = @import("hooks.zig");
-const focus_mod = @import("focus.zig");
-const actions_mod = @import("actions.zig");
-const control_flow_mod = @import("control_flow.zig");
-const svg_assets_mod = @import("svg_assets.zig");
+const core = @import("core").ui_core;
+const core_types = @import("core").internal.types;
+const reactive_mod = @import("core").internal.reactive;
+const bind_mod = @import("core").internal.bind;
+const events_mod = @import("core").internal.events;
+const theme_mod = @import("core").internal.theme;
+const hooks_mod = @import("core").internal.hooks;
+const focus_mod = @import("core").internal.focus;
+const actions_mod = @import("core").internal.actions;
+const control_flow_mod = @import("core").internal.control_flow;
+const svg_assets_mod = @import("icons").assets;
 
 // ============================================================================
 // Tier 2: sub-namespaces, grouped public API
 // ============================================================================
 
 /// Full component library. See `components/mod.zig`.
-pub const widgets = @import("components/mod.zig");
+pub const widgets = @import("ui_libs").ui_widgets;
 
 /// Animation / physics / view transitions / router. See `fx.zig`.
-pub const fx = @import("fx.zig");
+pub const fx = @import("core").internal.fx;
 
 /// Full event types: `Event`, `KeyCode`, `Modifiers`, every payload struct.
 pub const events = events_mod;
@@ -94,7 +94,7 @@ pub const control_flow = control_flow_mod;
 
 /// Headless interaction primitives (`interaction.drag`, `interaction.range_hover`).
 /// They own event routing only, no Node output, no business state.
-pub const interaction = @import("interaction/mod.zig");
+pub const interaction = @import("core").internal.interaction;
 
 /// SVG asset registry (the icon system) and built-in icon set.
 pub const assets = svg_assets_mod;
@@ -103,13 +103,13 @@ pub const assets = svg_assets_mod;
 /// applications may select or inject a separately licensed provider in their
 /// build graph. Names in this namespace are provider-specific. Dynamic callers
 /// can use `ui.icons.get("kebab-name")` or enumerate `ui.icons.all`.
-pub const icons = @import("zenit_icons");
+pub const icons = @import("icons").provider;
 
 /// Stable semantic icon subset used by Zenit's own components. Prefer this
 /// namespace in reusable framework/package code that must compile with every
 /// provider; application-specific artwork should use the full `ui.icons`
 /// catalog or its private provider module directly.
-pub const system_icons = @import("zenit_system_icons");
+pub const system_icons = @import("icons").system;
 
 /// Hit-testing query API (`HitQuery`, `HitShapeSpec`, `HitBehavior`, ...).
 /// Most apps don't need this directly, `Button`/`Input` already wire hit-test.
@@ -147,15 +147,15 @@ pub const path = struct {
 /// `attach(...)` adds dashed-rect hover highlighting). The rest of `devtools`
 /// is the standalone DevTools panel, mount it in a second window for a full
 /// elements / components / performance inspector.
-pub const devtools = @import("devtools.zig");
+pub const devtools = @import("devtools").devtools_api;
 
 /// Per-Cx Chrome-style diagnostic console. Use `cx.console()` to obtain the
 /// console attached to a window.
-pub const console = @import("console.zig");
+pub const console = @import("core").internal.console;
 
 /// Phase 6 gesture recognition + arbitration layer (tap/pan/long_press/triple_tap
 /// + requireFailure relationships).
-pub const gesture = @import("input/gesture_recognizer.zig");
+pub const gesture = @import("core").internal.gesture_recognizer;
 
 /// Platform a11y wiring. **Not for app authors**: component a11y uses
 /// `node.behavior.interaction.a11y` (see A11yRole / A11yProps).
@@ -164,21 +164,25 @@ pub const gesture = @import("input/gesture_recognizer.zig");
 /// `zenit_a11y_push_*` implementations in App.init. Tree and router consumers are all
 /// internal to src/ui and import directly.
 pub const a11y = struct {
-    pub const wordBoundaries = @import("a11y/tree.zig").wordBoundaries;
-    pub const paragraphBoundaries = @import("a11y/tree.zig").paragraphBoundaries;
-    pub const characterBoundaries = @import("a11y/tree.zig").characterBoundaries;
+    pub const wordBoundaries = @import("core").internal.a11y_tree.wordBoundaries;
+    pub const paragraphBoundaries = @import("core").internal.a11y_tree.paragraphBoundaries;
+    pub const characterBoundaries = @import("core").internal.a11y_tree.characterBoundaries;
+    pub const wordBoundariesFrom = @import("core").internal.a11y_tree.wordBoundariesFrom;
+    pub const paragraphBoundariesFrom = @import("core").internal.a11y_tree.paragraphBoundariesFrom;
     /// AX element identity (64-bit handle). Platform bridge (Windows UIA) queries tree by it.
-    pub const AXId = @import("a11y/tree.zig").AXId;
-    pub const macos_bridge = @import("a11y/macos_bridge.zig");
+    pub const AXId = @import("core").internal.a11y_tree.AXId;
+    pub const macos_bridge = @import("core").internal.a11y_macos_bridge;
     /// System accessibility display preferences (reduce motion, lower transparency...).
     /// Components read via `cx.a11yPreferencesSignal()`; platform runtime injects
     /// read function here.
-    pub const preferences = @import("a11y/preferences.zig");
+    pub const preferences = @import("core").internal.a11y_preferences;
 };
 
 /// Phase 7 Radix-style controlled/uncontrolled props types.
 /// v0.2-P8 Select headless skeleton (Radix-style slot decoupling).
-pub const select_headless = @import("components/select_headless/mod.zig");
+pub const select_headless = widgets.select_headless;
+pub const text_core = @import("text_core");
+pub const zenit_piece_tree = @import("zenit_piece_tree");
 
 /// Inspector data structure (used by the panel + accessible programmatically).
 // Read-only types for text layout output below (TextLayout / LineInfo). Full
@@ -205,7 +209,10 @@ pub const text_shaping = struct {
 /// range + measured width): use this type to reuse the **same glyph shaping measurement**
 /// rather than writing a separate character-width estimate.
 ///
-/// Access via `node.getLayoutOutput().artifacts.text_layout`, no module import needed.
+/// Access via `node.layoutTextLayout()` (or `node.getLayoutOutput().artifacts.text_layout`),
+/// read the lines with `lines()`. A layout has no line limit; a copy of the struct borrows the
+/// node's line storage until its next layout: keep one with `assign` into a TextLayout you own
+/// (`deinitStorage` releases it).
 pub const TextLayout = core.text_layout.TextLayout;
 /// Single line geometry within `TextLayout`.
 pub const LineInfo = core.text_layout.LineInfo;
@@ -226,16 +233,36 @@ pub const textFirstBaseline = core.layout_engine.firstTextBaseline;
 // ============================================================================
 
 // ── Runtime ──
-pub const Cx = core.Cx;
+pub const Cx = blk: {
+    // The fused test graph exercises explicit attachment and standalone core in
+    // the same binary. Real facade consumers get the default on Cx.init.
+    if (@import("core") != @import("devtools")) {
+        core.internal.inspection.exportContextDefaults(devtools.attach);
+    }
+    break :blk core.Cx;
+};
+/// Web DOM host runtime (wasm32 builds only; see src/ui/web/runtime.zig).
+pub const web = if (@import("builtin").cpu.arch.isWasm()) blk: {
+    _ = Cx;
+    break :blk core.web;
+} else struct {};
+/// Build-time ui.css / ui.cva (YSS) -> CSS exporter (host generators only; see tools/web_css).
+pub const web_css = @import("core").internal.css_export;
+/// Atomic-class set shared by the Web DOM host and its build-time stylesheet generator.
+pub const web_atoms = core.web_atoms;
 pub const AfterLayoutResult = core.AfterLayoutResult;
 pub const AfterLayoutFn = core.AfterLayoutFn;
 pub const max_after_layout_rounds = core.max_after_layout_rounds;
 /// Batch rectangle submission unit (see core.BulkQuad / Cx.setBulkQuads).
 pub const BulkQuad = core.BulkQuad;
 pub const Node = core.Node;
+pub const TestId = core.TestId;
 pub const BeforeRenderScope = core.BeforeRenderScope;
 pub const PointerDownFocus = core.PointerDownFocus;
 pub const Scope = reactive_mod.Scope;
+/// Frame-first delivery handle: any thread `notify()`s, the window runs the callback given to
+/// `cx.createInbox` before its next layout.
+pub const Inbox = core.Inbox;
 pub const Style = core.Style;
 pub const BoxStyle = core.BoxStyle;
 
@@ -275,7 +302,17 @@ pub const GradientStop = core.GradientStop;
 pub const MultiGradient = core.MultiGradient;
 pub const GradientDirection = core.GradientDirection;
 pub const GlassParams = core.GlassParams;
+pub const GlassCaptureSource = core_types.GlassCaptureSource;
 pub const BlurGradient = core.BlurGradient;
+pub const ThinFilm = core.ThinFilm;
+pub const EdgeLine = core.EdgeLine;
+pub const Display = core.Display;
+pub const Overflow = core_types.Overflow;
+pub const TextOverflow = core_types.TextOverflow;
+pub const TextSpan = core.TextSpan;
+/// Raw style/value type definitions (core/types.zig) for app code that names a type not
+/// re-exported individually above. Unstable: shapes follow the style model.
+pub const types = core_types;
 pub const GlassSurface = core.GlassSurface;
 
 // ── Node constructors ──
@@ -286,14 +323,14 @@ pub const vstack = core.vstack;
 pub const text = core.text;
 pub const textFmt = core.textFmt;
 
-// ── Styled constructors (theme-safe named style function consumer, see docs/STYLING.md) ──
-pub const boxStyled = core.boxStyled;
-pub const hstackStyled = core.hstackStyled;
-pub const vstackStyled = core.vstackStyled;
-pub const textStyled = core.textStyled;
+// ── Themed constructors (theme-replayed style function / plain ui.css consumer, see docs/STYLING.md) ──
+pub const boxThemed = core.boxThemed;
+pub const hstackThemed = core.hstackThemed;
+pub const vstackThemed = core.vstackThemed;
+pub const textThemed = core.textThemed;
 pub const TextStyle = core.TextStyle;
 /// Style declaration: which properties declared at layer (sparse, immutable; see style_decl.zig).
-pub const StyleDecl = @import("style_decl.zig").StyleDecl;
+pub const StyleDecl = @import("core").internal.style_decl.StyleDecl;
 
 // ── Recipe (CVA/Panda-style style variant system, see docs/STYLING.md) ──
 /// Module namespace: `ui.recipe.recipe(...)` / `ui.recipe.slotRecipe(...)`
@@ -303,36 +340,36 @@ pub const recipe = core.recipe;
 /// `ui.css(.{ .padding = .space400, ._hover = .{ .background = .bg_hover } })`
 /// or `ui.cva(.{ .base, .variants, .compound, .defaults })`.
 /// See docs/STYLING.md.
-pub const css = @import("css.zig").css;
-pub const cva = @import("css.zig").cva;
-pub const previewCss = @import("css.zig").previewCss;
-pub const previewCva = @import("css.zig").previewCva;
-pub const template_reload = if (@import("zenit_environment").dev_preview) @import("template_reload.zig") else struct {};
-pub const style_reload = if (@import("zenit_environment").dev_preview) @import("style_reload.zig") else struct {};
-pub const sva = @import("css.zig").sva;
+pub const css = @import("core").internal.css.css;
+pub const cva = @import("core").internal.css.cva;
+pub const previewCss = @import("core").internal.css.previewCss;
+pub const previewCva = @import("core").internal.css.previewCva;
+pub const template_reload = if (@import("zenit_environment").dev_preview) @import("core").internal.template_reload else struct {};
+pub const style_reload = if (@import("zenit_environment").dev_preview) @import("core").internal.style_reload else struct {};
+pub const sva = @import("core").internal.css.sva;
 /// Parameterized styling (.yss `style name($p: T) { ... }` output): put
 /// `S.name.of(.{ .p = source })` into style; hand-written Zig uses
 /// `S.name.resolve(args, t)`.
-pub const paramStyle = @import("css.zig").paramStyle;
+pub const paramStyle = @import("core").internal.css.paramStyle;
 /// Fallback value for optional parameters (parameterized style `$p ?? value`).
-pub const orElse = @import("css.zig").orElse;
+pub const orElse = @import("core").internal.css.orElse;
 /// Style literal -> box style (parse token by current theme; parameterized style
 /// output).
-pub const boxFrom = @import("css.zig").boxFrom;
+pub const boxFrom = @import("core").internal.css.boxFrom;
 /// Token color mix: `ui.mix(T.color.bg_primary, T.color.accent, 0.25)`, evaluated
 /// at apply time, follows theme change.
-pub const mix = @import("css.zig").mix;
-pub const ColorMix = @import("css.zig").ColorMix;
+pub const mix = @import("core").internal.css.mix;
+pub const ColorMix = @import("core").internal.css.ColorMix;
 /// Style field name -> token category (which token table for enum literals in
 /// css/cva/sva). Toolchain: .yss schema generated by reflection.
-pub const styleCategory = @import("css.zig").catOf;
-pub const StyleCategory = @import("css.zig").Category;
+pub const styleCategory = @import("core").internal.css.catOf;
+pub const StyleCategory = @import("core").internal.css.Category;
 /// Get token reference by name (same parsing as enum literals in css/cva/sva:
 /// original name first, then with `-` replaced by `_`). .yss mix() operands looked up via it.
-pub const tokenRef = @import("css.zig").tokenRef;
+pub const tokenRef = @import("core").internal.css.tokenRef;
 /// CSS-style transition declaration: write `.transition = ui.transition("background
 /// 150ms ease-out")` in style object.
-pub const transition = @import("recipe.zig").transition;
+pub const transition = @import("core").internal.recipe.transition;
 pub const ConditionalStyle = core.ConditionalStyle;
 pub const ThemeTokens = theme_mod.ThemeTokens;
 pub const ColorScheme = theme_mod.ColorScheme;
@@ -351,25 +388,15 @@ pub const ColorScheme = theme_mod.ColorScheme;
 ///     migration";
 ///   - scripts/check_style_literals.sh ratchet catches bare literals, arb passes naturally;
 ///   - global `grep ui.arb` inventories all off-token values for promotion evaluation.
-pub const arb = struct {
-    /// Arbitrary size/font size (px).
-    pub inline fn px(v: f32) f32 {
-        return v;
-    }
-    /// Arbitrary color (0xRRGGBB).
-    pub inline fn hex(rgb: u24) Color {
-        return Color.hex(rgb);
-    }
-    /// Arbitrary color (0xRRGGBB + alpha 0..1).
-    pub inline fn hexA(rgb: u24, alpha: f32) Color {
-        const a: u8 = @intFromFloat(@round(std.math.clamp(alpha, 0.0, 1.0) * 255.0));
-        return Color.hex(rgb).withAlpha(a);
-    }
-};
+pub const arb = @import("core").internal.arbitrary_values;
 pub const image = core.image;
+pub const imageThemed = core.imageThemed;
 pub const imageTint = core.imageTint;
+pub const imageTintThemed = core.imageTintThemed;
 pub const svg = core.svg;
+pub const svgThemed = core.svgThemed;
 pub const svgTint = core.svgTint;
+pub const svgTintThemed = core.svgTintThemed;
 pub const spacer = core.spacer;
 pub const clickable = core.clickable;
 pub const grid = core.grid;
@@ -379,53 +406,10 @@ pub const GridPlacement = core.GridPlacement;
 
 pub const SvgAsset = svg_assets_mod.Asset;
 
-pub fn icon(cx: *Cx, asset: SvgAsset, style: Style) !*Node {
-    return core.icon(cx, asset, applyAssetSizeDefaults(asset, style));
-}
-
-pub fn iconTint(cx: *Cx, asset: SvgAsset, tint: Color, style: Style) !*Node {
-    return core.iconTint(cx, asset, tint, applyAssetSizeDefaults(asset, style));
-}
-
-/// BoxStyle icon constructor with background/opacity paint overrides.
-/// Kept additive so existing callers that pass a concrete Style remain source
-/// compatible; new code that needs opacity should use this entry point.
-pub fn iconTintStyled(cx: *Cx, asset: SvgAsset, tint: Color, style: core.BoxStyle) !*Node {
-    return core.iconTintStyled(cx, asset, tint, applyAssetBoxSizeDefaults(asset, style));
-}
-
-pub fn iconStyled(cx: *Cx, asset: SvgAsset, style: core.BoxStyle) !*Node {
-    return core.iconStyled(cx, asset, applyAssetBoxSizeDefaults(asset, style));
-}
-
-fn applyAssetSizeDefaults(asset: SvgAsset, style: Style) Style {
-    var resolved = style;
-    if (!isFixedPxSizing(resolved.width)) {
-        resolved.width = .{ .px = @floatFromInt(asset.default_width) };
-    }
-    if (!isFixedPxSizing(resolved.height)) {
-        resolved.height = .{ .px = @floatFromInt(asset.default_height) };
-    }
-    return resolved;
-}
-
-fn applyAssetBoxSizeDefaults(asset: SvgAsset, style: core.BoxStyle) core.BoxStyle {
-    var resolved = style;
-    if (resolved.width == null or !isFixedPxSizing(resolved.width.?)) {
-        resolved.width = .{ .px = @floatFromInt(asset.default_width) };
-    }
-    if (resolved.height == null or !isFixedPxSizing(resolved.height.?)) {
-        resolved.height = .{ .px = @floatFromInt(asset.default_height) };
-    }
-    return resolved;
-}
-
-fn isFixedPxSizing(sizing: Sizing) bool {
-    return switch (sizing) {
-        .px => true,
-        else => false,
-    };
-}
+pub const icon = core.icon;
+pub const iconThemed = core.iconThemed;
+pub const iconTint = core.iconTint;
+pub const iconTintThemed = core.iconTintThemed;
 
 // -- Reactive essentials (full surface lives in `ui.reactive`) --
 // App code always creates via Scope: `scope.createSignal / createMemo /
@@ -467,13 +451,14 @@ pub const Match = control_flow_mod.Match;
 
 // ── Declarative view tree (Solid-style JSX Zig version; see docs/VIEW_DSL.md) ──
 // `const v = ui.view;` then `v.render(scope, cx, v.col(.{ .style = S.root }, .{ ... }))`.
-pub const view = @import("view.zig");
+pub const view = @import("core").internal.view;
 /// Component protocol for `ui.view` (mount returns Result; component implements
 /// `viewParts`).
-pub const ViewParts = @import("view_parts.zig").ViewParts;
+pub const ViewParts = @import("core").internal.view_parts.ViewParts;
+pub const PartAccess = @import("core").internal.view_parts.PartAccess;
 /// Event composer: `.on_click = ui.on.set(sig, v) / toggle / update / assign / call /
 /// bind`. (Keyboard binding Action system is `ui.actions`, separate.)
-pub const on = @import("on.zig");
+pub const on = @import("core").internal.on;
 
 // ── A11y ──
 pub const A11yRole = core.A11yRole;
@@ -490,41 +475,16 @@ pub const TextInputSelection = core.TextInputSelection;
 pub const HandlerRef = core.HandlerRef;
 
 // Note: original `core_internal` top-level export removed in Phase 7 (OSS boundary discipline).
-// Framework contributors directly @import("core.zig") (inside ui module);
+// Framework contributors directly @import("core").ui_core (inside ui module);
 // external consumers should only use `ui.*` namespace public API.
 
-// addNativeLibs links window_bridge.m on macOS, and it calls the zenit_a11y_*
-// functions exported from macos_bridge.zig. Analyse that file whenever ui is in
-// the graph: a consumer that never reaches Cx (an app's unit tests) still links.
-comptime {
-    if (@import("builtin").os.tag == .macos) {
-        _ = @import("a11y/macos_bridge.zig");
-        _ = @import("a11y/preferences.zig");
-    }
-}
-
-// Load internal contract tests independently of the unnamed API smoke test.
-// A narrow --test-filter can exclude that smoke test before these modules are
-// reached through public functions, otherwise returning success with no cases.
-comptime {
-    if (@import("builtin").is_test) {
-        _ = @import("core/cx_a11y.zig");
-        _ = @import("core/a11y_projection.zig");
-        _ = @import("core/a11y_geometry.zig");
-        _ = @import("components/input/textarea.zig");
-        _ = @import("components/input/render.zig");
-    }
-}
-
-test {
-    _ = @import("hooks_test.zig");
-    _ = @import("bind.zig");
-    // refAllDecls doesn't collect test blocks in subfiles; new modules need explicit
-    // import (see docs/STYLING.md).
-    _ = @import("view.zig");
-    _ = @import("on.zig");
-    _ = @import("style_decl.zig");
-    std.testing.refAllDecls(@This());
+test "app extension exports alias the core definitions" {
+    try std.testing.expect(types == core_types);
+    try std.testing.expect(Overflow == types.Overflow);
+    try std.testing.expect(TextOverflow == types.TextOverflow);
+    try std.testing.expect(Display == types.Display);
+    try std.testing.expect(TextSpan == types.TextSpan);
+    try std.testing.expect(GlassCaptureSource == types.GlassCaptureSource);
 }
 
 test "公共命名空间不泄漏渲染引擎内部（发布后删 pub 是 break-API）" {
@@ -546,24 +506,32 @@ test "公共命名空间不泄漏渲染引擎内部（发布后删 pub 是 break
     @setEvalBranchQuota(4000);
     const allowed_namespaces = [_][]const u8{
         // Components and effects.
-        "widgets",      "fx",                "interaction",     "select_headless",
+        "widgets",          "fx",           "interaction",  "select_headless",
         // Resources.
-        "icons",        "system_icons",      "assets",
+        "icons",            "system_icons", "assets",       "text_core",
+        "zenit_piece_tree",
         // Capability domains.
-                 "theme",
-        "reactive",     "control_flow",      "actions",         "focus",
+        "theme",        "reactive",     "control_flow",
+        "actions",          "focus",
         // Declarative view tree and event composer: app author main UI entry
         // (docs/VIEW_DSL.md).
-        "view",         "on",                "hit",             "path",
-        "a11y",         "recipe",            "styles",          "arb",
-        "text_shaping", "platform_services", "gesture",         "input",
+               "view",         "on",
+        "hit",              "path",         "a11y",         "recipe",
+        "styles",           "arb",          "text_shaping", "platform_services",
+        "gesture",          "input",
         // Preview protocol bridge for zenit_app and custom UI-thread hosts only.
         // Unstable development capability; both namespaces are empty without dev-preview.
-        "style_reload", "theme_reload",      "template_reload",
+               "style_reload", "theme_reload",
+        "template_reload",
+        // Web DOM host: entry points for browser app roots (panic, io, exportApp;
+        // an empty struct on native targets) and the build-time CSS exporter.
+         "web",          "web_css",      "web_atoms",
         // Tools and diagnostics.
-        "devtools",
-        "console",      "frame",             "router",          "animation",
-        "hooks",        "events",            "math",
+        "devtools",         "console",      "frame",        "router",
+        "animation",        "hooks",        "events",       "math",
+        // Raw style/value types for apps that must name a type without a top-level
+        // alias (extension code in host apps). Unstable, see API_STABILITY.md.
+        "types",
     };
     inline for (@typeInfo(@This()).@"struct".decl_names) |name| {
         const T = @TypeOf(@field(@This(), name));
@@ -659,19 +627,4 @@ pub const frame = struct {
 };
 
 /// Token parsing and transaction storage are unreachable in release builds.
-pub const theme_reload = if (@import("zenit_environment").dev_preview) @import("theme_reload.zig") else struct {};
-
-test {
-    const environment = @import("zenit_environment");
-    if (environment.lp3_gate) {
-        _ = @import("template.zig");
-        _ = @import("template_equivalence_tests.zig");
-    }
-    if (environment.lp4_gate) {
-        _ = @import("template_reload_tests.zig");
-    }
-    if (environment.lp2_gate) {
-        _ = @import("style_reload_tests.zig");
-        _ = @import("style_reload_manifest.zig");
-    }
-}
+pub const theme_reload = if (@import("zenit_environment").dev_preview) @import("core").internal.theme_reload else struct {};

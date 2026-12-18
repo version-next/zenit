@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR="$(mktemp -d -t zenit-window-focus)"
 trap 'rm -rf "$TEST_DIR"' EXIT
-xcrun clang -fobjc-arc -Wno-deprecated-declarations \
+xcrun clang -fobjc-arc -DZENIT_AUTOMATION_ENVIRONMENT=1 -Wno-deprecated-declarations \
   "$ROOT/native/macos/tests/window_focus_policy_test.m" \
   -framework Cocoa -framework IOSurface -framework Metal -framework QuartzCore -framework CoreVideo \
   -framework UniformTypeIdentifiers -o "$TEST_DIR/window-focus-test"

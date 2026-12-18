@@ -4,7 +4,7 @@
 //! All time quantities derive from wallclock timestamps (born / left_at / deadline), not
 //! per-frame accumulation on the object, so dropped frames don't drift phase.
 const std = @import("std");
-const easing_mod = @import("../../animation/easing.zig");
+const easing_mod = @import("core").internal.easing;
 
 // ============================================================================
 // Types

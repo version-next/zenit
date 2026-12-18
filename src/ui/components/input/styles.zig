@@ -3,7 +3,7 @@
 //! The field frame (border / background per hover, focus, invalid, disabled) is ControlShell's
 //! `.field` tone; this layer adds field geometry overlays, text styles and colors.
 //! Edit logic (cursor/IME/scroll) is not here.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const ConditionalStyle = core.ConditionalStyle;
@@ -98,7 +98,7 @@ pub fn fieldMetrics(t: *const theme.ThemeTokens, size: @import("../control_shell
         .lg => t.tokens.font_size.lg,
     };
     // TODO(token): line_height.body = 1.4 (RYMhT field text).
-    m.line_height = @import("../../ui.zig").arb.px(1.4);
+    m.line_height = @import("../component_ui.zig").arb.px(1.4);
     m.padding_y = (h - m.lineHeightPx()) / 2;
     m.padding_h = switch (size) {
         .xs => t.tokens.space.space150,
@@ -128,23 +128,22 @@ pub fn editableChrome(t: *const theme.ThemeTokens) ConditionalStyle {
 /// The field frame's border width. ControlShell(.field) draws it as an overlay (1px in every
 /// state, control_shell/styles.yss `field`), so it takes no layout space; a caller's
 /// `field_style` may change it.
-pub fn fieldBorderWidth(field: core.StyleOverride) f32 {
+pub fn fieldBorderWidth(field: core.BoxStyle) f32 {
     return @max(@as(f32, 0), field.border_width orelse 1);
 }
 
 /// Input's frame on its ControlShell (overlay): field geometry the shell's size recipe does not
-/// own. Regular Input sinks its horizontal padding into the editable surface (same layer as the
-/// overflow fade); embedded Input only flexes (the compound control draws the frame). The surface
-/// still stops at the overlay border: its clip and overflow fade must not paint over the frame.
+/// own. The frame owns the inline padding; the editable surface is its content box (text clip
+/// and overflow fade at its edges). Embedded Input only flexes (the compound control draws the
+/// frame and its padding).
 pub const Frame = struct {
     size: @import("../control_shell/mod.zig").ControlSize,
     width: ?f32,
     raised: bool,
-    inline_padding: bool,
     embedded: bool,
     /// Caller's field overrides (`InputProps.field_style`), over the geometry and every frame
     /// state.
-    field: core.StyleOverride = .{},
+    field: core.BoxStyle = .{},
 };
 
 pub fn frame(f: Frame, t: *const theme.ThemeTokens) core.BoxStyle {
@@ -162,10 +161,7 @@ fn frameGeometry(f: Frame, t: *const theme.ThemeTokens) core.BoxStyle {
         .align_self = if (f.width == null) .stretch else null,
         .corner_radius = m.radius,
         .shadow = if (f.raised) t.tokens.shadow.xs else null,
-        .padding = if (f.inline_padding)
-            .{ .top = m.padding_y, .right = fieldBorderWidth(f.field), .bottom = m.padding_y, .left = fieldBorderWidth(f.field) }
-        else
-            core.Padding.symmetric(m.padding_y, m.padding_h),
+        .padding = core.Padding.symmetric(m.padding_y, m.padding_h),
     };
 }
 
@@ -195,7 +191,7 @@ pub fn textareaFrame(f: TextareaFrame, t: *const theme.ThemeTokens) core.BoxStyl
         .padding = core.Padding.all(0),
         .align_items = .stretch,
         .corner_radius = f.radius,
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .hit_shape = .{ .rounded_rect = f.radius },
         .clip_shape = .{ .rounded_rect = f.radius },
         .hit_roles = .{ .pointer = true, .scroll = true, .inspect = true },
@@ -203,7 +199,7 @@ pub fn textareaFrame(f: TextareaFrame, t: *const theme.ThemeTokens) core.BoxStyl
 }
 
 /// RYMhT: a focused textarea draws a 1.5px frame; an invalid one keeps the 1px danger frame.
-pub const textarea_focus = @import("../../css.zig").css(.{ ._focus = .{ .border_overlay = true, .border_width = 1.5 }, ._invalid = .{ .border_overlay = true, .border_width = 1 } });
+pub const textarea_focus = @import("core").internal.css.css(.{ ._focus = .{ .border_overlay = true, .border_width = 1.5 }, ._invalid = .{ .border_overlay = true, .border_width = 1 } });
 
 pub const TextareaMetrics = struct {
     font_size: f32,
@@ -233,3 +229,63 @@ pub fn textareaMetrics(t: *const theme.ThemeTokens, size: ?@import("../control_s
         }) + (count - 2) * line else 100 + (count - 4) * line,
     };
 }
+
+// ── Theme-following text styles (`ui.view.styleBy`: re-evaluated on `Cx.setTheme`) ──
+// A literal style built from the mount-time tokens keeps the old theme's colors after a theme
+// publication; these take the tokens at apply time instead.
+
+/// Constant argument of the theme-following styles that depend on nothing but the tokens.
+pub const Themed = struct {};
+
+pub fn labelText(_: Themed, t: *const theme.ThemeTokens) core.TextStyle {
+    return labelTextStyle(t);
+}
+
+pub fn requiredMark(_: Themed, t: *const theme.ThemeTokens) core.TextStyle {
+    return requiredMarkStyle(t);
+}
+
+/// Helper / error line: follows the invalid state as well as the theme.
+pub fn helperText(has_error: bool, t: *const theme.ThemeTokens) core.TextStyle {
+    return helperTextStyle(t, has_error);
+}
+
+pub fn appendText(input_font_size: f32, t: *const theme.ThemeTokens) core.TextStyle {
+    return appendTextStyle(t, input_font_size);
+}
+
+/// Compound textarea frame (a `header` / `footer` slot was passed): the field tone (ControlShell
+/// Tone `.field`, states from the frame) on a column with radius panel; children clip to it.
+pub fn textareaCompoundFrame(width: ?f32, t: *const theme.ThemeTokens) core.BoxStyle {
+    const radius = t.tokens.radius.panel;
+    return .{
+        .direction = .column,
+        .width = if (width) |w| .{ .px = w } else .{ .grow = .{} },
+        .height = .{ .fit = .{} },
+        .corner_radius = radius,
+        .overflow = .hidden,
+        .clip_shape = .{ .rounded_rect = radius },
+        .hit_shape = .{ .rounded_rect = radius },
+        .flex_shrink = 0,
+    };
+}
+
+/// Header row of the compound field: attachment chips, wrapping, 8 8 0 8, 6 apart.
+pub const textarea_header_row = @import("core").internal.css.css(.{
+    .direction = .row,
+    .flex_wrap = .wrap,
+    .width = .fill,
+    .align_items = .center,
+    .gap = 6,
+    .padding = .{ .top = 8, .right = 8, .bottom = 0, .left = 8 },
+});
+
+/// Footer row of the compound field: a 36-high tool row, 0 6, 2 apart.
+pub const textarea_footer_row = @import("core").internal.css.css(.{
+    .direction = .row,
+    .width = .fill,
+    .height = 36,
+    .align_items = .center,
+    .gap = 2,
+    .padding = .{ .x = 6 },
+});

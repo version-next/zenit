@@ -70,22 +70,56 @@ pub fn css(comptime spec: anytype) if (preview_enabled and isCss(@TypeOf(spec)))
 }
 
 pub fn Css(comptime spec_value: anytype) type {
-    return CssImpl(spec_value, null, false);
+    return CssImpl(spec_value, null, null, false);
 }
 
 const preview_enabled = @import("zenit_environment").dev_preview;
 const reload = if (preview_enabled) @import("style_reload.zig") else struct {};
 const PreviewDescriptor = struct { path: []const u8, name: []const u8, source: []const u8 };
 
+pub const YssSourceMeta = struct {
+    file: []const u8,
+    name: []const u8,
+    line: u32,
+};
+
+fn findYssRuleLine(comptime source: []const u8, comptime name: []const u8) u32 {
+    @setEvalBranchQuota(200_000);
+    var line_no: u32 = 1;
+    var i: usize = 0;
+    while (i < source.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, source, i, '\n') orelse source.len;
+        const trimmed = std.mem.trimStart(u8, source[i..line_end], " \t\r");
+        const rest = if (std.mem.startsWith(u8, trimmed, "style "))
+            std.mem.trimStart(u8, trimmed["style ".len..], " \t")
+        else if (std.mem.startsWith(u8, trimmed, "recipe "))
+            std.mem.trimStart(u8, trimmed["recipe ".len..], " \t")
+        else if (std.mem.startsWith(u8, trimmed, "pub "))
+            std.mem.trimStart(u8, trimmed["pub ".len..], " \t")
+        else
+            trimmed;
+        if (std.mem.startsWith(u8, rest, name)) {
+            const after = rest[name.len..];
+            if (after.len == 0 or after[0] == ' ' or after[0] == '\t' or after[0] == '{' or after[0] == '(' or after[0] == ':') {
+                return line_no;
+            }
+        }
+        i = if (line_end < source.len) line_end + 1 else source.len;
+        line_no += 1;
+    }
+    return 1;
+}
+
 /// Generated YSS keeps its compiled type shell; only value resolution changes in preview.
-pub fn previewCss(comptime path: []const u8, comptime name: []const u8, comptime source: []const u8, comptime spec_value: anytype) CssImpl(specOf(spec_value), if (preview_enabled) .{ .path = path, .name = name, .source = source } else null, false) {
+pub fn previewCss(comptime path: []const u8, comptime name: []const u8, comptime source: []const u8, comptime spec_value: anytype) CssImpl(specOf(spec_value), if (preview_enabled) .{ .path = path, .name = name, .source = source } else null, .{ .file = path, .name = name, .line = findYssRuleLine(source, name) }, false) {
     return .{};
 }
 
-fn CssImpl(comptime spec_value: anytype, comptime descriptor: ?PreviewDescriptor, comptime box_projection: bool) type {
+fn CssImpl(comptime spec_value: anytype, comptime descriptor: ?PreviewDescriptor, comptime yss_meta: ?YssSourceMeta, comptime box_projection: bool) type {
     comptime if (specError(@TypeOf(spec_value), true)) |msg| @compileError("ui.css: " ++ msg);
     return struct {
         pub const zenit_style_part = .css;
+        pub const yss_source: ?YssSourceMeta = yss_meta;
         pub const spec = spec_value;
         pub const preview_id = if (descriptor) |d| d.path ++ ":" ++ d.name ++ ":root" else null;
         pub const preview_compiled = if (descriptor != null) Css(spec_value) else @This();
@@ -154,12 +188,12 @@ fn CssImpl(comptime spec_value: anytype, comptime descriptor: ?PreviewDescriptor
         }
 
         /// Box part when used on `<text>` (only box fields); null if no box fields
-        pub const box_part: ?type = if (hasBoxOnlyFields(@TypeOf(spec_value))) CssImpl(boxSpec(spec_value), descriptor, true) else null;
+        pub const box_part: ?type = if (hasBoxOnlyFields(@TypeOf(spec_value))) CssImpl(boxSpec(spec_value), descriptor, yss_meta, true) else null;
     };
 }
 
 /// css value or style literal -> literal itself (cva's layers accept both forms).
-fn specOf(comptime x: anytype) SpecType(@TypeOf(x)) {
+pub fn specOf(comptime x: anytype) SpecType(@TypeOf(x)) {
     if (comptime isCss(@TypeOf(x))) return @TypeOf(x).spec;
     return x;
 }
@@ -383,7 +417,7 @@ fn applyRecipe(out: anytype, comptime config: anytype, comptime slot: ?[]const u
     }
 }
 
-fn boxName(comptime name: []const u8) []const u8 {
+pub fn boxName(comptime name: []const u8) []const u8 {
     const n = if (std.mem.eql(u8, name, "color")) "text_color" else name;
     if (!@hasField(BoxStyle, n)) @compileError("ui.css: a box style has no field ." ++ name ++ suggest(BoxStyle, name));
     return n;
@@ -413,6 +447,8 @@ pub fn catOf(comptime name: []const u8) Category {
     if (eql(u8, name, "opacity")) return .opacity;
     if (eql(u8, name, "typography")) return .typography;
     if (eql(u8, name, "width") or eql(u8, name, "height") or eql(u8, name, "min_width") or eql(u8, name, "max_width") or eql(u8, name, "min_height") or eql(u8, name, "max_height")) return .size;
+    // Offsets measured in the same units as sizes (a switch thumb's travel: `switch-travel`).
+    if (eql(u8, name, "translate_x") or eql(u8, name, "translate_y")) return .size;
     return .none;
 }
 
@@ -431,7 +467,7 @@ fn subCat(comptime Parent: type, comptime name: []const u8) Category {
     return .none;
 }
 
-fn resolveInto(comptime Target: type, comptime cat: Category, v: anytype, t: *const ThemeTokens) Target {
+pub fn resolveInto(comptime Target: type, comptime cat: Category, v: anytype, t: *const ThemeTokens) Target {
     const V = @TypeOf(v);
     if (comptime isOrElse(V)) {
         if (v.value) |x| return resolveInto(Target, cat, x, t);
@@ -469,6 +505,17 @@ fn resolveInto(comptime Target: type, comptime cat: Category, v: anytype, t: *co
         var layers: [n]core.Shadow = undefined;
         inline for (@import("zenit_reflection").fields(V), 0..) |f, i| layers[i] = resolveInto(core.Shadow, .shadow, @field(v, f.name), t);
         return core.ShadowList.of(&layers);
+    }
+    // Gradient endpoints are colors (tokens, mixes, literals); `from` / `to` have no defaults, so
+    // the generic struct path below does not take it.
+    if (comptime Target == core.Gradient and @typeInfo(V) == .@"struct" and !@typeInfo(V).@"struct".is_tuple) {
+        comptime for (@import("zenit_reflection").fields(V)) |f| {
+            if (!@hasField(core.Gradient, f.name)) @compileError("ui.css: Gradient has no field ." ++ f.name ++ suggest(core.Gradient, f.name));
+        };
+        if (comptime !@hasField(V, "from") or !@hasField(V, "to")) @compileError("ui.css: a gradient needs .from and .to");
+        var out: core.Gradient = .{ .from = resolveInto(Color, .color, v.from, t), .to = resolveInto(Color, .color, v.to, t) };
+        if (@hasField(V, "direction")) out.direction = v.direction;
+        return out;
     }
     if (comptime isNumber(V)) {
         if (Target == Sizing) return .{ .px = v };
@@ -711,7 +758,7 @@ fn mixOperand(x: anytype, t: *const ThemeTokens) Color {
     return theme.resolve(.color, x, t);
 }
 
-fn refCategory(comptime T: type) ?sv.Category {
+pub fn refCategory(comptime T: type) ?sv.Category {
     if (@typeInfo(T) != .@"enum") return null;
     inline for (@import("zenit_reflection").fields(sv.Category)) |f| {
         const category = @field(sv.Category, f.name);
@@ -773,7 +820,7 @@ fn SplitSpec(comptime S: type, comptime want_box: bool) type {
     return @import("zenit_reflection").Struct(fields);
 }
 
-fn isMetaKey(comptime name: []const u8) bool {
+pub fn isMetaKey(comptime name: []const u8) bool {
     return std.mem.eql(u8, name, "transition");
 }
 
@@ -784,7 +831,7 @@ pub fn transitionsOf(comptime spec: anytype) []const recipe_mod.TransitionEntry 
     return &entries;
 }
 
-fn isConditionKey(comptime name: []const u8) bool {
+pub fn isConditionKey(comptime name: []const u8) bool {
     return name.len > 0 and name[0] == '_';
 }
 
@@ -955,14 +1002,14 @@ fn editDistance(comptime a: []const u8, comptime b: []const u8) usize {
 /// - `of(.{ .dim = value or reactive source })`: a style part to put in `.style`; the value may
 ///   be an enum literal, any enum with the same option names, or a reactive source of those.
 pub fn cva(comptime config: anytype) type {
-    return CvaImpl(config, null);
+    return CvaImpl(config, null, null);
 }
 
 pub fn previewCva(comptime path: []const u8, comptime name: []const u8, comptime source: []const u8, comptime config: anytype) type {
-    return CvaImpl(config, if (preview_enabled) .{ .path = path, .name = name, .source = source } else null);
+    return CvaImpl(config, if (preview_enabled) .{ .path = path, .name = name, .source = source } else null, .{ .file = path, .name = name, .line = findYssRuleLine(source, name) });
 }
 
-fn CvaImpl(comptime config: anytype, comptime descriptor: ?PreviewDescriptor) type {
+fn CvaImpl(comptime config: anytype, comptime descriptor: ?PreviewDescriptor, comptime yss_meta: ?YssSourceMeta) type {
     @setEvalBranchQuota(200_000);
     const C = @TypeOf(config);
     comptime {
@@ -1028,6 +1075,8 @@ fn CvaImpl(comptime config: anytype, comptime descriptor: ?PreviewDescriptor) ty
     return struct {
         const Recipe = @This();
         pub const preview_id = if (descriptor) |d| d.path ++ ":" ++ d.name ++ ":root" else null;
+        /// Recipe source for build-time exporters (web CSS); never read at runtime.
+        pub const zenit_recipe_config = config;
         pub const preview_compiled = if (descriptor != null) cva(config) else @This();
         pub const Variants = VariantsT;
         pub const has_hover = any_hover;
@@ -1083,6 +1132,7 @@ fn CvaImpl(comptime config: anytype, comptime descriptor: ?PreviewDescriptor) ty
             return struct {
                 args: Args,
                 pub const zenit_style_part = .cva;
+                pub const yss_source: ?YssSourceMeta = yss_meta;
                 pub const R = Recipe;
 
                 /// Runtime per-state layers merged onto the recipe's before the node's state
@@ -1102,6 +1152,7 @@ fn CvaImpl(comptime config: anytype, comptime descriptor: ?PreviewDescriptor) ty
                 args: Args,
                 layers: Layers,
                 pub const zenit_style_part = .cva;
+                pub const yss_source: ?YssSourceMeta = yss_meta;
                 pub const R = Recipe;
             };
         }

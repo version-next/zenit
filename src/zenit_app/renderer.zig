@@ -27,6 +27,8 @@ const gpu = @import("gpu");
 const render = @import("render");
 const render_pacing = @import("render_pacing.zig");
 const caret_plan = @import("caret_patch_plan.zig");
+const glass_encoded_set = @import("glass_encoded_set.zig");
+pub const CaretTestFringe = enum { off, bounded, unbounded };
 const sprite_host = @import("sprite_host.zig");
 const caret_sprite = @import("caret_sprite.zig");
 const cpu_patch = @import("cpu_patch.zig");
@@ -37,7 +39,7 @@ extern fn macos_caret_patch_target(*anyopaque, c_uint, *[4]u32) ?*anyopaque;
 const frame_testing_enabled = @import("builtin").is_test or @import("build_options").test_mode;
 extern fn macos_caret_patch_command_succeeded(*anyopaque) c_int;
 extern fn macos_caret_patch_composite(*anyopaque, [*]u8, u32, u32, f32) c_int;
-extern fn macos_caret_patch_encode(*anyopaque, *anyopaque, *anyopaque, [*]const [4]f32, usize, f32) c_int;
+extern fn macos_caret_patch_encode(*anyopaque, *anyopaque, *anyopaque, [*]const [4]f32, usize, f32, c_int) c_int;
 extern fn macos_caret_patch_show(*anyopaque, c_int) void;
 extern fn macos_caret_patch_clear(*anyopaque) void;
 const engine_diagnostics_enabled = frame_testing_enabled or (@hasDecl(@import("build_options"), "engine_diagnostics") and @import("build_options").engine_diagnostics);
@@ -63,7 +65,8 @@ fn hashNativeHeaderSubtree(hash: *std.hash.Wyhash, node: anytype) void {
     const stamp = [_]u64{ node.element_id_raw, caches.versions.content, caches.versions.composite, caches.text_hash.content_hash, caches.text_hash.spans_hash };
     hash.update(std.mem.asBytes(&stamp));
     const rect = node.rectFromWorldOrFallback();
-    const geometry = [_]f32{ rect.x, rect.y, rect.w, rect.h };
+    // Translate too: a translate-only move bumps no version (node_dirty.markOwnTranslationDirty).
+    const geometry = [_]f32{ rect.x, rect.y, rect.w, rect.h, node.style.translate_x, node.style.translate_y };
     hash.update(std.mem.asBytes(&geometry));
     for (node.children.items) |child| hashNativeHeaderSubtree(hash, child);
 }
@@ -89,7 +92,7 @@ extern fn metal_glass_clock_trace_frame(buffer: *anyopaque, drawable: *anyopaque
 fn measureWidthAsDrawn(ctx: *anyopaque, text: []const u8, font: *render.Font, props: TextFontProps) ?f32 {
     const text_renderer: *TextRenderer = @ptrCast(@alignCast(ctx));
     var fixed_advance: f32 = 0;
-    if (props.use_monospace and props.monospace_char_width > 0) {
+    if (props.monospace_char_width > 0) {
         var all_ascii = true;
         for (text) |byte| {
             if (byte >= 0x80) {
@@ -390,6 +393,18 @@ pub const PresentSizeProbe = struct {
     live_pixels: *const fn (ctx: *anyopaque) [2]u32,
 };
 
+/// Renderer-side half of a custom GPU layer (backend types stay inside the
+/// renderer and the layer implementation; the public API never sees them).
+pub const GpuLayerHook = struct {
+    ctx: *anyopaque,
+    /// Encode this layer's offscreen pass(es) when it is dirty. Runs before the
+    /// main UI pass, after layout, on the frame's own command encoder.
+    encode: *const fn (ctx: *anyopaque, encoder: *gpu.Backend.CommandEncoder, scale: f32) void,
+    /// The GPU has the frame's command buffer (retain it to track completion).
+    /// Not `accepted`: submission failed after that, the frame may never show.
+    submitted: *const fn (ctx: *anyopaque, cmd: *const gpu.Backend.CommandBuffer, accepted: bool) void,
+};
+
 pub const AppRenderer = struct {
     allocator: std.mem.Allocator,
 
@@ -411,6 +426,11 @@ pub const AppRenderer = struct {
     config: Config,
     io: std.Io,
     visual_quality: render.visual_quality.Quality = .full,
+
+    /// Custom GPU layers (see gpu_layer/). Each encodes its own offscreen pass
+    /// into the frame's command buffer before the main UI pass, then learns the
+    /// submitted command buffer so it can retire the data slots it read.
+    gpu_layers: std.ArrayListUnmanaged(GpuLayerHook) = .empty,
 
     // Frame stats.
     frame_count: u64 = 0,
@@ -477,6 +497,11 @@ pub const AppRenderer = struct {
     /// Public encoders can submit outside our FrameSync. Once one escapes,
     /// keep the pool's conservative frame quarantine for this renderer.
     has_external_encoder: bool = false,
+    /// Storage for frameWithPresentation's encoder, allocated on the first frame and reused.
+    /// The encoder is ~200 KB: as a local it made frameWithPresentation's stack frame that much
+    /// larger (a ___chkstk_ms probe per page every frame on Windows). Only the main frame path
+    /// uses it; frames never nest.
+    frame_encoder_storage: ?*RenderCommandEncoder = null,
     /// Icon pipeline draw count module-level cumulative; store last frame total for per-frame
     /// delta.
     prev_icon_draw_calls_total: u64 = 0,
@@ -557,6 +582,15 @@ pub const AppRenderer = struct {
     retained_h: u32 = 0,
     retained_valid: bool = false,
     retained_host: bool = false,
+    skip_unchanged_frames: bool = false,
+    retained_target_experiment: bool = false,
+    rect_occlusion_experiment: bool = false,
+    unchanged_frames: u64 = 0,
+    last_frame_unchanged: bool = false,
+    gpu_submissions: u64 = 0,
+    presentation_epoch: u64 = 0,
+    dirty_present_epoch: ?u64 = null,
+    presented_paint: ?PresentedPaint = null,
     /// Frame damage back-off (noteDamageOutcome): frames left without it, and
     /// consecutive frames it did not pay for.
     damage_backoff: u32 = 0,
@@ -573,7 +607,9 @@ pub const AppRenderer = struct {
     caret_background_capture: bool = false,
     /// Latches after bounded failed replacement; only renderer init resets it.
     caret_flip_disabled: bool = false,
-    caret_test_fringe: if (frame_testing_enabled) bool else void = if (frame_testing_enabled) false else {},
+    /// Test-only later draw over the caret's AA fringe: .bounded is a plain highlight (replayed
+    /// above the caret), .unbounded the same highlight without a trusted envelope (rejected).
+    caret_test_fringe: if (frame_testing_enabled) CaretTestFringe else void = if (frame_testing_enabled) .off else {},
     caret_test_scratch_oom: if (frame_testing_enabled) bool else void = if (frame_testing_enabled) false else {},
     caret_test_isolation_unavailable: if (frame_testing_enabled) u8 else void = if (frame_testing_enabled) 0 else {},
     caret_hidden_items: ?[]caret_plan.Item = null,
@@ -622,6 +658,9 @@ pub const AppRenderer = struct {
             .config = config,
             .drawable_depth = .fromEnvironment(),
             .debug_drawables = @import("zenit_environment").flag("ZENIT_DEBUG_DRAWABLES"),
+            .skip_unchanged_frames = performanceOptIn("ZENIT_SKIP_UNCHANGED_FRAME"),
+            .retained_target_experiment = performanceOptIn("ZENIT_METAL_RETAINED_TARGET"),
+            .rect_occlusion_experiment = performanceOptIn("ZENIT_RECT_OCCLUSION"),
             .sdf_renderer = undefined,
             .image_renderer = undefined,
             .icon_renderer = undefined,
@@ -673,7 +712,9 @@ pub const AppRenderer = struct {
     /// Get correctly-bound RenderCommandEncoder (auto-carries fonts + persistent offscreen pool).
     pub fn getEncoder(self: *AppRenderer) RenderCommandEncoder {
         self.has_external_encoder = true;
-        return self.createEncoder();
+        var enc: RenderCommandEncoder = undefined;
+        self.initEncoder(&enc);
+        return enc;
     }
 
     /// Manual submissions are not tracked by frameWithPresentation. The caller
@@ -684,16 +725,18 @@ pub const AppRenderer = struct {
         self.offscreen_pool.maintain(now, gpu_completed);
     }
 
-    fn createEncoder(self: *AppRenderer) RenderCommandEncoder {
+    /// Initialize `enc` in place (the encoder is ~200 KB; see
+    /// RenderCommandEncoder.initWithImageAndIconInPlace).
+    fn initEncoder(self: *AppRenderer, enc: *RenderCommandEncoder) void {
         if (self.idle_storage_volatile) self.setIdleStorageVolatile(false);
-        return self.createEncoderKeepingScratch();
+        self.initEncoderKeepingScratch(enc);
     }
 
     /// Encoder for CPU rasterization: GPU scratch storage stays volatile; only
     /// the glyph atlas the CPU reads (and may extend) is made resident.
-    fn createEncoderKeepingScratch(self: *AppRenderer) RenderCommandEncoder {
+    fn initEncoderKeepingScratch(self: *AppRenderer, enc: *RenderCommandEncoder) void {
         if (self.idle_storage_volatile) self.text_renderer.atlas.setStorageVolatile(false);
-        var enc = RenderCommandEncoder.initWithImageAndIcon(&self.sdf_renderer, &self.text_renderer, &self.image_renderer, &self.icon_renderer, &self.offscreen_pool, &self.persistent_gpu);
+        enc.initWithImageAndIconInPlace(&self.sdf_renderer, &self.text_renderer, &self.image_renderer, &self.icon_renderer, &self.offscreen_pool, &self.persistent_gpu);
         // Once manual submissions escape FrameSync, automatic frames must
         // retain the same conservative aging too. Otherwise mixed use loses
         // both wallclock maintenance and the manual encoder's frame sweeps.
@@ -710,7 +753,6 @@ pub const AppRenderer = struct {
         enc.main_destination_opaque = self.config.clear_color.a == 1;
         enc.visual_quality = self.visual_quality;
         if (self.fonts) |f| enc.setFonts(f);
-        return enc;
     }
 
     /// Set font selector, bind measurement to TextRenderer with stable lifetime. Any font drawn via
@@ -718,7 +760,10 @@ pub const AppRenderer = struct {
     /// missed or
     /// mis-bound to per-frame encoder.
     pub fn setFonts(self: *AppRenderer, fonts: *FontSelector) void {
-        if (self.fonts != fonts) self.frame_damage.invalidate();
+        if (self.fonts != fonts) {
+            self.frame_damage.invalidate();
+            self.invalidatePresentedPaint();
+        }
         if (self.fonts) |previous| {
             if (previous.drawn_width_ctx == @as(*anyopaque, @ptrCast(&self.text_renderer))) {
                 previous.setDrawnWidthSource(null, null);
@@ -735,6 +780,7 @@ pub const AppRenderer = struct {
         const quality = if ((comptime gpu.is_direct3d) and self.persistent_gpu.blur_pipeline_failed) .basic else render.visual_quality.resolve(requested, if (comptime gpu.is_direct3d) self.device.isSoftware() else false);
         if (self.visual_quality == quality) return;
         self.visual_quality = quality;
+        self.invalidatePresentedPaint();
         self.frame_damage.invalidate();
         self.background_damage.invalidate();
         self.background_valid = false;
@@ -1041,6 +1087,79 @@ pub const AppRenderer = struct {
         return h.final();
     }
 
+    const PresentedPaint = struct {
+        digest: u64,
+        error_count: u64,
+        confirmed: bool = false,
+    };
+
+    pub fn invalidatePresentedPaint(self: *AppRenderer) void {
+        self.presentation_epoch +%= 1;
+        self.presented_paint = null;
+    }
+
+    fn commandErrorCount() u64 {
+        return if (comptime @hasDecl(gpu.Backend.CommandBuffer, "error_count"))
+            gpu.Backend.CommandBuffer.error_count.load(.monotonic)
+        else
+            0;
+    }
+
+    /// The presentation proof survives dropping render caches, but never an
+    /// unconfirmed or failed command. This does not retain a drawable.
+    fn confirmPresentedPaint(self: *AppRenderer) void {
+        const paint = if (self.presented_paint) |*value| value else return;
+        if (paint.error_count != commandErrorCount()) {
+            self.presented_paint = null;
+            return;
+        }
+        if (paint.confirmed) return;
+        const previous = if (self.prev_frame_cmd_buffer) |*cmd| cmd else return;
+        if (!previous.isCompleted()) return;
+        if (comptime @hasDecl(gpu.Backend.CommandBuffer, "completedSuccessfully")) {
+            if (!previous.completedSuccessfully()) {
+                self.presented_paint = null;
+                return;
+            }
+        }
+        paint.confirmed = true;
+    }
+
+    fn unchangedPaintDigest(self: *const AppRenderer, cx: anytype, viewport: [3]f32) ?u64 {
+        if (!self.skip_unchanged_frames or cx.root == null or
+            self.has_external_encoder or self.text_renderer.font_ranges_provider != null or
+            self.pending_screenshot_path != null or self.recording_active or self.caret_patch_capture or
+            self.caret_background_capture or self.acquire_fault_hook != null or self.developer_empty_frames or
+            cx.test_force_frames or cx.test_frame_step_ms != null or cx.virtual_cursor.visible or
+            cx.bulk_quads.items.len != 0) return null;
+        if (comptime cpu_patch.supported) {
+            if (self.cpu_patch.force_gpu or self.cpu_patch.shown != 0) return null;
+        }
+        if (comptime caret_sprite.supported) {
+            if (self.caret_sprite.active or self.caret_sprite.capture != .none) return null;
+        }
+        if (comptime sprite_host.supported) {
+            if (self.sprite_host.shown != 0 or self.sprite_host.leaving or
+                cx.sprites.placements.items.len != 0 or cx.sprites.host_building != 0) return null;
+        }
+        for (cx.layer_tree.layers.items) |layer| {
+            if (layer.alive and layer.needs_repaint and layer.composited != null) return null;
+        }
+
+        // The resource key includes clear RGBA, even for transparent drawables.
+        var hash = std.hash.Wyhash.init(self.frameResourceKey());
+        hash.update(std.mem.asBytes(&viewport));
+        hash.update(std.mem.asBytes(&self.visual_quality));
+        for (cx.lowerForEncoderPaintTable()) |item| {
+            // An image handle can keep its identity while its pixels change.
+            if ((item.kind == .image and item.icon_rep_ptr == null) or
+                (item.noise_mode == 2 and item.noise_intensity > 0)) return null;
+            const digest = render.PaintFingerprint.itemDigest(item);
+            hash.update(std.mem.asBytes(&digest));
+        }
+        return hash.final();
+    }
+
     pub fn clearCaretPreparation(self: *AppRenderer) void {
         if (self.caret_hidden_items) |items| self.allocator.free(items);
         self.caret_hidden_items = null;
@@ -1096,14 +1215,17 @@ pub const AppRenderer = struct {
                     .push_clip, .pop_clip, .end_opacity_layer, .end_blur_layer, .end_rounded_clip => false,
                     else => true,
                 } else it.kind != .none,
-                // Damage bounds do not cover transformed primitives or icon
-                // representations whose paths may escape geom. No trusted local
-                // envelope means later painting must conservatively reject.
+                // Damage bounds do not cover transformed primitives. No trusted local
+                // envelope means later painting must conservatively reject. An icon is
+                // bounded: its representation is rasterized into a mask of the icon's own
+                // size and drawn as one quad (pixel-snapped, or rotated about its centre),
+                // both inside its damage bounds.
                 .unbounded = (composite and render.PaintFingerprint.nestedCompositeBounds(it) == null) or
-                    (!control and (it.use_draw_transform or it.icon_rep_ptr != null)) or
+                    (!control and it.use_draw_transform) or
                     (control and !composite and it.control_kind != .push_clip and it.control_kind != .pop_clip and
                         it.control_kind != .end_opacity_layer and it.control_kind != .end_blur_layer and it.control_kind != .end_rounded_clip),
                 .clip = control and (it.control_kind == .push_clip or it.control_kind == .pop_clip),
+                .encloses = control and (it.control_kind == .begin_opacity_layer or it.control_kind == .begin_rounded_clip),
                 .clip_delta = if (!control) 0 else switch (it.control_kind) {
                     .push_clip => 1,
                     .pop_clip => -1,
@@ -1127,6 +1249,7 @@ pub const AppRenderer = struct {
 
     fn renderCaretTargets(self: *AppRenderer, cx: anytype, scale: f32) !void {
         if (comptime gpu.backend_kind != .metal) return error.CaretPatchUnavailable;
+        const is_opaque = self.config.clear_color.a == 1;
         const commands = cx.lowerForEncoderPaintTable();
         const visible = try self.caretItemsAt(commands, scale);
         defer self.allocator.free(visible);
@@ -1140,24 +1263,37 @@ pub const AppRenderer = struct {
             // outset, quad alignment and clipping at fractional backing scales.
             for (rect, &patches[index]) |v, *out| out.* = @as(f32, @floatFromInt(v)) / scale;
         }
-        const selected = try caret_plan.select(self.allocator, self.caret_hidden_items orelse return error.CaretPatchUnavailable, visible, cx.caret_rects[0..cx.caret_rect_count], patches[0..count]);
-        defer self.allocator.free(selected);
-        var isolated = false;
-        for (0..count) |index| {
+        const replay = try caret_plan.plan(self.allocator, self.caret_hidden_items orelse return error.CaretPatchUnavailable, visible, cx.caret_rects[0..cx.caret_rect_count], patches[0..count]);
+        defer replay.deinit(self.allocator);
+        const selected = replay.selected;
+        // Later draws reach a patch above the caret (e.g. a floating capsule's shadow over the
+        // first line). Drawing them again over the hidden crop would composite a translucent
+        // one twice wherever the caret does not cover; the crop must be the visible scene's
+        // own pixels, every draw in its order. Render that scene once, off screen.
+        var isolated = replay.occluders != 0;
+        if (!isolated) for (0..count) |index| {
             var rect: [4]u32 = undefined;
             const raw = macos_caret_patch_target(@ptrCast(self.surface.layer), @intCast(index), &rect) orelse return error.CaretPatchUnavailable;
             const target: gpu.Backend.Texture = .{ .raw = @ptrCast(@alignCast(raw)), .format = gpu.color_format, .size = .{ .width = rect[2], .height = rect[3] }, .mip_level_count = 1, .dimension = .@"2d", .memory = .host_upload };
             try self.frame_sync.waitForNextFrame();
             var slot_owned = true;
             errdefer if (slot_owned) self.frame_sync.signal();
-            var enc = self.createEncoder();
+            var enc: RenderCommandEncoder = undefined;
+            self.initEncoder(&enc);
             defer enc.deinit();
             enc.beginFrame(self.pool_viewport[0], self.pool_viewport[1], scale);
             var command_encoder = try gpu.Backend.CommandEncoder.init(self.queue);
             errdefer command_encoder.deinit();
             var view = target.binding().createView();
             defer view.destroy();
-            var pass = try command_encoder.beginRenderPass(.{ .color_attachments = &.{.{ .view = view, .load_op = .load, .store_op = .store }} });
+            // Transparent patches store premultiplied caret ink over zero.
+            // Core Animation blends that ink over the hidden drawable.
+            var pass = try command_encoder.beginRenderPass(.{ .color_attachments = &.{.{
+                .view = view,
+                .load_op = if (is_opaque) .load else .clear,
+                .store_op = .store,
+                .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+            }} });
             enc.gpu_command_encoder = &command_encoder;
             enc.main_render_target = target.binding();
             enc.render_pass = &pass;
@@ -1192,8 +1328,11 @@ pub const AppRenderer = struct {
                 isolated = true;
                 break;
             }
+        };
+        if (isolated) {
+            if (!is_opaque) return error.CaretPatchUnavailable;
+            self.renderCaretSceneTargets(commands, scale, count) catch return error.CaretPatchUnavailable;
         }
-        if (isolated) self.renderCaretSceneTargets(commands, scale, count) catch return error.CaretPatchUnavailable;
         self.caret_patch_ready = true;
         if (self.pending_screenshot_path) |path| {
             macos_caret_patch_show(@ptrCast(self.surface.layer), 1);
@@ -1223,7 +1362,8 @@ pub const AppRenderer = struct {
         try self.frame_sync.waitForNextFrame();
         var slot_owned = true;
         errdefer if (slot_owned) self.frame_sync.signal();
-        var enc = self.createEncoder();
+        var enc: RenderCommandEncoder = undefined;
+        self.initEncoder(&enc);
         defer enc.deinit();
         enc.beginFrame(self.pool_viewport[0], self.pool_viewport[1], scale);
         enc.setDrawableExtent(extent.width, extent.height);
@@ -1281,10 +1421,26 @@ pub const AppRenderer = struct {
         return self.frameWithPresentation(cx, viewport_width, viewport_height, scale, null);
     }
 
+    /// Input-to-present tracing. With the glass-clock trace
+    /// on (the same switch as the frame records), an input handled now writes a record with its
+    /// host time and the frame count so far; the first frame submitted after it and that frame's
+    /// `presented` record close the measurement (tools/input_latency.ts). The OS queue time
+    /// before the app handles the event is not included: events carry no native timestamp.
+    pub fn traceInput(self: *const AppRenderer, input: []const u8, window_id: u64) void {
+        if (comptime gpu.backend_kind != .metal) return;
+        if (!metal_glass_clock_trace_enabled()) return;
+        var buf: [192]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "{{\"kind\":\"input\",\"input\":\"{s}\",\"window\":{d},\"after_frame\":{d},\"host_time\":{d:.9}}}", .{ input, window_id, self.frame_count, metal_glass_clock_trace_host_time() }) catch return;
+        metal_glass_clock_trace_line(line.ptr, line.len);
+    }
+
     pub fn frameWithPresentation(self: *AppRenderer, cx: anytype, viewport_width: f32, viewport_height: f32, scale: f32, presentation_sample: anytype) !void {
         self.last_frame_presented = false;
+        self.last_frame_unchanged = false;
+        errdefer self.invalidatePresentedPaint();
         if (comptime gpu.is_direct3d) {
             if (try self.text_renderer.updateWindowTextParameters(self.surface.hwnd)) {
+                self.invalidatePresentedPaint();
                 self.frame_damage.invalidate();
                 self.background_damage.invalidate();
                 self.background_valid = false;
@@ -1308,7 +1464,7 @@ pub const AppRenderer = struct {
         self.pool_viewport = viewport;
         var tc: CpuStamps = .{ .on = perfTraceEnabled(), .io = cx.io };
         tc.start = tc.now();
-        _ = self.pollBackdropLuminance(cx);
+        const luminance_changed = self.pollBackdropLuminance(cx);
         tc.poll = tc.now();
         // Permanent optional-pipeline failure downgrades this renderer once. Essential GPU errors
         // still
@@ -1366,6 +1522,10 @@ pub const AppRenderer = struct {
                 .total_frame_us = elapsed,
             });
             cx.frame_perf.pushFrameTotalUs(elapsed);
+            // The same frame set as the timing history: presented frames only, after encode
+            // (render-time shaping included); idle skips, failed frames and the harness's
+            // unpresented flushes leave their work to the next presented frame.
+            cx.work_counters.commit();
         };
         errdefer {
             self.frame_damage.invalidate();
@@ -1447,14 +1607,17 @@ pub const AppRenderer = struct {
         if (comptime @hasField(@TypeOf(cx.*), "sprites")) sprite_host.sync(self, cx);
         tc.sprites = tc.now();
         if (comptime frame_testing_enabled) {
-            if (self.caret_test_fringe and cx.caret_rect_count > 0) {
+            if (self.caret_test_fringe != .off and cx.caret_rect_count > 0) {
                 const r = cx.caret_rects[0];
                 // A later selection/highlight covers just the AA fringe,
                 // strictly outside the tight caret geometry (one backing px).
+                // .unbounded draws it through an (identity) draw transform: same pixels, no
+                // trusted envelope.
                 try cx.lowering.main_paint.append(cx.allocator, .{
                     .kind = .rect,
                     .geom = .{ .x = r[0] - 1 / scale, .y = r[1], .w = 1 / scale, .h = r[3] },
                     .color = .{ .r = 179, .g = 51, .b = 204, .a = 255 },
+                    .use_draw_transform = self.caret_test_fringe == .unbounded,
                 });
             }
         }
@@ -1471,10 +1634,28 @@ pub const AppRenderer = struct {
             self.caret_hidden_items = try self.caretItemsAt(cx.lowerForEncoderPaintTable(), scale);
         }
 
+        const paint_digest = if (luminance_changed) null else self.unchangedPaintDigest(cx, viewport);
+        self.confirmPresentedPaint();
+        if (self.presented_paint) |previous| {
+            if (previous.confirmed and paint_digest == previous.digest) {
+                if (acquired_slot) self.frame_sync.signal();
+                self.retireCompletedPresentation();
+                self.unchanged_frames +%= 1;
+                self.last_frame_unchanged = true;
+                if (@import("zenit_environment").flag("ZENIT_DEBUG_UNCHANGED_FRAME"))
+                    std.debug.print("[unchanged-frame] window={d} skipped={d} submitted={d}\n", .{ cx.window_id, self.unchanged_frames, self.gpu_submissions });
+                return;
+            }
+        }
+        self.presented_paint = null;
+        const paint_epoch = self.presentation_epoch;
+        const paint_error_count = commandErrorCount();
+
         var cpu_patch_us: u64 = 0;
         if (comptime cpu_patch.supported) {
             const patch_start = @import("zenit_time").Instant.now(cx.io) catch null;
             if (cpu_patch.tryPresent(self, cx, viewport_width, viewport_height, scale) == .presented) {
+                self.invalidatePresentedPaint();
                 self.last_frame_presented = true;
                 self.frame_count += 1;
                 if (tc.on) {
@@ -1542,7 +1723,12 @@ pub const AppRenderer = struct {
                 }
             }
         };
-        var enc = self.createEncoder();
+        const enc = self.frame_encoder_storage orelse blk: {
+            const storage = try self.allocator.create(RenderCommandEncoder);
+            self.frame_encoder_storage = storage;
+            break :blk storage;
+        };
+        self.initEncoder(enc);
         defer enc.deinit();
         enc.beginFrame(viewport_width, viewport_height, scale);
         const tc_prewarm_start = tc.now();
@@ -1633,6 +1819,7 @@ pub const AppRenderer = struct {
                 acquired_slot = false;
                 surface_texture.preparePresent(&command);
                 if (comptime gpu.is_direct3d) try command.submitChecked() else command.submit();
+                self.gpu_submissions +%= 1;
                 submitted = true;
                 surface_texture.presentAfterSubmit(&command);
                 self.last_frame_presented = true;
@@ -1662,8 +1849,14 @@ pub const AppRenderer = struct {
         // Backing off (see noteDamageOutcome): no damage and no copy, except on
         // the last frame, whose copy lets the next one try again.
         const damage_ready = if (effect_damage) self.advanceDamageBackoff() else true;
+        const native_dirty_present = if (comptime @hasField(gpu.Backend.Surface, "supports_dirty_present"))
+            self.surface.supports_dirty_present and !self.retain_present_copy and
+                self.pending_screenshot_path == null and !self.recording_active and
+                !self.desktop_capture_stamp and self.caret_sprite.capture == .none
+        else
+            false;
         const frame_cache_enabled = if (comptime gpu.is_direct3d)
-            self.device.isSoftware() and frame_cache_common
+            (self.device.isSoftware() or native_dirty_present) and frame_cache_common
         else if (effect_damage)
             frame_cache_common and frameDamageEnabled() and copy_fits and damage_ready
         else
@@ -1689,16 +1882,31 @@ pub const AppRenderer = struct {
                 try self.frame_damage.prepareEffects(self.allocator, cx.frame_arena.allocator(), paint_table, width, height, scale, self.frameResourceKey())
             else
                 try self.frame_damage.prepare(self.allocator, paint_table, width, height, scale, self.frameResourceKey());
-            if (!self.retained_valid or self.retained_w != width or self.retained_h != height) {
+            if (native_dirty_present) {
+                if (self.dirty_present_epoch != self.presentation_epoch) damage = null;
+                // Present1 needs every pixel inside the supplied rectangle.
+                // An empty change still draws full if this frame was forced.
+                if (damage) |rect| {
+                    if (rect[2] == 0 or rect[3] == 0) damage = null;
+                }
+            } else if (!self.retained_valid or self.retained_w != width or self.retained_h != height) {
                 if (damage != null and @import("zenit_environment").flag("ZENIT_DEBUG_FRAME_DAMAGE")) std.debug.print("[frame-damage] no presented copy\n", .{});
                 damage = null;
             }
         } else self.frame_damage.invalidate();
 
+        // Experiment: update the owned history texture in place, then sample
+        // it once into the drawable. A Metal blit into the drawable grows
+        // driver residency on some machines, so use the existing copy draw.
+        const retained_target = effect_damage and damage != null and self.retained_target_experiment and
+            self.retained_tex.?.format == surface_texture.texture.format;
+        const drawable_target = surface_texture.texture.binding();
+        const main_target = if (retained_target) self.retained_tex.?.binding() else drawable_target;
+
         var prefix_len: usize = 0;
         var reuse_background = false;
         var background_update: ?[4]u32 = null;
-        if (comptime gpu.is_direct3d) if (frame_cache_enabled and !self.frame_damage.pending_valid) {
+        if (comptime gpu.is_direct3d) if (frame_cache_enabled and !native_dirty_present and !self.frame_damage.pending_valid) {
             const commands = cx.lowerForEncoderPaintTable();
             const candidate = render.FrameDamage.flatPrefixEnd(commands);
             if (candidate > 0) {
@@ -1736,7 +1944,7 @@ pub const AppRenderer = struct {
         // it in the frame's own pass instead (fillFrameDamage below): a blit
         // into the drawable made the driver keep ~140 MiB more per window.
         if (comptime gpu.is_direct3d) {
-            if (damage != null or reuse_background or background_update != null) {
+            if (!native_dirty_present and (damage != null or reuse_background or background_update != null)) {
                 var blit = try gpu_encoder.beginBlitPass();
                 defer blit.end();
                 const source = if (reuse_background or background_update != null) self.background_tex.?.binding() else self.retained_tex.?.binding();
@@ -1744,7 +1952,11 @@ pub const AppRenderer = struct {
             }
         }
 
-        var texture_view = surface_texture.texture.binding().createView();
+        // Custom GPU layers render their offscreen targets first; the main pass then
+        // composites them as ordinary image items in UI paint order (clip/z/opacity).
+        for (self.gpu_layers.items) |layer| layer.encode(layer.ctx, &gpu_encoder, scale);
+
+        var texture_view = main_target.createView();
         defer texture_view.destroy();
 
         const cc = self.config.clear_color;
@@ -1753,7 +1965,7 @@ pub const AppRenderer = struct {
                 .{
                     .view = texture_view,
                     // Metal draws the kept frame over the whole target (copyFrameForward).
-                    .load_op = if ((comptime gpu.is_direct3d) and (damage != null or reuse_background or background_update != null)) .load else .clear,
+                    .load_op = if (retained_target or ((comptime gpu.is_direct3d) and (damage != null or reuse_background or background_update != null))) .load else .clear,
                     .store_op = .store,
                     .clear_value = .{ .r = cc.r, .g = cc.g, .b = cc.b, .a = cc.a },
                 },
@@ -1768,7 +1980,9 @@ pub const AppRenderer = struct {
         // `gpu_command_encoder == null` -> all offscreen surfaces (modal/sheet opacity fade,
         // GlassBox backdrop blur) are silently broken: content degrades inline and misaligned.
         enc.gpu_command_encoder = &gpu_encoder;
-        enc.main_render_target = surface_texture.texture.binding();
+        enc.main_render_target = main_target;
+        enc.rect_occlusion_enabled = effect_damage and self.config.clear_color.a == 1 and
+            !self.has_external_encoder and self.rect_occlusion_experiment;
         enc.render_pass = &render_pass;
         var glass_capture: cpu_patch.GlassCaptureContext(@typeInfo(@TypeOf(cx.lowerForEncoderPaintTable())).pointer.child) = .{
             .patcher = &self.cpu_patch,
@@ -1790,6 +2004,8 @@ pub const AppRenderer = struct {
         enc.applyOffscreenTargetViewport();
         var damage_permille: u32 = 0;
         var damage_skipped_ranges: u32 = 0;
+        // An empty damage rect encodes nothing; do not report the last encode's glass again.
+        enc.glass_probe_owner_count = 0;
         if (prefix_len > 0) {
             if (!reuse_background) {
                 if (background_update) |rect| {
@@ -1815,22 +2031,23 @@ pub const AppRenderer = struct {
             }
             try enc.encodeDisplayFrom(cx, prefix_len);
         } else if (damage) |rect| {
-            if (comptime !gpu.is_direct3d) {
-                if (!render.opacity_layer.copyFrameForward(&enc, self.retained_tex.?.binding())) return error.FrameDamageClearFailed;
+            if (!retained_target and !gpu.is_direct3d) {
+                if (!render.opacity_layer.copyFrameForward(enc, self.retained_tex.?.binding())) return error.FrameDamageClearFailed;
             }
             enc.frame_damage_scissor = rect;
             enc.applyOffscreenTargetViewport();
             if (rect[2] > 0 and rect[3] > 0) {
                 if (comptime gpu.is_direct3d) {
                     if (!render_pass.clearOpaque(.{ cc.r, cc.g, cc.b, cc.a }, rect)) return error.FrameDamageClearFailed;
-                } else if (!render.opacity_layer.fillFrameDamage(&enc, .{ cc.r, cc.g, cc.b, cc.a })) return error.FrameDamageClearFailed;
+                } else if (!render.opacity_layer.fillFrameDamage(enc, .{ cc.r, cc.g, cc.b, cc.a })) return error.FrameDamageClearFailed;
                 if (effect_damage) enc.frame_damage_skip = self.frame_damage.skip.items;
                 try enc.encodeDisplay(cx);
             }
             damage_permille = @intCast(@as(u64, rect[2]) * rect[3] * 1000 / @max(1, @as(u64, surface_texture.texture.size.width) * surface_texture.texture.size.height));
             damage_skipped_ranges = @intCast(enc.frame_damage_skip.len);
         } else try enc.encodeDisplay(cx);
-        if (effect_damage and frame_cache_enabled) self.noteDamageOutcome(damage, cx.lowerForEncoderPaintTable().len);
+        if (enc.culled_rects != 0 and @import("zenit_environment").flag("ZENIT_DEBUG_RECT_OCCLUSION"))
+            std.debug.print("[rect-occlusion] window={d} culled={d}\n", .{ cx.window_id, enc.culled_rects });
         if (enc.frame_damage_violations > 0) {
             // A glass captured backdrop the damage did not repaint: the next
             // frame redraws everything (and the prediction needs fixing).
@@ -1883,11 +2100,29 @@ pub const AppRenderer = struct {
         const flush_end = @import("zenit_time").Instant.now(cx.io) catch null;
         tc.flush_end = tc.now();
 
+        if (retained_target) {
+            var drawable_view = drawable_target.createView();
+            defer drawable_view.destroy();
+            var present_pass = try gpu_encoder.beginRenderPass(.{ .color_attachments = &.{.{
+                .view = drawable_view,
+                .load_op = .dont_care,
+                .store_op = .store,
+            }} });
+            defer present_pass.end();
+            enc.render_pass = &present_pass;
+            defer enc.render_pass = null;
+            enc.frame_damage_scissor = null;
+            if (!render.opacity_layer.copyFrameForward(enc, main_target)) return error.FrameDamageClearFailed;
+            if (@import("zenit_environment").flag("ZENIT_DEBUG_FRAME_DAMAGE"))
+                std.debug.print("[frame-damage] rendered into retained target\n", .{});
+        }
+        if (effect_damage and frame_cache_enabled) self.noteDamageOutcome(damage, cx.lowerForEncoderPaintTable().len);
+
         // e2e: copy soon-presented content into retained texture (see retain_present_copy). Must
         // encode
         // into same command stream before finish.
-        var frame_copy_ok = false;
-        if (self.retain_present_copy or (frame_cache_enabled and self.frame_damage.pending_valid)) {
+        var frame_copy_ok = retained_target and self.retained_valid;
+        if (!retained_target and (self.retain_present_copy or (frame_cache_enabled and !native_dirty_present and self.frame_damage.pending_valid))) {
             const src = surface_texture.texture.binding();
             if (self.ensureRetainedTexture(src.width, src.height)) {
                 // Valid only if this exact soon-presented frame was copied.
@@ -1954,7 +2189,15 @@ pub const AppRenderer = struct {
             macos_fullscreen_header_encode(@ptrCast(self.surface.layer), @ptrCast(surface_texture.texture.raw), @ptrCast(gpu_encoder.raw), header_revision);
 
             if (self.caret_background_capture) {
-                self.caret_patch_ready = macos_caret_patch_encode(@ptrCast(self.surface.layer), @ptrCast(surface_texture.texture.raw), @ptrCast(gpu_encoder.raw), &cx.caret_rects, cx.caret_rect_count, scale) != 0;
+                self.caret_patch_ready = macos_caret_patch_encode(
+                    @ptrCast(self.surface.layer),
+                    @ptrCast(surface_texture.texture.raw),
+                    @ptrCast(gpu_encoder.raw),
+                    &cx.caret_rects,
+                    cx.caret_rect_count,
+                    scale,
+                    @intFromBool(cc.a == 1),
+                ) != 0;
             }
         }
         if (comptime gpu.is_direct3d) {
@@ -2009,7 +2252,12 @@ pub const AppRenderer = struct {
         }
         surface_texture.preparePresent(&cmd_buffer);
         if (comptime gpu.is_direct3d) {
-            try cmd_buffer.submitChecked();
+            cmd_buffer.submitChecked() catch |err| {
+                // The GPU may read the layers' buffers although the frame failed.
+                if (cmd_buffer.wasExecuted()) self.notifyGpuLayers(&cmd_buffer, false);
+                return err;
+            };
+            self.notifyGpuLayers(&cmd_buffer, true);
             if (prefix_len > 0 and gpu.Backend.CommandBuffer.error_count.load(.monotonic) == frame_error_start) {
                 self.background_damage.commit();
                 self.background_valid = true;
@@ -2019,14 +2267,20 @@ pub const AppRenderer = struct {
                 self.background_damage.invalidate();
                 self.background_valid = false;
             }
-            if (frame_copy_ok and frame_cache_enabled and gpu.Backend.CommandBuffer.error_count.load(.monotonic) == frame_error_start) {
-                self.frame_damage.commit();
-                if (damage) |rect| {
-                    if (rect[2] == 0 or rect[3] == 0) self.frame_reuse_count += 1 else self.frame_partial_count += 1;
-                }
-            } else self.frame_damage.invalidate();
+            if (!native_dirty_present) {
+                if (frame_copy_ok and frame_cache_enabled and gpu.Backend.CommandBuffer.error_count.load(.monotonic) == frame_error_start) {
+                    self.frame_damage.commit();
+                    if (damage) |rect| {
+                        if (rect[2] == 0 or rect[3] == 0) self.frame_reuse_count += 1 else self.frame_partial_count += 1;
+                    }
+                } else self.frame_damage.invalidate();
+            }
         } else {
             cmd_buffer.submit();
+            self.notifyGpuLayers(&cmd_buffer, if (comptime @hasDecl(gpu.Backend.CommandBuffer, "completionChecked"))
+                !std.meta.isError(cmd_buffer.completionChecked())
+            else
+                true);
             if (frame_copy_ok and frame_cache_enabled and self.retained_valid) {
                 self.frame_damage.commit();
                 if (damage) |rect| {
@@ -2034,6 +2288,7 @@ pub const AppRenderer = struct {
                 }
             } else self.frame_damage.invalidate();
         }
+        self.gpu_submissions +%= 1;
         const submit_end = @import("zenit_time").Instant.now(cx.io) catch null;
         tc.submit_end = tc.now();
         if (self.prev_frame_cmd_buffer) |*previous| previous.deinit();
@@ -2066,7 +2321,30 @@ pub const AppRenderer = struct {
 
         const present_start = @import("zenit_time").Instant.now(cx.io) catch null;
         const present_start_cycles = threadCycles();
-        surface_texture.presentAfterSubmit(&cmd_buffer);
+        if (comptime @hasField(@TypeOf(surface_texture), "dirty_rect")) {
+            if (native_dirty_present) {
+                surface_texture.dirty_rect = damage;
+                try surface_texture.presentAfterSubmitChecked(&cmd_buffer);
+                if (!surface_texture.occluded and self.frame_damage.pending_valid and
+                    paint_epoch == self.presentation_epoch and commandErrorCount() == paint_error_count)
+                {
+                    self.frame_damage.commit();
+                    self.dirty_present_epoch = paint_epoch;
+                    if (damage != null) {
+                        self.frame_partial_count += 1;
+                        if (@import("zenit_environment").flag("ZENIT_DEBUG_FRAME_DAMAGE"))
+                            std.debug.print("[frame-damage] DXGI Present1 {any}\n", .{damage.?});
+                    }
+                } else {
+                    self.frame_damage.invalidate();
+                    self.dirty_present_epoch = null;
+                }
+            } else surface_texture.presentAfterSubmit(&cmd_buffer);
+        } else surface_texture.presentAfterSubmit(&cmd_buffer);
+        const visible_present = if (comptime @hasField(@TypeOf(surface_texture), "occluded")) !surface_texture.occluded else true;
+        if (visible_present and enc.frame_damage_violations == 0 and paint_epoch == self.presentation_epoch) {
+            if (paint_digest) |digest| self.presented_paint = .{ .digest = digest, .error_count = paint_error_count };
+        }
         self.present_cycles = threadCycles() -| present_start_cycles;
         sprite_host.afterPresent(self, &cmd_buffer);
         // Sprite builds create their own encoder on the shared offscreen pool;
@@ -2232,14 +2510,9 @@ pub const AppRenderer = struct {
         }
 
         if (comptime @hasField(@TypeOf(cx.*), "glass_encoded_owners")) {
-            const n = @min(enc.glass_probe_owner_count, cx.glass_encoded_owners.len);
             // A glass drawn for the first time gets one more frame: its first-frame family probe
             // only runs once it sees the glass encoded (it does not hold frames before that).
-            const newly_drawn = for (enc.glass_probe_owners[0..n]) |id| {
-                if (std.mem.indexOfScalar(u32, cx.glass_encoded_owners[0..cx.glass_encoded_count], id) == null) break true;
-            } else false;
-            @memcpy(cx.glass_encoded_owners[0..n], enc.glass_probe_owners[0..n]);
-            cx.glass_encoded_count = n;
+            const newly_drawn = glass_encoded_set.note(&cx.glass_encoded_owners, &cx.glass_encoded_count, enc.glass_probe_owners[0..enc.glass_probe_owner_count], prefix_len == 0 and damage == null);
             if (newly_drawn) cx.needs_redraw = true;
         }
         self.total_retained_hits += enc.retained_hits;
@@ -2270,6 +2543,7 @@ pub const AppRenderer = struct {
     /// Release completed command references before DXGI recreates back buffers.
     /// Waiting alone leaves the retained statistics/readback command alive.
     pub fn prepareSurfaceResize(self: *AppRenderer, cx: anytype) void {
+        self.invalidatePresentedPaint();
         self.frame_sync.drain(FRAME_BUFFER_COUNT);
         _ = self.refreshLuminance(cx);
         // After drain, brightness batch consumed; explicit release if still retained:
@@ -2325,7 +2599,8 @@ pub const AppRenderer = struct {
         try self.frame_sync.waitForNextFrame();
         var slot_owned = true;
         errdefer if (slot_owned) self.frame_sync.signal();
-        var enc = self.createEncoder();
+        var enc: RenderCommandEncoder = undefined;
+        self.initEncoder(&enc);
         defer enc.deinit();
         enc.beginFrame(self.pool_viewport[0], self.pool_viewport[1], p.scale);
         var command_encoder = try gpu.Backend.CommandEncoder.init(self.queue);
@@ -2389,7 +2664,9 @@ pub const AppRenderer = struct {
     /// `own_at`, where each flipbook frame's items go: inside the same clips,
     /// under whatever the frame paints over them. Returns the submitted
     /// command; `readback` holds the cells once it completes.
-    pub fn renderSpriteFrames(self: *AppRenderer, scratch: *gpu.Backend.Texture, readback: *gpu.Backend.Buffer, row_pitch: u32, frame_stride: u64, frames: anytype, background: anytype, own_at: usize, p: anytype, first: usize, count: usize) !gpu.Backend.CommandBuffer {
+    /// noinline: its ~200 KB encoder local must not join frameWithPresentation's stack frame
+    /// (it is reached from the per-frame sprite build path).
+    pub noinline fn renderSpriteFrames(self: *AppRenderer, scratch: *gpu.Backend.Texture, readback: *gpu.Backend.Buffer, row_pitch: u32, frame_stride: u64, frames: anytype, background: anytype, own_at: usize, p: anytype, first: usize, count: usize) !gpu.Backend.CommandBuffer {
         if (comptime !gpu.is_direct3d) @compileError("Direct3D only");
         if (p.origin_px[0] < 0 or p.origin_px[1] < 0) return error.SpriteOffscreen;
         const config = self.surface.config orelse return error.SpriteOffscreen;
@@ -2399,7 +2676,8 @@ pub const AppRenderer = struct {
         try self.frame_sync.waitForNextFrame();
         var slot_owned = true;
         errdefer if (slot_owned) self.frame_sync.signal();
-        var enc = self.createEncoder();
+        var enc: RenderCommandEncoder = undefined;
+        self.initEncoder(&enc);
         defer enc.deinit();
         enc.beginFrame(self.pool_viewport[0], self.pool_viewport[1], p.scale);
         enc.setDrawableExtent(config.width, config.height);
@@ -2456,7 +2734,8 @@ pub const AppRenderer = struct {
         // released, hand the glyph atlas back once the raster has read it.
         const idle = self.idle_storage_volatile;
         defer if (idle) self.text_renderer.atlas.setStorageVolatile(true);
-        var enc = self.createEncoderKeepingScratch();
+        var enc: RenderCommandEncoder = undefined;
+        self.initEncoderKeepingScratch(&enc);
         defer enc.deinit();
         enc.cpu_flat_target = target;
         enc.main_destination_opaque = true;
@@ -2480,7 +2759,8 @@ pub const AppRenderer = struct {
         defer self.frame_sync.signal();
         const idle = self.idle_storage_volatile;
         defer if (idle) self.text_renderer.atlas.setStorageVolatile(true);
-        var enc = self.createEncoderKeepingScratch();
+        var enc: RenderCommandEncoder = undefined;
+        self.initEncoderKeepingScratch(&enc);
         defer enc.deinit();
         enc.cpu_flat_target = &S.sentinel;
         enc.cpu_flat_validate_only = true;
@@ -2499,7 +2779,8 @@ pub const AppRenderer = struct {
         defer self.frame_sync.signal();
         const idle = self.idle_storage_volatile;
         defer if (idle) self.text_renderer.atlas.setStorageVolatile(true);
-        var enc = self.createEncoderKeepingScratch();
+        var enc: RenderCommandEncoder = undefined;
+        self.initEncoderKeepingScratch(&enc);
         defer enc.deinit();
         enc.cpu_flat_target = target;
         enc.main_destination_opaque = true;
@@ -2794,6 +3075,7 @@ pub const AppRenderer = struct {
     /// observer through nextDrawable needlessly expands the layer's pool after
     /// caret handoff. In-flight work must retain its fence across aborted frames.
     fn retireCompletedPresentation(self: *AppRenderer) void {
+        self.confirmPresentedPaint();
         // Test-mode causal control reproduces the pre-24af6563 ownership path.
         // It is accepted only together with opt-in clock diagnostics.
         if (comptime frame_testing_enabled and gpu.backend_kind == .metal) {
@@ -2980,6 +3262,22 @@ pub const AppRenderer = struct {
         return std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
     }
 
+    fn notifyGpuLayers(self: *AppRenderer, cmd: *const gpu.Backend.CommandBuffer, accepted: bool) void {
+        for (self.gpu_layers.items) |layer| layer.submitted(layer.ctx, cmd, accepted);
+    }
+
+    /// GPU microseconds the last completed frame spent in passes tagged `tag`.
+    /// Null unless per-pass timing is enabled (ZENIT_GPU_PASS_TIMING=1, Metal).
+    pub fn gpuPassUs(self: *const AppRenderer, tag: gpu.PassTag) ?u64 {
+        _ = self;
+        if (comptime gpu.backend_kind != .metal) return null;
+        if (!metal_pass_timer_enabled()) return null;
+        var ns: [32]u64 = undefined;
+        var counts: [32]u32 = undefined;
+        _ = metal_pass_timer_read(&ns, &counts);
+        return ns[@backingInt(tag)] / std.time.ns_per_us;
+    }
+
     pub fn getLastFrameStats(self: *const AppRenderer) FrameStats {
         return self.last_frame_stats;
     }
@@ -2994,6 +3292,7 @@ pub const AppRenderer = struct {
 
     /// Destroy.
     pub fn deinit(self: *AppRenderer) void {
+        self.gpu_layers.deinit(self.allocator);
         self.clearCaretPreparation();
         self.text_ink.deinit(self.allocator);
         if (comptime sprite_host.supported) self.sprite_host.deinit(self.allocator, self);
@@ -3021,6 +3320,8 @@ pub const AppRenderer = struct {
         // command buffers; release after drain.
         self.offscreen_pool.deinit();
         self.persistent_gpu.deinit();
+        if (self.frame_encoder_storage) |storage| self.allocator.destroy(storage);
+        self.frame_encoder_storage = null;
         // Test-harness mode present copy (retain_present_copy) of window size: previously
         // destroyed only on resize, leaked full BGRA texture on close (~20MB at 2880x1800).
         if (self.retained_tex) |*tex| tex.destroy();
@@ -3060,7 +3361,7 @@ fn paintDigestVerifyLevel() u8 {
     const S = struct {
         var cached: ?u8 = null;
     };
-    if (S.cached == null) S.cached = if (std.c.getenv("ZENIT_VERIFY_PAINT_DIGEST")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
+    if (S.cached == null) S.cached = if (@import("zenit_environment").getRaw("ZENIT_VERIFY_PAINT_DIGEST")) |v| std.fmt.parseInt(u8, std.mem.span(v), 10) catch 1 else 0;
     return S.cached.?;
 }
 
@@ -3069,8 +3370,14 @@ fn frameDamageEnabled() bool {
     const S = struct {
         var cached: ?bool = null;
     };
-    if (S.cached == null) S.cached = if (std.c.getenv("ZENIT_FRAME_DAMAGE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+    if (S.cached == null) S.cached = if (@import("zenit_environment").getRaw("ZENIT_FRAME_DAMAGE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
     return S.cached.?;
+}
+
+fn performanceOptIn(comptime name: [:0]const u8) bool {
+    var buf: [8]u8 = undefined;
+    const value = @import("zenit_environment").getInto(name, &buf) orelse return false;
+    return std.mem.eql(u8, value, "1");
 }
 
 /// Largest kept copy of the presented frame, in bytes (BGRA8: 4 per pixel).
@@ -3090,7 +3397,7 @@ fn frameCopyFits(width: u32, height: u32) bool {
     const S = struct {
         var cached: ?u64 = null;
     };
-    if (S.cached == null) S.cached = if (std.c.getenv("ZENIT_FRAME_DAMAGE_MAX_MIB")) |v| (std.fmt.parseInt(u64, std.mem.span(v), 10) catch 24) << 20 else frame_copy_max_bytes_default;
+    if (S.cached == null) S.cached = if (@import("zenit_environment").getRaw("ZENIT_FRAME_DAMAGE_MAX_MIB")) |v| (std.fmt.parseInt(u64, std.mem.span(v), 10) catch 24) << 20 else frame_copy_max_bytes_default;
     return @as(u64, width) * height * 4 <= S.cached.?;
 }
 
@@ -3098,7 +3405,7 @@ fn glassReuseDisabled() bool {
     const S = struct {
         var cached: ?bool = null;
     };
-    if (S.cached == null) S.cached = if (std.c.getenv("ZENIT_GLASS_REUSE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+    if (S.cached == null) S.cached = if (@import("zenit_environment").getRaw("ZENIT_GLASS_REUSE")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
     return S.cached.?;
 }
 
@@ -3106,7 +3413,7 @@ fn perfTraceEnabled() bool {
     const S = struct {
         var cached: ?bool = null;
     };
-    if (S.cached == null) S.cached = std.c.getenv("ZENIT_PERF_TRACE") != null;
+    if (S.cached == null) S.cached = @import("zenit_environment").getRaw("ZENIT_PERF_TRACE") != null;
     return S.cached.?;
 }
 

@@ -15,4 +15,7 @@ pub const lc3_lines = ui.previewCss("tests/yix/review_style.yss", "lc3_lines", @
 pub const lc3c_anywhere = ui.previewCss("tests/yix/review_style.yss", "lc3c_anywhere", @embedFile("review_style.yss"), .{ .wrap = .word, .overflow_wrap = .anywhere, });
 pub const lc3c_break_all = ui.previewCss("tests/yix/review_style.yss", "lc3c_break_all", @embedFile("review_style.yss"), .{ .wrap = .word, .word_break = .break_all, });
 
+// G17: token gradient endpoints, per interaction state.
+pub const token_gradient = ui.previewCss("tests/yix/review_style.yss", "token_gradient", @embedFile("review_style.yss"), .{ .gradient = .{ .from = ui.tokenRef(.color, "accent"), .to = ui.tokenRef(.color, "bg-primary"), .direction = .diagonal }, ._hover = .{ .gradient = .{ .from = ui.tokenRef(.color, "bg-hover"), .to = ui.tokenRef(.color, "accent") }, }, ._active = .{ .gradient = .{ .from = ui.mix(ui.tokenRef(.color, "accent"), ui.tokenRef(.color, "bg-primary"), 0.5), .to = ui.Color.hex(0x102030), .direction = .horizontal }, }, });
+
 //# yix-map review_style.yss

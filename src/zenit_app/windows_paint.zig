@@ -240,6 +240,8 @@ pub const Painter = struct {
     }
 
     pub fn update(self: *Painter, cx: *ui.Cx, window: *platform.Window) !void {
+        const frame_scope = @import("windows_accessibility.zig").enterFrame();
+        defer frame_scope.leave();
         const started = try @import("zenit_time").Instant.now(self.io);
         _ = self.refreshLuminance(cx);
         // Match the shared AppRenderer frame contract. layout advances the
@@ -255,6 +257,9 @@ pub const Painter = struct {
         };
         const paint = cx.lowerForEncoderPaintTable();
         var retained_plan: @import("render").RetainedPlan = .{};
+        // Windows textures are immutable: zenit_d3d11_texture_load hands out
+        // monotonically increasing ids and has no in-place update, so a
+        // handle never changes content and needs no content revision.
         retained_plan.compute(paint, window.getScaleFactor());
         // Film grain changes on every rendered frame. Do not reuse any
         // enclosing retained surface, including ancestors of nested layers.
@@ -755,6 +760,8 @@ pub const Painter = struct {
         // to WM_PAINT presented the previous commands while handling input and
         // added a message-pump wait on top of the swap chain's vsync wait.
         if (zenit_d3d11_probe_render(self.native) == 0) return error.PaintPresentFailed;
+        // One presented frame of the work counters.
+        cx.work_counters.commit();
         @import("test_harness").observeSubmittedFrame(cx);
         self.path_draw_calls = 0;
         for (items.items) |item| if (item.kind == 19 or item.kind == 20) {

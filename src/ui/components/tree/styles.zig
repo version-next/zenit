@@ -1,7 +1,7 @@
 /// Tree, style layer
 ///
 /// Named style functions; business logic / State / event handling in mod.zig.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const Padding = core.Padding;

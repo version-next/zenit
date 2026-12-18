@@ -103,12 +103,16 @@ pub fn Effect(comptime Context: type, comptime effectFn: anytype) type {
             const gid = try owner.graph.createNodeRaw(.effect, &graphRecomputeCb, &effect.base);
             errdefer owner.graph.destroyNode(gid);
             effect.base.graph_node_raw = @bitCast(gid);
+            // Drain order: owners before the rows / branches they own (graph.drainPendingEffects).
+            owner.graph.setOwnerDepth(gid, scope.depth);
 
             // Initial run once
             owner.beginReactiveCallback();
             effect.runWithTracking();
             const scope_was_disposed = scope.willBeDisposedAfterReactiveCallback();
             if (scope_was_disposed) {
+                // A drain may still be running under that callback: do not run this effect again.
+                owner.graph.retire(gid);
                 // Deferred scope teardown owns both removal and destruction;
                 // disarm creation errdefers before that teardown frees scope.
                 registered_with_scope = false;
@@ -118,9 +122,7 @@ pub fn Effect(comptime Context: type, comptime effectFn: anytype) type {
             }
             owner.endReactiveCallback();
             try effect.takeFirstError();
-            if (owner.graph.getNode(gid)) |node| {
-                if (node.tracking_failed) return error.OutOfMemory;
-            }
+            if (owner.graph.isTrackingFailed(gid)) return error.OutOfMemory;
             return effect;
         }
 
@@ -158,8 +160,7 @@ pub fn Effect(comptime Context: type, comptime effectFn: anytype) type {
         }
 
         /// recompute callback in graph dispatch path.
-        /// use runWithTrackingFast, graph.recomputeNode already did
-        /// clearSources + pushTracking + popTracking, skip duplicate setup (~30 ns/effect).
+        /// The graph already owns the tracking frame, so skip duplicate setup.
         /// return false: effect has no 'value' concept (doesn't affect version stamp).
         fn graphRecomputeCb(ctx: *anyopaque) bool {
             const base: *EffectBase = @ptrCast(@alignCast(ctx));

@@ -83,7 +83,7 @@ pub fn syncChromeWithBackend(self: anytype, comptime backend: type) void {
             const root = self.cx.root orelse break :apply;
             const r = state.corner_radius;
             // OOM leaves the root as it was and the radius unrecorded: the next sync retries
-            root.setStyleInlineFallible(self.cx.allocator, .{ .corner_radii = .{ .each = .{ r, r, r, r } }, .overflow_hidden = r > 0 }) catch {
+            root.setStyleInlineFallible(self.cx.allocator, .{ .corner_radii = .{ .each = .{ r, r, r, r } }, .overflow = if (r > 0) .hidden else .visible }) catch {
                 self.cx.needs_redraw = true;
                 break :apply;
             };

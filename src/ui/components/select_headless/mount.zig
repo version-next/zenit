@@ -28,15 +28,15 @@
 const std = @import("std");
 const icons = @import("zenit_system_icons");
 const sm = @import("state_machine.zig");
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const control_shell = @import("../control_shell/mod.zig");
 const popover_mod = @import("../popover/mod.zig");
 const virtual_list_mod = @import("../virtual_list/mod.zig");
-const recipe_mod = @import("../../recipe.zig");
-const theme = @import("../../theme.zig");
-const reactive = @import("../../reactive.zig");
-const bind_mod = @import("../../bind.zig");
+const recipe_mod = @import("core").internal.recipe;
+const theme = @import("core").internal.theme;
+const reactive = @import("core").internal.reactive;
+const bind_mod = @import("core").internal.bind;
 
 pub const Option = sm.Option;
 pub const SelectState = sm.SelectState;
@@ -562,14 +562,14 @@ pub fn Runtime(comptime ValueT: type) type {
                     // row = label (fills row width, push check to end) + selected-state check
                     // (initially transparent).
                     // row scope bound to row node (view.append), free row frees its scope
-                    item = try view.append(child, cx, container, view.box(.{ .style = core.BoxStyle{
+                    item = try view.mountOwned(child, cx, container, view.box(.{ .style = core.BoxStyle{
                         .direction = .row,
                         .width = .{ .grow = .{} },
                         .height = .{ .px = self.item_h },
                         .padding = core.Padding.symmetric(0, 8),
                         .justify = .space_between,
                         .align_items = .center,
-                        .overflow_hidden = true,
+                        .overflow = .hidden,
                         .corner_radius = t.tokens.radius.md,
                     } }, .{
                         view.attrs(.{ .style = core.BoxStyle{ .width = .{ .grow = .{} } } }, view.text(.{ .style = core.TextStyle{
@@ -614,7 +614,7 @@ pub fn Runtime(comptime ValueT: type) type {
             node.style.padding = core.Padding.symmetric(0, 8);
             node.style.justify = .space_between;
             node.style.align_items = .center;
-            node.style.overflow_hidden = true;
+            node.style.overflow = .hidden;
             // write background before any fallible step: pool node reused, early return on fail
             // cannot leave previous row background
             node.setBackgroundRaw(@import("../combo_box/styles.zig").optionStyle(t, is_selected).resolve(.{ .is_selected = is_selected, .is_hovered = is_highlighted, .is_disabled = opt.disabled }).background.?);
@@ -727,13 +727,10 @@ fn OwnedOptions(comptime ValueT: type) type {
 fn mountImpl(comptime ValueT: type, props: MountProps(ValueT), scope: *Scope, cx: *Cx) !SelectHeadlessResult(ValueT) {
     const RT = Runtime(ValueT);
     const my_scope = try scope.childScope();
-    // on failure dispose my_scope (hooks / resources destroyed during node lifetime) then free
-    // wrapper
-    var wrapper_node: ?*Node = null;
-    errdefer {
-        my_scope.dispose();
-        if (wrapper_node) |w| cx.freeNode(w);
-    }
+    // On failure dispose my_scope only: it cascades into the Popover scope, which frees its
+    // still-detached wrapper (Popover mount_ctx cleanup). Freeing the wrapper here as well is a
+    // double free.
+    errdefer my_scope.dispose();
     const allocator = cx.allocator;
     const t = cx.tokens;
     reactive.checkBorrow(my_scope, props.options);
@@ -773,8 +770,7 @@ fn mountImpl(comptime ValueT: type, props: MountProps(ValueT), scope: *Scope, cx
         .open = pop_open,
         .on_open_change = props.on_open_change,
     }).mount(my_scope, cx);
-    wrapper_node = pop.wrapper;
-    pop.wrapper.meta.ownership.meta.component_name = "SelectHeadless";
+    pop.wrapper.component_name = "SelectHeadless";
 
     const rt = try my_scope.allocator.create(RT);
     rt.* = .{
@@ -843,7 +839,7 @@ fn mountImpl(comptime ValueT: type, props: MountProps(ValueT), scope: *Scope, cx
         rt.frame_expanded = expanded;
         var shell: core.ViewParts = undefined;
         var label_node: *Node = undefined;
-        try view.mount(my_scope, cx, pop.trigger, view.attrs(.{ .style = core.BoxStyle{
+        try view.mountScoped(my_scope, cx, pop.trigger, view.attrs(.{ .style = core.BoxStyle{
             .width = .{ .grow = .{} },
             .align_self = .stretch,
             .padding = core.Padding.symmetric(cm.padding_y, cm.padding_h),
@@ -860,7 +856,7 @@ fn mountImpl(comptime ValueT: type, props: MountProps(ValueT), scope: *Scope, cx
                 .min_height = cm.lineHeightPx(),
                 .width = .{ .grow = .{ .min = 0 } },
                 .flex_shrink = 1,
-                .overflow_hidden = true,
+                .overflow = .hidden,
             },
         }), .{}).capture(&shell).slots(.{
             // text and color follow the selected item (paintTrigger)
@@ -892,7 +888,7 @@ fn mountImpl(comptime ValueT: type, props: MountProps(ValueT), scope: *Scope, cx
         .active_descendant_element_id = 0xFFFFFFFF,
     };
     rt.applyDisabled(disabled0);
-    try @import("../../hooks.zig").useFocusRing(my_scope, cx, pop.trigger, .{ .width = t.tokens.border_width.focus, .offset = t.tokens.size.focus_offset, .color = t.tokens.color.focus_ring });
+    try @import("core").internal.hooks.useFocusRing(my_scope, cx, pop.trigger, .{ .width = t.tokens.border_width.focus, .offset = t.tokens.size.focus_offset, .color = t.tokens.color.focus_ring });
 
     // ── Content panel ───────────────────────────────────────────
     const content_resolved = slots.content.resolve(.{});

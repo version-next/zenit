@@ -36,6 +36,11 @@ pub const transition = @import("transition.zig");
 pub const Transition = transition.Transition;
 pub const TransitionConfig = transition.TransitionConfig;
 
+pub const reversible = @import("reversible.zig");
+pub const ReversibleAnimation = reversible.ReversibleAnimation;
+pub const ReversibleConfig = reversible.ReversibleConfig;
+pub const ReversibleDirection = reversible.Direction;
+
 pub const animated_value = @import("animated_value.zig");
 pub const AnimatedValue = animated_value.AnimatedValue;
 
@@ -67,6 +72,10 @@ pub const NodeAnimations = node_animator.NodeAnimations;
 pub const AnimatableProp = node_animator.AnimatableProp;
 pub const AnimateConfig = node_animator.AnimateConfig;
 pub const animateNode = node_animator.animateNode;
+
+// -- Anchor motion (collapse into / expand from an anchor rect; geometry + clock) --
+
+pub const anchor_motion = @import("anchor_motion.zig");
 
 // -- Global management --
 

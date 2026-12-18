@@ -140,6 +140,8 @@ pub const Device = struct {
             @backingInt(switch (desc.memory) {
                 .device_local => mtl.MTLStorageMode.Private,
                 .host_upload => mtl.MTLStorageMode.Shared,
+                // Memoryless needs an Apple-family GPU (same capability gate as framebuffer fetch).
+                .transient => if (self.supportsFramebufferFetch()) mtl.MTLStorageMode.Memoryless else mtl.MTLStorageMode.Private,
             }),
         );
 
@@ -215,7 +217,11 @@ pub const Device = struct {
         const sampler = mtl.metal_device_new_sampler(self.raw_device, mtl_desc) orelse return error.OutOfMemory;
         self.sampler_count += 1;
         if (comptime test_support.enabled) self.samplers_live_for_testing += 1;
-        return .{ .raw = sampler, .testing_live_count = if (test_support.enabled) &self.samplers_live_for_testing else {} };
+        return .{ .raw = sampler, .trace = blk: {
+            var t = desc;
+            t.label = null;
+            break :blk t;
+        }, .testing_live_count = if (test_support.enabled) &self.samplers_live_for_testing else {} };
     }
 
     /// Create RenderPipeline

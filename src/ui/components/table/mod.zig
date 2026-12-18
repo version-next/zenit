@@ -12,22 +12,22 @@
 /// - Small data: direct render (zero overhead).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 // Alias avoids name collision with TableState.view method.
-const view_dsl = @import("../../view.zig");
+const view_dsl = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const Padding = core.Padding;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Source = reactive.Source;
 const Model = reactive.Model;
 const Handler = core.Handler;
-const hooks = @import("../../hooks.zig");
-const events = @import("../../events.zig");
+const hooks = @import("core").internal.hooks;
+const events = @import("core").internal.events;
 const Event = events.Event;
 const EventResult = events.EventResult;
 const virtual_list = @import("../virtual_list/mod.zig");
@@ -219,10 +219,10 @@ pub const TableState = struct {
             self.vl_state = vl.vl_state;
         } else {
             var body: *Node = undefined;
-            try view_dsl.mount(body_scope, self.cx, self.inner, view_dsl.capture(&body, view_dsl.col(.{ .style = core.BoxStyle{
+            try view_dsl.mountScoped(body_scope, self.cx, self.inner, view_dsl.capture(&body, view_dsl.col(.{ .style = core.BoxStyle{
                 .width = .{ .grow = .{} },
                 .height = .{ .grow = .{} },
-                .overflow_hidden = true,
+                .overflow = .hidden,
             } }, {})));
             self.body = body;
             // Row / cell / divider mid-failure: errdefer dropBody above releases mounted
@@ -322,7 +322,7 @@ pub const TableBuilder = struct {
         // Sweep: border_wrap armed through return (post-bind freeNode disposes
         // my_scope).
         errdefer cx.freeNode(border_wrap);
-        border_wrap.meta.ownership.meta.component_name = "Table";
+        border_wrap.component_name = "Table";
         try core.bindScopeToNode(my_scope, border_wrap);
         scope_bound = true;
 
@@ -371,7 +371,7 @@ fn mountHeader(
     parent: *Node,
 ) !void {
     // Mount to parent: mid-failure root guard releases all.
-    try view_dsl.mount(my_scope, cx, parent, view_dsl.box(.{
+    try view_dsl.mountScoped(my_scope, cx, parent, view_dsl.box(.{
         .style = tableHeaderRowStyle(p.header_height, t),
         .a11y = core.A11yProps{ .role = .row, .row_index = 0 },
     }, view_dsl.items(state, p.columns, headerCellElement)));
@@ -432,7 +432,7 @@ fn buildHeaderCell(args: HeaderCellArgs, scope: *Scope, cx: *Cx) !*Node {
 fn fillDirectBody(state: *TableState, body_scope: *Scope, body: *Node, row_count: usize) !void {
     // Row count is runtime value: expand zero-width slice of row_count length.
     const rows: []const void = @as([*]const void, undefined)[0..row_count];
-    try view_dsl.mount(body_scope, state.cx, body, view_dsl.items(DirectRowCtx{ .state = state, .count = row_count }, rows, directRowElement));
+    try view_dsl.mountScoped(body_scope, state.cx, body, view_dsl.items(DirectRowCtx{ .state = state, .count = row_count }, rows, directRowElement));
 }
 
 const DirectRowCtx = struct { state: *TableState, count: usize };

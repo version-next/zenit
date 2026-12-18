@@ -38,7 +38,7 @@ fn rowHeight(index: usize, measured: bool) f32 {
 
 fn renderRow(node: *ui.Node, index: usize, cx: *ui.Cx, measured: bool) void {
     const row = ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = rowHeight(index, measured) }, .background = if (index % 2 == 0) ui.Color.rgba(245, 245, 248, 255) else ui.Color.WHITE }, .{}) catch return;
-    row.meta.ownership.meta.test_id = "review.vlist-hit.row";
+    row.setTestId("review.vlist-hit.row");
     row.behavior.events.on_click = .{ .callback = onClick, .context = @ptrFromInt(index + 1) };
     var buf: [32]u8 = undefined;
     const label = std.fmt.bufPrint(&buf, "VRow {d}", .{index}) catch "VRow ?";
@@ -78,7 +78,7 @@ fn mount(app: *zenit_app.App, measured: bool) !void {
         try W.VirtualList(.{ .item_count = 2000, .measure_items = true, .estimate_item_height = 40, .width = 300, .height = 320, .overscan = 3 }).mount(s, cx, renderMeasured)
     else
         try W.VirtualList(.{ .item_count = 1000, .item_height = 28, .width = 300, .height = 320, .overscan = 3 }).mount(s, cx, renderFixed);
-    result.container.meta.ownership.meta.test_id = "review.vlist-hit.list";
+    result.container.setTestId("review.vlist-hit.list");
     try root.appendChild(app.allocator, result.container);
     try cx.root.?.appendChild(app.allocator, root);
     scope = s;

@@ -28,11 +28,11 @@
 /// ```
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Scope = core.Scope;
 const Signal = core.Signal;
 const Handler = core.Handler;
-const StoreOf = @import("../../reactive/store.zig").StoreOf;
+const StoreOf = @import("core").internal.reactive_store.StoreOf;
 
 /// Validation timing
 pub const ValidateTrigger = enum {
@@ -262,7 +262,7 @@ test "FormOf: create and get/set" {
     };
 
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
 
@@ -300,7 +300,7 @@ test "FormOf: validation rules" {
     };
 
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
 
@@ -338,7 +338,7 @@ test "FormOf: on_change trigger auto-validates" {
     };
 
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
 
@@ -373,7 +373,7 @@ test "FormOf: on_blur trigger" {
     };
 
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
 
@@ -416,7 +416,7 @@ test "FormOf: validateAll and hasErrors" {
     };
 
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
 
@@ -451,7 +451,7 @@ test "FormOf: reset" {
     };
 
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
 
@@ -493,7 +493,7 @@ test "FormOf: handleSubmit" {
     };
 
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
 
@@ -513,7 +513,7 @@ test "FormOf: handleSubmit" {
         }
     };
     const form = try FormOf(TestForm).create(scope, .{ .email = "" }, .{
-        .on_submit = @import("../../reactive.zig").Callback(TestForm).from(CallbackState, &cb_state, Recv.submit),
+        .on_submit = @import("core").internal.reactive.Callback(TestForm).from(CallbackState, &cb_state, Recv.submit),
     });
 
     // Empty email -> validation fail -> not submit
@@ -530,7 +530,7 @@ test "FormOf: handleSubmit" {
 test "FormOf: 文本字段与初值都是 form 自己的副本（临时缓冲改了不影响值与 reset）" {
     const TestForm = struct { name: []const u8 };
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
     const scope = try Scope.init(allocator, null, owner);
@@ -553,7 +553,7 @@ test "form: create 在任意分配点失败时不泄漏" {
     var k: usize = 0;
     while (true) : (k += 1) {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = k });
-        const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+        const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
         var owner = SignalOwner.init(failing.allocator()) catch continue;
         defer owner.deinit();
         const scope = Scope.init(failing.allocator(), null, owner) catch continue;
@@ -574,7 +574,7 @@ test "FormOf: isDirty" {
     };
 
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
 
@@ -599,7 +599,7 @@ test "FormOf: no rules struct" {
     };
 
     const allocator = std.testing.allocator;
-    const SignalOwner = @import("../../reactive/owner.zig").SignalOwner;
+    const SignalOwner = @import("core").internal.reactive_owner.SignalOwner;
     var owner = try SignalOwner.init(allocator);
     defer owner.deinit();
 

@@ -52,19 +52,19 @@ const St = struct {
         return .{ .width = .{ .px = INNER }, .justify = .center };
     }
     fn heading(t: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 20, .font_weight = 700, .color = t.tokens.color.fg_primary };
+        return .{ .font_size = t.tokens.font_size.xxl, .font_weight = 700, .color = t.tokens.color.fg_primary };
     }
     fn sub(t: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 13, .color = t.tokens.color.fg_tertiary };
+        return .{ .font_size = t.tokens.font_size.md, .color = t.tokens.color.fg_tertiary };
     }
     fn label(t: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 14, .font_weight = 600, .color = t.tokens.color.fg_primary };
+        return .{ .font_size = t.tokens.font_size.lg, .font_weight = 600, .color = t.tokens.color.fg_primary };
     }
     fn body(t: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 14, .color = t.tokens.color.fg_secondary, .wrap = .word };
+        return .{ .font_size = t.tokens.font_size.lg, .color = t.tokens.color.fg_secondary, .wrap = .word };
     }
     fn cell(t: *const ui.theme.Values) ui.TextStyle {
-        return .{ .font_size = 13, .color = t.tokens.color.fg_primary };
+        return .{ .font_size = t.tokens.font_size.md, .color = t.tokens.color.fg_primary };
     }
 };
 

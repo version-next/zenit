@@ -3,7 +3,7 @@ import unittest
 from run_style_reload_gate import REQUIRED, assess
 class Controller(unittest.TestCase):
     def setUp(self):
-        self.good='\n'.join(name+'...OK' for name in REQUIRED)+'\nLP2 differential files=32, supported=159, frozen_checks=79, evaluations=121892, box_projections=156, text_hovers=2\nAll 73 tests passed.\n'
+        self.good='\n'.join(name+'...OK' for name in REQUIRED)+'\nLP2 differential files=38, supported=219, frozen_checks=94, evaluations=186960, box_projections=228, text_hovers=2\nAll 73 tests passed.\n'
     def test_complete_evidence(self):self.assertTrue(assess(0,self.good))
     def test_marker_before_crash_or_timeout_is_failure(self):
         for code in (-11,-9,1,124):self.assertFalse(assess(code,self.good))
@@ -13,8 +13,8 @@ class Controller(unittest.TestCase):
         for marker in ('error: memory address 0x123 leaked','[gpa] (err): memory leak','panic: bad','FAIL'):
             self.assertFalse(assess(0,self.good+marker))
     def test_missing_oracle_counts_and_short_success(self):
-        for old, new in [('box_projections=156', 'box_projections=0'),
-                         ('text_hovers=2', 'text_hovers=0'), ('supported=159', 'supported=158'),
+        for old, new in [('box_projections=228', 'box_projections=0'),
+                         ('text_hovers=2', 'text_hovers=0'), ('supported=219', 'supported=218'),
                          ('All 73 tests', 'All 1 tests')]:
             self.assertFalse(assess(0, self.good.replace(old, new)))
     def test_mutation_kill_requires_a_behavioral_assertion(self):

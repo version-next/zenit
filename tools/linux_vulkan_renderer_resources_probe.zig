@@ -130,7 +130,7 @@ pub fn main(init: std.process.Init) !void {
         var storage_checked = false;
         for (owner.bindings) |binding| {
             if (binding.group == 0 and binding.binding == 0) {
-                if (binding.kind != 0 or binding.min_size != 352 or binding.stages != 3) return error.UniformReflectionMismatch;
+                if (binding.kind != 0 or binding.min_size != 432 or binding.stages != 3) return error.UniformReflectionMismatch;
                 uniforms_checked = true;
             }
             if (binding.group == 0 and binding.binding == 1) {
@@ -180,7 +180,7 @@ pub fn main(init: std.process.Init) !void {
     if (device.createBuffer(a, .{ .size = 16, .usage = .{ .vertex = true } })) |_| return error.DestroyedDeviceAccepted else |err| {
         if (err != error.DeviceDestroyed) return err;
     }
-    std.debug.print(marker ++ "_RENDERER_RESOURCES PASS: mode={s} buffer_mapping=true texture_view_retention=true host_texture_zeroed=true descriptor_rejection=true context_ownership=true pipeline_retention=true adapter_negotiation=true uniform_range=352 storage_stride=128 validation_errors=0\n", .{if (software) "software-functional" else "gpu"});
+    std.debug.print(marker ++ "_RENDERER_RESOURCES PASS: mode={s} buffer_mapping=true texture_view_retention=true host_texture_zeroed=true descriptor_rejection=true context_ownership=true pipeline_retention=true adapter_negotiation=true uniform_range=432 storage_stride=128 validation_errors=0\n", .{if (software) "software-functional" else "gpu"});
 }
 
 const Uniforms = extern struct {
@@ -195,6 +195,7 @@ const Uniforms = extern struct {
     clip_pad: u32 = 0,
     endpoints: [2][4]u32 = @splat(@splat(0)),
     points: [16][4]f32 = @splat(@splat(0)),
+    edge_fade: [5][4]f32 = @splat(@splat(0)),
 };
 const Instance = extern struct {
     rect: [4]f32 = .{ 8, 6, 32, 24 },
@@ -209,7 +210,7 @@ const Instance = extern struct {
     clip: [4]f32 = .{ 0, 0, -1, -1 },
 };
 comptime {
-    if (@sizeOf(Uniforms) != 352 or @sizeOf(Instance) != 128) @compileError("image CPU ABI mismatch");
+    if (@sizeOf(Uniforms) != 432 or @sizeOf(Instance) != 128) @compileError("image CPU ABI mismatch");
 }
 fn verifyCommands(device: *vk.renderer_device.Device, a: std.mem.Allocator) !void {
     const commands = vk.renderer_device;

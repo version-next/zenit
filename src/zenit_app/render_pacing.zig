@@ -171,8 +171,8 @@ pub const DisplayTickGate = struct {
         return self.last_rendered_tick == null or self.last_rendered_tick != tick;
     }
 
-    /// Call after a real submission. A skipped/failed attempt must not consume
-    /// the tick, and an idle wake must not postpone the next active frame.
+    /// Call after a submission or a completed check that the presented
+    /// picture already matches. Failed attempts leave the tick available.
     pub fn didRender(self: *DisplayTickGate, tick: ?u64) void {
         self.last_rendered_tick = tick;
     }

@@ -1,11 +1,11 @@
 //! Platform caption slots. Geometry from the window contract, UI lifetime from Scope.
 const std = @import("std");
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
-const reactive = @import("../../reactive.zig");
-const bind = @import("../../bind.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
+const reactive = @import("core").internal.reactive;
+const bind = @import("core").internal.bind;
 const Button = @import("../button/mod.zig").Button;
-const assets = @import("../../svg_assets.zig");
+const assets = @import("icons").assets;
 pub const chrome = @import("system_sdk").window_chrome;
 pub const Props = struct {
     automatic_only: bool = false,
@@ -140,13 +140,13 @@ const Controls = struct {
                 else => "",
             }, .on_click = cx.on(Context, c, Context.invoke), .on_event = Context.event, .event_context = @as(?*anyopaque, @ptrCast(c)), .base_style = .{ .width = .{ .px = width }, .height = .{ .px = self.props.height }, .padding = core.Padding.all(0), .border = .{ .radius = 0 }, .background = core.Color.TRANSPARENT }, .hover_style = core.BoxStyle{ .background = core.Color.TRANSPARENT }, .pressed_style = core.BoxStyle{ .background = core.Color.TRANSPARENT } }).mount(scope, cx);
             // The caption runtime keeps this array and installs native hooks.
-            @import("../../view.zig").pinComponentRoot(buttons[i]);
-            buttons[i].meta.ownership.meta.test_id = switch (control) {
+            @import("core").internal.view.pinComponentRoot(buttons[i]);
+            buttons[i].setTestId(switch (control) {
                 .minimize => "window.controls.minimize",
                 .maximize => "window.controls.maximize",
                 .close => "window.controls.close",
                 else => unreachable,
-            };
+            });
             _ = try core.adoptChild(cx, cx.allocator, root, buttons[i]);
             const circle = try view.render(scope, cx, view.box(.{ .hit_test = false, .style = .{ .position = .absolute, .inset = .{ .left = .{ .px = 0 }, .top = .{ .px = if (appearance == .windows) @as(f32, 0) else (self.props.height - width) / 2 } }, .width = width, .height = if (appearance == .windows) self.props.height else width, .border = .{ .radius = if (appearance == .windows) @as(f32, 0) else width / 2 } } }, .{}));
             var circle_orphan = true;
@@ -200,21 +200,32 @@ const Controls = struct {
                     }
                 }
                 const appearance = b.props.appearance orelse s.appearance;
-                const staged = try b.root.stageStyleInline(b.allocator, .{ .gap = if (appearance == .windows) @as(f32, 0) else if (appearance == .breeze) @as(f32, 8) else @as(f32, 12), .padding = core.Padding.symmetric(0, if (appearance == .windows) @as(f32, 0) else if (appearance == .breeze) @as(f32, 10) else @as(f32, 8)) });
-                b.root.replaceChildOrder(b.allocator, &all) catch |err| {
-                    staged.abort();
-                    return err;
-                };
-                staged.commit();
-                for (b.buttons) |button| {
+                const visible = if (b.props.automatic_only) s.controls_owner == .framework else s.controls_owner != .native;
+                const root_display: core.Display = if (count > 0 and visible and (!s.fullscreen or b.props.fullscreen_controls)) .flex else .none;
+                var button_displays: [3]core.Display = undefined;
+                for (b.buttons, 0..) |button, idx| {
                     var found = false;
                     for (ordered[0..count]) |active| {
                         if (active == button) found = true;
                     }
-                    button.setDisplay(if (found) .flex else .none);
+                    button_displays[idx] = if (found) .flex else .none;
                 }
-                const visible = if (b.props.automatic_only) s.controls_owner == .framework else s.controls_owner != .native;
-                b.root.setDisplay(if (count > 0 and visible and (!s.fullscreen or b.props.fullscreen_controls)) .flex else .none);
+                const staged_root = try b.root.stageStyleInline(b.allocator, .{
+                    .gap = if (appearance == .windows) @as(f32, 0) else if (appearance == .breeze) @as(f32, 8) else @as(f32, 12),
+                    .padding = core.Padding.symmetric(0, if (appearance == .windows) @as(f32, 0) else if (appearance == .breeze) @as(f32, 10) else @as(f32, 8)),
+                    .display = root_display,
+                });
+                errdefer staged_root.abort();
+                var staged_buttons: [3]@TypeOf(staged_root) = undefined;
+                var staged_count: usize = 0;
+                errdefer for (staged_buttons[0..staged_count]) |sb| sb.abort();
+                for (b.buttons, 0..) |button, idx| {
+                    staged_buttons[idx] = try button.stageStyleInline(b.allocator, .{ .display = button_displays[idx] });
+                    staged_count += 1;
+                }
+                try b.root.replaceChildOrder(b.allocator, &all);
+                staged_root.commit();
+                for (staged_buttons) |sb| sb.commit();
                 for (b.buttons, 0..) |button, i| button.behavior.interaction.window_region = if ((b.props.native_regions orelse (b.props.state == null and b.props.on_action == null)) and s.appearance == .windows and s.effective_mode == .custom and !s.fullscreen) @fromBackingInt(@intCast(11 + i)) else .client;
                 if (b.buttons[1].behavior.interaction.a11y) |*a| a.label = if (s.fullscreen) b.props.exit_fullscreen_label else if (s.maximized) b.props.restore_label else b.props.maximize_label;
             }

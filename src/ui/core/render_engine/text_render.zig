@@ -29,6 +29,10 @@ pub fn computeContentExtent(node: *Node) ContentExtent {
     var first = true;
     for (node.children.items) |child| {
         if (child.getOpacity() == 0) continue;
+        // Out-of-flow boxes (a ScrollArea's own thumbs/tracks, carets, overlays) are not the
+        // content that scrolls: a thumb resting at the bottom edge would read as overflow
+        // and keep the bottom fade on at the end of the scroll.
+        if (child.style.position == .absolute) continue;
         // Global hook read rect.
         const cr = child.rectFromWorldOrFallback();
         // Skip helper nodes with zero width/height

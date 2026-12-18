@@ -70,8 +70,7 @@ pub const CachedRenderSlice = struct {
     cached_glass_hash: u64 = std.math.maxInt(u64),
     /// subtree_payload stamp: the cache root's linear-text (stable raster) state at write time.
     /// text_run items bake their raster policy; the state is inherited from ancestors
-    /// (`text_stabilize_subtree`, e.g. ScrollArea toggles it on its content during bounce)
-    /// and flipping it marks no descendant dirty.
+    /// (`text_stabilize_subtree`) and flipping it marks no descendant dirty.
     cached_force_linear_text: bool = false,
     /// subtree_payload / own_payload stamp: which property-tree nodes the cache root **owns**
     /// (its own effect and its kind, its own clip), see render_engine ownerSignature. Replaces
@@ -81,6 +80,10 @@ pub const CachedRenderSlice = struct {
     /// by appendCachedCommands either way; what must be detected is the root gaining or losing
     /// its own effect / clip scope.
     cached_owner_signature: u32 = std.math.maxInt(u32),
+    /// subtree_payload stamp: some node inside was culled when the cache was recorded
+    /// (SceneNodeRuntime.content_flags.subtree_has_culled). A translate-only move of the root
+    /// refuses it.
+    cached_subtree_has_culled: bool = false,
     world_bounds: ComputedRect = ComputedRect.init(0, 0, 0, 0),
     world_transform: Transform2D = .{},
     allocator: Allocator,
@@ -164,8 +167,16 @@ fn duplicateDisplayItem(allocator: Allocator, source: DisplayItem) !DisplayItem 
         .fill_path => |*path| path.geometry = try duplicatePathGeometry(allocator, source.fill_path.geometry),
         .stroke_path => |*path| path.geometry = try duplicatePathGeometry(allocator, source.stroke_path.geometry),
         .begin_blur_layer => |*blur| {
-            const glass = try allocator.create(@TypeOf(blur.glass.*));
+            const glass = try allocator.create(types.ResolvedGlassParams);
+            errdefer allocator.destroy(glass);
             glass.* = source.begin_blur_layer.glass.*;
+            // The copy outlives the frame and the group component (a snapshot flying after its
+            // source was replaced): the shape table comes along.
+            if (glass.group) |table| {
+                const own = try allocator.create(types.GlassGroupShapes);
+                own.* = table.*;
+                glass.group = own;
+            }
             blur.glass = glass;
         },
         .push_clip => |*clip| clip.polygon = try duplicatePolygon(allocator, source.push_clip.polygon),
@@ -200,7 +211,10 @@ fn freeDuplicatedDisplayItem(allocator: Allocator, item: *DisplayItem) void {
         },
         .fill_path => |*path| freeDuplicatedPathGeometry(allocator, path.geometry),
         .stroke_path => |*path| freeDuplicatedPathGeometry(allocator, path.geometry),
-        .begin_blur_layer => |*blur| allocator.destroy(@constCast(blur.glass)),
+        .begin_blur_layer => |*blur| {
+            if (blur.glass.group) |table| allocator.destroy(@constCast(table));
+            allocator.destroy(@constCast(blur.glass));
+        },
         .push_clip => |*clip| if (clip.polygon) |p| allocator.destroy(@constCast(p)),
         .border_side => |*border| if (border.clip_polygon) |p| allocator.destroy(@constCast(p)),
         else => {},

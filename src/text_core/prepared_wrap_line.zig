@@ -1,5 +1,5 @@
 const std = @import("std");
-const grapheme = @import("grapheme.zig");
+const grapheme = @import("text_primitives").grapheme;
 const Allocator = std.mem.Allocator;
 
 pub const SegmentFlags = packed struct(u8) {

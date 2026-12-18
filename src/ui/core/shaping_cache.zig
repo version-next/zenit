@@ -14,7 +14,7 @@
 const std = @import("std");
 const testing = std.testing;
 const glyph_run = @import("glyph_run.zig");
-const text_coordinates = @import("text_core").text_coordinates;
+const text_coordinates = @import("text_primitives").text_coordinates;
 
 pub const GlyphRun = glyph_run.GlyphRun;
 pub const GlyphPosition = glyph_run.GlyphPosition;
@@ -143,6 +143,9 @@ pub const ShapingCache = struct {
     }
 
     pub fn deinit(self: *ShapingCache) void {
+        // Managed authoritative-width memo keys use this owner's identity.
+        // Invalidate before callbacks can reuse its address or source storage.
+        @import("text_layout.zig").invalidateMeasureCache();
         var entries = self.map.valueIterator();
         while (entries.next()) |entry| self.freeEntry(entry.*);
         var visuals = self.visual_map.valueIterator();

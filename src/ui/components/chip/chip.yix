@@ -1,7 +1,7 @@
 //! Chip: filter / category tag built on ControlShell (icon slot = leading icon, content = label,
 //! append = close). Read-only by default; with readonly=false it hovers, focuses and clicks.
-const ui = @import("../../ui.zig");
-const core = @import("../../core.zig");
+const ui = @import("../component_ui.zig");
+const core = @import("core").ui_core;
 const S = @import("styles.yss");
 const ControlShell = @import("../control_shell/mod.zig").ControlShell;
 

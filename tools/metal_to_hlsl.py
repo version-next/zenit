@@ -23,13 +23,18 @@ SOURCE = REPO / "src/render/shaders/glass.metal"
 OUTPUT = REPO / "src/gpu/d3d12/shaders/glass.hlsl"
 SDF_SOURCE = REPO / "src/render/shaders/sdf_primitives.metal"
 SDF_OUTPUT = REPO / "src/gpu/d3d12/shaders/sdf_primitives.hlsl"
-# blur.metal binds several uniform layouts at buffer(0) and packs a float array,
-# which a cbuffer cannot express directly; it is ported by hand. The port
-# records the hash of the Metal source it matches, so a Metal change still
-# fails --check until the port is updated.
-BLUR_SOURCE = REPO / "src/render/shaders/blur.metal"
-BLUR_PORT = REPO / "src/gpu/d3d12/shaders/blur.hlsl"
-BLUR_HASH_TAG = "// ported-from-metal-sha256: "
+# Ported by hand: blur.metal binds several uniform layouts at buffer(0) and packs
+# a float array, which a cbuffer cannot express directly; the point layer uses
+# point sprites, which Direct3D does not have. Each port records the hash of the
+# Metal source it matches, so a Metal change still fails --check until the port
+# is updated.
+HAND_PORTS = [
+    ([REPO / "src/render/shaders/blur.metal"], REPO / "src/gpu/d3d12/shaders/blur.hlsl"),
+    ([REPO / "src/render/shaders/point_layer_prelude.metal", REPO / "src/render/shaders/point_layer.metal"],
+     REPO / "src/gpu/d3d12/shaders/point_layer.hlsl"),
+    ([REPO / "examples/point_cloud/shaders/globe.metal"], REPO / "examples/point_cloud/shaders/globe.hlsl"),
+]
+PORT_HASH_TAG = "// ported-from-metal-sha256: "
 
 UNIFORM_TYPE = "GlassUniforms"
 UNIFORM_NAME = "u"
@@ -425,9 +430,6 @@ def main(argv):
     generated = translate(SOURCE.read_text())
     sdf_original = SDF_OUTPUT.read_text()
     sdf_generated = translate_sdf_clip(SDF_SOURCE.read_text(), sdf_original)
-    blur_hash = hashlib.sha256(BLUR_SOURCE.read_bytes()).hexdigest()
-    blur_port = BLUR_PORT.read_text()
-    recorded = [line[len(BLUR_HASH_TAG):].strip() for line in blur_port.splitlines() if line.startswith(BLUR_HASH_TAG)]
     if check:
         status = 0
         if OUTPUT.read_text() != generated:
@@ -436,10 +438,13 @@ def main(argv):
         if sdf_original != sdf_generated:
             print(f"{SDF_OUTPUT.relative_to(REPO)} shared clip math is stale; run tools/metal_to_hlsl.py", file=sys.stderr)
             status = 1
-        if recorded != [blur_hash]:
-            print(f"{BLUR_SOURCE.relative_to(REPO)} changed since {BLUR_PORT.relative_to(REPO)} was ported; "
-                  f"port the change, then record sha256 {blur_hash}", file=sys.stderr)
-            status = 1
+        for sources, port in HAND_PORTS:
+            digest = hashlib.sha256(b"".join(source.read_bytes() for source in sources)).hexdigest()
+            recorded = [line[len(PORT_HASH_TAG):].strip() for line in port.read_text().splitlines() if line.startswith(PORT_HASH_TAG)]
+            if recorded != [digest]:
+                print(f"{' + '.join(str(source.relative_to(REPO)) for source in sources)} changed since {port.relative_to(REPO)} was ported; "
+                      f"port the change, then record sha256 {digest}", file=sys.stderr)
+                status = 1
         return status
     OUTPUT.write_text(generated)
     SDF_OUTPUT.write_text(sdf_generated)

@@ -6,11 +6,11 @@
 /// Disabling the control while a draft is pending discards it (no commit, no on_change).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Source = reactive.Source;
@@ -18,8 +18,8 @@ const Model = reactive.Model;
 const Handler = core.Handler;
 const Event = core.Event;
 const EventResult = core.EventResult;
-const view = @import("../../view.zig");
-const hooks = @import("../../hooks.zig");
+const view = @import("core").internal.view;
+const hooks = @import("core").internal.hooks;
 const icons = @import("zenit_system_icons");
 const input_mod = @import("../input/mod.zig");
 
@@ -246,6 +246,13 @@ pub const NumberStepperResult = struct {
     value: ?*Signal(f64),
     /// the embedded field's edit state (focus / caret)
     field: *input_mod.TextInputState,
+
+    pub const public_parts = .{
+        .wrapper = core.PartAccess{ .test_id = true, .style = true },
+        .increment_button = core.PartAccess{ .test_id = true, .style = true },
+        .decrement_button = core.PartAccess{ .test_id = true, .style = true },
+    };
+
     /// `ui.view` integration (see src/ui/view_parts.zig).
     pub fn viewParts(self: NumberStepperResult) core.ViewParts {
         return .{ .root = self.wrapper };
@@ -306,7 +313,7 @@ const stepperWrapperStyle = styles.stepperWrapperStyle;
 const StepBtnProps = struct { style: core.BoxStyle, a11y: core.A11yProps, on_click: core.HandlerRef };
 const StepIconProps = struct { style: core.BoxStyle, tint: core.Color };
 
-fn stepBtn(t: *const core.ThemeTokens, asset: @import("../../svg_assets.zig").Asset, a11y_label: []const u8, on_click: core.HandlerRef) view.Box(StepBtnProps, view.Icon(StepIconProps), null) {
+fn stepBtn(t: *const core.ThemeTokens, asset: @import("icons").assets.Asset, a11y_label: []const u8, on_click: core.HandlerRef) view.Box(StepBtnProps, view.Icon(StepIconProps), null) {
     return view.box(StepBtnProps{
         .style = stepBtnStyle(t),
         .a11y = .{ .role = .button, .label = a11y_label },
@@ -370,7 +377,7 @@ pub const NumberStepperBuilder = struct {
         const Parts = struct { minus: *Node = undefined, field: input_mod.InputResult = undefined, plus: *Node = undefined };
         var parts: Parts = .{};
         const wrapper = try view.render(my_scope, cx, view.box(.{
-            .style = .{ stepperWrapperStyle(props.width, t), .{ .overflow_hidden = true } },
+            .style = .{ stepperWrapperStyle(props.width, t), .{ .overflow = .hidden } },
             // role=spinbutton is ARIA's dedicated role for 'numeric input with
             // increment/decrement': AT uses this to prompt user for arrow keys, announce current
             // value and range.
@@ -387,7 +394,7 @@ pub const NumberStepperBuilder = struct {
                 view.capture(&parts.minus, stepBtn(t, icons.chevron_down, "Decrease", .{ .callback = onMinus, .context = @ptrCast(rt) })),
             }),
         }));
-        wrapper.meta.ownership.meta.component_name = "NumberStepper";
+        wrapper.component_name = "NumberStepper";
         // sweep: wrapper guards until return (with disposing attached my_scope)
         errdefer cx.freeNode(wrapper);
         try core.bindScopeToNode(my_scope, wrapper);

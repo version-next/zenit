@@ -32,6 +32,11 @@ pub fn setCommandBoundaryCallbacks(begin: ?*const fn () void, end: ?*const fn ()
     command_executor.setCommandBoundaryCallbacks(begin, end);
 }
 
+pub fn setInputObserver(observer: ?*const fn (kind: []const u8) void) void {
+    if (!enabled) return;
+    command_executor.setInputObserver(observer);
+}
+
 pub fn registerScreenshotWindow(io: std.Io, owner: *anyopaque, native_id: u64, capture: ?@import("screenshot_windows.zig").Capture, closing: @import("screenshot_windows.zig").Closing) void {
     if (!enabled) return;
     var session: u128 = command_executor.screenshot_windows.session orelse 0;
@@ -183,6 +188,22 @@ test {
     // addCoreTextBridge to harness_tests in build.zig.
     _ = @import("command_executor.zig");
     _ = @import("tree_serializer.zig");
+    _ = @import("ui_tree_serializer.zig");
+}
+
+pub const ui_tree_serializer = @import("ui_tree_serializer.zig");
+pub const UiJsonMeta = command_executor.UiJsonMeta;
+pub const UiJsonOptions = ui_tree_serializer.Options;
+
+pub fn setUiJsonMetaCallback(f: command_executor.GetUiJsonMetaFn) void {
+    if (!enabled) return;
+    command_executor.setUiJsonMetaFn(f);
+}
+
+/// Serialize the live UI state to a `ui-tree/v1` JSON document (caller owns returned slice).
+pub fn uiJson(allocator: std.mem.Allocator, ctx: *ui.Cx, options: UiJsonOptions) ![]u8 {
+    const out = try ui_tree_serializer.serializeUITree(allocator, ctx, .{}, options);
+    return out.json;
 }
 
 /// Observe successfully submitted Windows frames; never forces layout or rendering.

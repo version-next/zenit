@@ -322,7 +322,7 @@ pub fn resolveNodeRenderClipSpec(cx: *@import("render_context.zig").RenderContex
     // Read rect from World.LayoutTable.
     const node_world_rect = cx.rectFromWorld(node);
     const node_local_rect = ComputedRect.init(0, 0, node_world_rect.w, node_world_rect.h);
-    if (!node.style.overflow_hidden) {
+    if (!node.style.clipsOverflow()) {
         return .{
             .enabled = false,
             .shape_kind = .rect,

@@ -239,12 +239,14 @@ pub const FontSelector = struct {
         }
         // Cache miss: measure "M" width once, self-check font is strictly monospace.
         const text_scale = font_size / font.pixelSize();
+        @import("trace").work_counters.add(.text_shape_bytes, "M".len);
         const m_width = font.measureWidth("M") * text_scale;
         if (m_width <= 0) return 0;
         // Self-check: measure "MMiM " (5 chars). True monospace must equal 5 * m_width.
         // If font is misconfigured (e.g., fallback to proportional), i / space advance deviates.
         // We return 0 to let caller use full CoreText. Choice covers cap / lowercase / space—
         // the three most easily-undersized glyphs; true monospace shouldn't let them deviate.
+        @import("trace").work_counters.add(.text_shape_bytes, "MMiM ".len);
         const probe_width = font.measureWidth("MMiM ") * text_scale;
         const expected = m_width * 5.0;
         const epsilon: f32 = 0.5; // 0.5px tolerance to avoid subpixel rounding false alarm
@@ -571,7 +573,8 @@ pub const FontSelector = struct {
         }
         // Script fallback shapes (measurement, Windows ranges), so it is the layout choice under
         // every raster policy (see resolveFonts).
-        if (script_detect.preferKoreanFallback(content)) {
+        const script = script_detect.preferredFallback(content);
+        if (script == .korean) {
             if (fw >= 650 and self.korean_bold_count > 0) {
                 return .{ .is_script = true, .font = self.selectFromGroup(&self.korean_bold_fonts, self.korean_bold_count, fs) };
             }
@@ -579,7 +582,7 @@ pub const FontSelector = struct {
                 return .{ .is_script = true, .font = self.selectFromGroup(&self.korean_fonts, self.korean_count, fs) };
             }
         }
-        if (script_detect.preferCjkFallback(content)) {
+        if (script == .cjk) {
             if (fw >= 650 and self.cjk_bold_count > 0) {
                 return .{ .is_script = true, .font = self.selectFromGroup(&self.cjk_bold_fonts, self.cjk_bold_count, fs) };
             }
@@ -643,6 +646,7 @@ pub const FontSelector = struct {
         const fixed_advance = script_detect.fixedMonospaceAdvance(text, props.use_monospace, props.monospace_char_width);
         if (fixed_advance > 0) return @as(f32, @floatFromInt(text.len)) * fixed_advance;
         const text_scale = props.font_size / font.pixelSize();
+        @import("trace").work_counters.add(.text_shape_bytes, text.len);
         return font.measureWidth(text) * text_scale;
     }
 
@@ -660,6 +664,7 @@ pub const FontSelector = struct {
             }
         }
         const text_scale = font_size / font.pixelSize();
+        @import("trace").work_counters.add(.text_shape_bytes, text.len);
         return font.measureWidth(text) * text_scale;
     }
 

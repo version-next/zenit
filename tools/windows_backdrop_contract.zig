@@ -58,7 +58,7 @@ pub fn solid() void {
 
 fn panel(cx: *ui.Cx, row: *ui.Node, id: []const u8, glass: ui.GlassParams, radius: f32, colored: bool) !void {
     const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .position = .relative }, .{});
-    node.meta.ownership.meta.test_id = id;
+    node.setTestId(id);
     try row.appendChild(cx.allocator, node);
     for (0..25) |i| {
         const color = if (colored)

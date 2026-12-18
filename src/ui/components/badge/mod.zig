@@ -7,12 +7,12 @@
 /// View in badge.yix; styles in styles.yss. All props are static value
 /// or reactive source; static props don't create effects.
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const Color = core.Color;
 const theme = core.theme;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const views = @import("_badge.yix.zig");
 
@@ -77,7 +77,7 @@ test "Badge: text" {
     const b = try e.mount(Badge(.{ .label = "New", .status = .info }));
     // Root node carries text (node found by test_id has text).
     try std.testing.expectEqualStrings("New", b.getText().?.content);
-    try std.testing.expectEqualStrings("Badge", b.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("Badge", b.component_name.?);
 }
 
 test "Badge: count 与溢出显示" {
@@ -121,7 +121,7 @@ test "StatusBadge: 圆点 + 标签；空标签不显示文本" {
     defer e.deinit();
     const s = try e.mount(StatusBadge(.{ .label = "Online", .status = .success }));
     try std.testing.expectEqualStrings("Online", labelText(s).?);
-    try std.testing.expectEqualStrings("StatusBadge", s.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("StatusBadge", s.component_name.?);
     const empty = try StatusBadge(.{}).mount(e.scope, e.cx);
     defer e.cx.freeNode(empty);
     try std.testing.expect(labelText(empty) == null);

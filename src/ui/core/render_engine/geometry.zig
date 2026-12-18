@@ -59,7 +59,7 @@ pub fn computeOpacityLayerBounds(
 ) ComputedRect {
     var bounds = render_rect;
 
-    if (!node.style.overflow_hidden) {
+    if (!node.style.clipsOverflow()) {
         if (node.layoutChildrenBbox()) |bbox| {
             bounds = unionRect(bounds, world_transform.transformRect(bbox));
         }
@@ -250,7 +250,7 @@ pub fn computeStickyOffset(node: *Node, offset_x: f32, offset_y: f32, clip: ?Com
         while (p) |parent| {
             parent.frame_state.state_bits.dirty.core.subtree_render = true;
             parent.invalidateRenderCache();
-            if (parent.style.overflow_hidden) break;
+            if (parent.style.clipsOverflow()) break;
             p = parent.parent;
         }
     }

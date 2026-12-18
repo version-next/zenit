@@ -29,7 +29,7 @@
     X(DestroyPipeline) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBindPipeline) \
     X(CmdDraw) X(CmdPipelineBarrier) X(CmdCopyImageToBuffer) X(CreateFence) \
     X(DestroyFence) X(QueueSubmit) X(WaitForFences) X(FlushMappedMemoryRanges) \
-    X(CmdClearColorImage) X(CmdCopyBuffer) X(CmdCopyImage) X(CmdCopyBufferToImage) X(CreateDescriptorSetLayout) \
+    X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdCopyBuffer) X(CmdCopyImage) X(CmdCopyBufferToImage) X(CreateDescriptorSetLayout) \
     X(DestroyDescriptorSetLayout) X(CmdSetViewport) X(CmdSetScissor) \
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) \
     X(UpdateDescriptorSets) X(CmdBindDescriptorSets) X(CreateSampler) X(DestroySampler)

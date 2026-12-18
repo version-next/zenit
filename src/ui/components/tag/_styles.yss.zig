@@ -4,7 +4,7 @@
 //! kind (component parameter variant) determines whether outlined, size determines height / padding
 //! / font size / gap.
 //! View in tag.yix; TagColor / TagVariant / TagSize are public APIs defined in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const mod = @import("mod.zig");
 
 

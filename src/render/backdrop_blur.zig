@@ -116,6 +116,27 @@ pub const GaussianUniforms = extern struct {
     _padding: [2]u32 = .{ 0, 0 },
 };
 
+/// Progressive edge blur (blur.metal gaussian_variable_gamma): sigma = params.x * strength *
+/// profile(t) along the BlurGradient axis of the node rect `node_uv` in the texture.
+pub const VariableGaussianUniforms = extern struct {
+    texel_size: [2]f32,
+    direction: [2]f32,
+    valid_uv: [4]f32,
+    /// Gradient frame in the texture (u0, v0, u1, v1).
+    node_uv: [4]f32,
+    stop_pos: [4]f32,
+    stop_str: [4]f32,
+    /// {sigma_max in texels, direction 1..4, stop count, global strength}
+    params: [4]f32,
+    /// x = 1: normalize at the valid rect's edges (CA inputNormalizeEdges: out-of-rect taps
+    /// dropped, kernel renormalized) instead of extending the edge texels.
+    flags: [4]f32 = .{ 0, 0, 0, 0 },
+};
+
+comptime {
+    if (@sizeOf(VariableGaussianUniforms) != 112) @compileError("VariableGaussianUniforms must match Metal layout");
+}
+
 /// Taps on each side of the center for a Gaussian of standard deviation sigma.
 pub fn gaussianRadius(sigma: f32) u32 {
     return @min(384, @as(u32, @intFromFloat(@ceil(4.0 * @max(sigma, 0.01)))));
@@ -229,6 +250,13 @@ pub const GlassUniforms = extern struct {
     /// inner refraction height} (pt)
     /// [3..5] = the knob's key highlight colour matrix rows {m1, m2, m3, offset} (vibrantColorMatrix)
     tab_lens_params: [6][4]f32 = @as([6][4]f32, @splat(.{ 0, 0, 0, 0 })),
+    /// Title-bar scroll edge material (types.ThinFilm.uniforms(); [1].z = 0: off):
+    /// {darken, lighten, normal, saturation}, {offset, fill sigma (pt), enabled, 0},
+    /// {background replay rgb (sRGB), replay opacity}.
+    thin_film: [3][4]f32 = @as([3][4]f32, @splat(.{ 0, 0, 0, 0 })),
+    /// macOS 27 regular glass edge (types.EdgeLine.uniforms(); all 0 = off): outer hairline
+    /// quadratic {a, b}, top / bottom weight relative to the sides, side bright-rim cut.
+    edge_line: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
 comptime {
@@ -259,7 +287,9 @@ comptime {
     if (@offsetOf(GlassUniforms, "base_veil") != 1472) @compileError("GlassUniforms.base_veil must match Metal layout");
     if (@offsetOf(GlassUniforms, "veil_curve") != 1488) @compileError("GlassUniforms.veil_curve must match Metal layout");
     if (@offsetOf(GlassUniforms, "tab_lens_params") != 1568) @compileError("GlassUniforms.tab_lens_params must match Metal layout");
-    if (@sizeOf(GlassUniforms) != 1664) @compileError("GlassUniforms size must match Metal layout");
+    if (@offsetOf(GlassUniforms, "thin_film") != 1664) @compileError("GlassUniforms.thin_film must match Metal layout");
+    if (@offsetOf(GlassUniforms, "edge_line") != 1712) @compileError("GlassUniforms.edge_line must match Metal layout");
+    if (@sizeOf(GlassUniforms) != 1728) @compileError("GlassUniforms size must match Metal layout");
 }
 
 pub const KawasePassKind = enum { downsample, upsample };
@@ -397,6 +427,21 @@ fn buildBlurPipeline(encoder: anytype) bool {
                 return false;
             };
         }
+        // Optional: a backend without the progressive edge entry keeps every other glass path.
+        // ZENIT_GLASS_NO_PROGRESSIVE=1 skips it on purpose (exercises that fallback on Metal).
+        if (debug_env.flag("ZENIT_GLASS_NO_PROGRESSIVE")) {} else if (shader.getFunction("gaussian_variable_gamma")) |function_value| {
+            var function = function_value;
+            defer function.deinit();
+            encoder.persistent.gaussian_variable_pipeline = gpu.Backend.createRenderPipeline(device, .{
+                .vertex_function = &vertex_func,
+                .fragment_function = &function,
+                .color_attachment_formats = &.{.rgba16_float},
+                .blend_state = null,
+            }) catch |e| blk: {
+                std.log.warn("[blur] progressive edge PSO failed: {}; edges fall back to the crossfade", .{e});
+                break :blk null;
+            };
+        } else |_| {}
     }
     buildBankBatch(encoder, &shader, &vertex_func);
     return true;
@@ -1084,6 +1129,10 @@ fn recordBank(encoder: anytype, draw: BankDraw) bool {
     d.level = bankLevel(bank_draws[0..bank_draw_count], &d);
     bank_draws[bank_draw_count] = d;
     bank_draw_count += 1;
+    if (comptime @hasField(@TypeOf(encoder.*), "offscreen_pool")) {
+        encoder.offscreen_pool.pinTextureForDeferredEncode(d.src);
+        encoder.offscreen_pool.pinTextureForDeferredEncode(d.dst);
+    }
     return true;
 }
 
@@ -1093,6 +1142,9 @@ fn recordBank(encoder: anytype, draw: BankDraw) bool {
 /// result); the caller treats the banks as failed.
 pub fn flushBanks(encoder: anytype) bool {
     if (comptime !bank_batch_enabled or !@hasField(@TypeOf(encoder.persistent.*), "bank_batch")) return true;
+    defer if (comptime @hasField(@TypeOf(encoder.*), "offscreen_pool")) {
+        encoder.offscreen_pool.unpinAllDeferredEncode();
+    };
     const draws = bank_draws[0..bank_draw_count];
     bank_draw_count = 0;
     if (draws.len == 0) return true;
@@ -1183,6 +1235,99 @@ fn executeGaussianUniformsPass(
     pass.draw(3, 1, 0, 0);
     pass.end();
     return true;
+}
+
+/// One pass of the progressive edge blur (render pass form; not batched).
+fn executeVariableGaussianPass(
+    encoder: anytype,
+    src: gpu.Backend.TextureBinding,
+    dst: gpu.Backend.TextureBinding,
+    width: u32,
+    height: u32,
+    uniforms: VariableGaussianUniforms,
+) !bool {
+    var pipeline = encoder.persistent.gaussian_variable_pipeline orelse return warnPassSkipped("progressive edge pipeline");
+    var sampler = encoder.persistent.blur_sampler orelse return warnPassSkipped("progressive edge sampler");
+    _ = acquireKawaseUniformSlot(encoder) orelse return warnPassSkipped("progressive edge uniform slots exhausted");
+    if (!flushBanks(encoder)) return false;
+    var view = dst.createView();
+    defer view.destroy();
+    var pass = encoder.gpu_command_encoder.?.beginRenderPass(.{
+        .color_attachments = &.{.{ .view = view, .load_op = .clear, .store_op = .store }},
+    }) catch return warnPassSkipped("progressive edge render pass");
+    encoder.pass_count += 1;
+    encoder.pass_sites[6] += 1;
+    pass.setPipeline(&pipeline);
+    pass.setFragmentBytes(0, std.mem.asBytes(&uniforms));
+    pass.setFragmentTextureBinding(0, src);
+    pass.setFragmentSampler(0, &sampler);
+    pass.setViewport(0, 0, @floatFromInt(width), @floatFromInt(height), 0, 1);
+    pass.draw(3, 1, 0, 0);
+    pass.end();
+    return true;
+}
+
+/// Uniforms of the progressive edge pass (pure: unit-tested).
+pub const VariableGradient = struct { direction: f32, strength: f32, count: f32, pos: [4]f32, str: [4]f32 };
+
+pub fn variableGaussianUniforms(width: u32, height: u32, vertical: bool, valid: [4]f32, node_uv: [4]f32, sigma_max: f32, gradient: VariableGradient, normalize_edges: bool) VariableGaussianUniforms {
+    return .{
+        .flags = .{ if (normalize_edges) 1 else 0, 0, 0, 0 },
+        .texel_size = .{ 1.0 / @as(f32, @floatFromInt(@max(width, 1))), 1.0 / @as(f32, @floatFromInt(@max(height, 1))) },
+        .direction = if (vertical) .{ 0, 1 } else .{ 1, 0 },
+        .valid_uv = valid,
+        .node_uv = node_uv,
+        .stop_pos = gradient.pos,
+        .stop_str = gradient.str,
+        .params = .{ @min(@max(sigma_max, 0), 64), gradient.direction, gradient.count, std.math.clamp(gradient.strength, 0, 1) },
+    };
+}
+
+test "variable Gaussian uniforms: profile frame, sigma cap, direction" {
+    const g: VariableGradient = .{ .direction = 1, .strength = 2, .count = 3, .pos = .{ 0, 0.6, 1, 1 }, .str = .{ 1, 1, 0, 0 } };
+    const h = variableGaussianUniforms(200, 100, false, .{ 0, 0, 1, 1 }, .{ 0.1, 0.2, 0.9, 0.8 }, 20, g, false);
+    try std.testing.expectEqual(@as(f32, 0), h.flags[0]);
+    try std.testing.expectEqual(@as(f32, 1), variableGaussianUniforms(200, 100, false, .{ 0, 0, 1, 1 }, .{ 0, 0, 1, 1 }, 20, g, true).flags[0]);
+    try std.testing.expectEqual([2]f32{ 1, 0 }, h.direction);
+    try std.testing.expectEqual([2]f32{ 1.0 / 200.0, 1.0 / 100.0 }, h.texel_size);
+    try std.testing.expectEqual([4]f32{ 20, 1, 3, 1 }, h.params); // strength clamped to 1
+    try std.testing.expectEqual([4]f32{ 0.1, 0.2, 0.9, 0.8 }, h.node_uv);
+    const v = variableGaussianUniforms(200, 100, true, .{ 0, 0, 1, 1 }, .{ 0, 0, 1, 1 }, 500, g, false);
+    try std.testing.expectEqual([2]f32{ 0, 1 }, v.direction);
+    try std.testing.expectEqual(@as(f32, 64), v.params[0]); // sigma capped (192 taps)
+}
+
+/// Progressive edge blur of `source` (the sharp capture): horizontal then vertical
+/// variable-sigma Gaussian, full resolution so the sharp end stays exactly sharp.
+fn progressiveGaussianTexture(encoder: anytype, source: gpu.Backend.TextureBinding, width: u32, height: u32, valid: [4]f32, node_uv: [4]f32, sigma_max: f32, p: anytype) !?TextureLease {
+    const gradient: VariableGradient = .{ .direction = p.blur_gradient_direction, .strength = p.blur_gradient_strength, .count = p.blur_gradient_stop_count, .pos = p.blur_gradient_stop_pos, .str = p.blur_gradient_stop_str };
+    // The scroll pocket (ThinFilm) blurs only its own bounds, renormalized at the edges like CA's
+    // inputNormalizeEdges; other progressive edges keep the edge-extended clamp.
+    return variableGaussianTexture(encoder, source, width, height, valid, node_uv, sigma_max, gradient, p.thin_film[6] > 0.5);
+}
+
+/// Separable variable-sigma Gaussian (horizontal then vertical) of `source`.
+fn variableGaussianTexture(encoder: anytype, source: gpu.Backend.TextureBinding, width: u32, height: u32, valid: [4]f32, node_uv: [4]f32, sigma_max: f32, gradient: VariableGradient, normalize_edges: bool) !?TextureLease {
+    // Variable Gaussian runs as non-batched render passes, so flush any queued
+    // bank passes before acquiring intermediates; this both encodes their
+    // reads/writes first and releases their eviction pins under pool pressure.
+    if (!flushBanks(encoder)) return null;
+    const device = encoder.sdf_renderer.device;
+    const tmp = encoder.offscreen_pool.acquireWithFormat(device, width, height, encoder.frame_index, .rgba16_float) orelse return null;
+    defer _ = encoder.offscreen_pool.releaseForReuseInFrame(tmp);
+    const output = encoder.offscreen_pool.acquireWithFormat(device, width, height, encoder.frame_index, .rgba16_float) orelse return null;
+    var keep = false;
+    defer if (!keep) {
+        _ = encoder.offscreen_pool.releaseForReuseInFrame(output);
+    };
+    const tb = encoder.offscreen_pool.binding(tmp) orelse return null;
+    const ob = encoder.offscreen_pool.binding(output) orelse return null;
+    if (!try executeVariableGaussianPass(encoder, source, tb, width, height, variableGaussianUniforms(width, height, false, valid, node_uv, sigma_max, gradient, normalize_edges))) return null;
+    // The second pass reads the whole intermediate: its valid rect is the full texture's
+    // capture rect again (the first pass wrote every texel).
+    if (!try executeVariableGaussianPass(encoder, tb, ob, width, height, variableGaussianUniforms(width, height, true, valid, node_uv, sigma_max, gradient, normalize_edges))) return null;
+    keep = true;
+    return output;
 }
 
 fn gaussianTexture(encoder: anytype, source: gpu.Backend.TextureBinding, width: u32, height: u32, sigma: f32, valid: [4]f32) !?TextureLease {
@@ -1635,6 +1780,26 @@ fn quarterGammaTexture(encoder: anytype, source: gpu.Backend.TextureBinding, reg
     return try halfGammaTexture(encoder, input, true, region);
 }
 
+/// The scroll pocket's fill blur: a uniform Gaussian of `source` (the band's capture) on the
+/// quarter grid, normalized at the capture rect's edges (CA inputNormalizeEdges: content outside
+/// the band is never sampled, the band's own edge rows are not extended).
+fn pocketFillTexture(encoder: anytype, source: gpu.Backend.TextureBinding, region: anytype, sigma: f32) !?TextureLease {
+    if (encoder.persistent.gaussian_variable_pipeline == null) return coarseGaussianTexture(encoder, source, sigma);
+    const quarter = try quarterGammaTexture(encoder, source, null) orelse return null;
+    defer _ = encoder.offscreen_pool.releaseForReuseInFrame(quarter);
+    const input = encoder.offscreen_pool.binding(quarter) orelse return null;
+    const fx = @as(f32, @floatFromInt(input.width)) / @as(f32, @floatFromInt(@max(source.width, 1)));
+    const fy = @as(f32, @floatFromInt(input.height)) / @as(f32, @floatFromInt(@max(source.height, 1)));
+    // Quarter texels whose cell lies inside the copied capture region.
+    const x0: u32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(region.dst_x)) * fx));
+    const y0: u32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(region.dst_y)) * fy));
+    const x1: u32 = @intFromFloat(@floor(@as(f32, @floatFromInt(region.dst_x + region.copy_w)) * fx));
+    const y1: u32 = @intFromFloat(@floor(@as(f32, @floatFromInt(region.dst_y + region.copy_h)) * fy));
+    const valid = validUv(x0, y0, @max(x1 -| x0, 1), @max(y1 -| y0, 1), input.width, input.height);
+    const uniform: VariableGradient = .{ .direction = 1, .strength = 1, .count = 2, .pos = .{ 0, 1, 1, 1 }, .str = .{ 1, 1, 0, 0 } };
+    return variableGaussianTexture(encoder, input, input.width, input.height, valid, .{ 0, 0, 1, 1 }, sigma * @max(fx, fy), uniform, true);
+}
+
 fn coarseGaussianTexture(encoder: anytype, source: gpu.Backend.TextureBinding, sigma: f32) !?TextureLease {
     const quarter = try quarterGammaTexture(encoder, source, null) orelse return null;
     defer _ = encoder.offscreen_pool.releaseForReuseInFrame(quarter);
@@ -2038,6 +2203,10 @@ pub fn executeGlassComposite(
     native_chroma: [4]f32,
     native_chroma_profile: [4]f32,
     native_tint_response: [4]f32,
+    /// types.ThinFilm.uniforms() ([6] = 0: not the scroll edge material).
+    thin_film: [12]f32,
+    /// types.EdgeLine.uniforms() (all 0 = off).
+    edge_line: [4]f32,
     group: GroupUniformInput,
     /// Texels of dst the composite quad samples (compositeReadRegion); the
     /// pass writes only these. null = the whole target.
@@ -2078,6 +2247,8 @@ pub fn executeGlassComposite(
         .native_chroma = native_chroma,
         .native_chroma_profile = native_chroma_profile,
         .native_tint_response = native_tint_response,
+        .thin_film = @bitCast(thin_film),
+        .edge_line = edge_line,
         .group_params = .{ @floatFromInt(group.count), group.merge_k0_px, group.merge_c, group.merge_kdyn_px },
         .shape_rect = group.rect,
         .shape_lens = group.lens,
@@ -2309,6 +2480,25 @@ pub const GroupUniformInput = struct {
     a11y: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
+pub const CaptureSource = enum(u8) {
+    window_backdrop,
+    current_surface,
+
+    /// Map a same-named source enum (ui GlassCaptureSource) without importing ui.
+    pub fn from(source: anytype) CaptureSource {
+        return switch (source) {
+            .window_backdrop => .window_backdrop,
+            .current_surface => .current_surface,
+        };
+    }
+
+    /// True when a glass encoded at `offscreen_depth` samples the window target instead
+    /// of the surface it is drawn into.
+    pub fn samplesWindowTarget(self: CaptureSource, offscreen_depth: usize) bool {
+        return offscreen_depth > 0 and self == .window_backdrop;
+    }
+};
+
 pub const BackdropBlurParams = struct {
     /// GlassGroup: >0 when glass rect is container surface, composite N shapes per table
     group_count: u8 = 0,
@@ -2336,6 +2526,13 @@ pub const BackdropBlurParams = struct {
     blur_gradient_stop_pos: [4]f32 = .{ 0, 1, 1, 1 },
     blur_gradient_stop_str: [4]f32 = .{ 1, 0, 0, 0 },
     blur_gradient_stop_count: f32 = 2,
+    /// BlurGradient.progressive: the blur radius follows the profile (variable-radius Gaussian of
+    /// the sharp capture, sigma up to blur_radius) instead of crossfading sharp and blurred.
+    blur_gradient_progressive: bool = false,
+    /// Title-bar scroll edge material (types.ThinFilm.uniforms(); [6] = 0: off).
+    thin_film: [12]f32 = @as([12]f32, @splat(0)),
+    /// macOS 27 regular glass edge (types.EdgeLine.uniforms(); all 0 = off).
+    edge_line: [4]f32 = .{ 0, 0, 0, 0 },
     x: f32,
     y: f32,
     w: f32,
@@ -2391,6 +2588,9 @@ pub const BackdropBlurParams = struct {
     a11y: [4]f32 = .{ 0, 0, 0, 0 },
     /// Capture doesn't expand, blur clamps edge (sample only within node rect background)
     capture_clamp: bool = false,
+    /// Inside an offscreen layer: blur the window backdrop (default) or the layer surface
+    /// drawn so far. Mirrors ui GlassCaptureSource.
+    capture_source: CaptureSource = .window_backdrop,
     native_chroma_profile: [4]f32 = .{ 0, 0, 0, 0 },
     native_tint_response: [4]f32 = .{ 0, 0, 0, 0 },
     draw_x: f32,
@@ -2536,6 +2736,8 @@ pub fn applyBackdropBlur(encoder: anytype, p: BackdropBlurParams) !void {
         perf.glass_count += 1;
         perf.glass_ns += t1.since(t0);
     };
+    gpu.glass_trace.enter(p.glass_owner_id, .{ p.x, p.y, p.w, p.h });
+    defer gpu.glass_trace.leave();
     return applyBackdropBlurImpl(encoder, p);
 }
 
@@ -2702,10 +2904,13 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
 
     const ir = encoder.image_renderer orelse return false;
     // s = current target (may be magnified offscreen layer) scale, used only to restore pass.
-    // cap_s = capture source (main RT) scale. Glass in layers always samples main RT; capture
-    // region, blur chain, content_uv, shape masks computed by main RT physical pixels.
+    // cap_s = capture source scale. Glass in layers samples main RT by default (capture region,
+    // blur chain, content_uv, shape masks computed by main RT physical pixels);
+    // capture_source = .current_surface samples the layer surface in its own frame and scale.
+    const in_layer = encoder.offscreen_depth > 0;
+    const sampling_main = p.capture_source.samplesWindowTarget(encoder.offscreen_depth);
     const s = encoder.scale;
-    const cap_s: f32 = if (encoder.offscreen_depth > 0) encoder.offscreen_stack[0].saved_scale else s;
+    const cap_s: f32 = if (sampling_main) encoder.offscreen_stack[0].saved_scale else s;
     const device = encoder.sdf_renderer.device;
 
     const chain = blurChainParams(p.blur_radius, cap_s);
@@ -2727,7 +2932,6 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
     else
         (encoder.main_render_target orelse return false);
     const restore_rt = active_rt;
-    const sampling_main = encoder.offscreen_depth > 0;
     const current_rt: gpu.Backend.TextureBinding = if (sampling_main)
         (encoder.main_render_target orelse active_rt)
     else
@@ -2868,9 +3072,11 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
     }
     // The composite only writes inside the capture rect (pad covers the
     // shadow); the CPU patch reuses these pixels (command_encoder.glass_capture).
-    if (!sampling_main) encoder.last_glass_capture = .{ capture_region.src_x, capture_region.src_y, capture_region.copy_w, capture_region.copy_h };
+    if (!in_layer) encoder.last_glass_capture = .{ capture_region.src_x, capture_region.src_y, capture_region.copy_w, capture_region.copy_h };
     const tex_w = capture_region.tex_w;
     const tex_h = capture_region.tex_h;
+    const max_tex_dim = device.limits.max_texture_dimension_2d;
+    if (max_tex_dim > 0 and (tex_w > max_tex_dim or tex_h > max_tex_dim)) return false;
     // The capture's texel (0,0) must sit on the window's 4 px grid (exact for
     // integral scales; otherwise the window-sized banks serve).
     const bounded = bounded_banks and
@@ -2982,8 +3188,11 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
     // capture entirely inside (FrameDamage.prepareEffects grows the damage
     // over every touched backdrop); otherwise it would sample presented
     // pixels, so it is counted and never kept for reuse.
+    // A current-surface capture reads the layer surface in its own frame: the
+    // window-space scissor does not describe it.
     var damage_violation = false;
-    if (encoder.frame_damage_scissor) |d| {
+    const damage_scissor = if (in_layer and !sampling_main) null else encoder.frame_damage_scissor;
+    if (damage_scissor) |d| {
         const cx0 = capture_region.src_x;
         const cy0 = capture_region.src_y;
         const cx1 = cx0 + capture_region.copy_w;
@@ -2991,7 +3200,7 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
         const disjoint = cx1 <= d[0] or cy1 <= d[1] or cx0 >= d[0] + d[2] or cy0 >= d[1] + d[3];
         // A glass inside an offscreen layer writes the layer, which may be
         // composited elsewhere: only the main target's own glass can skip.
-        if (disjoint and !sampling_main) return true;
+        if (disjoint and !in_layer) return true;
         if (cx0 < d[0] or cy0 < d[1] or cx1 > d[0] + d[2] or cy1 > d[1] + d[3]) {
             damage_violation = true;
             if (!disjoint) encoder.frame_damage_violations += 1;
@@ -3008,6 +3217,8 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
     var retained_read: PixelRegion = undefined;
     reuse: {
         if (damage_violation) break :reuse;
+        // A traced frame encodes every composite (gpu.glass_trace).
+        if (gpu.glass_trace.active()) break :reuse;
         const hook = encoder.glass_reuse orelse break :reuse;
         const item = encoder.dispatch_item orelse break :reuse;
         const found = hook.key(hook.ctx, item, .{ capture_region.src_x, capture_region.src_y, capture_region.copy_w, capture_region.copy_h }, cap_s, &encoder.glass_frame_keys) orelse break :reuse;
@@ -3590,6 +3801,33 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
             }
         }
     }
+    // Progressive edge: the main blur becomes the variable-radius Gaussian of the sharp capture,
+    // sigma = blur_radius * profile(t) (0 at the content side, full at the edge), and the composite
+    // takes it whole (blur_level 1, no gradient crossfade): the radius itself carries the
+    // profile. Without the pipeline (a backend lacking the entry, or the pass failing) the band
+    // falls back to one uniform blur at blur_radius: never the sharp/blurred crossfade, whose
+    // mid-band rows show both images.
+    if (p.blur_gradient_progressive and p.blur_gradient_direction > 0.5 and encoder.persistent.gaussian_variable_pipeline != null) prog: {
+        stage(encoder, .glass_fallback);
+        const valid = validUv(capture_region.dst_x, capture_region.dst_y, capture_region.copy_w, capture_region.copy_h, tex_w, tex_h);
+        const node_uv: [4]f32 = .{ content_uv[0], content_uv[1], content_uv[0] + content_uv[2], content_uv[1] + content_uv[3] };
+        const tex = (try progressiveGaussianTexture(encoder, level0_binding, tex_w, tex_h, valid, node_uv, p.blur_radius * cap_s, p)) orelse break :prog;
+        if (!blur_tex.eql(level0)) _ = encoder.offscreen_pool.releaseForReuseInFrame(blur_tex);
+        blur_tex = tex;
+        blur_is_resampled = false;
+    }
+    // Title-bar scroll edge (ThinFilm): its fill F is a wide Gaussian of the band's own capture
+    // (CA blurs the backdrop layer's bounds only, normalizing at the edges; the capture is
+    // clamped to the node). It rides in the coarse slot, in the capture's UV space (quarter grid).
+    if (p.thin_film[6] > 0.5) tf: {
+        stage(encoder, .glass_fallback);
+        const fill = (try pocketFillTexture(encoder, level0_binding, capture_region, p.thin_film[5] * cap_s)) orelse break :tf;
+        if (coarse_tex) |old| _ = encoder.offscreen_pool.releaseForReuseInFrame(old);
+        coarse_tex = fill;
+    }
+    // Progressive requested: the composite takes the main blur whole either way (the variable
+    // radius above, or the uniform fallback).
+    const whole_blur = p.blur_gradient_progressive and p.blur_gradient_direction > 0.5;
     // Every bank pass is encoded before the composite reads the banks.
     if (!flushBanks(encoder)) return false;
 
@@ -3656,7 +3894,7 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
                 p.specular_opacity,
                 p.specular_saturation,
                 p.refraction_level,
-                p.blur_level,
+                if (whole_blur) 1.0 else p.blur_level,
                 p.warp_gain,
                 p.center_thickness,
                 p.surface_kind,
@@ -3671,7 +3909,7 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
                 p.center_zoom_falloff,
                 p.backdrop_distance,
                 content_uv,
-                .{ p.blur_gradient_direction, p.press_offset, p.blur_gradient_strength, p.blur_gradient_stop_count },
+                .{ if (whole_blur) 0 else p.blur_gradient_direction, p.press_offset, p.blur_gradient_strength, p.blur_gradient_stop_count },
                 p.blur_gradient_stop_pos,
                 p.blur_gradient_stop_str,
                 capture_valid_uv,
@@ -3691,6 +3929,8 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
                 .{ p.native_chroma[0], p.native_chroma[1], p.native_chroma[2], main_grid_mix },
                 p.native_chroma_profile,
                 p.native_tint_response,
+                p.thin_film,
+                p.edge_line,
                 group_in,
                 compositeReadRegion(baked_quad.uv, tex_w, tex_h),
             );
@@ -3768,84 +4008,95 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
         std.log.warn("[backdrop-blur] composite binding lost; dropping blur composite this frame", .{});
         return false;
     };
-    const comp_id = ir.registerTextureBinding(composite_binding, tex_w, tex_h) catch {
-        _ = encoder.offscreen_pool.releaseForReuseInFrame(composite_tex);
-        return false;
-    };
-    var comp_uv = content_quad_uv;
-    if (!composite_has_baked_shape_mask and blur_is_resampled) {
-        // The blur-only fallback samples a repacked Kawase texture too.
-        // Keep the same background position when the glass pass is unavailable.
-        const valid_w = @max(capture_valid_uv[2] - capture_valid_uv[0], 1.0 / tex_w_f);
-        const valid_h = @max(capture_valid_uv[3] - capture_valid_uv[1], 1.0 / tex_h_f);
-        comp_uv = .{
-            (comp_uv[0] - capture_valid_uv[0]) / valid_w,
-            (comp_uv[1] - capture_valid_uv[1]) / valid_h,
-            (comp_uv[2] - capture_valid_uv[0]) / valid_w,
-            (comp_uv[3] - capture_valid_uv[1]) / valid_h,
+    {
+        const comp_id = ir.registerTextureBinding(composite_binding, tex_w, tex_h) catch {
+            _ = encoder.offscreen_pool.releaseForReuseInFrame(composite_tex);
+            return false;
         };
-    }
-    // Without the glass pass (blur-only fallback) the composite mask carries the shape, per corner.
-    const composite_corner_radii: [4]f32 = if (composite_has_baked_shape_mask)
-        .{ 0, 0, 0, 0 }
-    else
-        shapeRadii(p, 1, composite_w, composite_h);
-    const composite_quad = if (composite_has_baked_shape_mask)
-        baked_quad
-    else
-        GlassCompositeQuad{ .width = composite_w, .height = composite_h, .uv = comp_uv, .transform = composite_transform };
-    if (frosted and p.group_count > 0) {
-        // Each member shows the blurred backdrop through its own rounded shape.
-        const qw = composite_quad.width;
-        const qh = composite_quad.height;
-        const uw = composite_quad.uv[2] - composite_quad.uv[0];
-        const uh = composite_quad.uv[3] - composite_quad.uv[1];
-        for (p.group_shapes[0..@min(p.group_count, max_group_shapes)]) |sh| {
-            if (std.math.clamp(sh.level, 0, 1) <= 0.001 or sh.w <= 0 or sh.h <= 0) continue;
-            const fx = sh.x / p.w;
-            const fy = sh.y / p.h;
-            const fw = sh.w / p.w;
-            const fh = sh.h / p.h;
-            var t = composite_quad.transform;
-            t[4] += t[0] * fx * qw + t[2] * fy * qh;
-            t[5] += t[1] * fx * qw + t[3] * fy * qh;
-            const uv = [4]f32{ composite_quad.uv[0] + fx * uw, composite_quad.uv[1] + fy * uh, composite_quad.uv[0] + (fx + fw) * uw, composite_quad.uv[1] + (fy + fh) * uh };
-            const radius = sh.radius * qw / p.w;
-            if (p.use_draw_transform) {
-                try ir.addImageUVWithTransform(comp_id, fw * qw, fh * qh, uv, composite_tint, @splat(radius), 1.0, t, true);
-            } else {
-                try ir.addImageUVPremultiplied(comp_id, t[4], t[5], fw * qw, fh * qh, uv, composite_tint, @splat(radius), 1.0, p.rotate);
-            }
+        // The borrowed slot (one of 256 external slots) and the pool lease must return on
+        // every exit: queueing the quad and flushing can both fail.
+        defer {
+            ir.unregisterTextureBinding(comp_id);
+            _ = encoder.offscreen_pool.releaseForReuseInFrame(composite_tex);
         }
-    } else if (p.use_draw_transform) {
-        try ir.addImageUVWithTransform(
-            comp_id,
-            composite_quad.width,
-            composite_quad.height,
-            composite_quad.uv,
-            composite_tint,
-            composite_corner_radii,
-            1.0,
-            composite_quad.transform,
-            true,
-        );
-    } else {
-        try ir.addImageUVPremultiplied(
-            comp_id,
-            composite_quad.transform[4],
-            composite_quad.transform[5],
-            composite_quad.width,
-            composite_quad.height,
-            composite_quad.uv,
-            composite_tint,
-            composite_corner_radii,
-            1.0,
-            p.rotate,
-        );
+        var comp_uv = content_quad_uv;
+        if (!composite_has_baked_shape_mask and blur_is_resampled) {
+            // The blur-only fallback samples a repacked Kawase texture too.
+            // Keep the same background position when the glass pass is unavailable.
+            const valid_w = @max(capture_valid_uv[2] - capture_valid_uv[0], 1.0 / tex_w_f);
+            const valid_h = @max(capture_valid_uv[3] - capture_valid_uv[1], 1.0 / tex_h_f);
+            comp_uv = .{
+                (comp_uv[0] - capture_valid_uv[0]) / valid_w,
+                (comp_uv[1] - capture_valid_uv[1]) / valid_h,
+                (comp_uv[2] - capture_valid_uv[0]) / valid_w,
+                (comp_uv[3] - capture_valid_uv[1]) / valid_h,
+            };
+        }
+        // Without the glass pass (blur-only fallback) the composite mask carries the shape, per corner.
+        const composite_corner_radii: [4]f32 = if (composite_has_baked_shape_mask)
+            .{ 0, 0, 0, 0 }
+        else
+            shapeRadii(p, 1, composite_w, composite_h);
+        const composite_quad = if (composite_has_baked_shape_mask)
+            baked_quad
+        else
+            GlassCompositeQuad{ .width = composite_w, .height = composite_h, .uv = comp_uv, .transform = composite_transform };
+        if (frosted and p.group_count > 0) {
+            // Each member shows the blurred backdrop through its own rounded shape.
+            const qw = composite_quad.width;
+            const qh = composite_quad.height;
+            const uw = composite_quad.uv[2] - composite_quad.uv[0];
+            const uh = composite_quad.uv[3] - composite_quad.uv[1];
+            for (p.group_shapes[0..@min(p.group_count, max_group_shapes)]) |sh| {
+                if (std.math.clamp(sh.level, 0, 1) <= 0.001 or sh.w <= 0 or sh.h <= 0) continue;
+                const fx = sh.x / p.w;
+                const fy = sh.y / p.h;
+                const fw = sh.w / p.w;
+                const fh = sh.h / p.h;
+                var t = composite_quad.transform;
+                t[4] += t[0] * fx * qw + t[2] * fy * qh;
+                t[5] += t[1] * fx * qw + t[3] * fy * qh;
+                const uv = [4]f32{ composite_quad.uv[0] + fx * uw, composite_quad.uv[1] + fy * uh, composite_quad.uv[0] + (fx + fw) * uw, composite_quad.uv[1] + (fy + fh) * uh };
+                const radius = sh.radius * qw / p.w;
+                if (p.use_draw_transform) {
+                    try ir.addImageUVWithTransform(comp_id, fw * qw, fh * qh, uv, composite_tint, @splat(radius), 1.0, t, true);
+                    traceComposite(encoder, composite_binding, fw * qw, fh * qh, uv, composite_tint, @splat(radius), t, 0, true);
+                } else {
+                    try ir.addImageUVPremultiplied(comp_id, t[4], t[5], fw * qw, fh * qh, uv, composite_tint, @splat(radius), 1.0, p.rotate);
+                    traceComposite(encoder, composite_binding, fw * qw, fh * qh, uv, composite_tint, @splat(radius), .{ 1, 0, 0, 1, t[4], t[5] }, p.rotate, false);
+                }
+            }
+        } else if (p.use_draw_transform) {
+            try ir.addImageUVWithTransform(
+                comp_id,
+                composite_quad.width,
+                composite_quad.height,
+                composite_quad.uv,
+                composite_tint,
+                composite_corner_radii,
+                1.0,
+                composite_quad.transform,
+                true,
+            );
+            traceComposite(encoder, composite_binding, composite_quad.width, composite_quad.height, composite_quad.uv, composite_tint, composite_corner_radii, composite_quad.transform, 0, true);
+        } else {
+            try ir.addImageUVPremultiplied(
+                comp_id,
+                composite_quad.transform[4],
+                composite_quad.transform[5],
+                composite_quad.width,
+                composite_quad.height,
+                composite_quad.uv,
+                composite_tint,
+                composite_corner_radii,
+                1.0,
+                p.rotate,
+            );
+            const qt = composite_quad.transform;
+            traceComposite(encoder, composite_binding, composite_quad.width, composite_quad.height, composite_quad.uv, composite_tint, composite_corner_radii, .{ 1, 0, 0, 1, qt[4], qt[5] }, p.rotate, false);
+        }
+        try ir.flush(encoder.render_pass.?);
     }
-    try ir.flush(encoder.render_pass.?);
-    ir.unregisterTextureBinding(comp_id);
-    _ = encoder.offscreen_pool.releaseForReuseInFrame(composite_tex);
     if (frosted) try drawMaterialLayer(encoder, p, .frosted);
     return true;
 }
@@ -3853,6 +4104,15 @@ fn tryBackdropBlur(encoder: anytype, p: BackdropBlurParams) !bool {
 /// Draw a retained glass composite again (cross-frame reuse): exactly what
 /// step 8 of tryBackdropBlur draws for a baked composite, in the open pass,
 /// after the batches painted before the glass.
+fn traceComposite(encoder: anytype, binding: gpu.Backend.TextureBinding, w: f32, h: f32, uv: [4]f32, tint: [4]f32, radii: [4]f32, transform: [6]f32, rotate: f32, localized: bool) void {
+    // Inside offscreen layers the quad is layer-local: its window rect places it. A draw
+    // transform was already localized to the current target (localizeDrawTransformForCurrentTarget):
+    // undo that first, offscreenLocalRectToWorld applies the offset itself.
+    const off = if (localized and encoder.offscreen_depth > 0) encoder.offscreenOffset() else [2]f32{ 0, 0 };
+    const world = if (encoder.offscreen_depth > 0) offscreenLocalRectToWorld(encoder, transform[4] - off[0], transform[5] - off[1], w, h) else [4]f32{ transform[4], transform[5], w, h };
+    gpu.glass_trace.onComposite(binding, w, h, uv, tint, radii, transform, rotate, encoder.scale, @intCast(encoder.offscreen_depth), true, world);
+}
+
 fn drawGlassTexture(encoder: anytype, ir: anytype, lease: TextureLease, read: PixelRegion, tex_w: u32, tex_h: u32, full_quad: GlassCompositeQuad, p: BackdropBlurParams) !void {
     // The kept texture holds texels read.x0.. of the composite texture: the
     // same texel-space sample positions, expressed in its own normalized space.

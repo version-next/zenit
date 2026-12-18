@@ -1,4 +1,4 @@
-const css = @import("../../css.zig").css;
+const css = @import("core").internal.css.css;
 
 pub const section = css(.{ .width = .fill, .gap = .space300 });
 pub const sectionTitle = css(.{ .color = .fg_primary, .font_size = .xl, .font_weight = .semibold });

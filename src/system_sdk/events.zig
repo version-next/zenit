@@ -91,6 +91,7 @@ pub const Event = union(enum) {
         dx: f32 = 0,
         dy: f32 = 0,
         modifiers: Modifiers = .{},
+        from_touch: bool = false,
     },
     /// The pointer is no longer over the window's visible content: it left the window, or another
     /// window now covers it (macOS content tracking-area exit / window server top window,

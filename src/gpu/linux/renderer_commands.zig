@@ -42,6 +42,7 @@ pub fn For(comptime Driver: type) type {
         };
         const PassState = struct {
             target: ?r.Texture = null,
+            depth: ?r.Texture = null,
             pipeline: ?p.RenderPipeline = null,
             vertex: [64]?BufferSource = @splat(null),
             fragment: [64]?BufferSource = @splat(null),
@@ -50,6 +51,7 @@ pub fn For(comptime Driver: type) type {
             region: vk.pipeline.DrawRegion = undefined,
             fn release(self: *PassState, a: std.mem.Allocator) void {
                 if (self.target) |*v| v.destroy();
+                if (self.depth) |*v| v.destroy();
                 if (self.pipeline) |*v| v.deinit();
                 for (&self.vertex, &self.fragment) |*v, *f| {
                     if (v.*) |*b| b.release(a);
@@ -64,10 +66,11 @@ pub fn For(comptime Driver: type) type {
             binding: p.Binding,
             native_buffer: ?*vk.resources.Buffer = null,
             shared_buffer: bool = false,
-            value: union(enum) { buffer: []u8, texture: r.Texture, sampler: r.Sampler },
+            value: union(enum) { buffer: []u8, in_place: r.Buffer, texture: r.Texture, sampler: r.Sampler },
             fn release(self: *Snapshot, a: std.mem.Allocator) void {
                 switch (self.value) {
                     .buffer => |b| if (!self.shared_buffer) a.free(b),
+                    .in_place => |*b| b.destroy(),
                     .texture => |*t| t.destroy(),
                     .sampler => |*s| s.destroy(),
                 }
@@ -76,6 +79,7 @@ pub fn For(comptime Driver: type) type {
         const Draw = struct {
             pipeline: p.RenderPipeline,
             target: r.Texture,
+            depth: ?r.Texture,
             bindings: []Snapshot,
             region: vk.pipeline.DrawRegion,
             first_vertex: u32,
@@ -86,6 +90,7 @@ pub fn For(comptime Driver: type) type {
                 for (self.bindings) |*b| b.release(a);
                 self.pipeline.deinit();
                 self.target.destroy();
+                if (self.depth) |*v| v.destroy();
             }
             fn execute(self: *Draw, context: *r.Context) !void {
                 // Upload buffers come from the context pool (busy until the
@@ -106,11 +111,13 @@ pub fn For(comptime Driver: type) type {
                             try buffers[i].?.write(0, bytes, &diag);
                             break :blk try .buffer(meta.group, meta.binding, meta.kind == 2, &buffers[i].?, 0, bytes.len);
                         },
+                        .in_place => |*b| try .buffer(meta.group, meta.binding, true, &b.owner.?.inner, 0, b.size),
                         .texture => |*t| try .texture(meta.group, meta.binding, try t.native()),
                         .sampler => |*s| try .sampler(meta.group, meta.binding, try s.native()),
                     };
                 }
                 const owner = self.pipeline.owner orelse return error.InvalidDescriptor;
+                if (self.depth) |*depth| self.region.depth = (try depth.native()).handle;
                 owner.inner.drawRegion(try self.target.native(), bindings[0..self.bindings.len], self.first_vertex, self.vertices, self.first_instance, self.instances, null, self.region, &diag) catch |err| {
                     std.log.err("Linux GPU draw failed: {s} operation={s} result={d}", .{ @errorName(err), diag.operationName(), diag.resultCode() });
                     return err;
@@ -209,7 +216,7 @@ pub fn For(comptime Driver: type) type {
             pub fn beginRenderPass(self: *CommandEncoder, desc: gpu.RenderPassDescriptor) !RenderPass {
                 const state = self.state orelse return error.InvalidEncoder;
                 if (state.active != .none) return error.PassAlreadyOpen;
-                if (desc.color_attachments.len != 1 or desc.depth_stencil_attachment != null) return error.UnsupportedRenderPass;
+                if (desc.color_attachments.len != 1) return error.UnsupportedRenderPass;
                 const attachment = desc.color_attachments[0];
                 if (attachment.resolve_target != null) return error.UnsupportedRenderPass;
                 var target = try attachment.view.binding().retainedTexture();
@@ -221,7 +228,21 @@ pub fn For(comptime Driver: type) type {
                     errdefer clear.release(state.context.allocator);
                     try state.commands.append(state.context.allocator, clear);
                 }
-                state.pass = .{ .target = target, .region = .{ .viewport = .{ 0, 0, @floatFromInt(target.size.width), @floatFromInt(target.size.height), 0, 1 }, .scissor = .{ 0, 0, target.size.width, target.size.height } } };
+                var depth: ?r.Texture = null;
+                errdefer if (depth) |*value| value.destroy();
+                if (desc.depth_stencil_attachment) |ds| {
+                    var value = try ds.view.binding().retainedTexture();
+                    depth = value;
+                    if (value.owner.?.context != state.context) return error.ForeignDeviceResource;
+                    if (value.format != .depth32_float or value.size.width != target.size.width or value.size.height != target.size.height) return error.UnsupportedRenderPass;
+                    if (ds.depth_load_op != .load) {
+                        // Contents after `dont_care` are undefined; clearing is one valid choice.
+                        var clear: Command = .{ .clear = .{ .target = value.retained(), .rgba = .{ if (ds.depth_load_op == .clear) ds.depth_clear_value else 0, 0, 0, 0 } } };
+                        errdefer clear.release(state.context.allocator);
+                        try state.commands.append(state.context.allocator, clear);
+                    }
+                }
+                state.pass = .{ .target = target, .depth = depth, .region = .{ .viewport = .{ 0, 0, @floatFromInt(target.size.width), @floatFromInt(target.size.height), 0, 1 }, .scissor = .{ 0, 0, target.size.width, target.size.height } } };
                 state.active = .render;
                 state.generation += 1;
                 return .{ .encoder = self, .generation = state.generation };
@@ -359,7 +380,7 @@ pub fn For(comptime Driver: type) type {
                 const pipeline = s.pass.pipeline orelse return error.MissingPipeline;
                 const owner = pipeline.owner orelse return error.InvalidDescriptor;
                 const target = s.pass.target orelse return error.MissingRenderTarget;
-                if (owner.context != s.context or owner.format != target.format) return error.InvalidRenderTarget;
+                if (owner.context != s.context or owner.format != target.format or owner.has_depth != (s.pass.depth != null)) return error.InvalidRenderTarget;
                 const a = s.context.allocator;
                 const owned_bindings = try s.snapshot_arena.allocator().alloc(Snapshot, owner.bindings.len);
                 var initialized: usize = 0;
@@ -374,6 +395,15 @@ pub fn For(comptime Driver: type) type {
                             const vs = if (meta.stages & 1 != 0) s.pass.vertex[slot] else null;
                             const fs = if (meta.stages & 2 != 0) s.pass.fragment[slot] else null;
                             const source = vs orelse fs orelse return error.MissingBufferBinding;
+                            if (source == .buffer and source.buffer.value.owner.?.in_place_stride != 0) {
+                                const bound = source.buffer;
+                                if (meta.kind != 2 or bound.offset != 0 or meta.stride != bound.value.owner.?.in_place_stride) return error.InvalidInPlaceBinding;
+                                if (vs != null and fs != null and (fs.? != .buffer or fs.?.buffer.value.owner != bound.value.owner)) return error.ConflictingStageBuffers;
+                                snapshot.value = .{ .in_place = bound.value.retained() };
+                                owned_bindings[initialized] = snapshot;
+                                initialized += 1;
+                                continue;
+                            }
                             const full_bytes = try source.data(meta.min_size, meta.kind == 0);
                             var bytes = full_bytes;
                             // Only these production entries index binding 1 by
@@ -416,7 +446,7 @@ pub fn For(comptime Driver: type) type {
                     owned_bindings[initialized] = snapshot;
                     initialized += 1;
                 }
-                var command: Command = .{ .draw = .{ .pipeline = pipeline.retained(), .target = target.retained(), .bindings = owned_bindings, .region = s.pass.region, .first_vertex = first_vertex, .vertices = vertices, .first_instance = first_instance, .instances = instances } };
+                var command: Command = .{ .draw = .{ .pipeline = pipeline.retained(), .target = target.retained(), .depth = if (s.pass.depth) |*depth| depth.retained() else null, .bindings = owned_bindings, .region = s.pass.region, .first_vertex = first_vertex, .vertices = vertices, .first_instance = first_instance, .instances = instances } };
                 // Resource ownership moves to command. Array storage belongs to
                 // the recording arena and is retired after all commands.
                 initialized = 0;

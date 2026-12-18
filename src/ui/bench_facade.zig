@@ -90,6 +90,9 @@ pub const select_headless_mod = @import("components/select_headless/state_machin
 // to run true frame-level bench
 pub const select_headless_mount = @import("components/select_headless/mod.zig");
 pub const Scope = @import("reactive.zig").Scope;
+// nsh_vlist_* frame benches: VirtualList mounted directly, scrolled through ScrollArea's entry.
+pub const virtual_list_mod = @import("components/virtual_list/mod.zig");
+pub const scroll_area_mod = @import("components/scroll_area/mod.zig");
 
 // re-export Cx + ui builders so bench main can build real frame (build -> layout -> render ->
 // encode). Requires build.zig inject system_sdk/icon_ir/text_core/trace/platform sub-imports into
@@ -153,3 +156,8 @@ pub const PromotionHintForBench = packed struct(u8) {
         return .root;
     }
 };
+
+const graph = @import("test_graph.zig");
+pub const internal = graph.internal;
+pub const ui_widgets = graph.ui_widgets;
+pub const devtools_api = graph.devtools_api;

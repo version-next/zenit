@@ -1,7 +1,7 @@
 // GENERATED FILE, do not edit: generated from styles.yss; after editing the source run `zig build gen-yix` (yix-lsp regenerates it on save).
 //! Badge / StatusBadge styling: color, size, spacing, font all reference tokens.
 //! View in badge.yix; BadgeStatus / BadgeSize are public API, defined in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const mod = @import("mod.zig");
 
 /// Badge: compact tonal counter (4px corners), label is text inside. status

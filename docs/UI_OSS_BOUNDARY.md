@@ -53,6 +53,8 @@ It also means the framework can stay small enough to *understand*. New contribut
 
 ```
 ui ─────► system_sdk, icon_ir, zenit_icons, zenit_system_icons, text_core
+           (ui is itself core / ui_libs / devtools / icons / text_primitives /
+            zenit_piece_tree; src/ui/web/, the wasm host, also drives gpu and render)
 app ────► ui, system_sdk, render, gpu, platform, text
 render ─► gpu, text, icon_ir
 text ───► (freetype, harfbuzz — vendored C libs)

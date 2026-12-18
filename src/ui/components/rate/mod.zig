@@ -8,22 +8,22 @@
 ///   state
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const PathCommand = core.PathCommand;
-const svg_assets = @import("../../svg_assets.zig");
-const reactive = @import("../../reactive.zig");
+const svg_assets = @import("icons").assets;
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Source = reactive.Source;
 const Model = reactive.Model;
 const Handler = core.Handler;
 const styles = @import("styles.zig");
-const events = @import("../../events.zig");
+const events = @import("core").internal.events;
 const Event = events.Event;
 const EventResult = events.EventResult;
 const KeyCode = core.KeyCode;
@@ -221,7 +221,7 @@ pub const RateBuilder = struct {
         }, star_elems));
         // sweep: container guards to return
         errdefer cx.freeNode(container);
-        container.meta.ownership.meta.component_name = "Rate";
+        container.component_name = "Rate";
         try core.bindScopeToNode(my_scope, container);
         scope_bound = true;
 

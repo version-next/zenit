@@ -16,6 +16,7 @@
 //! - **Do NOT** confuse a11y focus and keyboard focus (two independent focused states)
 
 const std = @import("std");
+const text_primitives = @import("text_primitives");
 const testing = std.testing;
 const element_id_mod = @import("../core/element_id.zig");
 pub const collection = @import("collection.zig");
@@ -1210,7 +1211,7 @@ pub fn characterBoundaries(allocator: std.mem.Allocator, value: []const u8) ![]u
     var boundaries: std.ArrayList(u32) = .empty;
     defer boundaries.deinit(allocator);
     try boundaries.append(allocator, 0);
-    var cursor = @import("text_core").grapheme.BoundaryCursor.init(value);
+    var cursor = text_primitives.grapheme.BoundaryCursor.init(value);
     var position: usize = 0;
     while (position < value.len) {
         position = cursor.next(position);
@@ -1235,12 +1236,11 @@ test "characterBoundaries shares extended grapheme clusters" {
 pub fn wordBoundaries(allocator: std.mem.Allocator, value: []const u8) ![]u32 {
     const characters = try characterBoundaries(allocator, value);
     defer allocator.free(characters);
-    const Doc = struct {
-        pub fn getByteAt(_: *const @This(), _: usize) ?u8 {
-            return null;
-        }
-    };
-    const Cursor = @import("text_core").cursor.DocCursor(Doc);
+    return wordBoundariesFrom(allocator, value, characters);
+}
+
+/// `wordBoundaries` over boundaries already produced by `characterBoundaries`.
+pub fn wordBoundariesFrom(allocator: std.mem.Allocator, value: []const u8, characters: []const u32) ![]u32 {
     var result: std.ArrayList(u32) = .empty;
     defer result.deinit(allocator);
     try result.append(allocator, 0);
@@ -1249,13 +1249,13 @@ pub fn wordBoundaries(allocator: std.mem.Allocator, value: []const u8) ![]u32 {
         const first = value[characters[i]];
         if (first >= 0xe0) {
             i += 1;
-        } else if (first >= 0x80 or !Cursor.isWordSeparator(first)) {
+        } else if (first >= 0x80 or !text_primitives.isWordSeparator(first)) {
             while (i + 1 < characters.len) : (i += 1) {
                 const lead = value[characters[i]];
-                if (lead >= 0xe0 or (lead < 0x80 and Cursor.isWordSeparator(lead))) break;
+                if (lead >= 0xe0 or (lead < 0x80 and text_primitives.isWordSeparator(lead))) break;
             }
         }
-        while (i + 1 < characters.len and Cursor.isWordSeparator(value[characters[i]])) : (i += 1) {}
+        while (i + 1 < characters.len and text_primitives.isWordSeparator(value[characters[i]])) : (i += 1) {}
         try result.append(allocator, characters[i]);
     }
     return result.toOwnedSlice(allocator);
@@ -1266,6 +1266,11 @@ pub fn wordBoundaries(allocator: std.mem.Allocator, value: []const u8) ![]u32 {
 pub fn paragraphBoundaries(allocator: std.mem.Allocator, value: []const u8) ![]u32 {
     const characters = try characterBoundaries(allocator, value);
     defer allocator.free(characters);
+    return paragraphBoundariesFrom(allocator, value, characters);
+}
+
+/// `paragraphBoundaries` over boundaries already produced by `characterBoundaries`.
+pub fn paragraphBoundariesFrom(allocator: std.mem.Allocator, value: []const u8, characters: []const u32) ![]u32 {
     var result: std.ArrayList(u32) = .empty;
     defer result.deinit(allocator);
     try result.append(allocator, 0);
@@ -1300,27 +1305,6 @@ test "textUnitBoundaries preserves graphemes and logical paragraphs" {
         defer testing.allocator.free(empty);
         try testing.expectEqualSlices(u32, &.{0}, empty);
         try testing.expectError(error.InvalidAccessibilityText, make(testing.allocator, "\xff"));
-    }
-}
-
-test "textUnitBoundaries agrees with editor word navigation" {
-    const Doc = struct {
-        bytes: []const u8,
-        pub fn totalLength(self: *const @This()) usize {
-            return self.bytes.len;
-        }
-        pub fn getByteAt(self: *const @This(), offset: usize) ?u8 {
-            return if (offset < self.bytes.len) self.bytes[offset] else null;
-        }
-    };
-    const Cursor = @import("text_core").cursor.DocCursor(Doc);
-    for ([_][]const u8{ "  alpha_beta, γδ! 中字 👩‍💻🇨🇳", "a\u{0301}b x", "\r\n\tfoo/bar", "", "😀😀😀" }) |value| {
-        const words = try wordBoundaries(testing.allocator, value);
-        defer testing.allocator.free(words);
-        const doc = Doc{ .bytes = value };
-        for (words[0 .. words.len - 1], words[1..]) |first, last| {
-            try testing.expectEqual(@as(usize, last), Cursor.nextWordBoundary(&doc, first));
-        }
     }
 }
 

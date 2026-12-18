@@ -34,8 +34,8 @@ const Uniforms = extern struct {
     grad_positions: [16]f32 = @splat(0),
 };
 comptime {
-    if (@sizeOf(Vertex) != 28 or @offsetOf(Vertex, "color") != 12 or @sizeOf(Uniforms) != 752 or @offsetOf(Uniforms, "points") != 96 or @offsetOf(Uniforms, "clip_rect") != 352 or @offsetOf(Uniforms, "clip_radii") != 368 or
-        @offsetOf(Uniforms, "grad_dir") != 400 or @offsetOf(Uniforms, "grad_center") != 408 or @offsetOf(Uniforms, "grad_colors") != 432 or @offsetOf(Uniforms, "grad_positions") != 688) @compileError("Path renderer ABI mismatch");
+    if (@sizeOf(Vertex) != 28 or @offsetOf(Vertex, "color") != 12) @compileError("Path vertex ABI mismatch");
+    @import("windows_gpu_contract_abi.zig").expectSameLayout(Uniforms, @import("render").PathUniforms);
 }
 /// CPU reference of draw_mode 2 (FillGradient.tAt / colorAt, straight alpha).
 fn gradientColor(u: Uniforms, x: usize, y: usize) [4]f64 {

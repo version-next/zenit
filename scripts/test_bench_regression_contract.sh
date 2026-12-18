@@ -32,4 +32,54 @@ if NOISE_FLOOR_NS=200 bash scripts/check_bench_regression.sh \
     exit 1
 fi
 
+# -- case-set contract --
+# write_set <path> <name>=<min_ns>...  (min_ns may be any JSON literal, e.g. null)
+write_set() {
+    local path="$1"; shift
+    local items=() pair
+    for pair in "$@"; do
+        items+=("{\"name\":\"${pair%%=*}\",\"median_ns\":1,\"p95_ns\":1,\"min_ns\":${pair#*=},\"mean_ns\":1,\"samples\":1,\"iters_per_sample\":1}")
+    done
+    local joined
+    joined=$(IFS=,; echo "${items[*]}")
+    jq ".results = [$joined]" <<<'{}' >"$path"
+}
+
+# expect_exit <code> <label> <baseline> <current> [env assignments...]
+expect_exit() {
+    local want="$1" label="$2" base="$3" curr="$4"; shift 4
+    local got=0
+    env NOISE_FLOOR_NS=200 BENCH_RERUN_CMD= "$@" \
+        bash scripts/check_bench_regression.sh "$base" "$curr" 15 >/dev/null 2>&1 || got=$?
+    if [[ "$got" -ne "$want" ]]; then
+        echo "benchmark contract '$label': expected exit $want, got $got" >&2
+        exit 1
+    fi
+}
+
+write_set "$TEST_DIR/pair.json" a=1000 b=1000
+write_set "$TEST_DIR/only-a.json" a=1000
+write_set "$TEST_DIR/a-renamed.json" a=1000 c=1000
+write_set "$TEST_DIR/a-plus-new.json" a=1000 b=1000 c=1000
+write_set "$TEST_DIR/dup-a.json" a=1000 a=1000
+write_set "$TEST_DIR/null-b.json" a=1000 b=null
+write_set "$TEST_DIR/string-b.json" a=1000 b='"1000"'
+jq '.failures = [{"name":"b","error":"OutOfMemory"}]' "$TEST_DIR/pair.json" >"$TEST_DIR/failed-b.json"
+jq '.failures = []' "$TEST_DIR/pair.json" >"$TEST_DIR/no-failures.json"
+
+expect_exit 0 "identical case set" "$TEST_DIR/pair.json" "$TEST_DIR/pair.json"
+expect_exit 0 "empty failures list" "$TEST_DIR/pair.json" "$TEST_DIR/no-failures.json"
+expect_exit 0 "new case in current is allowed" "$TEST_DIR/pair.json" "$TEST_DIR/a-plus-new.json"
+expect_exit 2 "baseline case missing from current" "$TEST_DIR/pair.json" "$TEST_DIR/only-a.json"
+expect_exit 2 "rename does not cancel out" "$TEST_DIR/pair.json" "$TEST_DIR/a-renamed.json"
+expect_exit 0 "explicit retirement" "$TEST_DIR/pair.json" "$TEST_DIR/only-a.json" BENCH_ALLOW_MISSING=b
+expect_exit 0 "retirement list is comma separated" "$TEST_DIR/pair.json" "$TEST_DIR/only-a.json" BENCH_ALLOW_MISSING=x,b
+expect_exit 2 "retiring a different case does not cover b" "$TEST_DIR/pair.json" "$TEST_DIR/only-a.json" BENCH_ALLOW_MISSING=bb
+expect_exit 2 "duplicate name in current" "$TEST_DIR/pair.json" "$TEST_DIR/dup-a.json"
+expect_exit 2 "duplicate name in baseline" "$TEST_DIR/dup-a.json" "$TEST_DIR/pair.json"
+expect_exit 2 "null min_ns is a schema error" "$TEST_DIR/pair.json" "$TEST_DIR/null-b.json"
+expect_exit 2 "string min_ns is a schema error" "$TEST_DIR/pair.json" "$TEST_DIR/string-b.json"
+expect_exit 2 "runner-reported failure" "$TEST_DIR/pair.json" "$TEST_DIR/failed-b.json"
+
 echo "benchmark noise-floor regression contract: PASS"
+echo "benchmark case-set contract: PASS"

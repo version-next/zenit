@@ -2,7 +2,7 @@
 ///
 /// Shared behavior/metering helpers for editable components (Input/Textarea/CodeEditor).
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Node = core.Node;
 
@@ -169,8 +169,10 @@ fn skipEscapeSequence(input: []const u8, idx: usize) usize {
 fn isZeroWidthSeq(text: []const u8, idx: usize) usize {
     if (idx + 2 < text.len and text[idx] == 0xE2 and text[idx + 1] == 0x80) {
         const last = text[idx + 2];
-        if (last == 0x8B or last == 0x8C or last == 0x8D) {
-            return 3; // U+200B/C/D
+        // U+200C/U+200D join controls are part of emoji and script graphemes
+        // (ZWJ emoji sequences, Indic conjuncts); only U+200B is dropped.
+        if (last == 0x8B) {
+            return 3; // U+200B
         }
     }
     if (idx + 2 < text.len and text[idx] == 0xEF and text[idx + 1] == 0xBB and text[idx + 2] == 0xBF) {

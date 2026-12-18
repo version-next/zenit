@@ -250,13 +250,13 @@ pub const BulkQuadLayer = struct {
         const at_tail = insert_at == null or insert_at.? == host.display_list.items.items.len;
         if (at_tail) {
             try host.display_list.items.ensureUnusedCapacity(
-                host.allocator,
+                host.display_list.allocator,
                 self.quads.items.len * MAX_ITEMS_PER_QUAD,
             );
             for (self.quads.items) |q| {
                 // Shared lower with two other degrade paths; three separate writes tech debt, field
                 // adds inevitably miss one (shadow/per-side nearly missed).
-                try appendQuadItems(&host.display_list.items, host.allocator, q, clip_cache.headerFor(host, q, header));
+                try appendQuadItems(&host.display_list.items, host.display_list.allocator, q, clip_cache.headerFor(host, q, header));
             }
             return;
         }
@@ -270,7 +270,7 @@ pub const BulkQuadLayer = struct {
             try appendQuadItems(&staged, host.allocator, q, clip_cache.headerFor(host, q, header));
         }
         if (staged.items.len == 0) return;
-        try host.display_list.items.insertSlice(host.allocator, insert_at.?, staged.items);
+        try host.display_list.items.insertSlice(host.display_list.allocator, insert_at.?, staged.items);
     }
 
     /// Batch layer insertion point: after anchor static content, before interactive overlay.
@@ -434,7 +434,7 @@ pub const BulkQuadLayer = struct {
         }
 
         host.display_list.items.clearRetainingCapacity();
-        try host.display_list.items.appendSlice(host.allocator, merged.items);
+        try host.display_list.items.appendSlice(host.display_list.allocator, merged.items);
     }
 
     /// Each display item in anchor subtree's owning Node z_index (null if unowned). Once per
@@ -653,7 +653,7 @@ fn appendQuadItems(
 ) !void {
     if (q.shadow) |s| {
         if (s.color.a > 0) {
-            try out.append(allocator, .{ .shadow_rect = .{
+            (try out.addOne(allocator)).* = .{ .shadow_rect = .{
                 .header = header,
                 .x = q.x,
                 .y = q.y,
@@ -664,7 +664,7 @@ fn appendQuadItems(
                 .offset_x = s.offset_x,
                 .offset_y = s.offset_y,
                 .radius = q.radius,
-            } });
+            } };
         }
     }
     if (q.gradient) |g| {
@@ -691,7 +691,7 @@ fn appendQuadItems(
             try out.append(allocator, item);
         }
     } else if (q.color.a > 0) {
-        try out.append(allocator, .{ .fill_rect = .{
+        (try out.addOne(allocator)).* = .{ .fill_rect = .{
             .header = header,
             .x = q.x,
             .y = q.y,
@@ -699,13 +699,13 @@ fn appendQuadItems(
             .h = q.h,
             .color = q.color,
             .radius = q.radius,
-        } });
+        } };
     }
     if (q.border_color.a > 0) {
         // Per-side first: if the four values are not all zero => use border_per_side, border_width
         // ignored (same semantics as InstanceData.border_widths "all-zero = use border_width").
         if (q.hasPerSideBorder()) {
-            try out.append(allocator, .{ .border_per_side = .{
+            (try out.addOne(allocator)).* = .{ .border_per_side = .{
                 .header = header,
                 .x = q.x,
                 .y = q.y,
@@ -714,9 +714,9 @@ fn appendQuadItems(
                 .color = q.border_color,
                 .widths = q.border_widths,
                 .radius = q.radius,
-            } });
+            } };
         } else if (q.border_width > 0) {
-            try out.append(allocator, .{ .stroke_rect = .{
+            (try out.addOne(allocator)).* = .{ .stroke_rect = .{
                 .header = header,
                 .x = q.x,
                 .y = q.y,
@@ -725,7 +725,7 @@ fn appendQuadItems(
                 .color = q.border_color,
                 .width = q.border_width,
                 .radius = q.radius,
-            } });
+            } };
         }
     }
     if (q.inset_shadow) |s| {
@@ -735,7 +735,7 @@ fn appendQuadItems(
             // inset branch). Pass TRANSPARENT here: bottom already drawn by fill_rect above, redraw
             // makes
             // semi-transparent fill stack one layer deeper.
-            try out.append(allocator, .{ .inset_shadow_rect = .{
+            (try out.addOne(allocator)).* = .{ .inset_shadow_rect = .{
                 .header = header,
                 .x = q.x,
                 .y = q.y,
@@ -747,7 +747,7 @@ fn appendQuadItems(
                 .offset_x = s.offset_x,
                 .offset_y = s.offset_y,
                 .radius = q.radius,
-            } });
+            } };
         }
     }
 }

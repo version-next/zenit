@@ -36,6 +36,8 @@ pub const Attribute = struct {
 };
 pub const Metadata = struct {
     module: []const u8 = "manual",
+    line: u32 = 0,
+    col: u32 = 0,
     source: ?[]const u8 = null,
     catalog: type = void,
     attributes: []const Attribute = &.{},
@@ -113,7 +115,7 @@ pub fn styleCatalog(comptime roots: anytype) type {
 fn collectStyles(comptime prefix: []const u8, comptime T: type, comptime ancestors: []const type) []const CatalogStyle {
     if (!has(T, "zenit_style_part")) {
         if (@typeInfo(T) != .@"struct" or reflection.fields(T).len != 0) return &.{};
-        if (T == std or T == core or T == v or T == @import("ui.zig")) return &.{};
+        if (T == std or T == core or T == v or (has(T, "Cx") and has(T, "view") and T.Cx == core.Cx and T.view == v)) return &.{};
         for (ancestors) |ancestor| if (ancestor == T) return &.{};
         var out: []const CatalogStyle = &.{};
         for (@typeInfo(T).@"struct".decl_names) |name| {
@@ -150,6 +152,51 @@ fn ownText(scope: *Scope, bytes: []const u8) ![]const u8 {
     return text.bytes;
 }
 
+fn indexOfNode(items: []const *Node, target: *Node) ?usize {
+    for (items, 0..) |item, idx| {
+        if (item == target) return idx;
+    }
+    return null;
+}
+
+const SinkSnapshot = struct {
+    prev_len: usize,
+    prev_before_idx: ?usize,
+};
+
+fn snapshotSink(sink: v.Sink) SinkSnapshot {
+    if (sink.parent) |parent| {
+        const items = parent.children.items;
+        const before_idx = if (sink.before) |b| indexOfNode(items, b) else null;
+        return .{ .prev_len = items.len, .prev_before_idx = before_idx };
+    }
+    return .{ .prev_len = 0, .prev_before_idx = null };
+}
+
+fn stampSinkDiff(sink: v.Sink, snap: SinkSnapshot, comptime meta: Metadata) void {
+    if (comptime meta.line == 0 or std.mem.eql(u8, meta.receiver, "control")) return;
+    if (sink.parent) |parent| {
+        const items = parent.children.items;
+        if (sink.before) |before_node| {
+            const start = snap.prev_before_idx orelse return;
+            const end = indexOfNode(items, before_node) orelse return;
+            if (end > start) {
+                for (items[start..end]) |child| {
+                    child.recordSourceSite(meta.module, meta.line, meta.col, meta.path, meta.receiver);
+                }
+            }
+        } else if (items.len > snap.prev_len) {
+            for (items[snap.prev_len..]) |child| {
+                child.recordSourceSite(meta.module, meta.line, meta.col, meta.path, meta.receiver);
+            }
+        }
+    } else if (sink.root) |slot| {
+        if (slot.*) |root_node| {
+            root_node.recordSourceSite(meta.module, meta.line, meta.col, meta.path, meta.receiver);
+        }
+    }
+}
+
 pub fn site(comptime meta: Metadata, captures: anytype, value: anytype) Site(meta, @TypeOf(captures), @TypeOf(value)) {
     return .{ .value = value };
 }
@@ -162,26 +209,37 @@ fn Site(comptime meta: Metadata, comptime Captures: type, comptime Value: type) 
         pub const template_site = meta;
         pub const template_captures = Captures;
         pub fn viewEmit(self: @This(), scope: *Scope, cx: *Cx, sink: v.Sink) anyerror!void {
+            const snap = if (comptime meta.line > 0 and !std.mem.eql(u8, meta.receiver, "control")) snapshotSink(sink) else SinkSnapshot{ .prev_len = 0, .prev_before_idx = null };
             // Retain the original production entry, including its call graph:
             // preview's emitBody forwarding layer is not a release hot path.
-            if (comptime !preview_enabled and !@import("builtin").is_test and !@import("zenit_environment").lp3b_template)
-                return v.emit(scope, cx, sink, self.value);
+            if (comptime !preview_enabled and !@import("builtin").is_test and !@import("zenit_environment").lp3b_template) {
+                try v.emit(scope, cx, sink, self.value);
+                if (comptime meta.line > 0 and !std.mem.eql(u8, meta.receiver, "control")) stampSinkDiff(sink, snap, meta);
+                return;
+            }
             if (comptime preview_enabled) {
                 const flow = @import("control_flow.zig");
                 if (flow.template_region_pending and std.mem.indexOf(u8, meta.path, "/keyword_") != null and !std.mem.eql(u8, meta.receiver, "control")) {
                     flow.template_region_pending = false;
-                    if (comptime regionRoot(Value, meta)) return self.emitRegion(scope, cx, sink, meta.path);
+                    if (comptime regionRoot(Value, meta)) {
+                        try self.emitRegion(scope, cx, sink, meta.path);
+                        if (comptime meta.line > 0) stampSinkDiff(sink, snap, meta);
+                        return;
+                    }
                 }
                 if (slot_region_pending) {
                     slot_region_pending = false;
                     if (comptime regionRoot(Value, meta)) {
                         const region_scope = try scope.childScope();
                         if (comptime @import("builtin").is_test) region_scope.test_preview_boundary = .slot_setup;
-                        return self.emitRegion(region_scope, cx, sink, if (comptime std.mem.indexOf(u8, meta.path, "/slot:") != null) meta.path else meta.path ++ "/slot:children");
+                        try self.emitRegion(region_scope, cx, sink, if (comptime std.mem.indexOf(u8, meta.path, "/slot:") != null) meta.path else meta.path ++ "/slot:children");
+                        if (comptime meta.line > 0) stampSinkDiff(sink, snap, meta);
+                        return;
                     }
                 }
             }
             try self.emitBody(scope, cx, sink);
+            if (comptime meta.line > 0 and !std.mem.eql(u8, meta.receiver, "control")) stampSinkDiff(sink, snap, meta);
         }
         fn emitRegion(self: @This(), scope: *Scope, cx: *Cx, sink: v.Sink, comptime key: []const u8) anyerror!void {
             const Context = struct {
@@ -850,7 +908,11 @@ fn emitPatched(value: anytype, comptime meta: Metadata, comptime S: type, scope:
     return null;
 }
 
+// Both run inside `comptime` expressions of runtime functions (emit, style_allowed), which start
+// from the default 1000-branch quota: an application with large style specs (an editor) exceeds
+// it in -Ddev-preview builds.
 fn cssSpecCompatible(comptime Spec: type, comptime text: bool, comptime allow_box: bool, comptime condition: bool) bool {
+    @setEvalBranchQuota(200_000);
     for (reflection.fields(Spec)) |field| {
         const name = field.name;
         if (std.mem.eql(u8, name, "transition")) continue;
@@ -872,6 +934,7 @@ fn cssSpecCompatible(comptime Spec: type, comptime text: bool, comptime allow_bo
     return true;
 }
 fn semanticStylesAvailable(comptime P: type, comptime S: type) bool {
+    @setEvalBranchQuota(200_000);
     for (.{ "disabled", "invalid", "selected", "expanded" }) |name| {
         if (!@field(S.state_conditions, name)) continue;
         if (@hasField(P, "state")) {
@@ -1342,7 +1405,7 @@ test "LP3 template runtime data drives text and both instantiations use the same
     var extra: ?*Node = null;
     try build(.runtime_template, T, &wrapped, &value, scope, cx, v.Sink.capture(&extra, &stray));
     defer cx.freeNode(extra.?);
-    try t.expectEqualStrings("inserted", extra.?.meta.ownership.meta.test_id.?);
+    try t.expectEqualStrings("inserted", extra.?.testId().?);
     try t.expectEqual(core.Direction.row, extra.?.style.direction);
     try t.expectEqual(@as(f32, 4), extra.?.style.gap);
     try t.expectEqual(core.Display.none, extra.?.style.display);

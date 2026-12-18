@@ -77,7 +77,7 @@ def main():
         "ignore_graph_flush": ("owner.graph.flushing or owner.reactive_callback_depth", "owner.reactive_callback_depth"),
         "state_reset": ("const parts = try self.render_fn(self);", """const parts = try self.render_fn(self);
         if (parts.root) |root| {
-            if (self.setup.signals.items.len != 0 and root.meta.ownership.meta.component_name != null and std.mem.eql(u8, root.meta.ownership.meta.component_name.?, "Split")) {
+            if (self.setup.signals.items.len != 0 and root.component_name != null and std.mem.eql(u8, root.component_name.?, "Split")) {
                 const reset: *Signal(i32) = @ptrCast(@alignCast(self.setup.signals.items[0]));
                 reset.set(0);
             }

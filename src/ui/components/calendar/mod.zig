@@ -8,23 +8,29 @@
 /// - Signal-first: `value: Model(?SimpleDate)`, `month: Model(?YearMonth)` (null = follow selection
 ///   / today)
 const std = @import("std");
-const c = @import("calendar_time");
+const is_wasm = @import("builtin").cpu.arch.isWasm();
+// Browser (Web DOM host): no libc time; the host provides wall clock + local offset.
+const c = if (is_wasm) struct {} else @import("calendar_time");
+const web_time = struct {
+    extern "zenit" fn real_ns() u64;
+    extern "zenit" fn utc_offset_minutes(epoch_seconds: f64) i32;
+};
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const Padding = core.Padding;
 const theme = core.theme;
-const svg_assets = @import("../../svg_assets.zig");
-const reactive = @import("../../reactive.zig");
+const svg_assets = @import("icons").assets;
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Model = reactive.Model;
 const Handler = core.Handler;
-const events = @import("../../events.zig");
-const view = @import("../../view.zig");
+const events = @import("core").internal.events;
+const view = @import("core").internal.view;
 const button_mod = @import("../button/mod.zig");
 
 const styles = @import("styles.zig");
@@ -336,7 +342,7 @@ pub const CalendarBuilder = struct {
             // date grid: content rebuilt by rebuildGrid per visible month
             view.capture(&parts.grid, view.box(.{ .style = styles.gridStyle(t) }, {})),
         }));
-        container.meta.ownership.meta.component_name = "Calendar";
+        container.component_name = "Calendar";
         // sweep: container guarded until return
         errdefer cx.freeNode(container);
         try core.bindScopeToNode(my_scope, container);
@@ -476,13 +482,13 @@ fn dayCellEventHandler(event: Event, context: ?*anyopaque) EventResult {
 fn dayCellHoverHandler(ctx_ptr: *anyopaque) void {
     const dc: *DayCellCtx = @ptrCast(@alignCast(ctx_ptr));
     if (!dc.hover_enabled) return;
-    dc.node.setStyle(null, .background, dc.hover_bg);
+    dc.node.setBackground(dc.hover_bg);
 }
 
 fn dayCellLeaveHandler(ctx_ptr: *anyopaque) void {
     const dc: *DayCellCtx = @ptrCast(@alignCast(ctx_ptr));
     if (!dc.hover_enabled) return;
-    dc.node.setStyle(null, .background, dc.normal_bg);
+    dc.node.setBackground(dc.normal_bg);
 }
 
 /// compute days in a month
@@ -618,7 +624,7 @@ fn buildGrid(state: *CalendarState) !void {
         // sweep: row mount failure rolls back whole row (OOM during rebuildGrid cannot leave orphan
         // nodes);
         // row scope bound to row node, next rebuild frees nodes with scope.
-        _ = try view.append(state.scope, cx, state.grid, view.box(.{
+        _ = try view.mountOwned(state.scope, cx, state.grid, view.box(.{
             .style = styles.weekRowStyle(cell_size),
             .a11y = core.A11yProps{ .role = .row, .row_index = @intCast(row_idx + 1) },
         }, row_cells));
@@ -729,6 +735,14 @@ fn buildCalendarCells(year: u16, month: u8, out: *[42]CalendarCell) usize {
 }
 
 pub fn currentLocalDate() ?SimpleDate {
+    if (comptime is_wasm) {
+        const secs: i64 = @intCast(web_time.real_ns() / std.time.ns_per_s);
+        const local = secs + @as(i64, web_time.utc_offset_minutes(@floatFromInt(secs))) * 60;
+        const days = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(local, 0)) };
+        const yd = days.getEpochDay().calculateYearDay();
+        const md = yd.calculateMonthDay();
+        return .{ .year = @intCast(yd.year), .month = @intCast(md.month.numeric()), .day = @intCast(md.day_index + 1) };
+    }
     var now: c.time_t = undefined;
     _ = c.time(&now);
     var local_tm: c.struct_tm = undefined;

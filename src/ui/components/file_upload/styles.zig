@@ -1,6 +1,6 @@
 //! FileUpload style layer, wrapper / drop zone / file row / remove button styles and drop hover
 //! coloring (zenit-styling-revamp).
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const Padding = core.Padding;
@@ -82,6 +82,6 @@ pub fn removeBtnStyle(_: *const theme.ThemeTokens) core.BoxStyle {
     };
 }
 
-const css = @import("../../css.zig").css;
+const css = @import("core").internal.css.css;
 pub const fileIconStyle = css(.{ .width = 16, .height = 16 });
 pub const removeIconStyle = css(.{ .width = 12, .height = 12 });

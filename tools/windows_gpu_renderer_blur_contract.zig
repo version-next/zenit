@@ -6,7 +6,7 @@ const c = d12.renderer_commands;
 const a = std.heap.page_allocator;
 const Uniforms = extern struct { texel_size: [2]f32, offset_scale: f32 = 1, padding: f32 = 0, valid_uv: [4]f32 };
 comptime {
-    if (@sizeOf(Uniforms) != 32 or @offsetOf(Uniforms, "valid_uv") != 16) @compileError("Kawase uniform ABI mismatch");
+    @import("windows_gpu_contract_abi.zig").expectSameLayout(Uniforms, @import("render").backdrop_blur.KawaseUniforms);
 }
 // Independent CPU bilinear reference in byte space, including texture clamp.
 fn sample(bytes: []const u8, width: usize, height: usize, uv: [2]f64, channel: usize) f64 {

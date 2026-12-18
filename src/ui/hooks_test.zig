@@ -988,3 +988,54 @@ test "useFocusRing: one logical pixel outline expands node geometry and effectiv
     };
     try std.testing.expectEqual(@as(usize, 1), outlines);
 }
+
+test "useFocusRing: replaced handlers still release node-first visibility subscriptions" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const node = try core.box(cx, .{}, .{});
+    const scope = try Scope.init(cx.allocator, null, cx.owner);
+    try useFocusRing(scope, cx, node, .{});
+    node.behavior.events.on_focus = null;
+    node.behavior.events.on_blur = null;
+    cx.destroyDetached(node);
+    scope.dispose();
+    try std.testing.expectEqual(@as(usize, 0), cx.focus_manager.visibility_listeners.items.len);
+    cx.focus_manager.noteInputModality(.keyboard);
+}
+
+test "useFocusRing: Cx teardown detaches child scope hooks from detached portal nodes" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    cx.root = try core.box(cx, .{}, .{});
+    const scope = try Scope.init(cx.allocator, null, cx.owner);
+    cx.root_scope = scope;
+    const portal = try core.box(cx, .{}, .{});
+    try core.bindScopeToNode(scope, portal);
+    const Release = struct {
+        cx: *Cx,
+        node: *core.Node,
+        fn cleanup(self: *@This()) void {
+            self.cx.destroyDetached(self.node);
+        }
+    };
+    const release = try scope.createState(Release, .{ .cx = cx, .node = portal });
+    try scope.onCleanup(Release, release, Release.cleanup);
+    const render_scope = try scope.childScope();
+    try useFocusRing(render_scope, cx, portal, .{});
+    cx.deinit();
+}
+
+test "useFocusRing: replaced handlers and a scope outliving Cx skip the freed manager and node" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    const node = try core.box(cx, .{}, .{});
+    cx.root = node;
+    // An independent owner lets the external scope outlive the Cx.
+    const owner = try core.SignalOwner.init(std.testing.allocator);
+    defer owner.deinit();
+    const scope = try Scope.init(std.testing.allocator, null, owner);
+    defer scope.dispose();
+    try useFocusRing(scope, cx, node, .{});
+    // Replacing both wrappers hides the context from node invalidation.
+    node.behavior.events.on_focus = null;
+    node.behavior.events.on_blur = null;
+    cx.deinit();
+}

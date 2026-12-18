@@ -222,10 +222,9 @@ pub fn deriveInScope(
     scope.owner.beginReactiveCallback();
     scope.owner.graph.updateIfNecessary(gid);
     scope.owner.endReactiveCallback();
-    const node = scope.owner.graph.getNode(gid).?;
     // Recursion depth overrun updateIfNecessary skip eval (initialized still false); build edge OOM
     // tracking_failed: both can't shrink.
-    if (memo.initialized and !node.tracking_failed and node.sources.items.len == 0) {
+    if (memo.initialized and !scope.owner.graph.isTrackingFailed(gid) and scope.owner.graph.nodeSourceCount(gid) == 0) {
         const value = memo.cache;
         S.destroy(memo, scope.allocator);
         return .{ .value = value };

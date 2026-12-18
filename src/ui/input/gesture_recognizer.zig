@@ -328,9 +328,34 @@ pub const GestureArena = struct {
         }
     }
 
+    /// Nanoseconds from `now_ns` until the earliest held press reaches its long-press threshold
+    /// (0: reached and ready to begin). null: no press is waiting. Same `.real` time base as
+    /// tick() and onTouchDown. A host sleeps until this instead of relying on some other frame
+    /// to run tick(). A press whose threshold passed but
+    /// that waits for another recognizer to fail reports nothing: that failure comes with an
+    /// input event, which wakes the host anyway.
+    pub fn nextDeadlineNs(self: *const GestureArena, now_ns: i128) ?u64 {
+        var best: ?u64 = null;
+        for (self.recognizers.items) |*r| {
+            if (r.state != .possible or r.kind != .long_press or r.started_ns == 0) continue;
+            const due = r.started_ns + @as(i128, r.config.long_press_min_duration_ms) * std.time.ns_per_ms;
+            const left: u64 = if (due <= now_ns) 0 else @intCast(@min(due - now_ns, std.math.maxInt(u64)));
+            if (left == 0 and r.require_failure_of != std.math.maxInt(u32)) {
+                const dep_idx = r.require_failure_of;
+                if (dep_idx < self.recognizers.items.len and self.recognizers.items[dep_idx].state != .failed) continue;
+            }
+            best = if (best) |b| @min(b, left) else left;
+        }
+        return best;
+    }
+
     /// tick for time-related checks (long_press). Caller invokes once per frame.
     pub fn tick(self: *GestureArena, now_ns: i128) void {
-        for (self.recognizers.items) |*r| {
+        // By index, re-reading the slot each round: a callback emitted below may register a
+        // gesture and grow (move) the array, so no element pointer outlives an emit.
+        var i: usize = 0;
+        while (i < self.recognizers.items.len) : (i += 1) {
+            const r = &self.recognizers.items[i];
             if (r.state != .possible) continue;
             if (r.kind == .long_press) {
                 // started_ns == 0 is "sequence not yet touchDown" sentinel (default/reset value).

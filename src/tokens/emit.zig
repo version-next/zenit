@@ -143,8 +143,12 @@ const Emitter = struct {
             try e.put("},\n};\n");
         }
         try e.put("};\npub const metadata = [_]struct { path: []const u8, source: []const u8, pointer: []const u8 }{\n");
+        // A layered theme names the declaring file: `file#/json/pointer`.
+        const layered = e.doc.layers.len > 1;
         for (e.doc.tokens) |tok| {
-            try e.fmt(".{{ .path = \"{s}\", .source = \"{s}\", .pointer = \"{s}\" }},\n", .{ tok.path, tok.source_path, tok.pointer });
+            try e.fmt(".{{ .path = \"{s}\", .source = \"{s}\", .pointer = \"", .{ tok.path, tok.source_path });
+            if (layered) try e.fmt("{f}#", .{std.zig.fmtString(e.doc.layers[tok.layer].name)});
+            try e.fmt("{s}\" }},\n", .{tok.pointer});
         }
         try e.put("};\n");
         // A generic adapter keeps the generated provider independent of the parser's

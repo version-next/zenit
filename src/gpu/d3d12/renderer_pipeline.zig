@@ -59,6 +59,7 @@ pub const RenderPipelineDescriptor = struct {
     fragment_function: ?*const ShaderFunction = null,
     color_attachment_formats: []const gpu.TextureFormat = &.{},
     depth_attachment_format: ?gpu.TextureFormat = null,
+    depth_state: ?gpu.DepthState = null,
     stencil_attachment_format: ?gpu.TextureFormat = null,
     sample_count: u32 = 1,
     vertex_buffers: []const VertexBufferLayoutDescriptor = &.{},
@@ -158,5 +159,6 @@ pub fn createRenderPipeline(device: *d12.Device, desc: RenderPipelineDescriptor)
     var blend: ?gpu.BlendState = null;
     if (desc.blend_state) |b| blend = .{ .color = .{ .src_factor = try blendFactor(b.source_rgb), .dst_factor = try blendFactor(b.destination_rgb), .operation = b.rgb_operation }, .alpha = .{ .src_factor = try blendFactor(b.source_alpha), .dst_factor = try blendFactor(b.destination_alpha), .operation = b.alpha_operation } };
     for (desc.color_attachment_formats, targets) |format, *target| target.* = .{ .format = format, .blend = blend };
-    return device.createRenderPipeline(.{ .vertex_function = vertex, .fragment_function = fragment, .dual_source_blending = desc.dual_source_blending, .layout = &layout, .vertex_buffers = vertices, .targets = targets, .multisample = .{ .count = desc.sample_count }, .depth_stencil = if (desc.depth_attachment_format) |format| .{ .format = format, .depth_write_enabled = false, .depth_compare = .always } else null });
+    const depth_state: gpu.DepthState = desc.depth_state orelse .{ .compare = .always, .write_enabled = false };
+    return device.createRenderPipeline(.{ .vertex_function = vertex, .fragment_function = fragment, .dual_source_blending = desc.dual_source_blending, .layout = &layout, .vertex_buffers = vertices, .targets = targets, .multisample = .{ .count = desc.sample_count }, .depth_stencil = if (desc.depth_attachment_format) |format| .{ .format = format, .depth_write_enabled = depth_state.write_enabled, .depth_compare = depth_state.compare } else null });
 }

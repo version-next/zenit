@@ -14,7 +14,6 @@ const icon_ir = @import("icon_ir");
 const types = @import("types.zig");
 const node_mod = @import("node.zig");
 const svg_geometry = @import("svg_geometry.zig");
-const svg_assets_mod = @import("../svg_assets.zig");
 const theme = @import("../theme.zig");
 
 const Node = node_mod.Node;
@@ -98,77 +97,117 @@ pub fn box(cx: anytype, style: BoxStyle, children_tuple: anytype) !*Node {
     return boxWithOrigin(cx, style, children_tuple, @returnAddress(), .inline_builder);
 }
 
-// Styled builders: theme-safe named style function consumption.
+// Themed builders: unified theme-replayed construction across box, hstack, vstack, text,
+// icon, image, and svg.
 //
-// styles.zig convention: style is fn(*const ThemeTokens) BoxStyle pure function, evaluated once at
-// mount, hooks on_theme; Cx.setTheme tree-traverses with new tokens replaying styles (applyTo +
-// paint override + markLayoutDirty). Literal-style box(cx, .{...}) dead-valued after theme change;
-// not so here. on_theme is not before_render hook: not per-frame, does not affect promoted render
-// cache eligibility. Coverage: setTheme traverses only cx.root subtree; independent overlay tree
-// outside scope.
+// Each `*Themed` constructor accepts either:
+//   - a theme style function `fn (*const ThemeTokens) BoxStyle` (or `TextStyle` for `textThemed`)
+//   - a runtime function pointer `*const fn (*const ThemeTokens) BoxStyle` (or `TextStyle`)
+//   - a plain `ui.css(...)` / `previewCss(...)` value without interactive conditions
+//
+// On mount it evaluates with `cx.tokens`, registers BOTH `hooks.on_theme` AND `hooks.theme_decl`
+// (so `StyleHost` overlays keep the declaration live as a re-themed element layer), and replays
+// on `Cx.setTheme` while preserving `theme_inline` writes above it.
 
-fn boxThemeHookFor(comptime style_fn: fn (*const theme.ThemeTokens) BoxStyle) node_mod.ThemeHook {
-    return struct {
-        fn hook(n: *Node, t: *const theme.ThemeTokens, allocator: std.mem.Allocator) void {
-            const s = style_fn(t);
-            s.applyTo(&n.style, allocator);
-            applyPaintOverride(n, s.paintOverride());
-            // invokeThemeHookRecursive marks render/composite only; style function may emit layout
-            // fields (padding/width/font_size etc.), uniformly mark layout (theme switch rare,
-            // hot-path free).
-            n.markLayoutDirty();
-            n.markInheritedTextDirty(.of(s));
-        }
-    }.hook;
+fn replayBoxThemeDecl(n: *Node, t: *const theme.ThemeTokens, allocator: std.mem.Allocator) void {
+    const decl = n.meta.per_frame.hooks.theme_decl orelse return;
+    const s = decl(t);
+    s.applyTo(&n.style, allocator);
+    applyPaintOverride(n, s.paintOverride());
+    if (s.icon_color) |c| _ = n.setTint(c);
+    n.markBoxStyleInvalidation(&s, false);
 }
 
-/// boxStyled - theme-safe box: style from a named pure function, not an inline literal
-///
-/// Usage:
-/// ```
-/// // styles.zig:  pub fn card(t: *const ThemeTokens) BoxStyle { return .{ .background = t.tokens.color.bg_secondary, ... }; }
-/// const node = try ui.boxStyled(cx, S.card, .{ ...children });
-/// ```
-pub fn boxStyled(cx: anytype, comptime style_fn: fn (*const theme.ThemeTokens) BoxStyle, children_tuple: anytype) !*Node {
-    const style = style_fn(cx.tokens);
-    const node = try boxWithOrigin(cx, style, children_tuple, @intFromPtr(&style_fn), .styled);
-    node.meta.per_frame.hooks.on_theme = boxThemeHookFor(style_fn);
+fn isCssStyle(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "zenit_style_part") and T.zenit_style_part == .css;
+}
+
+fn resolveBoxThemeInput(comptime style: anytype, comptime forced_dir: ?types.Direction) struct {
+    decl: node_mod.ThemeDecl,
+    origin_decl: node_mod.ThemeDecl,
+} {
+    const T = @TypeOf(style);
+    if (comptime isCssStyle(T)) {
+        if (comptime T.has_hover or T.has_active or T.state_condition != null) {
+            @compileError("imperative *Themed builders have no Scope for interactive conditions (_hover/_active/state); use ui.view or a plain ui.css/theme function");
+        }
+        return resolveBoxThemeInput(T.box, forced_dir);
+    }
+    if (comptime T == fn (*const theme.ThemeTokens) BoxStyle or T == *const fn (*const theme.ThemeTokens) BoxStyle) {
+        const ptr: node_mod.ThemeDecl = if (comptime T == fn (*const theme.ThemeTokens) BoxStyle) &style else style;
+        if (comptime forced_dir) |dir| {
+            const wrapped = struct {
+                fn f(t: *const theme.ThemeTokens) BoxStyle {
+                    var s = style(t);
+                    s.direction = dir;
+                    return s;
+                }
+            }.f;
+            return .{ .decl = &wrapped, .origin_decl = ptr };
+        }
+        return .{ .decl = ptr, .origin_decl = ptr };
+    }
+    @compileError("expected fn (*const ThemeTokens) BoxStyle or plain ui.css(...), got " ++ @typeName(T));
+}
+
+fn attachCssMetadata(cx: anytype, node: *Node, comptime T: type) !void {
+    if (comptime isCssStyle(T)) {
+        if (comptime T.yss_source) |src| node.recordStyleSource(src.file, src.name, src.line);
+        if (comptime T.transitions.len > 0) try node.applyTransition(cx.allocator, T.transitions);
+    }
+}
+
+fn applyThemedBoxStyle(
+    cx: anytype,
+    comptime style: anytype,
+    comptime forced_dir: ?types.Direction,
+    children_tuple: anytype,
+) !*Node {
+    const resolved = comptime resolveBoxThemeInput(style, forced_dir);
+    const initial = resolved.decl(cx.tokens);
+    const node = try boxWithOrigin(cx, initial, children_tuple, @intFromPtr(resolved.origin_decl), .styled);
+    errdefer cx.freeDetachedNodeAfterScopeDispose(node);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.theme_decl = resolved.decl;
+    node.meta.per_frame.hooks.on_theme = replayBoxThemeDecl;
     return node;
 }
 
-/// hstackStyled - theme-safe hstack (direction stays .row on replay)
-pub fn hstackStyled(cx: anytype, comptime style_fn: fn (*const theme.ThemeTokens) BoxStyle, children_tuple: anytype) !*Node {
-    const wrapped = struct {
-        fn f(t: *const theme.ThemeTokens) BoxStyle {
-            var s = style_fn(t);
-            s.direction = .row;
-            return s;
-        }
-    }.f;
-    var style = style_fn(cx.tokens);
-    style.direction = .row;
-    const node = try boxWithOrigin(cx, style, children_tuple, @intFromPtr(&style_fn), .styled);
-    node.meta.per_frame.hooks.on_theme = boxThemeHookFor(wrapped);
-    return node;
+/// boxThemed - theme-replayed box accepting `fn (*const ThemeTokens) BoxStyle` or plain `ui.css(...)`
+pub fn boxThemed(cx: anytype, comptime style: anytype, children_tuple: anytype) !*Node {
+    return applyThemedBoxStyle(cx, style, null, children_tuple);
 }
 
-/// vstackStyled - theme-safe vstack (direction stays .column on replay)
-pub fn vstackStyled(cx: anytype, comptime style_fn: fn (*const theme.ThemeTokens) BoxStyle, children_tuple: anytype) !*Node {
-    const wrapped = struct {
-        fn f(t: *const theme.ThemeTokens) BoxStyle {
-            var s = style_fn(t);
-            s.direction = .column;
-            return s;
-        }
-    }.f;
-    var style = style_fn(cx.tokens);
-    style.direction = .column;
-    const node = try boxWithOrigin(cx, style, children_tuple, @intFromPtr(&style_fn), .styled);
-    node.meta.per_frame.hooks.on_theme = boxThemeHookFor(wrapped);
-    return node;
+/// hstackThemed - theme-replayed hstack (direction stays `.row` on replay)
+pub fn hstackThemed(cx: anytype, comptime style: anytype, children_tuple: anytype) !*Node {
+    return applyThemedBoxStyle(cx, style, .row, children_tuple);
 }
 
-fn textThemeHookFor(comptime style_fn: fn (*const theme.ThemeTokens) TextStyle) node_mod.ThemeHook {
+/// vstackThemed - theme-replayed vstack (direction stays `.column` on replay)
+pub fn vstackThemed(cx: anytype, comptime style: anytype, children_tuple: anytype) !*Node {
+    return applyThemedBoxStyle(cx, style, .column, children_tuple);
+}
+
+fn resolveTextThemeFn(comptime style: anytype) *const fn (*const theme.ThemeTokens) TextStyle {
+    const T = @TypeOf(style);
+    if (comptime isCssStyle(T)) {
+        if (comptime T.has_hover or T.has_active or T.state_condition != null) {
+            @compileError("imperative textThemed has no Scope for interactive conditions (_hover/_active/state); use ui.view or a plain ui.css/theme function");
+        }
+        const wrapped = struct {
+            fn f(t: *const theme.ThemeTokens) TextStyle {
+                return T.text(.{ .color = t.tokens.color.fg_primary, .font_size = t.tokens.font_size.lg }, t);
+            }
+        }.f;
+        return &wrapped;
+    }
+    if (comptime T == fn (*const theme.ThemeTokens) TextStyle or T == *const fn (*const theme.ThemeTokens) TextStyle) {
+        return if (comptime T == fn (*const theme.ThemeTokens) TextStyle) &style else style;
+    }
+    @compileError("expected fn (*const ThemeTokens) TextStyle or plain ui.css(...), got " ++ @typeName(T));
+}
+
+fn textThemeHookFor(comptime style_fn: *const fn (*const theme.ThemeTokens) TextStyle) node_mod.ThemeHook {
     return struct {
         fn hook(n: *Node, t: *const theme.ThemeTokens, allocator: std.mem.Allocator) void {
             _ = allocator;
@@ -183,10 +222,14 @@ fn textThemeHookFor(comptime style_fn: fn (*const theme.ThemeTokens) TextStyle) 
     }.hook;
 }
 
-/// textStyled - theme-safe text: style from `fn (*const ThemeTokens) TextStyle` pure function
-pub fn textStyled(cx: anytype, comptime style_fn: fn (*const theme.ThemeTokens) TextStyle, content: []const u8) !*Node {
-    const node = try textWithOrigin(cx, content, style_fn(cx.tokens), @intFromPtr(&style_fn), .styled);
-    node.meta.per_frame.hooks.on_theme = textThemeHookFor(style_fn);
+/// textThemed - theme-replayed text accepting `fn (*const ThemeTokens) TextStyle` or plain `ui.css(...)`
+/// Uses the same `(cx, content, style)` argument order as `text`.
+pub fn textThemed(cx: anytype, content: []const u8, comptime style: anytype) !*Node {
+    const func = comptime resolveTextThemeFn(style);
+    const node = try textWithOrigin(cx, content, func(cx.tokens), @intFromPtr(func), .styled);
+    errdefer cx.freeNode(node);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.on_theme = textThemeHookFor(func);
     return node;
 }
 
@@ -294,33 +337,79 @@ pub fn text(cx: anytype, content: []const u8, props: TextStyle) !*Node {
     return textWithOrigin(cx, content, props, @returnAddress(), .inline_builder);
 }
 
-/// image - image node (texture ID)
-pub fn image(cx: anytype, texture_id: u32, style: Style) !*Node {
-    const node = try createNode(cx, .image, style);
+fn isFixedPxSizing(sizing: Sizing) bool {
+    return switch (sizing) {
+        .px => true,
+        else => false,
+    };
+}
+
+fn applyAssetBoxSizeDefaults(asset: @import("icon_ir").Asset, style: BoxStyle) BoxStyle {
+    var resolved = style;
+    if (resolved.width == null or !isFixedPxSizing(resolved.width.?)) {
+        resolved.width = .{ .px = @floatFromInt(asset.default_width) };
+    }
+    if (resolved.height == null or !isFixedPxSizing(resolved.height.?)) {
+        resolved.height = .{ .px = @floatFromInt(asset.default_height) };
+    }
+    return resolved;
+}
+
+fn imageTintWithOrigin(
+    cx: anytype,
+    texture_id: u32,
+    tint: Color,
+    style: BoxStyle,
+    origin_address: usize,
+    origin_kind: @import("world.zig").StyleOriginKind,
+) !*Node {
+    const resolved = try style.toStyleFallible(cx.allocator);
+    const node = try createNode(cx, .image, resolved);
+    errdefer cx.freeNode(node);
     cx.linkNodeToWorld(node);
-    node.setImage(.{ .texture_id = texture_id, .tint = Color.WHITE });
+    applyPaintOverride(node, style.paintOverride());
+    node.setImage(.{ .texture_id = texture_id, .tint = style.icon_color orelse tint });
+    node.recordStyleBaseOrigin(style.styleFieldMask(), origin_address, origin_kind);
     try applyRegisteredImageHitGeometry(cx, node, texture_id);
     return node;
 }
 
-pub fn imageSvgHit(cx: anytype, texture_id: u32, style: Style, svg_data: []const u8) !*Node {
+/// image - image node (texture ID)
+pub fn image(cx: anytype, texture_id: u32, style: BoxStyle) !*Node {
+    return imageTintWithOrigin(cx, texture_id, Color.WHITE, style, @returnAddress(), .inline_builder);
+}
+
+/// imageThemed - theme-replayed image node accepting `fn (*const ThemeTokens) BoxStyle` or plain `ui.css(...)`
+pub fn imageThemed(cx: anytype, texture_id: u32, comptime style: anytype) !*Node {
+    return imageTintThemed(cx, texture_id, Color.WHITE, style);
+}
+
+pub fn imageSvgHit(cx: anytype, texture_id: u32, style: BoxStyle, svg_data: []const u8) !*Node {
     const node = try image(cx, texture_id, style);
+    errdefer cx.freeNode(node);
     try node.setSvgDocumentHitGeometry(cx.allocator, svg_data, .nonzero);
     (try node.style.ensureExtFallible(cx.allocator)).hit_shape = .{ .path = .{ .fill_rule = .nonzero } };
     return node;
 }
 
 /// imageTint - image node (texture ID + tint)
-pub fn imageTint(cx: anytype, texture_id: u32, tint: Color, style: Style) !*Node {
-    const node = try createNode(cx, .image, style);
+pub fn imageTint(cx: anytype, texture_id: u32, tint: Color, style: BoxStyle) !*Node {
+    return imageTintWithOrigin(cx, texture_id, tint, style, @returnAddress(), .inline_builder);
+}
+
+/// imageTintThemed - theme-replayed tinted image node
+pub fn imageTintThemed(cx: anytype, texture_id: u32, tint: Color, comptime style: anytype) !*Node {
+    const resolved = comptime resolveBoxThemeInput(style, null);
+    const initial = resolved.decl(cx.tokens);
+    const node = try imageTintWithOrigin(cx, texture_id, tint, initial, @intFromPtr(resolved.origin_decl), .styled);
     errdefer cx.freeNode(node);
-    cx.linkNodeToWorld(node);
-    node.setImage(.{ .texture_id = texture_id, .tint = tint });
-    try applyRegisteredImageHitGeometry(cx, node, texture_id);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.theme_decl = resolved.decl;
+    node.meta.per_frame.hooks.on_theme = replayBoxThemeDecl;
     return node;
 }
 
-pub fn imageTintSvgHit(cx: anytype, texture_id: u32, tint: Color, style: Style, svg_data: []const u8) !*Node {
+pub fn imageTintSvgHit(cx: anytype, texture_id: u32, tint: Color, style: BoxStyle, svg_data: []const u8) !*Node {
     const node = try imageTint(cx, texture_id, tint, style);
     errdefer cx.freeNode(node);
     const ext = try node.style.ensureExtFallible(cx.allocator);
@@ -329,67 +418,106 @@ pub fn imageTintSvgHit(cx: anytype, texture_id: u32, tint: Color, style: Style, 
     return node;
 }
 
-pub fn icon(cx: anytype, asset: svg_assets_mod.Asset, style: Style) !*Node {
-    return iconTint(cx, asset, Color.WHITE, style);
-}
+fn iconTintWithOrigin(
+    cx: anytype,
+    asset: @import("icon_ir").Asset,
+    tint: Color,
+    style: BoxStyle,
+    origin_address: usize,
+    origin_kind: @import("world.zig").StyleOriginKind,
+) !*Node {
+    const sized = applyAssetBoxSizeDefaults(asset, style);
+    const resolved = try sized.toStyleFallible(cx.allocator);
+    const logical_size = svg_geometry.resolveIconLogicalSize(asset, resolved);
+    const rep = asset.pickRep(logical_size) orelse {
+        discardStyleExt(cx.allocator, resolved);
+        return svgTintWithOrigin(cx, asset.svg_data, tint, sized, origin_address, origin_kind);
+    };
+    const icon_id = asset.icon_id orelse {
+        discardStyleExt(cx.allocator, resolved);
+        return svgTintWithOrigin(cx, asset.svg_data, tint, sized, origin_address, origin_kind);
+    };
 
-pub fn iconTint(cx: anytype, asset: svg_assets_mod.Asset, tint: Color, style: Style) !*Node {
-    const logical_size = svg_geometry.resolveIconLogicalSize(asset, style);
-    const rep = asset.pickRep(logical_size) orelse return svgTint(cx, asset.svg_data, tint, style);
-    const icon_id = asset.icon_id orelse return svgTint(cx, asset.svg_data, tint, style);
-
-    const node = try createNode(cx, .image, style);
+    const node = try createNode(cx, .image, resolved);
     errdefer cx.freeNode(node);
     cx.linkNodeToWorld(node);
+    applyPaintOverride(node, sized.paintOverride());
     node.setIcon(.{
         .icon_id = icon_id,
         .rep = rep,
-        .tint = tint,
+        .tint = sized.icon_color orelse tint,
     });
+    node.recordStyleBaseOrigin(sized.styleFieldMask(), origin_address, origin_kind);
     try applyIconHitGeometry(cx, node, rep);
     return node;
 }
 
-/// BoxStyle variant of iconTint. Unlike the legacy Style entry point this can
-/// apply SoA paint fields such as opacity at construction time.
-pub fn iconTintStyled(cx: anytype, asset: svg_assets_mod.Asset, tint: Color, style: BoxStyle) !*Node {
-    // Style heap part to iconTint -> createNode (fail: it recycles)
-    const node = try iconTint(cx, asset, tint, try style.toStyleFallible(cx.allocator));
-    applyPaintOverride(node, style.paintOverride());
+pub fn icon(cx: anytype, asset: @import("icon_ir").Asset, style: BoxStyle) !*Node {
+    return iconTintWithOrigin(cx, asset, Color.WHITE, style, @returnAddress(), .inline_builder);
+}
+
+/// iconThemed - theme-replayed icon accepting `fn (*const ThemeTokens) BoxStyle` or plain `ui.css(...)`
+pub fn iconThemed(cx: anytype, asset: @import("icon_ir").Asset, comptime style: anytype) !*Node {
+    return iconTintThemed(cx, asset, Color.WHITE, style);
+}
+
+pub fn iconTint(cx: anytype, asset: @import("icon_ir").Asset, tint: Color, style: BoxStyle) !*Node {
+    return iconTintWithOrigin(cx, asset, tint, style, @returnAddress(), .inline_builder);
+}
+
+/// iconTintThemed - theme-replayed tinted icon
+pub fn iconTintThemed(cx: anytype, asset: @import("icon_ir").Asset, tint: Color, comptime style: anytype) !*Node {
+    const resolved = comptime resolveBoxThemeInput(style, null);
+    const initial = resolved.decl(cx.tokens);
+    const node = try iconTintWithOrigin(cx, asset, tint, initial, @intFromPtr(resolved.origin_decl), .styled);
+    errdefer cx.freeNode(node);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.theme_decl = resolved.decl;
+    node.meta.per_frame.hooks.on_theme = replayBoxThemeDecl;
     return node;
 }
 
-/// BoxStyle imageTint (texture image); style heap to createNode.
-pub fn imageTintStyled(cx: anytype, texture_id: u32, tint: Color, style: BoxStyle) !*Node {
-    const node = try imageTint(cx, texture_id, tint, try style.toStyleFallible(cx.allocator));
-    applyPaintOverride(node, style.paintOverride());
+fn svgTintWithOrigin(
+    cx: anytype,
+    svg_data: []const u8,
+    tint: Color,
+    style: BoxStyle,
+    origin_address: usize,
+    origin_kind: @import("world.zig").StyleOriginKind,
+) !*Node {
+    const resolved = try style.toStyleFallible(cx.allocator);
+    const raster_size = svg_geometry.resolveSvgRasterSize(cx.window_scale, svg_data, resolved);
+    discardStyleExt(cx.allocator, resolved);
+    const texture_id = try cx.svg_textures.load(svg_data, raster_size[0], raster_size[1]);
+    const node = try imageTintWithOrigin(cx, texture_id, tint, style, origin_address, origin_kind);
+    errdefer cx.freeNode(node);
+    const ext = try node.style.ensureExtFallible(cx.allocator);
+    try node.setSvgDocumentHitGeometry(cx.allocator, svg_data, .nonzero);
+    ext.hit_shape = .{ .path = .{ .fill_rule = .nonzero } };
     return node;
 }
 
-pub fn iconStyled(cx: anytype, asset: svg_assets_mod.Asset, style: BoxStyle) !*Node {
-    return iconTintStyled(cx, asset, Color.WHITE, style);
+pub fn svg(cx: anytype, svg_data: []const u8, style: BoxStyle) !*Node {
+    return svgTintWithOrigin(cx, svg_data, Color.WHITE, style, @returnAddress(), .inline_builder);
 }
 
-pub fn svg(cx: anytype, svg_data: []const u8, style: Style) !*Node {
-    const raster_size = svg_geometry.resolveSvgRasterSize(cx.window_scale, svg_data, style);
-    // style heap to this builder (see createNode): texture load fail before node create
-    // still recycles
-    const texture_id = cx.svg_textures.load(svg_data, raster_size[0], raster_size[1]) catch |err| {
-        discardStyleExt(cx.allocator, style);
-        return err;
-    };
-    return imageSvgHit(cx, texture_id, style, svg_data);
+pub fn svgThemed(cx: anytype, svg_data: []const u8, comptime style: anytype) !*Node {
+    return svgTintThemed(cx, svg_data, Color.WHITE, style);
 }
 
-pub fn svgTint(cx: anytype, svg_data: []const u8, tint: Color, style: Style) !*Node {
-    const raster_size = svg_geometry.resolveSvgRasterSize(cx.window_scale, svg_data, style);
-    // style heap to this builder (see createNode): texture load fail before node create
-    // still recycles
-    const texture_id = cx.svg_textures.load(svg_data, raster_size[0], raster_size[1]) catch |err| {
-        discardStyleExt(cx.allocator, style);
-        return err;
-    };
-    return imageTintSvgHit(cx, texture_id, tint, style, svg_data);
+pub fn svgTint(cx: anytype, svg_data: []const u8, tint: Color, style: BoxStyle) !*Node {
+    return svgTintWithOrigin(cx, svg_data, tint, style, @returnAddress(), .inline_builder);
+}
+
+pub fn svgTintThemed(cx: anytype, svg_data: []const u8, tint: Color, comptime style: anytype) !*Node {
+    const resolved = comptime resolveBoxThemeInput(style, null);
+    const initial = resolved.decl(cx.tokens);
+    const node = try svgTintWithOrigin(cx, svg_data, tint, initial, @intFromPtr(resolved.origin_decl), .styled);
+    errdefer cx.freeNode(node);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.theme_decl = resolved.decl;
+    node.meta.per_frame.hooks.on_theme = replayBoxThemeDecl;
+    return node;
 }
 
 fn applyRegisteredImageHitGeometry(cx: anytype, node: *Node, texture_id: u32) !void {
@@ -414,10 +542,13 @@ fn applyIconHitGeometry(cx: anytype, node: *Node, rep: icon_ir.Rep) !void {
 
 /// spacer - elastic whitespace (fill available)
 pub fn spacer(cx: anytype) !*Node {
-    return createNode(cx, .spacer, .{
+    const node = try createNode(cx, .spacer, .{
         .width = .{ .grow = .{} },
         .height = .{ .grow = .{} },
     });
+    cx.linkNodeToWorld(node);
+    node.recordStyleBaseOrigin(0, @returnAddress(), .inline_builder);
+    return node;
 }
 
 /// anchor - control flow region boundary mark (see `ElementTag.anchor`). display:none +
@@ -446,7 +577,7 @@ pub const GridStyle = struct {
     height: Sizing = .{ .grow = .{} },
     justify: JustifyContent = .start,
     align_items: AlignItems = .stretch,
-    overflow_hidden: bool = false,
+    overflow: types.Overflow = .visible,
     border: Border = .{},
     corner_radius: ?types.CornerRadius = null,
     margin: Padding = Padding.ZERO,
@@ -462,7 +593,7 @@ pub fn grid(cx: anytype, config: GridStyle, children_tuple: anytype) !*Node {
         .height = config.height,
         .justify = config.justify,
         .align_items = config.align_items,
-        .overflow_hidden = config.overflow_hidden,
+        .overflow = config.overflow,
         .border = config.border,
         .margin = config.margin,
     };
@@ -504,6 +635,7 @@ pub fn grid(cx: anytype, config: GridStyle, children_tuple: anytype) !*Node {
     const node = try createNode(cx, .box, style);
     errdefer cx.freeDetachedNodeAfterScopeDispose(node);
     cx.linkNodeToWorld(node);
+    node.recordStyleBaseOrigin(0, @returnAddress(), .inline_builder);
     if (config.background.a != 0) node.setBackgroundRaw(config.background);
     try appendChildrenFromTuple(cx, node, children_tuple);
     return node;

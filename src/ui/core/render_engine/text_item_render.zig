@@ -16,7 +16,7 @@ const node_state = @import("node_state.zig");
 const text_utils = @import("text_utils.zig");
 const style_render = @import("node_style_render.zig");
 const text_trace = @import("trace").text_flicker;
-const grapheme = @import("text_core").grapheme;
+const grapheme = @import("text_primitives").grapheme;
 const INVALID_ID = @import("../property_tree.zig").INVALID_ID;
 
 const RenderContext = render_context_mod.RenderContext;
@@ -58,7 +58,7 @@ var measure_identity_ok_logged = false;
 
 fn bracketRenderDebugEnabled() bool {
     if (bracket_debug_enabled_cache) |v| return v;
-    const raw = @import("zenit_environment").getNative("ZENIT_TEXT_BRACKET_DEBUG");
+    const raw = @import("zenit_environment").getRaw("ZENIT_TEXT_BRACKET_DEBUG");
     if (raw == null) {
         bracket_debug_enabled_cache = false;
         return false;
@@ -71,7 +71,7 @@ fn bracketRenderDebugEnabled() bool {
 
 fn measureIdentityEnabled() bool {
     if (measure_identity_enabled_cache) |v| return v;
-    const raw = @import("zenit_environment").getNative("ZENIT_TEXT_MEASURE_IDENTITY_CHECK");
+    const raw = @import("zenit_environment").getRaw("ZENIT_TEXT_MEASURE_IDENTITY_CHECK");
     if (raw == null) {
         measure_identity_enabled_cache = false;
         return false;
@@ -134,7 +134,6 @@ pub fn appendTextBlobForNode(
             .max_lines = t.max_lines,
         },
         .content_hash = text_hashes.content_hash,
-        .content = t.content,
         .spans_hash = layout_spans_hash,
         .line_count = 1,
         .total_height = t.font_size * t.line_height,
@@ -145,13 +144,13 @@ pub fn appendTextBlobForNode(
     var single_line: [1]text_blob_mod.LineInfo = undefined;
     var blob_lines: []const text_blob_mod.LineInfo = &single_line;
     if (tl) |layout| {
-        blob_lines = layout.lines[0..layout.line_count];
+        blob_lines = layout.lines();
         blob.line_count = layout.line_count;
         blob.total_height = layout.total_height;
         blob.max_line_width = layout.max_line_width;
         blob.wrap_width = if (wrap_width > 0) wrap_width else layout.cached_available_width;
     } else {
-        const width = text_layout.measureTextWidthByFontKind(t.content, t.font_size, t.font_weight, t.use_italic_font, t.use_monospace_font);
+        const width = text_utils.measureSegmentWidthCtx(cx, t.content, t.font_size, t.font_weight, t.use_italic_font, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
         single_line[0] = .{
             .byte_start = 0,
             .byte_end = @intCast(t.content.len),
@@ -180,15 +179,117 @@ pub fn appendTextBlobForNode(
     return result.blob_id;
 }
 
+test "single-line text blob keeps the renderer's font family and glyph options" {
+    const core = @import("../../core.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        valid: bool = true,
+        family: u16,
+        size: f32,
+        weight: u16,
+        italic: bool = false,
+        mono: bool = false,
+        symbols: bool = false,
+        cell: f32 = 0,
+        fn measure(raw: *anyopaque, content: []const u8, size: f32, weight: u16, italic: bool, mono: bool, family: u16, symbols: bool, cell: f32) ?f32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.valid = self.valid and std.mem.eql(u8, content, "本地 · zsh") and family == self.family and size == self.size and weight == self.weight and italic == self.italic and mono == self.mono and symbols == self.symbols and cell == self.cell;
+            return 52.676;
+        }
+    };
+    for ([_]Fixture{
+        .{ .family = 7, .size = 12, .weight = 500 },
+        .{ .family = 19, .size = 14.5, .weight = 700, .italic = true, .mono = true, .symbols = true, .cell = 8.25 },
+    }) |value| {
+        var fixture = value;
+        const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
+        defer cx.deinit();
+        cx.text.font_props_measure_fn = Fixture.measure;
+        cx.text.font_resolve_ctx = &fixture;
+        cx.setViewport(100, 40);
+        cx.root = try core.box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+        const label = try core.text(cx, "本地 · zsh", .{ .font_family = fixture.family, .font_size = fixture.size, .font_weight = fixture.weight, .use_italic_font = fixture.italic, .use_monospace_font = fixture.mono, .use_symbols_font = fixture.symbols, .monospace_char_width = fixture.cell, .text_overflow = .ellipsis });
+        label.setStyleInline(cx.allocator, .{ .width = .{ .px = 53 }, .height = .{ .px = 24 } });
+        try cx.root.?.appendChild(cx.allocator, label);
+        cx.layout();
+        _ = cx.render();
+        try std.testing.expect(fixture.calls > 0 and fixture.valid);
+        try std.testing.expectEqual(@as(usize, 1), cx.text_blob_store.blobs.items.len);
+        const blob = cx.text_blob_store.get(0).?;
+        try std.testing.expectEqual(fixture.family, blob.style_key.font_family);
+        try std.testing.expectEqual(@as(f32, 52.676), blob.max_line_width);
+        var saw_full_text = false;
+        for (cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| {
+                try std.testing.expectEqualStrings("本地 · zsh", run.content);
+                saw_full_text = true;
+            },
+            else => {},
+        };
+        try std.testing.expect(saw_full_text);
+    }
+}
+
+test "single-line text blob retains measurement fallback without a drawn width" {
+    const core = @import("../../core.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        fn measure(raw: *anyopaque, _: []const u8, _: f32, _: u16, _: bool, _: bool, _: u16, _: bool, _: f32) ?f32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return null;
+        }
+    };
+    var fixture: Fixture = .{};
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.text.font_props_measure_fn = Fixture.measure;
+    cx.text.font_resolve_ctx = &fixture;
+    cx.setViewport(100, 40);
+    cx.root = try core.text(cx, "fallback", .{ .font_family = 19, .font_size = 12 });
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(fixture.calls > 0);
+    const blob = cx.text_blob_store.get(0).?;
+    try std.testing.expect(std.math.isFinite(blob.max_line_width) and blob.max_line_width > 0);
+    try std.testing.expectEqual(@as(u16, 19), blob.style_key.font_family);
+}
+
+test "explicit ASCII cell grid survives font-neutral spans without the global monospace face" {
+    const core = @import("../../core.zig");
+    const spans = [_]types.TextSpan{.{ .start = 0, .end = 3, .bg_color = types.Color.rgba(255, 220, 80, 120) }};
+    for ([_]f32{ 0, 8.25 }) |cell| {
+        const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
+        defer cx.deinit();
+        cx.setViewport(200, 40);
+        cx.root = try core.box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+        const label = try core.text(cx, "abc def", .{ .font_family = 7, .font_size = 14, .monospace_char_width = cell });
+        var props = label.getText().?;
+        props.spans = spans[0..];
+        label.setText(props);
+        try cx.root.?.appendChild(cx.allocator, label);
+        cx.layout();
+        _ = cx.render();
+        var runs: usize = 0;
+        for (cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| {
+                runs += 1;
+                try std.testing.expect(!run.use_monospace_font);
+                try std.testing.expectEqual(cell, run.monospace_char_width);
+            },
+            else => {},
+        };
+        try std.testing.expect(runs > 0);
+    }
+}
+
 /// Fallback text for blob-backed text_run.
 ///
-/// Normal path reads bytes indirectly via blob_id (saves a copy); but blob_id is frame-local,
-/// and items surviving across frames (replay/cache) may land on blobs created by other controls.
-/// resolveTextRunContent detects the mismatch via content_hash and falls back here.
-/// Empty fallback means the text cannot be rendered even after detection (terminal renders blank).
-///
-/// Slice points to the node's own text buffer, no extra allocation; empty only on overflow.
-fn blobFallbackSlice(content: []const u8, start: u32, end: u32) []const u8 {
+/// The bytes of a run. The display list copies them into its payload arena on append, so the
+/// item owns what it shows; the blob the run was laid out in holds no bytes (see text_blob.zig).
+/// Empty when the range lies outside the content.
+fn runBytes(content: []const u8, start: u32, end: u32) []const u8 {
     if (start >= end or end > content.len) return "";
     return content[start..end];
 }
@@ -402,13 +503,6 @@ pub fn appendDisplayLineWithSpans(
     var shape_measure_guard = layout_engine.beginExternalShapeMeasure(cx.shaping_cache, cx.font_system);
     defer shape_measure_guard.end();
 
-    // blob_id is frame-local; cross-frame items may land on other controls' blobs.
-    // Carries content_hash for resolveTextRunContent to verify the id still points to the same
-    // text.
-    const blob_content_hash: u64 = if (cx.text_blob_store.get(blob_id)) |bl|
-        bl.content_hash
-    else
-        0;
     const spans = t.spans;
     const content = t.content;
     const font_size = t.font_size;
@@ -418,7 +512,8 @@ pub fn appendDisplayLineWithSpans(
     // a bidi line into logical-order chunks. Build geometry from the shared
     // visual caret model, paint every disjoint visual rectangle, then emit one
     // whole-line text run so CoreText keeps its original run order/ligatures.
-    var visual_only_spans = !t.use_monospace_font;
+    // An explicit ASCII cell grid needs per-chunk positioning like the monospace face.
+    var visual_only_spans = !t.use_monospace_font and !(t.monospace_char_width > 0);
     for (spans) |span| {
         if (span.font_weight != null or span.use_italic_font or span.use_monospace_font or text_layout.spanHasInlineBox(span)) {
             visual_only_spans = false;
@@ -428,7 +523,7 @@ pub fn appendDisplayLineWithSpans(
     if (visual_only_spans) {
         const line_text = content[line_byte_start..line_byte_end];
         if (cx.visualLine(line_text, font_size, base_fw, t.use_italic_font, t.font_family, t.use_monospace_font, t.use_symbols_font)) |visual_line| {
-            const rect_storage = try cx.frame_allocator.alloc(@import("text_core").text_coordinates.SelectionRect, @max(visual_line.caret_stops.len, 1));
+            const rect_storage = try cx.frame_allocator.alloc(@import("text_primitives").text_coordinates.SelectionRect, @max(visual_line.caret_stops.len, 1));
             const local_spans = try cx.frame_allocator.alloc(types.TextSpan, spans.len);
             var local_span_count: usize = 0;
             for (spans) |span| {
@@ -470,7 +565,7 @@ pub fn appendDisplayLineWithSpans(
                     .header = header,
                     .x = text_x,
                     .y = baseline_y,
-                    .content = blobFallbackSlice(content, line_byte_start, line_byte_end),
+                    .content = runBytes(content, line_byte_start, line_byte_end),
                     .blob_byte_start = line_byte_start,
                     .blob_byte_end = line_byte_end,
                     .color = base_text_color,
@@ -484,7 +579,6 @@ pub fn appendDisplayLineWithSpans(
                     .use_italic_font = t.use_italic_font,
                     .spans = local_spans[0..local_span_count],
                     .blob_id = blob_id,
-                    .blob_content_hash = blob_content_hash,
                     .raster_policy = raster_policy,
                 },
             });
@@ -539,7 +633,7 @@ pub fn appendDisplayLineWithSpans(
             // measureMonospaceTextWidth (legacy fallback).
             // Previously every span used prefix cache (~5 spans/line x 2 lookups); during ph_pre
             // spike, cache-miss build was dominant cost.
-            if (use_monospace_inner) {
+            if (use_monospace_inner or fixed_monospace_char_width > 0) {
                 var is_ascii = true;
                 for (content_inner[seg_start..seg_end]) |b| {
                     if (b >= 0x80) {
@@ -828,7 +922,7 @@ pub fn appendDisplayLineWithSpans(
                 .header = header,
                 .x = run_x,
                 .y = baseline_y,
-                .content = blobFallbackSlice(content, run_byte_start, run_byte_end),
+                .content = runBytes(content, run_byte_start, run_byte_end),
                 .blob_byte_start = run_byte_start,
                 .blob_byte_end = run_byte_end,
                 .color = base_text_color,
@@ -838,11 +932,10 @@ pub fn appendDisplayLineWithSpans(
                 .use_symbols_font = t.use_symbols_font,
                 .font_smoothing = t.font_smoothing,
                 .use_monospace_font = head.use_monospace,
-                .monospace_char_width = if (head.use_monospace) t.monospace_char_width else 0,
+                .monospace_char_width = t.monospace_char_width,
                 .use_italic_font = head.use_italic,
                 .spans = run_spans[0..span_count],
                 .blob_id = blob_id,
-                .blob_content_hash = blob_content_hash,
                 .raster_policy = raster_policy,
             },
         });
@@ -928,7 +1021,7 @@ const UnderlineRun = struct {
 };
 
 /// Overflow below this (px) is float noise between layout and shaping widths, not truncation.
-const ellipsis_overflow_epsilon: f32 = 0.01;
+const ellipsis_overflow_epsilon: f32 = @import("../layout_engine.zig").text_overflow_epsilon;
 
 pub fn appendDisplayEllipsisText(
     cx: *RenderContext,
@@ -941,12 +1034,62 @@ pub fn appendDisplayEllipsisText(
     avail_w: f32,
     raster_policy: text_blob_mod.TextRasterPolicy,
 ) !void {
-    // blob_id is frame-local; cross-frame items may land on other controls' blobs.
-    // Carries content_hash for resolveTextRunContent to verify identity.
-    const blob_content_hash: u64 = if (cx.text_blob_store.get(blob_id)) |bl|
-        bl.content_hash
-    else
-        0;
+    const line_h = t.font_size * t.line_height;
+    _ = try appendEllipsizedRange(cx, header, content_version, t, blob_id, .{
+        .start = 0,
+        .end = @intCast(t.content.len),
+        .suffix_end = if (t.text_overflow == .ellipsis_smart) @intCast(t.content.len) else null,
+    }, text_x, baseline_y - @import("../layout_engine.zig").firstTextBaseline(t), baseline_y, line_h, avail_w, raster_policy);
+}
+
+/// What an ellipsized run draws: `content[start..end]` cut to fit, the ellipsis, and for
+/// `ellipsis_smart` the extension of `content[start..suffix_end]` (the text being cut: a line, or
+/// for the last line of line-truncated text, everything after its start).
+const EllipsisRange = struct {
+    start: u32,
+    end: u32,
+    /// Keep the extension (from the last `.` after `start`) of `content[start..suffix_end]`.
+    suffix_end: ?u32 = null,
+    /// Drop the spaces that hang at the cut before the ellipsis (lines of multi-line text).
+    trim_hanging_spaces: bool = false,
+};
+
+/// Spans that only paint (colour, background, decoration) and never change glyph advances: the
+/// cut can be measured without them and the drawn prefix keeps them.
+pub fn spansKeepMetrics(spans: []const types.TextSpan) bool {
+    for (spans) |span| {
+        if (span.font_weight != null or span.use_italic_font or span.use_monospace_font or text_layout.spanHasInlineBox(span)) return false;
+    }
+    return true;
+}
+
+/// The colour a span gives the byte at `at` (the ellipsis takes the colour of the text it follows).
+fn colorAt(t: *const types.TextProps, at: u32) Color {
+    var color = t.color;
+    for (t.spans) |span| {
+        if (span.start <= at and at < span.end) if (span.color) |c| {
+            color = c;
+        };
+    }
+    return color;
+}
+
+/// `range` cut to fit `avail_w` with an ellipsis (and kept extension) at `text_x`; returns the drawn
+/// width (the strikethrough spans it). Metric-neutral spans keep painting the drawn prefix.
+fn appendEllipsizedRange(
+    cx: *RenderContext,
+    header: display_list_mod.ItemHeader,
+    content_version: u32,
+    t: *const types.TextProps,
+    blob_id: u32,
+    range: EllipsisRange,
+    text_x: f32,
+    line_y: f32,
+    baseline_y: f32,
+    line_h: f32,
+    avail_w: f32,
+    raster_policy: text_blob_mod.TextRasterPolicy,
+) !f32 {
     const content = t.content;
     const font_size = t.font_size;
     const font_weight = t.font_weight;
@@ -954,42 +1097,46 @@ pub fn appendDisplayEllipsisText(
     const ellipsis = "\xe2\x80\xa6";
     const ellipsis_w = text_utils.measureSegmentWidthCtx(cx, ellipsis, font_size, font_weight, use_italic, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
 
-    var suffix: []const u8 = "";
-    var suffix_start: u32 = @intCast(content.len);
+    // Extension to keep (ellipsis_smart): after the last '.' past the range start, on one line.
+    var suffix_start: u32 = range.end;
+    var suffix_stop: u32 = range.end;
     var suffix_w: f32 = 0;
-    if (t.text_overflow == .ellipsis_smart) {
-        var dot_pos: ?usize = null;
-        var i: usize = content.len;
-        while (i > 0) {
+    if (range.suffix_end) |stop| {
+        var i: usize = stop;
+        while (i > range.start) {
             i -= 1;
+            if (content[i] == '\n') break;
             if (content[i] == '.') {
-                if (i > 0) dot_pos = i;
+                if (i > range.start) {
+                    suffix_start = @intCast(i);
+                    suffix_stop = stop;
+                }
                 break;
             }
         }
-        if (dot_pos) |dp| {
-            suffix = content[dp..];
-            suffix_start = @intCast(dp);
-            suffix_w = text_utils.measureSegmentWidthCtx(cx, suffix, font_size, font_weight, use_italic, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
-        }
+        if (suffix_stop > suffix_start) suffix_w = text_utils.measureSegmentWidthCtx(cx, content[suffix_start..suffix_stop], font_size, font_weight, use_italic, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
     }
 
     var prefix_budget = avail_w - ellipsis_w - suffix_w;
     if (prefix_budget < 0) {
-        suffix = "";
-        suffix_start = @intCast(content.len);
+        suffix_start = range.end;
+        suffix_stop = range.end;
         suffix_w = 0;
         prefix_budget = avail_w - ellipsis_w;
     }
-    const prefix_range_end = suffix_start;
+    const prefix_range_end = @min(range.end, suffix_start);
 
-    var prefix_end: usize = 0;
+    var prefix_end: usize = range.start;
     var prefix_w: f32 = 0;
-    if (text_layout.floorPrefixBoundaryByWidthCached(
+    // The interaction prefix cache measures without the family / monospace face / cell width
+    // the run is drawn with, so for those its widths are narrower than the drawn prefix and the
+    // ellipsis lands past the box. Measure such text with the drawn-width path below.
+    const prefix_cache_ok = !t.use_monospace_font and t.font_family == 0 and t.monospace_char_width == 0;
+    if (if (prefix_cache_ok) text_layout.floorPrefixBoundaryByWidthCached(
         header.node_id,
         content_version,
-        content,
-        0,
+        content[0..prefix_range_end],
+        range.start,
         prefix_range_end,
         prefix_budget,
         font_size,
@@ -997,15 +1144,15 @@ pub fn appendDisplayEllipsisText(
         use_italic,
         t.use_monospace_font,
         &.{},
-    )) |cached_prefix| {
+    ) else null) |cached_prefix| {
         prefix_end = cached_prefix.byte_end;
         prefix_w = cached_prefix.width;
     } else {
         const frame_allocator = cx.frame_allocator;
-        const boundaries = try frame_allocator.alloc(u32, @as(usize, prefix_range_end) + 1);
+        const boundaries = try frame_allocator.alloc(u32, @as(usize, prefix_range_end - range.start) + 1);
         var boundary_count: usize = 1;
-        boundaries[0] = 0;
-        var cursor: usize = 0;
+        boundaries[0] = range.start;
+        var cursor: usize = range.start;
         var clusters = grapheme.BoundaryCursor.init(content[0..prefix_range_end]);
         while (cursor < prefix_range_end) {
             const next = clusters.next(cursor);
@@ -1020,46 +1167,36 @@ pub fn appendDisplayEllipsisText(
         while (lo < hi) {
             const mid = lo + ((hi - lo + 1) / 2);
             const candidate_end: usize = boundaries[mid];
-            const w = text_utils.measureSegmentWidthCtx(cx, content[0..candidate_end], font_size, font_weight, use_italic, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
+            const w = text_utils.measureSegmentWidthCtx(cx, content[range.start..candidate_end], font_size, font_weight, use_italic, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
             if (w <= prefix_budget) {
                 lo = mid;
-            } else if (mid == 0) {
-                break;
             } else {
                 hi = mid - 1;
             }
         }
         prefix_end = boundaries[lo];
-        prefix_w = text_utils.measureSegmentWidthCtx(cx, content[0..prefix_end], font_size, font_weight, use_italic, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
+        prefix_w = text_utils.measureSegmentWidthCtx(cx, content[range.start..prefix_end], font_size, font_weight, use_italic, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
     }
     // If even the first grapheme does not fit, show only the ellipsis. Forcing
     // one scalar here breaks skin-tone / ZWJ emoji and combining sequences.
 
-    const prefix = content[0..prefix_end];
+    if (range.trim_hanging_spaces) {
+        var trimmed = prefix_end;
+        while (trimmed > range.start) {
+            var cp_start = trimmed - 1;
+            while (cp_start > range.start and (content[cp_start] & 0xC0) == 0x80) cp_start -= 1;
+            if (!text_layout.isLineEndHangingSpace(text_layout.decodeUtf8(content[cp_start..trimmed]))) break;
+            trimmed = cp_start;
+        }
+        if (trimmed != prefix_end) {
+            prefix_end = trimmed;
+            prefix_w = text_utils.measureSegmentWidthCtx(cx, content[range.start..prefix_end], font_size, font_weight, use_italic, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
+        }
+    }
+
     var cur_x = text_x;
-    if (prefix.len > 0) {
-        try cx.display_list.append(.{
-            .text_run = .{
-                .header = header,
-                .x = cur_x,
-                .y = baseline_y,
-                .content = blobFallbackSlice(content, 0, @intCast(prefix_end)),
-                .blob_byte_start = 0,
-                .blob_byte_end = @intCast(prefix_end),
-                .color = t.color,
-                .font_size = font_size,
-                .font_weight = font_weight,
-                .font_family = t.font_family,
-                .use_symbols_font = t.use_symbols_font,
-                .font_smoothing = t.font_smoothing,
-                .use_monospace_font = t.use_monospace_font,
-                .monospace_char_width = t.monospace_char_width,
-                .use_italic_font = use_italic,
-                .blob_id = blob_id,
-                .blob_content_hash = blob_content_hash,
-                .raster_policy = raster_policy,
-            },
-        });
+    if (prefix_end > range.start) {
+        try appendPlainOrSpanned(cx, header, content_version, t, blob_id, range.start, @intCast(prefix_end), cur_x, line_y, baseline_y, line_h, raster_policy);
         cur_x += prefix_w;
     }
 
@@ -1069,7 +1206,7 @@ pub fn appendDisplayEllipsisText(
             .x = cur_x,
             .y = baseline_y,
             .content = ellipsis,
-            .color = t.color,
+            .color = colorAt(t, if (prefix_end > range.start) @intCast(prefix_end - 1) else range.start),
             .font_size = font_size,
             .font_weight = font_weight,
             .use_symbols_font = false,
@@ -1083,30 +1220,55 @@ pub fn appendDisplayEllipsisText(
     });
     cur_x += ellipsis_w;
 
-    if (suffix.len > 0) {
-        try cx.display_list.append(.{
-            .text_run = .{
-                .header = header,
-                .x = cur_x,
-                .y = baseline_y,
-                .content = blobFallbackSlice(content, @intCast(t.content.len - suffix.len), @intCast(t.content.len)),
-                .blob_byte_start = @intCast(t.content.len - suffix.len),
-                .blob_byte_end = @intCast(t.content.len),
-                .color = t.color,
-                .font_size = font_size,
-                .font_weight = font_weight,
-                .font_family = t.font_family,
-                .use_symbols_font = t.use_symbols_font,
-                .font_smoothing = t.font_smoothing,
-                .use_monospace_font = t.use_monospace_font,
-                .monospace_char_width = t.monospace_char_width,
-                .use_italic_font = use_italic,
-                .blob_id = blob_id,
-                .blob_content_hash = blob_content_hash,
-                .raster_policy = raster_policy,
-            },
-        });
+    if (suffix_stop > suffix_start) {
+        // A kept extension beyond the range (the last line of line-truncated text) was never laid
+        // out on a visible line: it is shaped on its own, not taken from the line blob.
+        const suffix_blob = if (suffix_start < range.end) blob_id else INVALID_ID;
+        try appendPlainOrSpanned(cx, header, content_version, t, suffix_blob, suffix_start, suffix_stop, cur_x, line_y, baseline_y, line_h, raster_policy);
     }
+    return cur_x + suffix_w - text_x;
+}
+
+/// `content[start..end]` as one run, or through the span painter when the text has spans.
+fn appendPlainOrSpanned(
+    cx: *RenderContext,
+    header: display_list_mod.ItemHeader,
+    content_version: u32,
+    t: *const types.TextProps,
+    blob_id: u32,
+    start: u32,
+    end: u32,
+    x: f32,
+    line_y: f32,
+    baseline_y: f32,
+    line_h: f32,
+    raster_policy: text_blob_mod.TextRasterPolicy,
+) !void {
+    if (t.spans.len > 0) {
+        try appendDisplayLineWithSpans(cx, header, content_version, t, blob_id, start, end, x, line_y, baseline_y, line_h, t.color, raster_policy);
+        return;
+    }
+    try cx.display_list.append(.{
+        .text_run = .{
+            .header = header,
+            .x = x,
+            .y = baseline_y,
+            .content = runBytes(t.content, start, end),
+            .blob_byte_start = start,
+            .blob_byte_end = end,
+            .color = t.color,
+            .font_size = t.font_size,
+            .font_weight = t.font_weight,
+            .font_family = t.font_family,
+            .use_symbols_font = t.use_symbols_font,
+            .font_smoothing = t.font_smoothing,
+            .use_monospace_font = t.use_monospace_font,
+            .monospace_char_width = t.monospace_char_width,
+            .use_italic_font = t.use_italic_font,
+            .blob_id = blob_id,
+            .raster_policy = raster_policy,
+        },
+    });
 }
 
 pub fn appendDisplayTextItem(
@@ -1135,11 +1297,7 @@ pub fn appendDisplayTextItemBorrowed(
         .static_crisp;
     const wrap_width = @max(0, exec_state.render_w - exec_state.pad_left - exec_state.pad_right);
     const blob_id = try appendTextBlobForNode(cx, node, t, tl, wrap_width, raster_policy);
-    // Passed with blob_id so resolveTextRunContent can verify the id still points to the same text.
-    const blob_content_hash: u64 = if (cx.text_blob_store.get(blob_id)) |bl|
-        bl.content_hash
-    else
-        0;
+    @import("trace").work_counters.add(.text_paint_lines, if (tl) |layout| layout.line_count else 1);
     const line_h = t.font_size * t.line_height;
     const first_baseline = @import("../layout_engine.zig").firstTextBaseline(t);
 
@@ -1147,8 +1305,29 @@ pub fn appendDisplayTextItemBorrowed(
     // as host cursor conversion.
     const align_avail_w = @max(0, exec_state.render_w - exec_state.pad_left - exec_state.pad_right);
     if (tl) |layout| {
-        var line_y = exec_state.pad_top;
-        for (layout.lines[0..layout.line_count]) |line| {
+        // text_overflow on multi-line text: a line wider than the box ends in an ellipsis (as the
+        // single line does), and so does the last line of text that max_lines cut short. Spans
+        // that change metrics keep the plain cut.
+        const marks_overflow = t.text_overflow != .clip and t.content.len > 0 and spansKeepMetrics(t.spans);
+        for (layout.lines(), 0..) |line, line_index| {
+            // Line i sits at i line heights, the same product layout's total_height uses. An
+            // accumulated sum drifts from it by float rounding: tens of pixels over tens of
+            // thousands of lines at a non-binary line height (13 x 1.35).
+            const line_y = exec_state.pad_top + @as(f32, @floatFromInt(line_index)) * line_h;
+            const cut_last = layout.lines_truncated and line_index + 1 == layout.line_count;
+            if (marks_overflow and line.byte_end <= t.content.len and (cut_last or line.width - align_avail_w > ellipsis_overflow_epsilon)) {
+                // Aligned by the laid-out line width, as carets and hit testing place it; the cut
+                // keeps the drawn part inside the box.
+                const offset = text_layout.alignLineOffset(t.text_align, align_avail_w, line.width);
+                const drawn = try appendEllipsizedRange(cx, header, exec_state.retained_runtime.content_version, t, blob_id, .{
+                    .start = line.byte_start,
+                    .end = @max(line.byte_start, line.byte_end),
+                    .suffix_end = if (t.text_overflow != .ellipsis_smart) null else if (cut_last) @intCast(t.content.len) else line.byte_end,
+                    .trim_hanging_spaces = true,
+                }, exec_state.pad_left + offset, line_y, line_y + first_baseline, line_h, align_avail_w - offset, raster_policy);
+                if (t.strikethrough) try appendDisplayRect(cx, header, exec_state.pad_left + offset, line_y + line_h * 0.5, drawn, 1, t.color, .{ 0, 0, 0, 0 });
+                continue;
+            }
             if (line.byte_start < line.byte_end and line.byte_end <= t.content.len) {
                 const line_x = exec_state.pad_left + text_layout.alignLineOffset(t.text_align, align_avail_w, line.width);
                 if (t.spans.len > 0) {
@@ -1167,7 +1346,6 @@ pub fn appendDisplayTextItemBorrowed(
                         t.color,
                         raster_policy,
                     );
-                    line_y += line_h;
                     continue;
                 }
                 try cx.display_list.append(.{
@@ -1175,7 +1353,7 @@ pub fn appendDisplayTextItemBorrowed(
                         .header = header,
                         .x = line_x,
                         .y = line_y + first_baseline,
-                        .content = blobFallbackSlice(t.content, line.byte_start, line.byte_end),
+                        .content = runBytes(t.content, line.byte_start, line.byte_end),
                         .blob_byte_start = line.byte_start,
                         .blob_byte_end = line.byte_end,
                         .color = t.color,
@@ -1189,7 +1367,6 @@ pub fn appendDisplayTextItemBorrowed(
                         .use_italic_font = t.use_italic_font,
                         .spans = if (t.spans.len > 0) t.spans else null,
                         .blob_id = blob_id,
-                        .blob_content_hash = blob_content_hash,
                         .raster_policy = raster_policy,
                     },
                 });
@@ -1197,7 +1374,6 @@ pub fn appendDisplayTextItemBorrowed(
                     try appendDisplayRect(cx, header, line_x, line_y + line_h * 0.5, line.width, 1, t.color, .{ 0, 0, 0, 0 });
                 }
             }
-            line_y += line_h;
         }
         return;
     }
@@ -1207,23 +1383,19 @@ pub fn appendDisplayTextItemBorrowed(
     // centering belongs to the containing flex box, not a hidden text offset.
     const text_y = exec_state.pad_top;
     const avail_w = exec_state.render_w - exec_state.pad_left - exec_state.pad_right;
-    const need_ellipsis = t.text_overflow != .clip and t.content.len > 0 and t.spans.len == 0;
+    const need_ellipsis = t.text_overflow != .clip and t.content.len > 0 and spansKeepMetrics(t.spans);
     if (need_ellipsis) {
         const full_w = if (cx.text_blob_store.get(blob_id)) |blob| blob.max_line_width else text_utils.measureSegmentWidthCtx(cx, t.content, t.font_size, t.font_weight, t.use_italic_font, t.use_monospace_font, t.font_family, t.use_symbols_font, t.monospace_char_width);
         // Layout sizes a fit text node to its measured width through f32 sums, so render_w can
         // land an ulp under full_w; only a real overflow may ellipsize.
         if (full_w - avail_w > ellipsis_overflow_epsilon) {
-            try appendDisplayEllipsisText(
-                cx,
-                header,
-                exec_state.retained_runtime.content_version,
-                t,
-                blob_id,
-                exec_state.pad_left,
-                text_y + first_baseline,
-                avail_w,
-                raster_policy,
-            );
+            const drawn = try appendEllipsizedRange(cx, header, exec_state.retained_runtime.content_version, t, blob_id, .{
+                .start = 0,
+                .end = @intCast(t.content.len),
+                .suffix_end = if (t.text_overflow == .ellipsis_smart) @intCast(t.content.len) else null,
+            }, exec_state.pad_left, text_y, text_y + first_baseline, text_h, avail_w, raster_policy);
+            // The strikethrough runs under what is drawn (prefix, ellipsis, kept suffix).
+            if (t.strikethrough) try appendDisplayRect(cx, header, exec_state.pad_left, text_y + text_h * 0.5, drawn, 1, t.color, .{ 0, 0, 0, 0 });
             return;
         }
     }
@@ -1257,7 +1429,7 @@ pub fn appendDisplayTextItemBorrowed(
             .header = header,
             .x = single_x,
             .y = text_y + first_baseline,
-            .content = blobFallbackSlice(t.content, 0, @intCast(t.content.len)),
+            .content = runBytes(t.content, 0, @intCast(t.content.len)),
             .blob_byte_start = 0,
             .blob_byte_end = @intCast(t.content.len),
             .color = t.color,
@@ -1270,7 +1442,6 @@ pub fn appendDisplayTextItemBorrowed(
             .monospace_char_width = t.monospace_char_width,
             .use_italic_font = t.use_italic_font,
             .blob_id = blob_id,
-            .blob_content_hash = blob_content_hash,
             .raster_policy = raster_policy,
             // Right fade mask: window anchor at **available width** end (relative to run start).
             .fade_dx0 = if (t.fade_right > 0) @max(0, avail_w - t.fade_right) else 0,

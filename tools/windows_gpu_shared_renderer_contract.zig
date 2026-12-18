@@ -16,6 +16,7 @@ pub fn run(io: std.Io) !void {
     defer dq.device.deinit();
     defer dq.queue.deinit();
     try checkSdfBatchOrder(a, &dq.device, &dq.queue);
+    try checkOrderedShadowGradient(a, &dq.device, &dq.queue);
     try checkInsetLayers(a, &dq.device, &dq.queue);
     try checkPlainRectClip(a, &dq.device, &dq.queue);
     try checkOpaqueRegions(a, &dq.device, &dq.queue);
@@ -126,6 +127,60 @@ pub fn run(io: std.Io) !void {
     };
     for (0..32) |p| std.mem.swap(u8, &pixels[p * 4], &pixels[p * 4 + 2]);
     std.debug.print("SHARED_RENDERER_RGBA8_HEX={s}\nPASS: actual shared Sdf/Image/Path/Text/Icon constructors/destruction; two SDF and three Image flushes, sixteen exact sRGB interior pixels, unaligned uniform snapshot survives CPU mutation and GPU-blocked renderer destruction\n", .{std.fmt.bytesToHex(pixels, .lower)});
+}
+
+fn checkOrderedShadowGradient(a: std.mem.Allocator, device: *gpu.Backend.Device, queue: *gpu.Backend.Queue) !void {
+    var sdf = try render.SdfRenderer.init(a, device);
+    defer sdf.deinit();
+    if (sdf.shadow_gradient_pipeline == null) {
+        if (device.isSoftware()) {
+            std.debug.print("SKIP: ordered shadow/gradient batching (WARP keeps the existing pipelines)\n", .{});
+            return;
+        }
+        return error.MissingShadowGradientPipeline;
+    }
+    var target = try device.createTexture(a, .{ .size = .{ .width = 96, .height = 64 }, .format = gpu.color_format, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer target.destroy();
+    var view = target.binding().createView();
+    defer view.destroy();
+    var pixels: [2][96 * 64 * 4]u8 = undefined;
+    for ([_]f32{ 1, 1.5, 2 }) |scale| {
+        for ([_]bool{ false, true }) |clipped| {
+            for (0..2) |version| {
+                sdf.beginFrame(96, 64, scale, 0);
+                if (clipped) sdf.setRectClip(.{ 1.25, 2.5, 40.5, 27.25 });
+                for (0..3) |i| {
+                    const x: f32 = 3.25 + @as(f32, @floatFromInt(i)) * 4.5;
+                    const radii: [4]f32 = .{ 0, 3.5, 7, 2.25 };
+                    try sdf.addShadowRectSpread(x, 4.75, 24, 18, .{ 0, 0, 0, 0 }, .{ 0.15, 0.3, 0.45, 0.4 }, 3.25, -1.5, 2.25, if (i == 0) -1 else if (i == 1) 0 else 2.5, radii);
+                    try sdf.addRoundedRect(x, 4.75, 24, 18, .{ 0.7, 0.2, 0.4, 0.45 }, radii);
+                    const gradient = &sdf.instances.items[sdf.instances.items.len - 1];
+                    gradient.packed_flags = @as(u32, @intCast(i)) + 1;
+                    gradient.gradient_to_color = .{ 0.2, 0.8, 0.5, 0.75 };
+                }
+                // The reference is the actual old specialized ring/gradient
+                // pipeline sequence, on exactly the same overlapping list.
+                const mixed = sdf.shadow_gradient_pipeline;
+                if (version == 0) sdf.shadow_gradient_pipeline = null;
+                defer sdf.shadow_gradient_pipeline = mixed;
+                var encoder = try gpu.Backend.CommandEncoder.init(queue);
+                defer encoder.deinit();
+                var pass = try encoder.beginRenderPass(.{ .color_attachments = &.{.{ .view = view, .load_op = .clear, .store_op = .store, .clear_value = .TRANSPARENT }} });
+                const before = render.sdfDrawCallsTotal();
+                try sdf.flush(&pass);
+                const expected: u64 = if (version == 0) 6 else 1;
+                if (render.sdfDrawCallsTotal() - before != expected) return error.IncorrectShadowGradientDrawCount;
+                pass.end();
+                var command = try encoder.finish();
+                defer command.deinit();
+                try command.submitChecked();
+                try command.waitChecked(5000);
+                try target.readBgra8(96, 64, &pixels[version], 96 * 4);
+            }
+            if (!std.mem.eql(u8, &pixels[0], &pixels[1])) return error.OrderedShadowGradientChangedPixels;
+        }
+    }
+    std.debug.print("PASS: ordered shadow/gradient instances preserve 36864 byte-exact pixels, six draws become one; overlapping translucent gradients, asymmetric radii, positive/negative spread, fractional DPI and rect clips\n", .{});
 }
 
 fn checkSdfBatchOrder(a: std.mem.Allocator, device: *gpu.Backend.Device, queue: *gpu.Backend.Queue) !void {

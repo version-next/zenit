@@ -14,18 +14,18 @@
 /// hover highlights border/background. Intra-window drag (reorder) not supported.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Source = reactive.Source;
 const Model = reactive.Model;
 const Handler = core.Handler;
-const bind_mod = @import("../../bind.zig");
+const bind_mod = @import("core").internal.bind;
 const button_mod = @import("../button/mod.zig");
 const styles = @import("styles.zig");
 const icons = @import("zenit_system_icons");
@@ -74,6 +74,12 @@ pub const FileUploadResult = struct {
     pub fn add(self: FileUploadResult, path: []const u8) void {
         self.rt.addPaths(&.{path});
     }
+    pub const public_parts = .{
+        .wrapper = core.PartAccess{ .test_id = true, .style = true },
+        .drop_zone = core.PartAccess{ .test_id = true, .style = true },
+        .browse_button = core.PartAccess{ .test_id = true, .style = true },
+    };
+
     /// `ui.view` entry (see src/ui/view_parts.zig).
     pub fn viewParts(self: FileUploadResult) core.ViewParts {
         return .{ .root = self.wrapper };
@@ -188,7 +194,7 @@ pub const FileUploadRuntime = struct {
         try child.adoptResource(@ptrCast(ctxs), Ctxs.destroy);
         ctxs.items = try child.allocator.alloc(RemoveCtx, files.len);
         for (ctxs.items, 0..) |*c, i| c.* = .{ .rt = self, .index = i };
-        try view.mount(child, cx, list, view.items(ctxs.items, files, rowElement));
+        try view.mountScoped(child, cx, list, view.items(ctxs.items, files, rowElement));
     }
 
     fn rowElement(ctxs: []RemoveCtx, path: []const u8, i: usize) view.ComponentOf(buildRow) {
@@ -201,7 +207,7 @@ pub const FileUploadRuntime = struct {
         const t = cx.tokens;
         var name_node: *Node = undefined;
         const row = try view.render(scope, cx, view.box(.{ .style = styles.fileRowStyle(t) }, .{
-            view.icon(.{ .style = styles.fileIconStyle, .tint = t.tokens.color.fg_primary }, @import("zenit_icons").file),
+            view.icon(.{ .style = styles.fileIconStyle, .tint = t.tokens.color.fg_primary }, icons.file),
             // Filename (basename) fills line remainder (pushes x to line end); text copied into
             // node itself (not borrowed from signal double-buffer)
             view.capture(&name_node, view.attrs(.{ .style = core.BoxStyle{ .width = .{ .grow = .{} } } }, view.text(.{ .style = styles.fileNameTextStyle(t) }, std.fs.path.basename(args.path)))),
@@ -271,7 +277,7 @@ fn mountImpl(props: FileUploadProps, scope: *Scope, cx: *Cx) !FileUploadResult {
         // Selected files are a list, role=list tells AT 'N items total'.
         view.capture(&parts.list, view.box(.{ .style = styles.listStyle(t), .a11y = .{ .role = .list, .label = "Selected files" } }, {})),
     }));
-    wrapper.meta.ownership.meta.component_name = "FileUpload";
+    wrapper.component_name = "FileUpload";
     // sweep: wrapper guards to return (carries dispose of bound my_scope)
     errdefer cx.freeNode(wrapper);
     try core.bindScopeToNode(my_scope, wrapper);

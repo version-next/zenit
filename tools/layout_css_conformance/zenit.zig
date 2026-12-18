@@ -31,7 +31,6 @@ const Style = struct {
     aspect_ratio: f32 = 0,
     display: core.Display = .flex,
     overflow: @FieldType(core.Style, "overflow") = .visible,
-    overflow_hidden: bool = false,
     layout_isolation: bool = false,
     translate_x: f32 = 0,
     translate_y: f32 = 0,

@@ -7,7 +7,7 @@
 //! alpha-diluting text for "secondary": tier by ink / ink-2 / ink-3 three-stop ink. Dark scheme not
 //! in design, here computed per structure (warm dark gray glass + brightened ink/ink tiers),
 //! guarantee theme switch no white-on-white.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const model = @import("model.zig");
@@ -226,6 +226,11 @@ pub const Metrics = struct {
     pub const body_size: f32 = 12;
     pub const body_line_height: f32 = 1.4;
     pub const body_max_lines: u16 = 3;
+    /// Expanded details scroll inside this height.
+    pub const detail_max_height: f32 = 160;
+    /// In a short window the detail frame shrinks so the card (with its actions) still fits the
+    /// stack area, down to this height.
+    pub const detail_min_height: f32 = 48;
     pub const timestamp_size: f32 = 11.5;
     pub const meta_size: f32 = 10.5;
     pub const ring_secs_size: f32 = 11;
@@ -260,6 +265,7 @@ pub const HintMetrics = struct {
     pub const height: f32 = 36;
     pub const radius: f32 = 18;
     pub const max_width: f32 = 480;
+    pub const expanded_pad_y: f32 = 8;
     pub const pad_plain: f32 = 16;
     /// With badge (chip / ring) left narrows.
     pub const pad_marked: f32 = 16;

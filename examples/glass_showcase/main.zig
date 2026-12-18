@@ -139,7 +139,7 @@ fn place(cx: *ui.Cx, n: *ui.Node, left: f32, top: f32) !void {
 }
 
 fn tagged(n: *ui.Node, id: []const u8) *ui.Node {
-    n.meta.ownership.meta.test_id = id;
+    n.setTestId(id);
     return n;
 }
 
@@ -207,7 +207,7 @@ fn cover4(u: f32, v: f32) f32 {
 
 /// An iPhone screen: clips its content, with the status bar and home indicator on top.
 fn screen(cx: *ui.Cx, id: []const u8, bg: ui.Color) !*ui.Node {
-    const s = try ui.box(cx, .{ .width = .{ .px = SCREEN_W }, .height = .{ .px = SCREEN_H }, .position = .relative, .overflow_hidden = true, .background = bg }, .{});
+    const s = try ui.box(cx, .{ .width = .{ .px = SCREEN_W }, .height = .{ .px = SCREEN_H }, .position = .relative, .overflow = .hidden, .background = bg }, .{});
     return tagged(s, id);
 }
 
@@ -393,7 +393,7 @@ fn coverArt(cx: *ui.Cx, size: f32, al: Album) !*ui.Node {
         1 => ACC_SOFT,
         else => ACC_MID,
     };
-    const box = try ui.box(cx, .{ .width = .{ .px = size }, .height = .{ .px = size }, .background = bg, .overflow_hidden = true, .position = .relative }, .{});
+    const box = try ui.box(cx, .{ .width = .{ .px = size }, .height = .{ .px = size }, .background = bg, .overflow = .hidden, .position = .relative }, .{});
     try rounded(cx, box, 12);
     try box.appendChild(cx.allocator, try ditherField(cx, size, size, size / 8, 1.5, fg, null, al.f));
     return box;
@@ -412,13 +412,13 @@ fn buildLibrary(scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
     // floating bar instead of sitting over the list. Measured block: 71.3 tall, 34 pt bold title
     // 6.7 down, 12 pt subtitle (B.GlassNavigationBar's large title, system UI font 0xFFFF).
     const title = try ui.box(cx, .{ .width = .fill(), .height = .{ .px = B.large_title_height }, .direction = .column, .padding = .{ .top = 6.7 } }, .{});
-    try title.appendChild(a, try ui.text(cx, "Library", .{ .font_size = 34, .font_weight = 700, .font_family = 0xFFFF, .color = ui.Color.rgba(0, 0, 0, 255), .line_height = 1.2, .selectable = false, .font_smoothing = false }));
-    try title.appendChild(a, try ui.text(cx, "12 albums", .{ .font_size = 12, .color = ui.Color.rgba(72, 72, 72, 255), .line_height = 1.2, .selectable = false, .font_smoothing = false }));
+    try title.appendChild(a, try ui.text(cx, "Library", .{ .font_size = ui.arb.px(34), .font_weight = 700, .font_family = 0xFFFF, .color = ui.Color.rgba(0, 0, 0, 255), .line_height = 1.2, .selectable = false, .font_smoothing = false }));
+    try title.appendChild(a, try ui.text(cx, "12 albums", .{ .font_size = ui.arb.px(12), .color = ui.Color.rgba(72, 72, 72, 255), .line_height = 1.2, .selectable = false, .font_smoothing = false }));
     try list.appendChild(a, title);
     try list.appendChild(a, try ui.box(cx, .{ .height = .{ .px = 40 } }, .{}));
 
     // Featured banner: blue pixels and big type pass under the navigation bar.
-    const feat = try ui.box(cx, .{ .width = .{ .px = SCREEN_W - 32 }, .height = .{ .px = 210 }, .background = ACC, .position = .relative, .overflow_hidden = true, .direction = .column, .padding = .{ .top = 26, .left = 22 } }, .{});
+    const feat = try ui.box(cx, .{ .width = .{ .px = SCREEN_W - 32 }, .height = .{ .px = 210 }, .background = ACC, .position = .relative, .overflow = .hidden, .direction = .column, .padding = .{ .top = 26, .left = 22 } }, .{});
     try rounded(cx, feat, 24);
     const feat_px = try ditherField(cx, SCREEN_W - 32, 210, 14, 2, ACC_MID, null, wave);
     try place(cx, feat_px, 0, 0);

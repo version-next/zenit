@@ -18,6 +18,10 @@ pub const TransitionConfig = struct {
     delay_ms: f32 = 0,
     /// easing function
     easing: Easing = .ease_out_quad,
+    /// CSS Transitions Level 1 reversing shortening: when retargeted back toward
+    /// the previous start mid-transition, shorten duration proportionally to the
+    /// progress already elapsed instead of re-running the full duration.
+    reversing_shortening: bool = false,
     /// update callback
     on_update: ?*const fn (f32, *anyopaque) void = null,
     /// completion callback
@@ -33,6 +37,8 @@ pub const Transition = struct {
     target_value: f32,
     start_value: f32,
     start_time_ms: f64 = 0,
+    active_duration_ms: f32 = 0,
+    reversing_factor: f32 = 1.0,
     state: AnimationState = .completed, // initial completed state
 
     /// create transition
@@ -42,6 +48,7 @@ pub const Transition = struct {
             .current_value = initial_value,
             .target_value = initial_value,
             .start_value = initial_value,
+            .active_duration_ms = config.duration_ms,
         };
     }
 
@@ -62,6 +69,22 @@ pub const Transition = struct {
             return; // value didn't change significantly
         }
 
+        const was_running = self.state == .running;
+        const prev_start = self.start_value;
+        const prev_target = self.target_value;
+        const prev_span = @abs(prev_target - prev_start);
+
+        var next_factor: f32 = 1.0;
+        if (self.config.reversing_shortening and was_running and prev_span > 1e-5) {
+            const going_opposite = (value - self.current_value) * (prev_target - prev_start) < 0;
+            if (going_opposite) {
+                const traversed = std.math.clamp(@abs(self.current_value - prev_start) / prev_span, 0.0, 1.0);
+                next_factor = std.math.clamp(traversed * self.reversing_factor, 0.0, 1.0);
+            }
+        }
+        self.reversing_factor = if (next_factor <= 1e-4) 1.0 else next_factor;
+        self.active_duration_ms = self.config.duration_ms * self.reversing_factor;
+
         self.target_value = value;
         self.start_value = self.current_value;
         self.start_time_ms = now_ms;
@@ -73,6 +96,8 @@ pub const Transition = struct {
         self.current_value = value;
         self.target_value = value;
         self.start_value = value;
+        self.active_duration_ms = self.config.duration_ms;
+        self.reversing_factor = 1.0;
         self.state = .completed;
     }
 
@@ -88,11 +113,12 @@ pub const Transition = struct {
         }
 
         const active_time = elapsed - self.config.delay_ms;
-        // if duration_ms <= 0 complete immediately, avoid divide-by-zero
-        const progress = if (self.config.duration_ms <= 0)
+        const duration = self.active_duration_ms;
+        // if duration <= 0 complete immediately, avoid divide-by-zero
+        const progress = if (duration <= 0)
             @as(f32, 1.0)
         else
-            std.math.clamp(active_time / self.config.duration_ms, 0.0, 1.0);
+            std.math.clamp(active_time / duration, 0.0, 1.0);
 
         // apply easing
         const eased = self.config.easing.apply(progress);
@@ -110,6 +136,8 @@ pub const Transition = struct {
         // check completion
         if (progress >= 1.0) {
             self.current_value = self.target_value;
+            self.reversing_factor = 1.0;
+            self.active_duration_ms = self.config.duration_ms;
             self.state = .completed;
 
             if (self.config.on_complete) |callback| {
@@ -156,6 +184,12 @@ pub const TransitionBuilder = struct {
     pub fn easing(self: TransitionBuilder, e: Easing) TransitionBuilder {
         var new = self;
         new.config.easing = e;
+        return new;
+    }
+
+    pub fn reversible(self: TransitionBuilder) TransitionBuilder {
+        var new = self;
+        new.config.reversing_shortening = true;
         return new;
     }
 
@@ -278,4 +312,26 @@ test "Transition: callback" {
 
     try std.testing.expect(state.update_count >= 4);
     try std.testing.expect(state.completed);
+}
+
+test "Transition: reversing shortening scales duration proportionally on mid-flight reversal" {
+    var trans = Transition.create(0.0)
+        .duration_ms(1000)
+        .easing(.linear)
+        .reversible()
+        .build();
+
+    const t0: f64 = 1000.0;
+    trans.setTo(100.0, t0);
+    // Advance 25% (250ms) -> current value is 25.
+    trans.update(t0 + 250.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), trans.getValue(), 0.1);
+
+    // Reverse back to 0: duration should shorten to 25% (250ms), not 1000ms.
+    trans.setTo(0.0, t0 + 250.0);
+    trans.update(t0 + 375.0); // halfway through shortened reverse -> 12.5
+    try std.testing.expectApproxEqAbs(@as(f32, 12.5), trans.getValue(), 0.2);
+    trans.update(t0 + 500.0); // completes at 250ms
+    try std.testing.expect(!trans.isTransitioning());
+    try std.testing.expectEqual(@as(f32, 0.0), trans.getValue());
 }

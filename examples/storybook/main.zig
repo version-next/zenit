@@ -26,26 +26,6 @@ const W = ui.widgets;
 
 var g_storybook_cx: ?*ui.Cx = null;
 var g_devtools_close_requested = false;
-/// SIGTERM/SIGINT request a graceful quit so `gpa.deinit()` runs and reports
-/// leaks. The e2e runner stops the app with SIGTERM; without this the process
-/// died before the leak check and every run was leak-blind.
-var g_quit_requested = std.atomic.Value(bool).init(false);
-
-fn onTerminateSignal(_: std.posix.SIG) callconv(.c) void {
-    g_quit_requested.store(true, .release);
-}
-
-fn installTerminateHandlers() void {
-    if (@import("builtin").os.tag == .windows) return;
-    const action: std.posix.Sigaction = .{
-        .handler = .{ .handler = onTerminateSignal },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.TERM, &action, null);
-    std.posix.sigaction(std.posix.SIG.INT, &action, null);
-}
-
 fn requestDevtoolsClose(flag: *bool) void {
     flag.* = true;
 }
@@ -99,7 +79,9 @@ const ALL_WIDGETS = [_]StoryInfo{
     .{ .key = "stepper", .title = "NumberStepper", .builder = "buildNumberStepper" },
     .{ .key = "group", .title = "Group", .builder = "buildGroup" },
     .{ .key = "input", .title = "Input", .builder = "buildInput" },
+    .{ .key = "inputoverflow", .title = "Input · Overflow", .builder = "buildInputOverflow" },
     .{ .key = "textarea", .title = "Textarea", .builder = "buildTextarea" },
+    .{ .key = "textareaoverflow", .title = "Textarea · Overflow", .builder = "buildTextareaOverflow" },
     .{ .key = "editabletext", .title = "EditableText", .builder = "buildEditableText" },
     .{ .key = "select", .title = "Select", .builder = "buildSelect" },
     .{ .key = "combobox", .title = "ComboBox", .builder = "buildComboBox" },
@@ -127,6 +109,7 @@ const ALL_WIDGETS = [_]StoryInfo{
     .{ .key = "icons", .title = "Icons", .builder = "buildIconGallery", .note = "System icon contract (provider-neutral subset)" },
     .{ .key = "tabs", .title = "Tabs", .builder = "buildTabs" },
     .{ .key = "accordion", .title = "Accordion", .builder = "buildAccordion" },
+    .{ .key = "disclosure", .title = "Disclosure", .builder = "buildDisclosure", .note = "One-line trigger; the content hangs on a left rail. Click or Enter / Space to toggle" },
     .{ .key = "menu", .title = "Menu", .builder = "buildMenu", .note = "Click the trigger to open the menu" },
     .{ .key = "breadcrumb", .title = "Breadcrumb", .builder = "buildBreadcrumb" },
     .{ .key = "steps", .title = "Steps", .builder = "buildSteps" },
@@ -136,6 +119,8 @@ const ALL_WIDGETS = [_]StoryInfo{
     .{ .key = "modal", .title = "Modal", .builder = "buildModal" },
     .{ .key = "sheet", .title = "Sheet", .builder = "buildSheet" },
     .{ .key = "zindex", .title = "ZIndex", .builder = "buildZIndex" },
+    .{ .key = "anchortransition", .title = "Anchor transition", .builder = "buildAnchorTransition", .note = "Switch tabs: cards collapse into their tab and expand back" },
+    .{ .key = "genie", .title = "Genie (anchor transition)", .builder = "buildGenie", .note = "Click a Dock icon: the window minimizes into it (genie mesh on one cached texture)" },
     .{ .key = "divider", .title = "Divider", .builder = "buildDivider" },
     .{ .key = "stack", .title = "Stack", .builder = "buildStack" },
     .{ .key = "layoutbox", .title = "Layout / Box Model", .builder = "buildLayoutBoxModel" },
@@ -148,15 +133,17 @@ const ALL_WIDGETS = [_]StoryInfo{
     .{ .key = "glasslab", .title = "Glass Lab", .builder = "buildGlassLab" },
     .{ .key = "glasscontrols", .title = "Glass slider & toggle", .builder = "buildGlassControls", .note = "GlassSlider / GlassToggle: press a knob — it turns into clear Liquid Glass and grows; release restores the white knob" },
     .{ .key = "glasscontrolsios", .title = "iOS slider & switch", .builder = "buildGlassControlsIos" },
-    .{ .key = "glasstoolbar", .title = "Glass toolbar", .builder = "buildGlassToolbar", .note = "GlassToolbar: hover shows a plate, press deepens it, the selected segment keeps one; separators only between unselected segments. Dark title bar: the glass flips to the dark family and the plates turn white" },
+    .{ .key = "glasstoolbar", .title = "Glass toolbar", .builder = "buildGlassToolbar", .note = "GlassToolbar: hover shows a plate, press deepens it, the selected segment keeps one; separators only between unselected segments. Dark title bar: macOS 26 flips the glass to the dark family with white plates; macOS 27 keeps the light family" },
     .{ .key = "glassiosbars", .title = "iOS bars & glass buttons", .builder = "buildGlassIosBars" },
     .{ .key = "glasspopover", .title = "Glass popover", .builder = "buildGlassPopover", .note = "Glass button + .popover: the popover scales from its arrow tip (spring, opacity follows scale); the button does not morph" },
+    .{ .key = "edgeeffect", .title = "Edge effect", .builder = "buildEdgeEffect", .note = "W.EdgeEffect under a glass toolbar: AppKit's title-bar scroll edge (macOS 27 NSScrollPocket ThinFilm): blur, lighten / darken fill, background replay, 0.5 pt separator" },
     .{ .key = "glasschrome", .title = "Toolbar over content", .builder = "buildGlassChrome", .note = "Toolbar over scrolling content: GlassToolbar controls on the measured title-bar edge (content washes toward the window background; no custom blur)" },
     .{ .key = "glassmotion", .title = "Glass Transitions", .builder = "buildGlassMotion" },
     .{ .key = "glasssplit", .title = "Glass Split & Merge", .builder = "buildGlassSplit" },
     .{ .key = "glassunion", .title = "GlassEffectContainer: union", .builder = "buildGlassUnion", .note = "glassEffectUnion(id:): members sharing an id merge into one shape over their bounding box (Apple sample on top)" },
-    .{ .key = "glassadapt", .title = "Glass adaptivity (scroll)", .builder = "buildGlassAdapt", .note = "Scroll white → black: the 36 pt glass bar flips dark below 48/255 (back above 120); the large panel never flips" },
+    .{ .key = "glassadapt", .title = "Glass adaptivity (scroll)", .builder = "buildGlassAdapt", .note = "Scroll white → black: macOS 26 flips the 36 pt glass bar dark below 48/255 (back above 120), the large panel never flips; macOS 27 flips neither" },
     .{ .key = "glassconcentric", .title = "Concentric corners", .builder = "buildGlassConcentric", .note = "ConcentricRectangle: each corner = max(container radius − max(dx, dy), minimum); glass follows the same shape" },
+    .{ .key = "joinedsurface", .title = "Joined surface", .builder = "buildJoinedSurface", .note = "W.JoinedSurface: the selected tab and its panel are one outline (concave joins shrink near the edge, concentric corners, the outline morphs on switch); a selection over three rows as one surface" },
     .{ .key = "glassextension", .title = "Background extension", .builder = "buildGlassExtension", .note = "backgroundExtensionEffect: mirrored copies fill the leading safe area; only the view's own safe area is blurred" },
     .{ .key = "canvasevents", .title = "CanvasEvents", .builder = "buildCanvasEvents", .note = "Canvas events: scroll modifiers / magnify / drag / clipboard image" },
     .{ .key = "drag", .title = "Drag", .builder = "buildDrag", .note = "Drag: ui.interaction.drag primitive (threshold 4px, Escape cancels, arrows nudge when focused)" },
@@ -185,6 +172,7 @@ const ALL_WIDGETS = [_]StoryInfo{
     .{ .key = "paintreplay", .title = "PaintReplay", .builder = "buildPaintReplay", .scrolls = false },
     .{ .key = "heavytext", .title = "HeavyText", .builder = "buildHeavyText" },
     .{ .key = "textanimjitter", .title = "TextAnimJitter", .builder = "buildTextAnimJitter" },
+    .{ .key = "textmotion", .title = "Text motion", .builder = "buildTextMotion", .note = "Text that a transform animation magnifies, overshoots or slides moves as one picture of its settled raster: no glyph re-rounds or changes raster on its own, during the animation or when it settles" },
     .{ .key = "cleanup", .title = "CleanupHooks", .builder = "buildCleanup" },
     .{ .key = "interactionlifecycle", .title = "Interaction Lifecycle", .builder = "buildInteractionLifecycle" },
     .{ .key = "teardownstress", .title = "Lifecycle Stress", .builder = "buildTeardownStress" },
@@ -405,7 +393,7 @@ const StoryPersist = struct {
     }
 };
 
-fn mountUI(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
+pub fn mountUI(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
     // 74 inline story builders plus key-anchored section lookup exceed Zig's
     // conservative default comptime branch budget during monomorphization.
     comptime {
@@ -416,6 +404,14 @@ fn mountUI(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
     // throughout, explicitly switch to light so components draw backgrounds (Table/Calendar use
     // cx.tokens) matching light text in story, avoid dark-on-dark.
     cx.setTheme(&ui.theme.modes.light);
+    // ZENIT_STORYBOOK_THEME=dark: start in the dark theme (screenshots of a story in both schemes).
+    {
+        var env_buf: [64]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&env_buf);
+        if (@import("zenit_environment").getOwned(fba.allocator(), "ZENIT_STORYBOOK_THEME")) |want| {
+            if (std.mem.eql(u8, want, "dark")) cx.setTheme(&ui.theme.modes.dark);
+        } else |_| {}
+    }
 
     // ZENIT_STORYBOOK_STORY=<key>: startup opens specified story (observe first mount outside
     // harness in normal build).
@@ -527,7 +523,7 @@ fn macWindow(scope: *ui.Scope, cx: *ui.Cx, nav: Nav, pager: *Pager, library: *ui
     const sidebar = try W.GlassBox(.{ .height = 1, .corner_radius = S.sidebar_radius, .padding = Padding.all(0), .body_gap = 0 }).mountWithState(scope, cx);
     sidebar.box.style.width = .{ .px = S.sidebar_width };
     sidebar.box.style.height = .{ .grow = .{ .min = 0 } };
-    sidebar.box.meta.ownership.meta.test_id = "sidebar";
+    sidebar.box.setTestId("sidebar");
     sidebar.box.behavior.interaction.a11y = sidebar_a11y;
     // Top row: the traffic lights (title-bar height, part of the drag region).
     try sidebar.body.appendChild(cx.allocator, try v.render(scope, cx, v.box(.{ .style = S.sidebarTop }, .{})));
@@ -538,11 +534,12 @@ fn macWindow(scope: *ui.Scope, cx: *ui.Cx, nav: Nav, pager: *Pager, library: *ui
             v.box(.{ .style = S.contentGutter }, .{}),
             v.col(.{ .style = S.workspace, .a11y = main_a11y }, .{
                 v.dynamic(nav.active, renderContent),
-                // Title-bar edge: content scrolling under the toolbar washes toward the window
-                // background (the measured macOS 26 scroll edge).
-                try W.glass_toolbar.titlebarEdge(cx, .{ .dark = false }),
             }),
         }),
+        // Title-bar edge: content scrolling under the toolbar washes toward the window
+        // background (the measured macOS 26 scroll edge). It spans the window under the
+        // sidebar: stopping at the workspace leaves a vertical seam beside the sidebar.
+        try W.glass_toolbar.titlebarEdge(cx, .{ .dark = false }),
         v.col(.{ .style = S.sidebar_layer }, .{sidebar.box}),
         // The header reserves the traffic lights' measured space; the toolbar starts at the
         // content edge.
@@ -744,8 +741,7 @@ pub fn main(init: std.process.Init) !void {
             .min_height = 420,
             .title = "zenit Storybook",
             .persist_key = "storybook.main",
-            .titlebar_height = S.header_height,
-            .chrome = if (native_titlebar) .native else .{ .custom = .{ .controls = if (native_controls) .automatic else .application, .unsupported = .use_native } },
+            .chrome = if (native_titlebar) .native else .{ .custom = .{ .height = S.header_height, .controls = if (native_controls) .automatic else .application, .unsupported = .use_native, .titlebar = .toolbar } },
         },
         .idle_skip_frames = true,
     };
@@ -788,14 +784,8 @@ pub fn main(init: std.process.Init) !void {
     g_storybook_cx = storybook.cx;
     defer g_storybook_cx = null;
 
-    installTerminateHandlers();
-
     var devtools_window_id: ?u64 = null;
     while (try application.tick()) {
-        if (g_quit_requested.load(.acquire)) {
-            application.quit();
-            break;
-        }
         const target = application.window(storybook_window_id) orelse {
             application.quit();
             break;

@@ -13,22 +13,22 @@
 /// capture.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const hooks = @import("../../hooks.zig");
+const core = @import("core").ui_core;
+const hooks = @import("core").internal.hooks;
 // Alias avoids DataTableState.view method name
-const view_dsl = @import("../../view.zig");
+const view_dsl = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Padding = core.Padding;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Source = reactive.Source;
 const Model = reactive.Model;
 const Handler = core.Handler;
-const Event = @import("../../events.zig").Event;
-const EventResult = @import("../../events.zig").EventResult;
+const Event = @import("core").internal.events.Event;
+const EventResult = @import("core").internal.events.EventResult;
 const table_mod = @import("../table/mod.zig");
 const input_mod = @import("../input/mod.zig");
 const button_mod = @import("../button/mod.zig");
@@ -382,6 +382,12 @@ pub const DataTableResult = struct {
     page: ?*Signal(usize),
     /// Filter input wrapper (null when filterable=false)
     filter_input: ?*Node = null,
+
+    pub const public_parts = .{
+        .wrapper = core.PartAccess{ .test_id = true, .style = true },
+        .filter_input = core.PartAccess{ .test_id = true, .style = true },
+    };
+
     /// `ui.view` integration (see src/ui/view_parts.zig).
     pub fn viewParts(self: DataTableResult) core.ViewParts {
         return .{ .root = self.wrapper };
@@ -650,7 +656,7 @@ fn mountDataTable(props_in: DataTableProps, scope: *Scope, cx: *Cx) !DataTableRe
     }));
     // sweep: root guards to return (disposes bound my_scope); subtree attached once built
     errdefer cx.freeNode(root);
-    root.meta.ownership.meta.component_name = "DataTable";
+    root.component_name = "DataTable";
     try core.bindScopeToNode(my_scope, root);
     scope_bound = true;
 

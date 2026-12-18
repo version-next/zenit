@@ -18,6 +18,14 @@
 #      the bench and retests; red only if still over threshold, else cleared as outlier ([flaky]).
 #      Only suspects are retested, so extra cost is one bench run.
 # Without BENCH_RERUN_CMD it degrades to a single verdict and prints a hint.
+#
+# Case-set contract (exit 2, before any timing is compared):
+#   - every result has a non-empty string name and a finite, non-negative numeric min_ns;
+#   - names are unique within each file (a rename plus a duplicate must not cancel out);
+#   - the file reports no failed cases (`.failures`, written by src/bench/runner.zig);
+#   - every baseline case is present in current. Cases new in current are allowed (reported as
+#     "no baseline"). Retiring a case is explicit: list its exact name in BENCH_ALLOW_MISSING
+#     (comma/space separated) for the run that lands the removal, then refresh the baseline.
 
 set -euo pipefail
 
@@ -63,11 +71,63 @@ validate_bench_json() {
         echo "       (bench 可能构建失败或未产出 —— 拒绝以空结果放行门禁)" >&2
         exit 2
     fi
+    local bad
+    bad=$(jq -r '.results[]
+        | select((.name | type) != "string" or .name == ""
+                 or (.min_ns | type) != "number" or .min_ns < 0 or .min_ns != .min_ns)
+        | (.name | tostring)' "$path")
+    if [[ -n "$bad" ]]; then
+        echo "ERROR: $role JSON has results without a valid name / numeric min_ns: $path" >&2
+        printf '         %s\n' $bad >&2
+        exit 2
+    fi
+    local dups
+    dups=$(jq -r '[.results[].name] | group_by(.) | map(select(length > 1) | .[0]) | .[]' "$path")
+    if [[ -n "$dups" ]]; then
+        echo "ERROR: $role JSON has duplicate benchmark names: $path" >&2
+        printf '         %s\n' $dups >&2
+        exit 2
+    fi
+    local failed
+    failed=$(jq -r '(.failures // [])[] | "\(.name): \(.error)"' "$path")
+    if [[ -n "$failed" ]]; then
+        echo "ERROR: $role JSON reports failed benchmark cases: $path" >&2
+        printf '         %s\n' "$failed" >&2
+        exit 2
+    fi
     echo "  [validated] $role: $n benchmarks ($path)"
 }
 
 validate_bench_json "baseline" "$BASELINE"
 validate_bench_json "current"  "$CURRENT"
+
+# -- baseline coverage: a case that vanished from current is not a pass --
+# The timing loop below walks current's names, so a baseline case that errored, was filtered out
+# or was renamed would otherwise just never be compared.
+BENCH_ALLOW_MISSING="${BENCH_ALLOW_MISSING:-}"
+allowed_missing=" $(tr ',' ' ' <<<"$BENCH_ALLOW_MISSING" | xargs) "
+missing_fail=0
+while read -r name; do
+    [[ -z "$name" ]] && continue
+    if [[ "$allowed_missing" == *" $name "* ]]; then
+        echo "  [retired] $name (in baseline, absent from current; allowed by BENCH_ALLOW_MISSING)"
+    else
+        echo "  [MISSING] $name (in baseline, absent from current)" >&2
+        missing_fail=1
+    fi
+done < <(jq -rn --slurpfile b "$BASELINE" --slurpfile c "$CURRENT" \
+    '($c[0].results | map(.name)) as $cur
+     | $b[0].results[].name | select(. as $n | $cur | index($n) | not)')
+if [[ $missing_fail -ne 0 ]]; then
+    echo "ERROR: current is missing baseline benchmark cases." >&2
+    echo "       Retire a case on purpose with BENCH_ALLOW_MISSING='<name>,...' and refresh the baseline." >&2
+    exit 2
+fi
+for name in $allowed_missing; do
+    if ! jq -e --arg n "$name" 'any(.results[]; .name == $n)' "$BASELINE" >/dev/null; then
+        echo "  [warn]    BENCH_ALLOW_MISSING names '$name', which is not in the baseline" >&2
+    fi
+done
 
 fail=0
 suspects=()

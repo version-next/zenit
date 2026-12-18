@@ -25,6 +25,7 @@
 // Every function runs on the owning UI thread. Coordinates are the window's
 // client device pixels.
 #include <algorithm>
+#include "../automation_environment.h"
 #include <windows.h>
 #include <dcomp.h>
 #include <dwmapi.h>
@@ -78,7 +79,7 @@ struct Host {
 
 bool env_flag(const char *name) {
     char flag[2] = {};
-    return GetEnvironmentVariableA(name, flag, sizeof(flag)) && flag[0] == '1';
+    return zenitAutomationEnvironmentA(name, flag, sizeof(flag)) && flag[0] == '1';
 }
 
 // ZENIT_DEBUG_SPRITE_FREEZE=1 (or zenit_win_sprites_set_freeze): show the

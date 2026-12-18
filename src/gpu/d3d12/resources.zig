@@ -86,6 +86,8 @@ extern fn zenit_d12_device_release(*NativeDevice) void;
 extern fn zenit_d12_device_vertex_viewport_index(*NativeDevice) c_int;
 extern fn zenit_d12_device_is_software(*NativeDevice) c_int;
 extern fn zenit_d12_buffer_create(*NativeDevice, u64, u32, *?*NativeBuffer) c_int;
+extern fn zenit_d12_buffer_create_in_place(*NativeDevice, u64, u32, u32, *?*NativeBuffer) c_int;
+extern fn zenit_d12_buffer_did_write(*NativeBuffer, u64) c_int;
 extern fn zenit_d12_texture_ledger_label(*NativeTexture, [*]const u8, usize) void;
 extern fn zenit_d12_buffer_ledger_label(*NativeBuffer, [*]const u8, usize) void;
 extern fn zenit_d12_buffer_retain(*NativeBuffer) void;
@@ -300,7 +302,11 @@ pub const Device = struct {
         // Device-local mapped-at-creation needs a staging/copy path, still pending.
         if (desc.mapped_at_creation and !desc.usage.map_write) return error.UnsupportedMappedAtCreation;
         var raw: ?*NativeBuffer = null;
-        switch (zenit_d12_buffer_create(self.raw, desc.size, @bitCast(desc.usage), &raw)) {
+        const status = if (desc.in_place_stride != 0)
+            zenit_d12_buffer_create_in_place(self.raw, desc.size, @bitCast(desc.usage), desc.in_place_stride, &raw)
+        else
+            zenit_d12_buffer_create(self.raw, desc.size, @bitCast(desc.usage), &raw);
+        switch (status) {
             0 => {},
             1 => return error.InvalidBufferDescriptor,
             else => return error.BufferCreationFailed,
@@ -322,6 +328,12 @@ pub const Buffer = struct {
         if (size == 0 or offset > self.size or size > self.size - offset) return error.BufferNotMapped;
         const ptr = zenit_d12_buffer_mapping(self.raw) orelse return error.BufferNotMapped;
         return ptr[@intCast(offset)..@intCast(offset + size)];
+    }
+    /// Publish CPU writes to the first `size` bytes of an in-place buffer
+    /// (render thread). D3D12 reads the upload heap; D3D11 uploads the range.
+    pub fn didWrite(self: *Buffer, size: u64) !void {
+        if (size == 0) return;
+        try nativeStatus(zenit_d12_buffer_did_write(self.raw, size), error.InvalidBufferRange);
     }
     pub fn unmap(self: *Buffer) void {
         // Persistent mapping matches the shared renderers' existing contract.

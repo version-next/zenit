@@ -1,6 +1,6 @@
 /// Input Render: beforeRender hook + textarea VirtualList integration
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -14,6 +14,20 @@ const virtual_list = @import("../virtual_list/mod.zig");
 const SelectionRect = @import("text_core").text_coordinates.SelectionRect;
 const grapheme = @import("text_core").grapheme;
 
+/// Host-driven horizontal scroll (Web DOM host: the native <input> scrolled its text).
+fn setA11yScroll(context: *anyopaque, x: f32, _: f32) bool {
+    const state: *TextInputState = @ptrCast(@alignCast(context));
+    if (state.multiline) return false;
+    // The browser reports whole pixels: within 1px of the end is the end (else the last
+    // fractional pixel keeps the right fade on).
+    const max = @max(0, state.displayedTextAdvance() - state.input_inner_w);
+    const v = if (x >= max - 1) max else @max(0, x);
+    if (@abs(state.scroll_x - v) < 0.01) return false;
+    state.scroll_x = v;
+    state.markVisualDirty();
+    return true;
+}
+
 fn scrollA11yRange(context: *anyopaque, start: u32, end: u32, align_top: bool) bool {
     const state: *TextInputState = @ptrCast(@alignCast(context));
     const text = state.getText();
@@ -22,7 +36,7 @@ fn scrollA11yRange(context: *anyopaque, start: u32, end: u32, align_top: bool) b
     if ((start < text.len and text[start] & 0xc0 == 0x80) or (end < text.len and text[end] & 0xc0 == 0x80)) return false;
     const first = coordinates.clampByteOffset(text, .{ .value = start }, .backward).value;
     const last = coordinates.clampByteOffset(text, .{ .value = end }, .forward).value;
-    state.a11y_scroll_request = .{ .start = @intCast(first), .end = @intCast(last), .align_top = align_top, .text_hash = std.hash.Wyhash.hash(0, text), .caret = state.cursor_pos, .anchor = state.selection_anchor };
+    state.a11y_scroll_request = .{ .start = @intCast(first), .end = @intCast(last), .align_top = align_top, .text_hash = @import("trace").work_counters.hashText(0, text), .caret = state.cursor_pos, .anchor = state.selection_anchor };
     state.markVisualDirty();
     return true;
 }
@@ -34,7 +48,7 @@ fn applyA11yScroll(state: *TextInputState) void {
     };
     state.a11y_scroll_request = null;
     const text = state.getText();
-    if (request.text_hash != std.hash.Wyhash.hash(0, text) or request.caret != state.cursor_pos or request.anchor != state.selection_anchor) return;
+    if (request.text_hash != @import("trace").work_counters.hashText(0, text) or request.caret != state.cursor_pos or request.anchor != state.selection_anchor) return;
     const position: usize = if (request.align_top) request.start else if (request.end > request.start) grapheme.prevBoundary(text, request.end) else request.end;
     if (state.multiline) {
         const list = state.vl_state orelse return;
@@ -42,8 +56,9 @@ fn applyA11yScroll(state: *TextInputState) void {
         virtual_list.scrollIndexIntoView(list, row, if (request.align_top) .start else .end);
     } else {
         const offset: usize = if (request.align_top) request.start else request.end;
-        const x = if (state.cx_ref) |cx| text_utils.visualCaretX(cx, text, .{ .byte = .{ .value = offset }, .affinity = .downstream }, state.font_size, state.font_weight) orelse return else text_utils.utf8MeasuredAdvancePrefixCx(null, text, offset, state.char_width, state.font_size, state.font_weight);
-        const width = text_utils.utf8MeasuredAdvanceCx(state.cx_ref, text, state.char_width, state.font_size, state.font_weight);
+        const x = if (state.cx_ref) |cx| text_utils.visualCaretXWithFont(cx, text, .{ .byte = .{ .value = offset }, .affinity = .downstream }, state.font_size, state.font_weight, state.textFont()) orelse return else text_utils.utf8MeasuredAdvancePrefixCxWithFont(null, text, offset, state.char_width, state.font_size, state.font_weight, state.textFont());
+        const width = text_utils.utf8MeasuredAdvanceCxWithFont(state.cx_ref, text, state.char_width, state.font_size, state.font_weight, state.textFont());
+        if (core.host_native_text_fields) return; // the native control scrolls itself
         state.scroll_x = std.math.clamp(x - (if (request.align_top) @as(f32, 0) else state.input_inner_w), 0, @max(@as(f32, 0), width - state.input_inner_w));
     }
 }
@@ -116,7 +131,7 @@ fn a11yGeometry(context: *anyopaque, allocator: std.mem.Allocator) ![]core.A11yP
         }
     } else if (state.getText().len > 0) {
         const cx = state.cx_ref orelse return error.AccessibilityLayoutPending;
-        const line = try cx.text.visualLine(.{ .text = state.getText(), .font_family = "system", .font_size = state.font_size, .font_weight = state.font_weight });
+        const line = try cx.text.visualLine(.{ .text = state.getText(), .font_family = "system", .font_size = state.font_size, .font_weight = state.font_weight, .font_family_id = state.textFont().family_id, .use_monospace = state.textFont().monospace, .use_italic = state.textFont().italic });
         try appendA11yGeometry(allocator, &output, line, 0, state.container_x + state.padding_h - state.scroll_x, if (state.text_display_node) |node| node.globalRect().y else state.container_y + state.padding_v, state.line_height);
     }
     return output.toOwnedSlice(allocator);
@@ -208,7 +223,7 @@ fn a11yCaretGeometry(context: *anyopaque, allocator: std.mem.Allocator) ![]core.
         }
     } else {
         const cx = state.cx_ref orelse return error.AccessibilityLayoutPending;
-        const line = try cx.text.visualLine(.{ .text = state.getText(), .font_family = "system", .font_size = state.font_size, .font_weight = state.font_weight });
+        const line = try cx.text.visualLine(.{ .text = state.getText(), .font_family = "system", .font_size = state.font_size, .font_weight = state.font_weight, .font_family_id = state.textFont().family_id, .use_monospace = state.textFont().monospace, .use_italic = state.textFont().italic });
         try appendA11yCarets(allocator, &output, line, 0, state.container_x + state.padding_h - state.scroll_x, if (state.text_display_node) |node| node.globalRect().y else state.container_y + state.padding_v, state.line_height);
     }
     return output.toOwnedSlice(allocator);
@@ -264,14 +279,14 @@ pub fn a11yTextFrame(context: *anyopaque, start_utf8: u32, end_utf8: u32, out: *
         };
         return true;
     }
-    const start_x = if (state.cx_ref) |cx| text_utils.visualCaretX(cx, text, .{
+    const start_x = if (state.cx_ref) |cx| text_utils.visualCaretXWithFont(cx, text, .{
         .byte = .{ .value = start },
         .affinity = .downstream,
-    }, state.font_size, state.font_weight) orelse text_utils.utf8MeasuredAdvancePrefixCx(state.cx_ref, text, start, state.char_width, state.font_size, state.font_weight) else text_utils.utf8MeasuredAdvancePrefixCx(state.cx_ref, text, start, state.char_width, state.font_size, state.font_weight);
-    const end_x = if (state.cx_ref) |cx| text_utils.visualCaretX(cx, text, .{
+    }, state.font_size, state.font_weight, state.textFont()) orelse text_utils.utf8MeasuredAdvancePrefixCxWithFont(state.cx_ref, text, start, state.char_width, state.font_size, state.font_weight, state.textFont()) else text_utils.utf8MeasuredAdvancePrefixCxWithFont(state.cx_ref, text, start, state.char_width, state.font_size, state.font_weight, state.textFont());
+    const end_x = if (state.cx_ref) |cx| text_utils.visualCaretXWithFont(cx, text, .{
         .byte = .{ .value = end },
         .affinity = .upstream,
-    }, state.font_size, state.font_weight) orelse text_utils.utf8MeasuredAdvancePrefixCx(state.cx_ref, text, end, state.char_width, state.font_size, state.font_weight) else text_utils.utf8MeasuredAdvancePrefixCx(state.cx_ref, text, end, state.char_width, state.font_size, state.font_weight);
+    }, state.font_size, state.font_weight, state.textFont()) orelse text_utils.utf8MeasuredAdvancePrefixCxWithFont(state.cx_ref, text, end, state.char_width, state.font_size, state.font_weight, state.textFont()) else text_utils.utf8MeasuredAdvancePrefixCxWithFont(state.cx_ref, text, end, state.char_width, state.font_size, state.font_weight, state.textFont());
     out.* = .{
         .x = state.container_x + state.padding_h - state.scroll_x + @min(start_x, end_x),
         // A single-line Input centers its line box; use that laid-out origin.
@@ -336,6 +351,12 @@ pub fn textInputClient(state: *TextInputState) core.TextInputClient {
                 return input.imeIsComposing();
             }
         }.read,
+        .escape_revert = struct {
+            fn run(context: *anyopaque) bool {
+                const input: *TextInputState = @ptrCast(@alignCast(context));
+                return @import("events.zig").revertState(input);
+            }
+        }.run,
         .set_selection = setA11ySelection,
         .frame_for_range = a11yTextFrame,
         .range_at_point = a11yRangeAtPoint,
@@ -368,6 +389,8 @@ pub fn syncAccessibilityProps(state: *TextInputState, node: *Node) void {
                 .set_selection = setA11ySelection,
                 .set_value = setA11yValue,
                 .scroll_into_view = scrollA11yRange,
+                .scroll_x = if (state.multiline) 0 else state.scroll_x,
+                .set_scroll = setA11yScroll,
                 .line_boundaries = a11yLineBoundaries,
                 .geometry_segments = a11yGeometry,
                 .row_geometry = a11yRowGeometry,
@@ -433,8 +456,41 @@ fn caretPhase(context: ?*anyopaque) f64 {
 }
 
 /// Input beforeRender hook: cursor blink, selection highlight, drag handling.
+/// The text, placeholder, caret, selection and IME colors are read from `state.tokens`, which
+/// mount points at the window's tokens. `Cx.setTheme` publishes a new token set and replays this
+/// hook (theme replay runs every before-render hook), so follow the window's current tokens here:
+/// a theme publication repaints the field without the owner rewriting its state, and leaves the
+/// buffer, cursor, selection and an in-progress IME composition untouched.
+pub fn followThemeTokens(state: *TextInputState) void {
+    const cx = state.cx_ref orelse return;
+    if (state.tokens == cx.tokens) return;
+    state.tokens = cx.tokens;
+    state.dirty = true;
+}
+
 pub fn inputBeforeRender(node: *Node) void {
     const state: *TextInputState = @ptrCast(@alignCast(node.behavior.events.event_context orelse return));
+    followThemeTokens(state);
+    // Layout and paint resolve inherited typography (Node.resolveTextProps): an ancestor's
+    // size / weight fills what the display text did not declare. Caret, selection, hit testing
+    // and horizontal scrolling must measure with that same face, including the text's family,
+    // monospace and italic selection. (Multiline rows pin their metrics instead.)
+    if (!state.multiline) if (state.text_display_node) |display| if (display.resolveTextProps()) |painted| {
+        const size = painted.font_size;
+        const weight = painted.font_weight;
+        const font = state.textFont();
+        if (size != state.font_size or weight != state.font_weight or !std.meta.eql(font, state.measured_font)) {
+            const ratio = if (state.font_size > 0) state.line_height / state.font_size else 1.4;
+            state.font_size = size;
+            state.font_weight = weight;
+            state.measured_font = font;
+            state.cached_star_advance = 0;
+            state.line_height = size * ratio;
+            state.char_width = size * 0.6;
+            state.dirty = true;
+            state.updateScrollX();
+        }
+    };
     syncAccessibilityProps(state, node);
     const coords = editable_block.computeRenderCoords(node, state.padding_h, state.padding_v);
 
@@ -452,6 +508,10 @@ pub fn inputBeforeRender(node: *Node) void {
         }
         if (blink_visible != state.last_blink_visible) {
             node.markRenderDirty();
+            // The flip is painted by this frame; the next one comes from the phase deadline
+            // above. Without this the hook's own dirty mark reads as an animation continuing
+            // and every flip costs a trailing frame.
+            @import("core").internal.redraw.consumeCurrentFrame(node, @intFromPtr(&inputBeforeRender));
         }
     }
     state.last_blink_visible = blink_visible;
@@ -518,9 +578,11 @@ pub fn inputBeforeRender(node: *Node) void {
     if (state.text_display_node) |text_nd| {
         // Single-line Input: directly update text content (mark dirty only when content actually
         // changes).
-        if (text_nd.getText()) |old_text| {
+        if (text_nd.getText() != null) {
+            // syncDisplayTextContent may write the node's text (releasing what it owned), so the
+            // props are read after it, never carried across it (Node.getText lifetime).
             const content_changed = state.syncDisplayTextContent();
-            var text = text_nd.getText() orelse old_text;
+            var text = text_nd.getText() orelse core.TextProps{};
             const has_content = state.hasVisualValue();
             const new_color = if (state.disabled)
                 state.tokens.tokens.color.fg_disabled
@@ -646,10 +708,10 @@ pub fn inputBeforeRender(node: *Node) void {
                                 visual_text = state.composeDisplaySegmentWithIme(seg_text, visual_byte);
                                 visual_byte += state.effectiveImeCursorOffset();
                             }
-                            cursor_x_px = text_utils.visualCaretX(cx, visual_text, .{
+                            cursor_x_px = text_utils.visualCaretXWithFont(cx, visual_text, .{
                                 .byte = .{ .value = @min(visual_byte, visual_text.len) },
                                 .affinity = state.cursor_affinity,
-                            }, state.font_size, state.font_weight) orelse cursor_x_px;
+                            }, state.font_size, state.font_weight, state.textFont()) orelse cursor_x_px;
                         }
                         cursor_y = container_inner_y + @as(f32, @floatFromInt(dp.display_line)) * state.line_height;
                         cursor_h = @max(12.0, state.line_height - 2.0);
@@ -741,7 +803,7 @@ fn rebuildSingleLineSpans(state: *TextInputState) void {
 
     var len: u8 = 0;
     const display_text = text_prop.content;
-    const is_password = state.input_type == .password;
+    const is_password = state.masked();
     // In password mode, display_text is mask (N ASCII '*'s); span start/end by mask coordinate =
     // grapheme index. In normal mode, display_text equals buffer, use byte offset.
     const cursor_off_raw = @min(state.cursor_pos, state.getText().len);
@@ -1018,8 +1080,8 @@ fn updateMultilineSelectionNodes(
             } else {
                 // Single-line selection: original logic.
                 const text = state.getText();
-                const start_px_raw = text_utils.utf8MeasuredAdvancePrefixCx(state.cx_ref, text, sel_start, state.char_width, state.font_size, state.font_weight) - state.scroll_x;
-                const end_px_raw = text_utils.utf8MeasuredAdvancePrefixCx(state.cx_ref, text, sel_end, state.char_width, state.font_size, state.font_weight) - state.scroll_x;
+                const start_px_raw = text_utils.utf8MeasuredAdvancePrefixCxWithFont(state.cx_ref, text, sel_start, state.char_width, state.font_size, state.font_weight, state.textFont()) - state.scroll_x;
+                const end_px_raw = text_utils.utf8MeasuredAdvancePrefixCxWithFont(state.cx_ref, text, sel_end, state.char_width, state.font_size, state.font_weight, state.textFont()) - state.scroll_x;
                 const clip_max = @max(@as(f32, 0), state.input_inner_w);
                 const vis_start = std.math.clamp(@min(start_px_raw, end_px_raw), @as(f32, 0), clip_max);
                 const vis_end = std.math.clamp(@max(start_px_raw, end_px_raw), @as(f32, 0), clip_max);
@@ -1061,7 +1123,7 @@ fn displayRowTextWidth(state: *TextInputState, row: usize) ?f32 {
     const seg = displaySegRange(doc, info);
     var txt = doc.getText()[seg.start..seg.end];
     while (txt.len > 0 and (txt[txt.len - 1] == ' ' or txt[txt.len - 1] == '\t')) txt = txt[0 .. txt.len - 1];
-    return text_utils.utf8MeasuredAdvancePrefixCx(state.cx_ref, txt, txt.len, state.char_width, state.font_size, state.font_weight);
+    return text_utils.utf8MeasuredAdvancePrefixCxWithFont(state.cx_ref, txt, txt.len, state.char_width, state.font_size, state.font_weight, state.textFont());
 }
 
 /// Multi-line IME preedit underline (old logic, multi-line only).
@@ -1156,6 +1218,9 @@ fn textareaPreeditVisualSpan(
         .font_family = "system",
         .font_size = state.font_size,
         .font_weight = state.font_weight,
+        .font_family_id = state.textFont().family_id,
+        .use_monospace = state.textFont().monospace,
+        .use_italic = state.textFont().italic,
     }) catch return null;
     var storage: [16]SelectionRect = undefined;
     const rects = line.selectionRects(
@@ -1258,7 +1323,7 @@ pub fn textareaRenderItem(item_node: *Node, index: usize, cx: *Cx, user_context:
                 line_content = replacement.compose(line_content, seg.start, "", false, out);
             }
 
-            @import("row_text.zig").set(item_node, cx, line_content, text_color, state.font_size) catch {
+            @import("row_text.zig").setEditable(item_node, cx, line_content, text_color, state.font_size, state.font_weight, state.line_height) catch {
                 state.dirty = true;
                 @import("row_text.zig").retry(cx, state.input_container_node orelse item_node);
                 return;
@@ -1291,7 +1356,7 @@ pub fn textareaRenderItem(item_node: *Node, index: usize, cx: *Cx, user_context:
         if (i == wrapped.len) break;
     }
 
-    @import("row_text.zig").set(item_node, cx, line_content, text_color, state.font_size) catch {
+    @import("row_text.zig").setEditable(item_node, cx, line_content, text_color, state.font_size, state.font_weight, state.line_height) catch {
         state.dirty = true;
         @import("row_text.zig").retry(cx, state.input_container_node orelse item_node);
         return;
@@ -1301,10 +1366,10 @@ pub fn textareaRenderItem(item_node: *Node, index: usize, cx: *Cx, user_context:
 test "legacy input frame retries pending wrap without a width change" {
     const t = std.testing;
     const Doc = @import("textarea_document.zig").TextareaDocument;
-    const Map = @import("text_core").wrap_map.WrapMap(Doc);
+    const Map = @import("zenit_piece_tree").wrap_map.WrapMap(Doc);
     var doc = Doc.init(t.allocator);
     defer doc.deinit();
-    doc.setText((@as([("abcdefgh").len * (8)]u8, @bitCast(@as([8][("abcdefgh").len]u8, @splat(("abcdefgh").*)))) ++ ""));
+    try doc.setText((@as([("abcdefgh").len * (8)]u8, @bitCast(@as([8][("abcdefgh").len]u8, @splat(("abcdefgh").*)))) ++ ""));
     var failing = t.FailingAllocator.init(t.allocator, .{});
     var wm = Map.init(failing.allocator(), @import("std").testing.io);
     defer wm.deinit();
@@ -1321,6 +1386,7 @@ test "legacy input frame retries pending wrap without a width change" {
     var state: TextInputState = .{ .io = @import("std").testing.io, .multiline = true, .textarea_doc = &doc, .textarea_wrap = &wm, .allocator = t.allocator, .input_inner_w = 64 };
     defer state.deinit();
     var node: Node = .{ .id = 1, .tag = .box, .style = .{}, .children = .empty };
+    defer @import("core").internal.node_lifecycle.releaseStandaloneState(&node);
     node.setLayoutRect(.{ .x = 0, .y = 0, .w = 80, .h = 100 });
     node.behavior.events.event_context = &state;
     inputBeforeRender(&node);
@@ -1343,7 +1409,7 @@ test "input accessibility same length failed replacement reports failure" {
 test "IME rendered rows retain independent bytes across reconversion and model updates" {
     const t = std.testing;
     const Doc = @import("textarea_document.zig").TextareaDocument;
-    const Map = @import("text_core").wrap_map.WrapMap(Doc);
+    const Map = @import("zenit_piece_tree").wrap_map.WrapMap(Doc);
     var cx = try Cx.init(t.allocator, std.testing.io);
     defer cx.deinit();
     const root = try core.box(cx, .{}, .{});
@@ -1354,7 +1420,7 @@ test "IME rendered rows retain independent bytes across reconversion and model u
     try root.appendChild(t.allocator, second);
     var doc = Doc.init(t.allocator);
     defer doc.deinit();
-    try doc.setTextChecked("abc\ndefgh");
+    try doc.setText("abc\ndefgh");
     var wm = Map.init(t.allocator, @import("std").testing.io);
     defer wm.deinit();
     wm.setEnabled(false, &doc);
@@ -1373,7 +1439,7 @@ test "IME rendered rows retain independent bytes across reconversion and model u
     try t.expectEqualStrings("abc", first.getText().?.content);
     try t.expectEqualStrings("defgh", second.getText().?.content);
     // Retained nodes must not borrow canonical document memory either.
-    try doc.setTextChecked((@as([("replacement").len * (600)]u8, @bitCast(@as([600][("replacement").len]u8, @splat(("replacement").*)))) ++ ""));
+    try doc.setText((@as([("replacement").len * (600)]u8, @bitCast(@as([600][("replacement").len]u8, @splat(("replacement").*)))) ++ ""));
     try t.expectEqualStrings("abc", first.getText().?.content);
     try t.expectEqualStrings("defgh", second.getText().?.content);
 }
@@ -1381,7 +1447,7 @@ test "IME rendered rows retain independent bytes across reconversion and model u
 test "IME row allocation failure retains text and schedules retry without another edit" {
     const t = std.testing;
     const Doc = @import("textarea_document.zig").TextareaDocument;
-    const Map = @import("text_core").wrap_map.WrapMap(Doc);
+    const Map = @import("zenit_piece_tree").wrap_map.WrapMap(Doc);
     var failing = t.FailingAllocator.init(t.allocator, .{});
     var cx = try Cx.init(failing.allocator(), std.testing.io);
     defer cx.deinit();
@@ -1389,7 +1455,7 @@ test "IME row allocation failure retains text and schedules retry without anothe
     cx.root = row;
     var doc = Doc.init(t.allocator);
     defer doc.deinit();
-    try doc.setTextChecked("abc");
+    try doc.setText("abc");
     var wm = Map.init(t.allocator, @import("std").testing.io);
     defer wm.deinit();
     wm.setEnabled(false, &doc);
@@ -1538,7 +1604,7 @@ test "a11yGeometry multiline EditableText preserves wrapped rows and rejects est
     defer cx.text.clearFontSystem();
     var doc = TextareaDocument.init(t.allocator);
     defer doc.deinit();
-    try doc.setTextChecked("abcdefgh\nx");
+    try doc.setText("abcdefgh\nx");
     var wm = state_mod.TextareaWrapMap.init(t.allocator, @import("std").testing.io);
     defer wm.deinit();
     wm.char_width = 8;
@@ -1582,7 +1648,7 @@ test "a11yScrollIntoView horizontal request preserves caret and rejects stale te
     try t.expect(scrollA11yRange(&state, 6, 8, false));
     try t.expectEqual(@as(f32, 0), state.scroll_x);
     applyA11yScroll(&state);
-    const measured = text_utils.utf8MeasuredAdvanceCx(null, state.getText(), state.char_width, state.font_size, state.font_weight);
+    const measured = text_utils.utf8MeasuredAdvanceCxWithFont(null, state.getText(), state.char_width, state.font_size, state.font_weight, state.textFont());
     try t.expectApproxEqAbs(@as(f32, 20), measured - state.scroll_x, 0.01);
     try t.expectEqual(@as(usize, 2), state.cursor_pos);
     try t.expectEqual(@as(?usize, 1), state.selection_anchor);
@@ -1654,7 +1720,7 @@ test "accessibility caret geometry Input preserves shaped stops scroll empty tex
     state.input_type = .text;
     var doc = TextareaDocument.init(t.allocator);
     defer doc.deinit();
-    try doc.setTextChecked("A\n\n");
+    try doc.setText("A\n\n");
     var map = state_mod.TextareaWrapMap.init(t.allocator, @import("std").testing.io);
     defer map.deinit();
     state.multiline = true;
@@ -1678,7 +1744,7 @@ test "a11y row geometry Input preserves newline and empty rows without wrapping"
     const t = std.testing;
     var doc = TextareaDocument.init(t.allocator);
     defer doc.deinit();
-    try doc.setTextChecked("A\n\n");
+    try doc.setText("A\n\n");
     var map = state_mod.TextareaWrapMap.init(t.allocator, @import("std").testing.io);
     defer map.deinit();
     var state: TextInputState = .{ .io = @import("std").testing.io, .allocator = t.allocator, .multiline = true, .textarea_doc = &doc, .textarea_wrap = &map, .container_x = 11, .container_y = 13, .padding_h = 7, .padding_v = 5, .input_inner_w = 70, .line_height = 20 };

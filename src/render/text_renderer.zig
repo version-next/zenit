@@ -9,6 +9,7 @@ const SlotBuffer = @import("slot_buffer.zig").SlotBuffer;
 const gpu = @import("gpu");
 const shape_clip_pair = @import("shape_clip_pair.zig");
 const text_module = @import("text");
+const grapheme = @import("text_primitives").grapheme;
 const Font = text_module.Font;
 const TextShaper = text_module.TextShaper;
 const atlas_mod = @import("glyph_atlas.zig");
@@ -16,6 +17,12 @@ const GlyphAtlas = atlas_mod.GlyphAtlas;
 const font_stack_mod = @import("font_fallback_stack.zig");
 const FontFallbackStack = font_stack_mod.FontFallbackStack;
 const text_trace = @import("trace").text_flicker;
+
+/// Application-wide platform font smoothing (zenit_app.setPlatformFontSmoothing). false rasterizes
+/// every glyph without platform smoothing, as if each TextProps.font_smoothing were false; true
+/// (default) leaves the per-text setting in charge. Read at rasterization; part of the atlas key
+/// through Font.smooth_fonts.
+pub var platform_font_smoothing: bool = true;
 
 /// Text shader source (single source of truth).
 const text_shader_source: []const u8 = @import("shader_sources.zig").text;
@@ -29,7 +36,7 @@ const NativeRaster = struct {
 };
 
 /// Uniforms struct (must match shader).
-const Uniforms = extern struct {
+pub const Uniforms = extern struct {
     viewport_size: [2]f32, // Physical pixels.
     scale_factor: f32,
     clip_shape_kind: u32 = 0,
@@ -376,6 +383,147 @@ const WidthCache = struct {
     }
 };
 
+// Streaming text appends tokens to a long paragraph; layout then remeasures
+// every line suffix of it, each one the previous frame's string plus the new
+// tail. Keep, per long query (> APPEND_MIN_BYTES), the exact bytes measured
+// last time, their exact total, and a resume checkpoint: a segment start `s`
+// and the running total before it. When a later query extends those bytes,
+// the loop restarts at `s` with that total and only walks the tail.
+//
+// Why the result is bit-identical to a full measurement:
+// - segmentText decides each boundary from at most CHECKPOINT_MARGIN - 1
+//   bytes past the next non-space byte (keycap/scalar decode lookahead), plus
+//   runs of spaces. A checkpoint is only taken at a segment start that is not a
+//   space and has CHECKPOINT_MARGIN bytes after it, so every segment before it
+//   was decided without reaching end-of-text and is the same in any extension.
+// - The loop is restartable at any segment start (MAX_SEGMENTS chunking
+//   already restarts it), and widths are added glyph by glyph in source
+//   order, so starting from the stored partial total performs exactly the same
+//   f32 additions as walking from byte 0.
+// - Per-segment advances are a function of (segment bytes, font, size, scale,
+//   italic, fixed advance) plus renderer state. The parameters are the key;
+//   state changes bump `append_epoch` (shape entry eviction/replacement,
+//   fallback wrapper destruction, stack switch, idle trim). Explicit fallback
+//   stacks can be edited in place and are excluded, as for round-9 reuse.
+// Only long queries pay for the lookup; shorter text keeps the exact old path.
+const APPEND_MIN_BYTES = 512;
+const CHECKPOINT_MARGIN = 32;
+
+/// `at` is a segment start of `text`. Every segment before it is final in
+/// any extension of `text`: their decisions read at most a space run plus 7
+/// bytes (scalar/surrogate decode, keycapLen) past the following non-space
+/// byte, and the first byte here is that non-space byte.
+inline fn isAppendCheckpoint(text: []const u8, at: u32) bool {
+    return at + CHECKPOINT_MARGIN <= text.len and text[at] != ' ';
+}
+const AppendWidthCache = struct {
+    const ways = 2;
+    const sets = 256;
+    const max_text_bytes = 4 * 1024 * 1024;
+    const head_bytes = 64;
+    const Entry = struct {
+        valid: bool = false,
+        epoch: u64 = 0,
+        key: WidthCache.Key = undefined,
+        head: u64 = 0,
+        last_used: u64 = 0,
+        text: std.ArrayListUnmanaged(u8) = .empty,
+        total: f32 = 0,
+        resume_offset: u32 = 0,
+        resume_total: f32 = 0,
+    };
+    entries: [sets * ways]Entry = @splat(.{}),
+    bytes: usize = 0,
+    clock: u64 = 0,
+
+    /// Set selector: drawing parameters plus the first bytes, which a
+    /// streamed suffix keeps while its tail grows.
+    fn headHash(key: WidthCache.Key, text: []const u8) u64 {
+        const params = [_]u64{ @as(u64, key.font), @as(u64, key.size) << 32 | key.physical_size, @as(u64, key.scale) << 32 | key.advance, @intFromBool(key.italic) };
+        var h = std.hash.Wyhash.init(0x6a09e667f3bcc909);
+        h.update(std.mem.asBytes(&params));
+        h.update(text[0..@min(text.len, head_bytes)]);
+        return h.final();
+    }
+
+    fn sameParams(a: WidthCache.Key, b: WidthCache.Key) bool {
+        return a.font == b.font and a.size == b.size and a.physical_size == b.physical_size and
+            a.scale == b.scale and a.advance == b.advance and a.italic == b.italic;
+    }
+
+    fn set(self: *AppendWidthCache, head: u64) []Entry {
+        const base = @as(usize, @intCast(head % sets)) * ways;
+        return self.entries[base..][0..ways];
+    }
+
+    /// The entry whose bytes are a prefix of `text`, measured under `epoch`.
+    fn find(self: *AppendWidthCache, epoch: u64, key: WidthCache.Key, head: u64, text: []const u8) ?*Entry {
+        for (self.set(head)) |*entry| {
+            if (!entry.valid or entry.epoch != epoch or entry.head != head or !sameParams(entry.key, key)) continue;
+            const old = entry.text.items;
+            if (old.len > text.len or !std.mem.eql(u8, old, text[0..old.len])) continue;
+            self.clock += 1;
+            entry.last_used = self.clock;
+            return entry;
+        }
+        return null;
+    }
+
+    /// Record a measurement. `reuse` is the entry the query resumed from (its
+    /// bytes are a prefix of `text`, so only the tail is copied). Allocation
+    /// failure only drops the record.
+    fn store(self: *AppendWidthCache, allocator: std.mem.Allocator, reuse: ?*Entry, epoch: u64, key: WidthCache.Key, head: u64, text: []const u8, total: f32, resume_offset: u32, resume_total: f32) void {
+        const entry = reuse orelse blk: {
+            const ways_slice = self.set(head);
+            var victim = &ways_slice[0];
+            for (ways_slice) |*candidate| {
+                if (!candidate.valid) {
+                    victim = candidate;
+                    break;
+                }
+                if (candidate.last_used < victim.last_used) victim = candidate;
+            }
+            break :blk victim;
+        };
+        // `bytes` counts allocated capacity, so the budget bounds real memory.
+        var old_capacity = entry.text.capacity;
+        const keep = if (reuse != null) entry.text.items.len else 0;
+        entry.valid = false;
+        if (text.len > max_text_bytes -| (self.bytes - old_capacity)) return self.drop(allocator, entry);
+        // A replaced record does not keep a larger buffer than it needs.
+        if (reuse == null) {
+            if (old_capacity > 2 * text.len) {
+                // Freed now: uncount it so a failed append below (drop) cannot leave it counted.
+                entry.text.clearAndFree(allocator);
+                self.bytes -= old_capacity;
+                old_capacity = 0;
+            } else entry.text.clearRetainingCapacity();
+        }
+        entry.text.appendSlice(allocator, text[keep..]) catch return self.drop(allocator, entry);
+        self.bytes = self.bytes - old_capacity + entry.text.capacity;
+        self.clock += 1;
+        entry.valid = true;
+        entry.epoch = epoch;
+        entry.key = key;
+        entry.head = head;
+        entry.last_used = self.clock;
+        entry.total = total;
+        entry.resume_offset = resume_offset;
+        entry.resume_total = resume_total;
+    }
+
+    fn drop(self: *AppendWidthCache, allocator: std.mem.Allocator, entry: *Entry) void {
+        self.bytes -= entry.text.capacity;
+        entry.text.deinit(allocator);
+        entry.* = .{};
+    }
+
+    fn deinit(self: *AppendWidthCache, allocator: std.mem.Allocator) void {
+        for (&self.entries) |*entry| entry.text.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
 /// Max entry count. Entry inline array: 32 glyph x 40B + head ~ 1.3KB, 8K entry ~ 10.6MB
 /// deterministic memory (~ 16 screen code working set). MAX_SEGMENT_GLYPHS up to 32 sync drop from
 /// 16K,
@@ -641,6 +789,20 @@ fn segmentText(text: []const u8, out: *[MAX_SEGMENTS]Segment) u32 {
             seg_count += 1;
             i += cp_len;
         }
+        // Cache boundaries must not detach a combining suffix from its base.
+        // In particular, ASCII scanning stops before U+0301: shaping "e" and
+        // the mark separately positions the accent at the following cell.
+        // Only extend a segment that ends exactly here, so skipped control
+        // bytes never join a mark to an earlier segment.
+        if (seg_count > 0 and out[seg_count - 1].end == i) {
+            while (i < len and text[i] >= 0x80) {
+                const suffix = storageScalar(text, i) orelse break;
+                const prop = grapheme.propOf(suffix.cp);
+                if (prop != .extend and prop != .spacing_mark) break;
+                i += suffix.len;
+                out[seg_count - 1].end = i;
+            }
+        }
     }
     return seg_count;
 }
@@ -808,13 +970,22 @@ pub const TextRenderer = struct {
     prewarm_known: std.AutoHashMapUnmanaged(u64, void) = .empty,
     prewarm_seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
     prewarm_gc_generation: u32 = 0,
-    shaper: TextShaper,
+    /// null: a renderer that is never handed text (initWithoutShaper).
+    shaper: ?TextShaper,
 
     // Segment-level shaping cache, word/CJK-single-char granularity, inline-stored no-alloc
     segment_cache: std.AutoHashMap(SegmentCacheKey, SegmentCacheEntry),
     segment_cache_hits: u64 = 0,
     segment_cache_misses: u64 = 0,
     width_cache: WidthCache = .{},
+    /// Cross-frame append continuation for long width queries (see AppendWidthCache).
+    /// Allocated on the first long query, so short-text windows never carry it.
+    append_widths: ?*AppendWidthCache = null,
+    /// Bumped whenever a shaped answer or font selection may change; entries of
+    /// an older epoch are never resumed.
+    append_epoch: u64 = 1,
+    /// Long queries answered by resuming or repeating an append record.
+    append_width_hits: u64 = 0,
     cache_long_segments: bool = false,
     long_segment_cache: LongSegmentCache = .{},
     // Full-line fallback cache, used when segment overflows.
@@ -874,6 +1045,17 @@ pub const TextRenderer = struct {
 
     /// Initialize Text Renderer
     pub fn init(allocator: std.mem.Allocator, device: *gpu.Backend.Device) !TextRenderer {
+        return initShaping(allocator, device, true);
+    }
+
+    /// A text renderer that is never handed text: the encoder's pipelines,
+    /// buffers and atlas, no shaper. The Web DOM host runs zenit's glass
+    /// pipeline with one (src/ui/web/glass.zig); the browser draws all text.
+    pub fn initWithoutShaper(allocator: std.mem.Allocator, device: *gpu.Backend.Device) !TextRenderer {
+        return initShaping(allocator, device, false);
+    }
+
+    fn initShaping(allocator: std.mem.Allocator, device: *gpu.Backend.Device, with_shaper: bool) !TextRenderer {
         var raster_context: ?*anyopaque = null;
         var params: [8]f32 = @splat(0);
         if (comptime builtin.os.tag == .windows) {
@@ -933,7 +1115,7 @@ pub const TextRenderer = struct {
         atlas.raster_context = raster_context;
 
         // Create text shaper
-        const shaper = try TextShaper.init(allocator);
+        const shaper: ?TextShaper = if (with_shaper) try TextShaper.init(allocator) else null;
 
         if (comptime builtin.os.tag == .windows) std.debug.print("TEXT_RASTER_PIPELINE glyph-coverage phase_bins=4 dynamic-monitor-params\n", .{});
         std.log.info("[TextRenderer] Initialized", .{});
@@ -979,6 +1161,7 @@ pub const TextRenderer = struct {
     /// on demand; held across windows it adds up (5 editors after a 300k-line
     /// scroll each: ~16 MiB of shaped glyphs).
     pub fn trimIdleCaches(self: *TextRenderer) void {
+        self.releaseAppendWidths();
         const keep_after = self.current_frame -| 1;
         var stale: std.ArrayList(SegmentCacheKey) = .empty;
         defer stale.deinit(self.allocator);
@@ -1002,6 +1185,7 @@ pub const TextRenderer = struct {
         self.segment_cache.deinit();
         self.long_segment_cache.deinit(self.allocator);
         self.width_cache.deinit(self.allocator);
+        self.releaseAppendWidths();
         var fallback_font_iter = self.fallback_font_cache.iterator();
         while (fallback_font_iter.next()) |entry| {
             entry.value_ptr.font.deinit();
@@ -1010,7 +1194,7 @@ pub const TextRenderer = struct {
         self.primary_coverage_cache.deinit();
         self.instances_nearest.deinit(self.allocator);
         self.instances_linear.deinit(self.allocator);
-        self.shaper.deinit();
+        if (self.shaper) |*sh| sh.deinit();
         self.atlas.deinit();
         if (comptime builtin.os.tag == .windows) NativeRaster.zenit_dwrite_raster_context_destroy(self.raster_context);
         self.instance_buffers.deinit(self.allocator);
@@ -1165,6 +1349,19 @@ pub const TextRenderer = struct {
         }
     }
 
+    /// Any shaped answer may change: no append record from before resumes.
+    fn invalidateAppendWidths(self: *TextRenderer) void {
+        self.append_epoch +%= 1;
+    }
+
+    fn releaseAppendWidths(self: *TextRenderer) void {
+        self.invalidateAppendWidths();
+        const cache = self.append_widths orelse return;
+        cache.deinit(self.allocator);
+        self.allocator.destroy(cache);
+        self.append_widths = null;
+    }
+
     /// Clean up segment-cache entries unused over 1800 frames (approx 30 sec @60fps)
     fn evictStaleSegments(self: *TextRenderer) void {
         const evict_threshold = 1800;
@@ -1180,6 +1377,7 @@ pub const TextRenderer = struct {
                 }
             }
         }
+        if (remove_count > 0) self.invalidateAppendWidths();
         for (keys_buf[0..remove_count]) |key| {
             if (self.segment_cache.fetchRemove(key)) |kv| {
                 releaseSegmentEntry(self.allocator, kv.value);
@@ -1188,6 +1386,7 @@ pub const TextRenderer = struct {
     }
 
     fn destroyFallbackFontEntry(self: *TextRenderer, entry: FallbackFontCacheEntry) void {
+        self.invalidateAppendWidths();
         // Atlas keyed by Font heap address; after wrapper release address gets reused by next
         // wrapper, must remove entry first or new font hits old font's bitmap (wrong glyph).
         self.atlas.forgetFont(@intFromPtr(entry.font));
@@ -1218,6 +1417,7 @@ pub const TextRenderer = struct {
 
     /// When segment cache full: evict first delete >300-frame-unused; if still full, clear half
     fn evictSegmentCacheOnFull(self: *TextRenderer) void {
+        self.invalidateAppendWidths();
         // Pass 1: delete entries unused >300 frames
         const threshold = 300;
         var keys_buf: [256]SegmentCacheKey = undefined;
@@ -1387,6 +1587,7 @@ pub const TextRenderer = struct {
     pub fn setFallbackStack(self: *TextRenderer, stack: ?*FontFallbackStack) void {
         if (self.fallback_stack == stack) return;
         self.fallback_stack = stack;
+        self.invalidateAppendWidths();
         self.primary_coverage_cache.clearRetainingCapacity();
         // Font selection changed -> prewarm 'glyphs from last frame must be resident' baseline
         // invalidated.
@@ -1706,7 +1907,7 @@ pub const TextRenderer = struct {
         // atlas keys glyphs by it.
         if (p.scale > 0 and render_font.scale_factor != p.scale) render_font.setScaleFactor(p.scale);
         // and with the command's font smoothing (TextProps.font_smoothing; atlas-keyed)
-        render_font.smooth_fonts = self.smooth_fonts;
+        render_font.smooth_fonts = self.smooth_fonts and platform_font_smoothing;
         if (comptime builtin.os.tag == .windows) render_font.cleartype = self.cleartype_enabled and self.cleartype_allowed and p.use_subpixel and !glyph.is_synthetic_italic and glyph_color.a == 1;
         const layout_scale = p.layout_scale;
         const render_font_px = render_font.pixelSize();
@@ -1875,11 +2076,15 @@ pub const TextRenderer = struct {
 
         // cache miss, shape this segment
         self.segment_cache_misses += 1;
-        const shaped = try self.shaper.shapeWithOptions(seg_text, font, use_italic);
+        const shaper = if (self.shaper) |*sh| sh else return error.TextShapingUnavailable;
+        @import("trace").work_counters.add(.text_shape_bytes, seg_text.len);
+        const shaped = try shaper.shapeWithOptions(seg_text, font, use_italic);
 
         // When inline capacity exceeded, try bounded long-segment cache; failure still hands
         // caller ownership.
         if (shaped.len > MAX_SEGMENT_GLYPHS) {
+            // Adoption may replace or evict another long entry.
+            if (self.cache_long_segments) self.invalidateAppendWidths();
             const cached = self.cache_long_segments and self.long_segment_cache.adopt(self.allocator, cache_key, seg_text, shaped, self.current_frame);
             return .{ .glyphs = shaped, .owned = !cached };
         }
@@ -1897,7 +2102,10 @@ pub const TextRenderer = struct {
     /// Reserve metadata before eviction; committing the adopted slice cannot fail.
     fn adoptShortSegment(self: *TextRenderer, key: SegmentCacheKey, glyphs: []text_module.ShapedGlyph) bool {
         self.segment_cache.ensureUnusedCapacity(1) catch return false;
-        if (self.segment_cache.fetchRemove(key)) |old| releaseSegmentEntry(self.allocator, old.value);
+        if (self.segment_cache.fetchRemove(key)) |old| {
+            self.invalidateAppendWidths();
+            releaseSegmentEntry(self.allocator, old.value);
+        }
         if (self.segment_cache.count() >= SEGMENT_CACHE_MAX) self.evictSegmentCacheOnFull();
         self.segment_cache.putAssumeCapacity(key, .{ .glyphs = glyphs, .frame_last_used = self.current_frame });
         return true;
@@ -1926,6 +2134,18 @@ pub const TextRenderer = struct {
         use_italic: bool,
         fixed_advance: f32,
     ) !f32 {
+        return self.measureTextWidthAsDrawnImpl(text, font, requested_size, use_italic, fixed_advance, true);
+    }
+
+    fn measureTextWidthAsDrawnImpl(
+        self: *TextRenderer,
+        text: []const u8,
+        font: *Font,
+        requested_size: f32,
+        use_italic: bool,
+        fixed_advance: f32,
+        comptime reuse_single_glyphs: bool,
+    ) !f32 {
         if (text.len == 0) return 0;
         const font_physical_size = font.pixelSize();
         const width_key: WidthCache.Key = .{
@@ -1943,16 +2163,73 @@ pub const TextRenderer = struct {
         else
             1.0;
 
+        // Query-local only: no source/font ownership or invalidation survives
+        // this synchronous call. Its font/size/italic/stack inputs are fixed;
+        // identical segment bytes select the same font and shaped glyphs.
+        // Cache one glyph's advance, never a sum, so additions keep the exact
+        // original order (including negative/zero advances).
+        const SingleWidth = struct { key: u32 = 0, advance: f32 = 0 };
+        var single_widths: [64]SingleWidth = undefined;
+        const reuse = reuse_single_glyphs and text.len > 512;
+        if (reuse) @memset(&single_widths, .{});
         var total: f32 = 0;
-        var seg_buf: [MAX_SEGMENTS]Segment = undefined;
         var text_pos: u32 = 0;
+        // Append continuation (see AppendWidthCache): long default-cascade
+        // queries only; the decision before the lookup is O(1).
+        const append = reuse_single_glyphs and text.len > APPEND_MIN_BYTES and self.fallback_stack == null;
+        const append_epoch = self.append_epoch;
+        var append_head: u64 = 0;
+        var append_hit: ?*AppendWidthCache.Entry = null;
+        var checkpoint: u32 = 0;
+        var checkpoint_total: f32 = 0;
+        if (append) {
+            if (self.append_widths == null) {
+                const cache = self.allocator.create(AppendWidthCache) catch null;
+                if (cache) |c| c.* = .{};
+                self.append_widths = cache;
+            }
+            if (self.append_widths) |cache| {
+                append_head = AppendWidthCache.headHash(width_key, text);
+                append_hit = cache.find(append_epoch, width_key, append_head, text);
+                if (append_hit) |entry| {
+                    self.append_width_hits += 1;
+                    if (entry.text.items.len == text.len) {
+                        self.width_cache.put(self.allocator, width_key, text, entry.total);
+                        return entry.total;
+                    }
+                    text_pos = entry.resume_offset;
+                    total = entry.resume_total;
+                    checkpoint = entry.resume_offset;
+                    checkpoint_total = entry.resume_total;
+                }
+            }
+        }
+        var seg_buf: [MAX_SEGMENTS]Segment = undefined;
         while (text_pos < text.len) {
             const remaining = text[text_pos..];
             const seg_count = segmentText(remaining, &seg_buf);
             const effective_count = @min(seg_count, MAX_SEGMENTS);
             for (seg_buf[0..effective_count]) |seg| {
+                if (append) {
+                    // Latest safe restart: a non-space segment start with
+                    // CHECKPOINT_MARGIN bytes after it, before this segment adds.
+                    const at = text_pos + seg.start;
+                    if (isAppendCheckpoint(text, at)) {
+                        checkpoint = at;
+                        checkpoint_total = total;
+                    }
+                }
                 const seg_text = remaining[seg.start..seg.end];
                 const seg_end_byte: u32 = @intCast(seg_text.len);
+                const single_key: u32 = if (reuse and seg_text.len == 3)
+                    @as(u32, std.mem.readInt(u24, seg_text[0..3], .little)) | (1 << 24)
+                else
+                    0;
+                const single_slot = (single_key ^ (single_key >> 8) ^ (single_key >> 16)) & 63;
+                if (single_key != 0 and single_widths[single_slot].key == single_key) {
+                    total += single_widths[single_slot].advance;
+                    continue;
+                }
                 // Explicit font stack: **same** selectSegmentFont as draw emit loop.
                 // Single-path buy-in = measured and drawn use different font, .fit container
                 // clips tail, old bug recurs.
@@ -1967,12 +2244,13 @@ pub const TextRenderer = struct {
                     releaseGlyphFallbackFontRefs(shaped.glyphs);
                     self.allocator.free(shaped.glyphs);
                 };
+                var single_advance: f32 = 0;
                 for (shaped.glyphs, 0..) |g, i| {
                     const span = clusterSpanAt(shaped.glyphs, i, seg_end_byte);
                     // glyphAdvance only uses layout_scale / fixed_advance, other emit fields
                     // unrelated
                     // to width, pass zero.
-                    total += glyphAdvance(g, span, .{
+                    const advance = glyphAdvance(g, span, .{
                         .requested_size = requested_size,
                         .layout_scale = seg_scale,
                         .scale = self.scale_factor,
@@ -1985,13 +2263,21 @@ pub const TextRenderer = struct {
                         .instance_list = &self.instances_nearest,
                         .fixed_advance = fixed_advance,
                     });
+                    total += advance;
+                    single_advance = advance;
                 }
+                if (single_key != 0 and shaped.glyphs.len == 1)
+                    single_widths[single_slot] = .{ .key = single_key, .advance = single_advance };
             }
             if (effective_count > 0) {
                 text_pos += seg_buf[effective_count - 1].end;
             } else break;
             if (seg_count <= MAX_SEGMENTS) break;
         }
+        // An epoch change during this query (its own shaping evicted entries)
+        // must not be stamped as current.
+        if (append and self.append_epoch == append_epoch) if (self.append_widths) |cache|
+            cache.store(self.allocator, append_hit, append_epoch, width_key, append_head, text, total, checkpoint, checkpoint_total);
         self.width_cache.put(self.allocator, width_key, text, total);
         return total;
     }
@@ -2143,7 +2429,9 @@ pub const TextRenderer = struct {
     fn emitFontRanges(self: *TextRenderer, content: []const u8, x: f32, y: f32, color: Color, italic: bool, params: EmitParams, spans: []const ColorSpan) !bool {
         if (comptime builtin.os.tag != .windows) return false;
         const ranges = self.active_font_ranges orelse return false;
-        const glyphs = try self.shaper.shapeWithRanges(content, params.font, italic, ranges);
+        const shaper = if (self.shaper) |*sh| sh else return error.TextShapingUnavailable;
+        @import("trace").work_counters.add(.text_shape_bytes, content.len);
+        const glyphs = try shaper.shapeWithRanges(content, params.font, italic, ranges);
         defer self.allocator.free(glyphs);
         defer releaseGlyphFallbackFontRefs(glyphs);
         var cursor = x;
@@ -2708,6 +2996,82 @@ test "segmentText: keycap sequence is one segment, split from the ASCII run arou
     try expectFullCoverage("ab3\u{FE0F}\u{20E3} #\u{20E3}x");
 }
 
+test "segmentText: combining suffix stays with its original base bytes" {
+    const Case = struct { source: []const u8, expected: []const []const u8 };
+    for ([_]Case{
+        .{ .source = "e\u{301}Z", .expected = &.{ "e\u{301}", "Z" } },
+        .{ .source = "Cafe\u{301} /", .expected = &.{ "Cafe\u{301}", " ", "/" } },
+        .{ .source = "A\u{301}\u{327}B", .expected = &.{ "A\u{301}\u{327}", "B" } },
+        .{ .source = "界\u{301}か\u{3099}", .expected = &.{ "界\u{301}", "か\u{3099}" } },
+        .{ .source = "e\u{301}🧪", .expected = &.{ "e\u{301}", "🧪" } },
+        .{ .source = "\u{301}", .expected = &.{"\u{301}"} },
+        .{ .source = "a\t\u{301}", .expected = &.{ "a", "\u{301}" } },
+    }) |case| {
+        var segments: [MAX_SEGMENTS]Segment = undefined;
+        const count = segmentText(case.source, &segments);
+        try std.testing.expectEqual(case.expected.len, count);
+        for (case.expected, segments[0..count]) |expected, segment| {
+            try std.testing.expectEqualStrings(expected, case.source[segment.start..segment.end]);
+        }
+    }
+}
+
+test "segmentText: combining suffix remains attached at the segment capacity boundary" {
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    for (0..MAX_SEGMENTS - 1) |_| try source.appendSlice(std.testing.allocator, "界");
+    try source.appendSlice(std.testing.allocator, "e\u{301}");
+    var segments: [MAX_SEGMENTS]Segment = undefined;
+    const count = segmentText(source.items, &segments);
+    try std.testing.expectEqual(@as(u32, MAX_SEGMENTS), count);
+    try std.testing.expectEqualStrings("e\u{301}", source.items[segments[count - 1].start..segments[count - 1].end]);
+    try expectFullCoverage(source.items);
+}
+
+test "segmentText: actual CoreText combining glyph positions match whole-grapheme shaping" {
+    // SKIP-REASON: this regression compares the real macOS font shaper.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fs = try text_module.FontSystem.init(allocator, std.testing.io);
+    defer fs.deinit();
+    const font = try fs.findFont(.{ .family = "Menlo", .size = 14 });
+    defer font.deinit();
+    var shaper = try TextShaper.init(allocator);
+    defer shaper.deinit();
+    for ([_][]const u8{ "e\u{301}", "e\u{301}\u{308}", "Cafe\u{301} /" }) |source| {
+        const whole = try shaper.shapeWithOptions(source, font, false);
+        defer {
+            TextRenderer.releaseGlyphFallbackFontRefs(whole);
+            allocator.free(whole);
+        }
+        var segments: [MAX_SEGMENTS]Segment = undefined;
+        const count = segmentText(source, &segments);
+        var actual_pen: f32 = 0;
+        var expected_pen: f32 = 0;
+        var glyph_index: usize = 0;
+        for (segments[0..count]) |segment| {
+            const shaped = try shaper.shapeWithOptions(source[segment.start..segment.end], font, false);
+            defer {
+                TextRenderer.releaseGlyphFallbackFontRefs(shaped);
+                allocator.free(shaped);
+            }
+            for (shaped) |actual| {
+                try std.testing.expect(glyph_index < whole.len);
+                const expected = whole[glyph_index];
+                try std.testing.expectEqual(expected.glyph_index, actual.glyph_index);
+                try std.testing.expectEqual(expected.cluster, segment.start + actual.cluster);
+                try std.testing.expectApproxEqAbs(expected_pen + expected.x_offset, actual_pen + actual.x_offset, 0.001);
+                try std.testing.expectApproxEqAbs(expected.y_offset, actual.y_offset, 0.001);
+                actual_pen += actual.x_advance;
+                expected_pen += expected.x_advance;
+                glyph_index += 1;
+            }
+        }
+        try std.testing.expectEqual(whole.len, glyph_index);
+        try std.testing.expectApproxEqAbs(expected_pen, actual_pen, 0.001);
+    }
+}
+
 test "segmentText: VS16 与基字同段（❤+FE0F 不可拆，否则退回单色窄字形）" {
     var buf: [MAX_SEGMENTS]Segment = undefined;
     const s = "\u{2764}\u{FE0F}";
@@ -2833,6 +3197,9 @@ test "long segment cache preserves real shaped glyphs including fallback fonts" 
 fn fallbackOnlyRendererForTest(allocator: std.mem.Allocator) TextRenderer {
     var tr: TextRenderer = undefined;
     tr.allocator = allocator;
+    tr.append_widths = null;
+    tr.append_epoch = 1;
+    tr.append_width_hits = 0;
     tr.current_frame = 0;
     tr.fallback_font_cache = std.AutoHashMap(u64, FallbackFontCacheEntry).init(allocator);
     tr.atlas.cache = @TypeOf(tr.atlas.cache).init(std.testing.allocator);
@@ -2994,6 +3361,9 @@ test "segmentText: WTF8 pairs and joined emoji keep original storage spans" {
 fn checkShortSegmentAdoptionOom(allocator: std.mem.Allocator) !void {
     var tr: TextRenderer = undefined;
     tr.allocator = allocator;
+    tr.append_widths = null;
+    tr.append_epoch = 1;
+    tr.append_width_hits = 0;
     tr.segment_cache = std.AutoHashMap(SegmentCacheKey, SegmentCacheEntry).init(allocator);
     tr.current_frame = 1;
     defer {
@@ -3019,6 +3389,9 @@ test "short segment cache retains exact payload and frees stale and full entries
     const allocator = std.testing.allocator;
     var tr: TextRenderer = undefined;
     tr.allocator = allocator;
+    tr.append_widths = null;
+    tr.append_epoch = 1;
+    tr.append_width_hits = 0;
     tr.segment_cache = std.AutoHashMap(SegmentCacheKey, SegmentCacheEntry).init(allocator);
     tr.current_frame = 1;
     defer {
@@ -3109,6 +3482,9 @@ test "idle trim keeps only the segments the latest frame drew" {
     const allocator = std.testing.allocator;
     var tr: TextRenderer = undefined;
     tr.allocator = allocator;
+    tr.append_widths = null;
+    tr.append_epoch = 1;
+    tr.append_width_hits = 0;
     tr.segment_cache = std.AutoHashMap(SegmentCacheKey, SegmentCacheEntry).init(allocator);
     tr.long_segment_cache = .{};
     defer {
@@ -3136,4 +3512,633 @@ test "idle trim keeps only the segments the latest frame drew" {
     try std.testing.expect(tr.segment_cache.get(.{ .content_hash = 2, .font_ptr = 0, .flags = 0 }) != null);
     try std.testing.expectEqual(@as(u32, 1), tr.long_segment_cache.entries.count());
     try std.testing.expect(tr.long_segment_cache.get(.{ .content_hash = 4, .font_ptr = 0, .flags = 0 }, "visible long line", 40) != null);
+}
+
+test "work counters: a segment shaped on a cache miss counts its bytes once" {
+    // SKIP-REASON: native CoreText shaping oracle; GPU resources are not needed.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const work = @import("trace").work_counters;
+    const a = std.testing.allocator;
+    var fs = try text_module.FontSystem.init(a, std.testing.io);
+    defer fs.deinit();
+    var tr: TextRenderer = undefined;
+    tr.allocator = a;
+    tr.append_widths = null;
+    tr.append_epoch = 1;
+    tr.current_frame = 0;
+    tr.cache_long_segments = false;
+    tr.segment_cache = std.AutoHashMap(SegmentCacheKey, SegmentCacheEntry).init(a);
+    tr.segment_cache_hits = 0;
+    tr.segment_cache_misses = 0;
+    tr.shaper = try TextShaper.init(a);
+    defer tr.shaper.?.deinit();
+    defer tr.releaseAppendWidths();
+    defer {
+        var it = tr.segment_cache.valueIterator();
+        while (it.next()) |entry| TextRenderer.releaseSegmentEntry(a, entry.*);
+        tr.segment_cache.deinit();
+    }
+    const font = try fs.findFont(.{ .family = "Menlo", .size = 14 });
+    defer font.deinit();
+    const segment = "counted";
+    const before = work.snapshot().get(.text_shape_bytes);
+    const first = try tr.lookupOrShapeSegment(segment, font, false);
+    try std.testing.expect(!first.owned);
+    try std.testing.expectEqual(before + segment.len, work.snapshot().get(.text_shape_bytes));
+    // A cache hit shapes nothing.
+    _ = try tr.lookupOrShapeSegment(segment, font, false);
+    try std.testing.expectEqual(before + segment.len, work.snapshot().get(.text_shape_bytes));
+    try std.testing.expectEqual(@as(u64, 1), tr.segment_cache_hits);
+}
+
+test "long drawn width reuses single glyphs within one query without changing float sums" {
+    // SKIP-REASON: native CoreText shaping oracle; GPU resources are not needed.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fs = try text_module.FontSystem.init(a, std.testing.io);
+    defer fs.deinit();
+    var tr: TextRenderer = undefined;
+    tr.allocator = a;
+    tr.append_widths = null;
+    tr.append_epoch = 1;
+    tr.append_width_hits = 0;
+    tr.current_frame = 0;
+    tr.scale_factor = 1.5;
+    tr.fallback_stack = null;
+    tr.cache_long_segments = false;
+    tr.segment_cache = std.AutoHashMap(SegmentCacheKey, SegmentCacheEntry).init(a);
+    tr.segment_cache_hits = 0;
+    tr.segment_cache_misses = 0;
+    tr.width_cache = .{};
+    tr.shaper = try TextShaper.init(a);
+    defer tr.shaper.?.deinit();
+    defer tr.width_cache.deinit(a);
+    defer tr.releaseAppendWidths();
+    defer {
+        var it = tr.segment_cache.valueIterator();
+        while (it.next()) |entry| TextRenderer.releaseSegmentEntry(a, entry.*);
+        tr.segment_cache.deinit();
+    }
+    // Keep every font alive through both queries; include the explicit
+    // per-codepoint fallback path as well as the native cascade.
+    const fonts = [_]*Font{
+        try fs.findFont(.{ .family = "Helvetica", .size = 14 }),
+        try fs.findFont(.{ .family = "Menlo", .size = 14 }),
+    };
+    defer for (fonts) |font| font.deinit();
+    const cjk = try fs.findFont(.{ .family = "PingFang SC", .size = 14 });
+    defer cjk.deinit();
+    var stack = FontFallbackStack.init(a);
+    defer stack.deinit();
+    stack.addFont(stack.addFamily("PingFang SC", .han_kana).?, cjk);
+    tr.primary_coverage_cache = @TypeOf(tr.primary_coverage_cache).init(a);
+    defer tr.primary_coverage_cache.deinit();
+    const unit = "中文排版文字 日本語 한글 ASCII ffi中 abc日 3️⃣ 👩‍💻 ";
+    const sample = @as([unit.len * 40]u8, @bitCast(@as([40][unit.len]u8, @splat(unit.*))));
+    for ([_]bool{ false, true }) |explicit_stack| {
+        tr.fallback_stack = if (explicit_stack) &stack else null;
+        for (fonts) |font| {
+            for ([_]f32{ 11.25, 14, 19.5 }) |size| for ([_]bool{ false, true }) |italic| for ([_]f32{ 0, 7.25 }) |fixed| {
+                tr.width_cache.clear(a);
+                const before = tr.segment_cache_hits;
+                const expected = try tr.measureTextWidthAsDrawnImpl(&sample, font, size, italic, fixed, false);
+                const reference_hits = tr.segment_cache_hits - before;
+                tr.width_cache.clear(a);
+                const old = tr.segment_cache_hits;
+                const actual = try tr.measureTextWidthAsDrawn(&sample, font, size, italic, fixed);
+                try std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
+                try std.testing.expect(tr.segment_cache_hits - old < reference_hits);
+            };
+        }
+    }
+}
+
+/// Renderer for native width tests: only measure-path fields are live.
+fn measureOnlyRendererForTest(a: std.mem.Allocator) !TextRenderer {
+    var tr: TextRenderer = undefined;
+    tr.allocator = a;
+    tr.append_widths = null;
+    tr.append_epoch = 1;
+    tr.append_width_hits = 0;
+    tr.current_frame = 0;
+    tr.scale_factor = 1;
+    tr.fallback_stack = null;
+    tr.cache_long_segments = false;
+    tr.long_segment_cache = .{};
+    tr.segment_cache = std.AutoHashMap(SegmentCacheKey, SegmentCacheEntry).init(a);
+    tr.segment_cache_hits = 0;
+    tr.segment_cache_misses = 0;
+    tr.width_cache = .{};
+    tr.primary_coverage_cache = @TypeOf(tr.primary_coverage_cache).init(a);
+    tr.shaper = try TextShaper.init(a);
+    return tr;
+}
+
+fn deinitMeasureOnlyRendererForTest(tr: *TextRenderer) void {
+    tr.releaseAppendWidths();
+    tr.width_cache.deinit(tr.allocator);
+    var it = tr.segment_cache.valueIterator();
+    while (it.next()) |entry| TextRenderer.releaseSegmentEntry(tr.allocator, entry.*);
+    tr.segment_cache.deinit();
+    tr.long_segment_cache.deinit(tr.allocator);
+    tr.primary_coverage_cache.deinit();
+    tr.shaper.?.deinit();
+}
+
+/// Streaming-like corpus: every segmentText branch, sequences that change
+/// segmentation when completed (keycap, ZWJ, VS16, RTL + spaces, combining
+/// marks), newlines/tabs and Markdown syntax. Valid UTF-8 only: callers trim
+/// to a valid prefix and CoreText rejects WTF-8 halves; byte cuts still land
+/// inside sequences and leave a truncated tail.
+fn appendCorpusForTest(buf: []u8, seed: u64) []u8 {
+    const pieces = [_][]const u8{
+        "中文排版文字",
+        " 日本語",
+        " 한글 ",
+        "glyph ",
+        "native ",
+        "render ",
+        "🚀 ",
+        "版件型能能口 ",
+        "ffi中 ",
+        "abc日",
+        " 3\u{FE0F}\u{20E3} ",
+        "1\u{FE0F}\u{20E3}",
+        "#\u{20E3}",
+        "👩\u{200D}💻",
+        " 🇨🇳",
+        "\u{2764}\u{FE0F}",
+        "\u{200D}",
+        "العربية عربي",
+        "     ",
+        "עִבְרִית ",
+        "مرحبا  ",
+        "\n",
+        "\n\n",
+        "\t",
+        "**bold** ",
+        "_it_ ",
+        "`code` ",
+        "[link](https://x.y) ",
+        "# 标题\n",
+        "- item\n",
+        "```\nfn f() {}\n```\n",
+        "e\u{0301} ",
+        " ",
+        "，标点“引号”。",
+        "😀",
+        "Ａ全角",
+        "→ ",
+    };
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    var len: usize = 0;
+    while (true) {
+        const piece = pieces[r.uintLessThan(usize, pieces.len)];
+        if (len + piece.len > buf.len) break;
+        @memcpy(buf[len..][0..piece.len], piece);
+        len += piece.len;
+    }
+    return buf[0..len];
+}
+
+/// Opening of the S2 streaming benchmark fixture (gpu-ui-bench stream.txt).
+const s2_stream_excerpt =
+    \\布版台界平件 glyph native render 🚀 版件型能能口 证能无面代 native window text 🚀 台计框程入输 型程模件 layout
+    \\障画渲 字工能 布染台碍架 无模 设画跨内型版 程版 代字障跨 布框 设面证能 frame 动平字框 布界 台设文组口 画文内性架
+    \\atlas 无渲台局内动 态法排 signal 证代平 agent shader 程计模入入设 frame layout shader render window 染师程平
+    \\局文状平组 glyph 工组版 文窗染布法 agent frame shader 法窗版 框版 atlas text 障模组计染设 口面性法平 frame
+    \\frame 码能 frame 架计渲界码 🚀 输计平碍 signal 程工无架设 布程存师 window 画平 窗工模碍无 状渲无件码 工布渲文
+    \\组台文 widget widget glyph native agent 内内台存染碍 shader 框能证染输 跨画画状口输 口师证 组框能 widget 碍模存
+    \\🚀 frame 局障设程入能 平平组 🚀 型排程染字碍 跨窗型入口文 shader 代代内工障 工面版件布 文内台文程师 atlas 平内版法版局 widget
+    \\widget widget render 染平画染口文 工窗框入 口态证 动台排工 布能 atlas agent 无输程 frame 状局件局计 台内口
+    \\glyph 平能跨 native 态件 验架设 计码状口计布 文内程工状画 证计入 框局存 证状 码码动输渲代 口台存 性验染染 输输件
+    \\代程局渲代排 widget 状框台设验动 平设存型字 代输口架局染 状平件动态 窗排 界台型版组入 window glyph 版文内 render 能设跨 组师程设局模
+    \\window 组排窗 text 型工口碍 口障法入 window 无布法架碍工 native 存设组证 🧠 text signal 口输口 设能型计
+    \\😀 平架工 师组 排台型染存 件法面窗局 跨工存存排码 无窗输证 布法架验代局 shader text signal text 🧠 验版平跨设
+    \\无框态台 染存 证字输 agent shader 输架染排输型 动能局 text 字渲 window native 窗排窗能 window 面法师码内师
+    \\程师 无碍面 layout 证框口计 入口工 版界面 状平 渲局 面存输 无能型能 无代字 无证程 性无程计 frame
+    \\型代设 验字件界 局性界组法输 内程局口程设 widget 程设跨染面界 输界 widget 跨模组 text frame atlas 窗窗版内 能验染跨
+    \\shader 存验 布障入架平能 证工无染 signal native 证界 染组验件 计台版 工师 型证染法入 window frame 码字染程面证
+    \\性渲字码版件 存码组计动 版能染文 法存面设版动 架设能口 输件性组 台工 widget frame 存碍渲跨 atlas window 台态能状内 signal
+    \\signal frame render 输程内文局 frame 模框 native 布障码模师 能型 布架设架跨 师染验窗法 atlas 面染动染入 window
+;
+
+/// Full-walk reference: no WidthCache answer and no append resume.
+fn referenceWidthForTest(tr: *TextRenderer, text: []const u8, font: *Font, size: f32, italic: bool, fixed: f32) !u32 {
+    tr.width_cache.clear(tr.allocator);
+    const w = try tr.measureTextWidthAsDrawnImpl(text, font, size, italic, fixed, false);
+    tr.width_cache.clear(tr.allocator);
+    return @bitCast(w);
+}
+
+test "append width continuation matches full measurement bit for bit on streamed prefixes" {
+    // SKIP-REASON: native CoreText shaping oracle; GPU resources are not needed.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fs = try text_module.FontSystem.init(a, std.testing.io);
+    defer fs.deinit();
+    var tr = try measureOnlyRendererForTest(a);
+    defer deinitMeasureOnlyRendererForTest(&tr);
+    const fonts = [_]*Font{
+        try fs.findFont(.{ .family = "Helvetica", .size = 15 }),
+        try fs.findFont(.{ .family = "PingFang SC", .size = 15, .weight = .bold }),
+        try fs.findFont(.{ .family = "Menlo", .size = 13 }),
+    };
+    defer for (fonts) |font| font.deinit();
+    const Params = struct { font: usize, size: f32, italic: bool, fixed: f32, scale: f32, seed: u64 };
+    const params = [_]Params{
+        .{ .font = 0, .size = 15, .italic = false, .fixed = 0, .scale = 1, .seed = 1 },
+        .{ .font = 1, .size = 15, .italic = false, .fixed = 0, .scale = 1.5, .seed = 2 },
+        .{ .font = 0, .size = 19.5, .italic = true, .fixed = 0, .scale = 2, .seed = 3 },
+        .{ .font = 2, .size = 13, .italic = false, .fixed = 7.25, .scale = 1, .seed = 4 },
+        .{ .font = 1, .size = 11.25, .italic = true, .fixed = 0, .scale = 1.25, .seed = 5 },
+    };
+    var corpus_buf: [6144]u8 = undefined;
+    var comparisons: usize = 0;
+    var resumed_queries: usize = 0;
+    for (params) |p| {
+        tr.scale_factor = p.scale;
+        const corpus = appendCorpusForTest(&corpus_buf, p.seed);
+        var prng = std.Random.DefaultPrng.init(p.seed *% 0x9e3779b97f4a7c15);
+        const r = prng.random();
+        // Line-suffix starts, as wrapping measures them, plus byte 0 (intrinsic).
+        const starts = [_]usize{ 0, 1, 37, 300, 701 };
+        var end: usize = 600;
+        var frame: usize = 0;
+        while (end <= corpus.len) : (frame += 1) {
+            // A new frame: the per-frame WidthCache forgets everything.
+            tr.width_cache.clear(a);
+            for (starts) |line_start| {
+                // Wrapped lines start on scalar boundaries.
+                var start = line_start;
+                while ((corpus[start] & 0xC0) == 0x80) start += 1;
+                if (end <= start + APPEND_MIN_BYTES) continue;
+                const query = corpus[start..end];
+                const expected = try referenceWidthForTest(&tr, query, fonts[p.font], p.size, p.italic, p.fixed);
+                const hits = tr.append_width_hits;
+                const actual: u32 = @bitCast(try tr.measureTextWidthAsDrawn(query, fonts[p.font], p.size, p.italic, p.fixed));
+                if (expected != actual) {
+                    std.debug.print("append width mismatch start={d} end={d} expected={x} actual={x}\n", .{ start, end, expected, actual });
+                    return error.WidthBitsChanged;
+                }
+                resumed_queries += tr.append_width_hits - hits;
+                comparisons += 1;
+            }
+            // Token sizes include 0 (same text again) and cuts inside UTF-8
+            // sequences, ZWJ/keycap sequences and space runs.
+            end += r.uintAtMost(usize, 41);
+            if (frame % 7 == 6) end += 1;
+        }
+    }
+    try std.testing.expect(comparisons > 1500);
+    // Every query after the first per (start, params) has a prefix record.
+    try std.testing.expect(resumed_queries * 10 >= comparisons * 9);
+}
+
+test "append width continuation never resumes across invalidation or edits" {
+    // SKIP-REASON: native CoreText shaping oracle; GPU resources are not needed.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fs = try text_module.FontSystem.init(a, std.testing.io);
+    defer fs.deinit();
+    var tr = try measureOnlyRendererForTest(a);
+    defer deinitMeasureOnlyRendererForTest(&tr);
+    const font = try fs.findFont(.{ .family = "Helvetica", .size = 14 });
+    defer font.deinit();
+    const cjk = try fs.findFont(.{ .family = "PingFang SC", .size = 14 });
+    defer cjk.deinit();
+    var stack = FontFallbackStack.init(a);
+    defer stack.deinit();
+    stack.addFont(stack.addFamily("PingFang SC", .han_kana).?, cjk);
+    var buf: [2048]u8 = undefined;
+    const corpus = appendCorpusForTest(&buf, 99);
+    const Step = enum { evict_full, stack_on, stack_off, idle_trim, edit_middle, other_params, short };
+    var edited: [2048]u8 = undefined;
+    for (std.enums.values(Step)) |step| {
+        tr.width_cache.clear(a);
+        _ = try tr.measureTextWidthAsDrawn(corpus[0..1200], font, 14, false, 0);
+        tr.width_cache.clear(a);
+        var query: []const u8 = corpus[0..1300];
+        var size: f32 = 14;
+        switch (step) {
+            .evict_full => tr.evictSegmentCacheOnFull(),
+            .stack_on => tr.setFallbackStack(&stack),
+            .stack_off => {
+                tr.setFallbackStack(&stack);
+                tr.setFallbackStack(null);
+            },
+            .idle_trim => tr.trimIdleCaches(),
+            .edit_middle => {
+                @memcpy(edited[0..1300], corpus[0..1300]);
+                edited[600] = if (edited[600] == 'x') 'y' else 'x';
+                query = edited[0..1300];
+            },
+            .other_params => size = 14.5,
+            .short => query = corpus[0..APPEND_MIN_BYTES],
+        }
+        const hits = tr.append_width_hits;
+        const actual: u32 = @bitCast(try tr.measureTextWidthAsDrawn(query, font, size, false, 0));
+        try std.testing.expectEqual(hits, tr.append_width_hits);
+        try std.testing.expectEqual(try referenceWidthForTest(&tr, query, font, size, false, 0), actual);
+        tr.setFallbackStack(null);
+    }
+    // Control: the same sequence without any of the above does resume.
+    tr.width_cache.clear(a);
+    _ = try tr.measureTextWidthAsDrawn(corpus[0..1200], font, 14, false, 0);
+    tr.width_cache.clear(a);
+    const hits = tr.append_width_hits;
+    _ = try tr.measureTextWidthAsDrawn(corpus[0..1300], font, 14, false, 0);
+    try std.testing.expectEqual(hits + 1, tr.append_width_hits);
+}
+
+// Layout's wrap loop shape: per line, measure the whole remaining suffix
+// first (text_layout.findLineBreak fast path), then search the break.
+const WrapForTest = struct {
+    fn measure(t: *TextRenderer, f: *Font, text: []const u8, reference: bool) !f32 {
+        if (reference) return @bitCast(try referenceWidthForTest(t, text, f, 15, false, 0));
+        return t.measureTextWidthAsDrawn(text, f, 15, false, 0);
+    }
+    fn lines(t: *TextRenderer, f: *Font, text: []const u8, width: f32, reference: bool, out: *[256]u32) !usize {
+        var n: usize = 0;
+        var start: usize = 0;
+        while (start < text.len and n < out.len) {
+            const rest = text[start..];
+            const full = try measure(t, f, rest, reference);
+            var end = text.len;
+            if (full > width) {
+                // Largest scalar boundary whose prefix fits (binary search).
+                var lo: usize = start + 1;
+                while (lo < text.len and (text[lo] & 0xC0) == 0x80) lo += 1;
+                var hi: usize = text.len;
+                while (lo < hi) {
+                    var mid = lo + (hi - lo + 1) / 2;
+                    while (mid < text.len and (text[mid] & 0xC0) == 0x80) mid += 1;
+                    if (mid >= hi) {
+                        hi -= 1;
+                        continue;
+                    }
+                    const w = try measure(t, f, text[start..mid], reference);
+                    if (w <= width) lo = mid else hi = mid - 1;
+                }
+                end = lo;
+            }
+            out[n] = @intCast(end);
+            n += 1;
+            start = end;
+        }
+        return n;
+    }
+};
+
+test "append width continuation keeps streamed line breaks identical" {
+    // SKIP-REASON: native CoreText shaping oracle; GPU resources are not needed.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fs = try text_module.FontSystem.init(a, std.testing.io);
+    defer fs.deinit();
+    var tr = try measureOnlyRendererForTest(a);
+    defer deinitMeasureOnlyRendererForTest(&tr);
+    const font = try fs.findFont(.{ .family = "PingFang SC", .size = 15 });
+    defer font.deinit();
+    var buf: [5000]u8 = undefined;
+    const corpus = appendCorpusForTest(&buf, 7);
+    var expected_lines: [256]u32 = undefined;
+    var actual_lines: [256]u32 = undefined;
+    var end: usize = 700;
+    var prng = std.Random.DefaultPrng.init(77);
+    var frames: usize = 0;
+    while (end <= corpus.len) : (end += 1 + prng.random().uintLessThan(usize, 160)) {
+        tr.width_cache.clear(a);
+        const n_expected = try WrapForTest.lines(&tr, font, corpus[0..end], 420, true, &expected_lines);
+        tr.width_cache.clear(a);
+        const n_actual = try WrapForTest.lines(&tr, font, corpus[0..end], 420, false, &actual_lines);
+        try std.testing.expectEqualSlices(u32, expected_lines[0..n_expected], actual_lines[0..n_actual]);
+        frames += 1;
+    }
+    try std.testing.expect(frames > 20);
+    try std.testing.expect(tr.append_width_hits > 0);
+}
+
+test "append width continuation recomputes lookahead-sensitive tails" {
+    // SKIP-REASON: native CoreText shaping oracle; GPU resources are not needed.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fs = try text_module.FontSystem.init(a, std.testing.io);
+    defer fs.deinit();
+    var tr = try measureOnlyRendererForTest(a);
+    defer deinitMeasureOnlyRendererForTest(&tr);
+    const font = try fs.findFont(.{ .family = "Helvetica", .size = 15 });
+    defer font.deinit();
+    const spaces: [40]u8 = @splat(' ');
+    // Each tail changes how the bytes before it segment once completed: RTL
+    // absorbs a space run only if RTL follows it; ASCII/space runs and
+    // keycap/ZWJ/VS16 sequences extend across the append point.
+    const Case = struct { head: []const u8, tail: []const u8 };
+    const cases = [_]Case{
+        .{ .head = "عربي" ++ spaces, .tail = "عربي و" },
+        .{ .head = "abc" ++ spaces, .tail = "def ghi" },
+        .{ .head = "中" ++ spaces, .tail = "文字" },
+        .{ .head = "x 1", .tail = "\u{FE0F}\u{20E3} y" },
+        .{ .head = "x 👩", .tail = "\u{200D}💻 y" },
+        .{ .head = "x \u{2764}", .tail = "\u{FE0F} y" },
+        .{ .head = "x \u{05D0}", .tail = "\u{05B8} y" },
+        .{ .head = "word", .tail = "continues" },
+    };
+    var filler_buf: [1024]u8 = undefined;
+    const filler = appendCorpusForTest(&filler_buf, 11);
+    var buf: [2048]u8 = undefined;
+    for (cases) |c| {
+        const head_len = filler.len + c.head.len;
+        @memcpy(buf[0..filler.len], filler);
+        @memcpy(buf[filler.len..][0..c.head.len], c.head);
+        @memcpy(buf[head_len..][0..c.tail.len], c.tail);
+        tr.width_cache.clear(a);
+        const before: u32 = @bitCast(try tr.measureTextWidthAsDrawn(buf[0..head_len], font, 15, false, 0));
+        try std.testing.expectEqual(try referenceWidthForTest(&tr, buf[0..head_len], font, 15, false, 0), before);
+        // Every byte cut of the tail, including inside multi-byte scalars.
+        for (1..c.tail.len + 1) |cut| {
+            const query = buf[0 .. head_len + cut];
+            tr.width_cache.clear(a);
+            const hits = tr.append_width_hits;
+            const actual: u32 = @bitCast(try tr.measureTextWidthAsDrawn(query, font, 15, false, 0));
+            try std.testing.expectEqual(hits + 1, tr.append_width_hits);
+            try std.testing.expectEqual(try referenceWidthForTest(&tr, query, font, 15, false, 0), actual);
+        }
+    }
+}
+
+/// Segments in absolute offsets, produced exactly like the measure/draw loop
+/// (MAX_SEGMENTS chunks restarted at the last segment end).
+fn collectSegmentsForTest(text: []const u8, out: *std.ArrayList(Segment), a: std.mem.Allocator) !void {
+    out.clearRetainingCapacity();
+    var seg_buf: [MAX_SEGMENTS]Segment = undefined;
+    var text_pos: u32 = 0;
+    while (text_pos < text.len) {
+        const seg_count = segmentText(text[text_pos..], &seg_buf);
+        const effective_count = @min(seg_count, MAX_SEGMENTS);
+        for (seg_buf[0..effective_count]) |seg| try out.append(a, .{ .start = text_pos + seg.start, .end = text_pos + seg.end });
+        if (effective_count > 0) text_pos += seg_buf[effective_count - 1].end else break;
+        if (seg_count <= MAX_SEGMENTS) break;
+    }
+}
+
+test "append checkpoints keep every earlier segment final under any extension" {
+    // The lemma behind AppendWidthCache: pure segmentation, no shaping, so
+    // differences that shaping happens to hide (equal widths) still fail.
+    const a = std.testing.allocator;
+    var before: std.ArrayList(Segment) = .empty;
+    defer before.deinit(a);
+    var after: std.ArrayList(Segment) = .empty;
+    defer after.deinit(a);
+    const spaces: [40]u8 = @splat(' ');
+    const tails = [_][]const u8{
+        "عربي و",
+        "\u{05D0}\u{05B8} y",
+        "abc",
+        " " ++ spaces,
+        "\u{FE0F}\u{20E3}",
+        "\u{200D}💻",
+        "\u{FE0F}",
+        "中文",
+        "\n",
+        "\t",
+        "#",
+        "1",
+        "\xED\xB8\x80",
+        "😀",
+        "e\u{0301}",
+    };
+    const heads = [_][]const u8{ "عربي" ++ spaces, "مرحبا", "abc" ++ spaces, "x 1", "x 👩", "x \u{2764}", "\xED\xA0\xBD", "中" ++ spaces };
+    var corpus_buf: [3000]u8 = undefined;
+    var text_buf: [4096]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x51ab);
+    const r = prng.random();
+    var checked: usize = 0;
+    for (0..6) |seed| {
+        const corpus = appendCorpusForTest(&corpus_buf, seed + 40);
+        for (0..120) |iteration| {
+            // Old text: a corpus prefix (any byte cut) optionally ending in a
+            // lookahead-sensitive head; new text: old plus a tail.
+            var len = r.uintLessThan(usize, corpus.len);
+            @memcpy(text_buf[0..len], corpus[0..len]);
+            if (iteration % 2 == 0) {
+                const head = heads[r.uintLessThan(usize, heads.len)];
+                @memcpy(text_buf[len..][0..head.len], head);
+                len += head.len;
+            }
+            const old_text = text_buf[0..len];
+            try collectSegmentsForTest(old_text, &before, a);
+            var checkpoint: ?u32 = null;
+            for (before.items) |seg| {
+                if (isAppendCheckpoint(old_text, seg.start)) checkpoint = seg.start;
+            }
+            const cp = checkpoint orelse continue;
+            for (tails) |tail| {
+                @memcpy(text_buf[len..][0..tail.len], tail);
+                try collectSegmentsForTest(text_buf[0 .. len + tail.len], &after, a);
+                var i: usize = 0;
+                while (i < before.items.len and before.items[i].start < cp) : (i += 1) {
+                    try std.testing.expect(i < after.items.len);
+                    try std.testing.expectEqual(before.items[i], after.items[i]);
+                }
+                try std.testing.expect(i < after.items.len);
+                try std.testing.expectEqual(cp, after.items[i].start);
+                checked += 1;
+            }
+        }
+    }
+    // Real streaming: old and new texts are two cuts of one corpus, so the
+    // append point also lands inside keycap/ZWJ/VS16/scalar sequences.
+    for (0..6) |seed| {
+        const corpus = appendCorpusForTest(&corpus_buf, seed + 80);
+        var cut: usize = 1;
+        while (cut + 48 < corpus.len) : (cut += 1 + r.uintLessThan(usize, 9)) {
+            try collectSegmentsForTest(corpus[0..cut], &before, a);
+            var checkpoint: ?u32 = null;
+            for (before.items) |seg| {
+                if (isAppendCheckpoint(corpus[0..cut], seg.start)) checkpoint = seg.start;
+            }
+            const cp = checkpoint orelse continue;
+            for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 9, 13, 48 }) |grow| {
+                try collectSegmentsForTest(corpus[0 .. cut + grow], &after, a);
+                var i: usize = 0;
+                while (i < before.items.len and before.items[i].start < cp) : (i += 1) {
+                    try std.testing.expect(i < after.items.len);
+                    try std.testing.expectEqual(before.items[i], after.items[i]);
+                }
+                try std.testing.expect(i < after.items.len);
+                try std.testing.expectEqual(cp, after.items[i].start);
+                checked += 1;
+            }
+        }
+    }
+    try std.testing.expect(checked > 10000);
+}
+
+test "append width continuation replays the S2 token stream with identical widths and breaks" {
+    // SKIP-REASON: native CoreText shaping oracle; GPU resources are not needed.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fs = try text_module.FontSystem.init(a, std.testing.io);
+    defer fs.deinit();
+    var tr = try measureOnlyRendererForTest(a);
+    defer deinitMeasureOnlyRendererForTest(&tr);
+    const font = try fs.findFont(.{ .family = "PingFang SC", .size = 15 });
+    defer font.deinit();
+    // Markdown flattens the soft line breaks of the streamed paragraph.
+    var flat: [s2_stream_excerpt.len]u8 = s2_stream_excerpt.*;
+    for (&flat) |*byte| if (byte.* == '\n') {
+        byte.* = ' ';
+    };
+    var expected_lines: [256]u32 = undefined;
+    var actual_lines: [256]u32 = undefined;
+    var tokens: usize = 0;
+    var in_word = false;
+    for (flat, 0..) |byte, i| {
+        // The benchmark's tokenizer: a token ends where the next word starts.
+        const space = std.ascii.isWhitespace(byte);
+        defer in_word = !space;
+        if (space or in_word or i == 0) continue;
+        tokens += 1;
+        if (i <= APPEND_MIN_BYTES) continue;
+        tr.width_cache.clear(a);
+        const n_expected = try WrapForTest.lines(&tr, font, flat[0..i], 600, true, &expected_lines);
+        tr.width_cache.clear(a);
+        const n_actual = try WrapForTest.lines(&tr, font, flat[0..i], 600, false, &actual_lines);
+        try std.testing.expectEqualSlices(u32, expected_lines[0..n_expected], actual_lines[0..n_actual]);
+    }
+    try std.testing.expect(tokens > 200);
+    try std.testing.expect(tr.append_width_hits > tokens);
+}
+
+test "append width records stay within their byte budget and release every buffer" {
+    const a = std.testing.allocator;
+    const cache = try a.create(AppendWidthCache);
+    cache.* = .{};
+    defer a.destroy(cache);
+    defer cache.deinit(a);
+    const big = try a.alloc(u8, 300 * 1024);
+    defer a.free(big);
+    for (big, 0..) |*byte, i| byte.* = @truncate(i *% 31);
+    const key: WidthCache.Key = .{ .hash = 0, .font = 1, .size = 2, .physical_size = 3, .scale = 4, .advance = 0, .italic = false };
+    // Distinct heads fill many sets; growth by append reuses the record.
+    var stored: usize = 0;
+    for (0..64) |i| {
+        const text = big[i * 97 ..][0 .. 200 * 1024];
+        const head = AppendWidthCache.headHash(key, text);
+        cache.store(a, null, 1, key, head, text[0 .. 100 * 1024], 1, 0, 0);
+        if (cache.find(1, key, head, text)) |entry| {
+            cache.store(a, entry, 1, key, head, text, 2, 64, 1);
+            stored += 1;
+        }
+        try std.testing.expect(cache.bytes <= AppendWidthCache.max_text_bytes + 200 * 1024);
+    }
+    try std.testing.expect(stored >= 10);
+    // Replacing a large record with a small one frees the large buffer.
+    const text = big[0..1024];
+    const head = AppendWidthCache.headHash(key, text);
+    for (0..AppendWidthCache.ways + 1) |_| cache.store(a, null, 1, key, head, text, 3, 0, 0);
+    try std.testing.expectEqual(@as(f32, 3), cache.find(1, key, head, text).?.total);
+    try std.testing.expect(cache.find(2, key, head, text) == null);
 }

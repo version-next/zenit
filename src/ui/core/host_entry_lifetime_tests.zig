@@ -78,13 +78,22 @@ const WindowB = struct {
     freed: bool = false,
 
     fn init(self: *WindowB) !void {
-        self.cx = try Cx.init(Poison.allocator(), std.testing.io);
+        // Callers deliberately use `undefined` storage. Assign the complete
+        // value so the victim/freed defaults are established in every build.
+        // Otherwise an indeterminate `freed` can skip the effect's teardown
+        // while the test's expect(b.freed) still appears to pass.
+        self.* = .{
+            .cx = try Cx.init(Poison.allocator(), std.testing.io),
+            .scope = undefined,
+            .trigger = undefined,
+        };
         errdefer self.cx.deinit();
         self.cx.setViewport(100, 100);
         const root = try box(self.cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 } }, .{});
         self.cx.root = root;
         root.behavior.events.on_click = Cx.handlerFrom(WindowB, self, onClick);
         self.scope = try Scope.init(Poison.allocator(), null, self.cx.owner);
+        errdefer self.scope.dispose();
         self.trigger = try self.scope.createSignal(bool, false);
         try self.scope.createEffect(self, run);
         self.cx.layout();
@@ -205,7 +214,7 @@ test "cross-window: B's effect frees A's mouse-down target before A's focus/pres
     try testing.expect(b.freed);
     try testing.expect(cx_a.pressed_node == null);
     try testing.expect(cx_a.focus_manager.getFocused() == null);
-    cx_a.handleMouseUp(10, 10);
+    cx_a.handleMouseUpEx(10, 10, .left, .{});
     cx_a.layout();
     _ = cx_a.render();
 }
@@ -709,9 +718,9 @@ const DragUnmount = struct {
 
     /// Press on source, drag to other (capture: hover not updated).
     fn startDragOverOther(self: *DragUnmount) !void {
-        self.cx.handleMouseMove(10, 10);
+        self.cx.handleMouseMoveEx(10, 10, .{});
         self.cx.handleMouseDown(10, 10, .{});
-        self.cx.handleMouseMove(150, 10);
+        self.cx.handleMouseMoveEx(150, 10, .{});
         try testing.expectEqual(@as(u32, 1), self.out.starts);
         try testing.expect(self.cx.dispatcher.hasPointerCapture());
     }
@@ -724,7 +733,7 @@ test "drag: hover handler unmounting the drag source during cancel's hover resyn
     try d.startDragOverOther();
     // Drag past threshold, that move already recorded other hover; continue move out of other,
     // hover not updated, cancel resync discovers pointer left other, re-emit mouse_leave.
-    d.cx.handleMouseMove(250, 10);
+    d.cx.handleMouseMoveEx(250, 10, .{});
     try testing.expect(d.cx.hovered_node == d.other);
 
     DragUnmount.dispose_target = d.scope;
@@ -760,7 +769,7 @@ test "drag: on_capture_lost unmounting the drag source during end still delivers
 
     d.source.on_capture_lost = DragUnmount.onCaptureLostDispose;
     DragUnmount.dispose_target = d.scope;
-    d.cx.handleMouseUp(160, 10);
+    d.cx.handleMouseUpEx(160, 10, .left, .{});
     try testing.expect(DragUnmount.scope_disposed);
     try testing.expectEqual(@as(u32, 1), d.out.ends);
     try testing.expectEqual(@as(u32, 0), d.out.cancels);
@@ -896,7 +905,7 @@ test "drag: previous capture owner's on_capture_lost unmounting the source durin
     // pending row).
     try testing.expectEqual(@as(u32, 0), d.out.starts);
     try testing.expectEqual(@as(u32, 0), d.out.cancels);
-    d.cx.handleMouseUp(150, 10);
+    d.cx.handleMouseUpEx(150, 10, .left, .{});
 }
 
 // Dropped carries payload, session terminal: despite re-emit boundary event re-entry replacement,

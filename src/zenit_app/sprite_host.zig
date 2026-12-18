@@ -508,7 +508,7 @@ fn spriteFreeze() bool {
     const S = struct {
         var cached: ?bool = null;
     };
-    if (S.cached == null) S.cached = std.c.getenv("ZENIT_DEBUG_SPRITE_FREEZE") != null;
+    if (S.cached == null) S.cached = @import("zenit_environment").getRaw("ZENIT_DEBUG_SPRITE_FREEZE") != null;
     return S.cached.?;
 }
 

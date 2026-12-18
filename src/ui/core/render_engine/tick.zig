@@ -54,6 +54,14 @@ pub fn tickTransitions(node: *Node, slots: *types.TransitionSlots, allocator: Al
 
         // Absolute timestamp driven: progress = (now - start) / duration,
         // zero cumulative error
+        // A write outside this window's frame (a reactive retheme after a publication,
+        // another window's event) is stamped with the process-wide clock of whichever
+        // window rendered last. When that clock is ahead of this window's, the start lies in
+        // this window's future and the transition would hold its from-value until then:
+        // anchor it to this frame instead. Not in an event-time hit refresh, which ticks
+        // behind this window's own event clock (see current_tick_anchors_future_starts);
+        // a start ahead of it holds the from-value there (progress clamps at 0).
+        if (slot.start_time_ms > now_ms and @import("mod.zig").current_tick_anchors_future_starts) slot.start_time_ms = now_ms;
         const elapsed = @as(f32, @floatCast(now_ms - slot.start_time_ms));
         // Two "reduced motion" modes differ:
         // - current_reduced_motion (frame-clock level): renderer downgrade / explicit host disable,
@@ -256,7 +264,8 @@ fn paintHashOf(node: *Node) u64 {
     return h;
 }
 
-var self_scope_audit_every_frame_cache: ?bool = null;
+/// Test hook: true forces the audit every frame (null: read the environment once).
+pub var self_scope_audit_every_frame_cache: ?bool = null;
 /// ZENIT_SELF_SCOPE_AUDIT_EVERY_FRAME=1: restore per-frame audit
 /// (default sample every 64 frames).
 fn selfScopeAuditEveryFrameEnabled() bool {
@@ -309,8 +318,15 @@ fn renderRootOf(node: *Node) *Node {
 }
 
 pub fn runBeforeRenderHook(node: *Node, hook: *const fn (*Node) void) bool {
+    var frame = @import("../redraw.zig").HookScope{};
+    frame.enter(node, @intFromPtr(hook));
+    defer frame.leave();
     const was_dirty = node.frame_state.state_bits.dirty.core.render;
     node.frame_state.state_bits.dirty.core.render = false;
+    // A translate-only self move (node_dirty.markOwnTranslationDirty fast path) sets
+    // `pipeline.transform` where it used to set `core.render`: same continuation signal.
+    const was_transform_dirty = node.frame_state.state_bits.dirty.pipeline.transform;
+    node.frame_state.state_bits.dirty.pipeline.transform = false;
 
     // Only audit in safe builds, only for nodes declaring self-only; sampled because of traversal
     // cost. WARNING: the audit walks from the render root to leaves and hashes paint per node
@@ -371,25 +387,28 @@ pub fn runBeforeRenderHook(node: *Node, hook: *const fn (*Node) void) bool {
                     "(b) 改走 setBackground/setOpacity 等会标脏的入口，不要用 setBackgroundRaw/setOpacityRaw。",
                 .{
                     node.id,
-                    node.meta.ownership.meta.component_name orelse "(nil)",
-                    node.meta.ownership.meta.test_id orelse "(nil)",
+                    node.component_name orelse "(nil)",
+                    node.testId() orelse "(nil)",
                     entry.node.id,
                 },
             );
         }
     }
-    if (node.frame_state.state_bits.dirty.core.render) {
+    const hook_marked_transform = node.frame_state.state_bits.dirty.pipeline.transform;
+    if (was_transform_dirty) node.frame_state.state_bits.dirty.pipeline.transform = true;
+    if (node.frame_state.state_bits.dirty.core.render or hook_marked_transform) {
+        if (was_dirty) node.frame_state.state_bits.dirty.core.render = true;
         // DEBUG: hook itself called markRenderDirty
         g_debug_dirty_hooks += 1;
         if (dirtyHookDebugEnabled() and g_debug_frame % 300 == 1 and g_debug_dirty_hooks <= 8) {
             std.debug.print("[hook-dirty] frame={d} hook_set_dirty node_id={d} component={s} test_id={s}\n", .{
                 g_debug_frame,
                 node.id,
-                node.meta.ownership.meta.component_name orelse "(nil)",
-                node.meta.ownership.meta.test_id orelse "(nil)",
+                node.component_name orelse "(nil)",
+                node.testId() orelse "(nil)",
             });
         }
-        return true;
+        return frame.continues;
     }
     if (was_dirty) {
         node.frame_state.state_bits.dirty.core.render = true;
@@ -399,8 +418,8 @@ pub fn runBeforeRenderHook(node: *Node, hook: *const fn (*Node) void) bool {
             std.debug.print("[hook-dirty] frame={d} was_dirty_restored node_id={d} component={s} test_id={s}\n", .{
                 g_debug_frame,
                 node.id,
-                node.meta.ownership.meta.component_name orelse "(nil)",
-                node.meta.ownership.meta.test_id orelse "(nil)",
+                node.component_name orelse "(nil)",
+                node.testId() orelse "(nil)",
             });
         }
     }
@@ -431,15 +450,15 @@ fn noteAnimationRequest(node: *Node, comptime source: []const u8) void {
     // ancestor so the report says which component keeps the window rendering.
     var named: ?*Node = node.parent;
     while (named) |n| : (named = n.parent) {
-        if (n.meta.ownership.meta.component_name != null or n.meta.ownership.meta.test_id != null) break;
+        if (n.component_name != null or n.testId() != null) break;
     }
     std.debug.print("[anim-request] {s} node={d} component={s} test_id={s} under={s}/{s}\n", .{
         source,
         node.id,
-        node.meta.ownership.meta.component_name orelse "(nil)",
-        node.meta.ownership.meta.test_id orelse "(nil)",
-        if (named) |n| n.meta.ownership.meta.component_name orelse "(nil)" else "(root)",
-        if (named) |n| n.meta.ownership.meta.test_id orelse "(nil)" else "",
+        node.component_name orelse "(nil)",
+        node.testId() orelse "(nil)",
+        if (named) |n| n.component_name orelse "(nil)" else "(root)",
+        if (named) |n| n.testId() orelse "(nil)" else "",
     });
 }
 
@@ -463,7 +482,7 @@ fn runHookTimed(node: *Node, hook: *const fn (*Node) void) bool {
     const elapsed = ht.read() / 1000;
     if (elapsed > g_slow_hook_us) {
         g_slow_hook_us = elapsed;
-        const name = node.meta.ownership.meta.component_name orelse node.meta.ownership.meta.test_id orelse "(unnamed)";
+        const name = node.component_name orelse node.testId() orelse "(unnamed)";
         const n = @min(name.len, g_slow_hook_name.len);
         @memcpy(g_slow_hook_name[0..n], name[0..n]);
         g_slow_hook_name_len = @intCast(n);
@@ -472,8 +491,8 @@ fn runHookTimed(node: *Node, hook: *const fn (*Node) void) bool {
         std.debug.print("[hook-trace] {d}us node_id={d} component={s} test_id={s}\n", .{
             elapsed,
             node.id,
-            node.meta.ownership.meta.component_name orelse "(nil)",
-            node.meta.ownership.meta.test_id orelse "(nil)",
+            node.component_name orelse "(nil)",
+            node.testId() orelse "(nil)",
         });
     }
     return requested;
@@ -550,7 +569,7 @@ pub fn noteRenderCleanedAfterTick() void {
 fn subtreeChangedSinceTick(node: *const Node) bool {
     const d = node.frame_state.state_bits.dirty;
     return d.core.render or d.core.subtree_render or d.core.layout or d.core.subtree_layout or
-        d.pipeline.composite or d.pipeline.subtree_composite or
+        d.pipeline.composite or d.pipeline.subtree_composite or d.pipeline.transform or
         d.pipeline.interaction or d.pipeline.subtree_interaction or
         d.pipeline.order or d.pipeline.subtree_order or
         d.runtime.dirty or d.runtime.subtree_dirty;
@@ -581,12 +600,12 @@ pub fn tickBeforeRender(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
     retire_gen_at_tick_start = @import("../node_tree.zig").g_retire_gen;
     defer retire_gen_at_tick_start = saved_retire_gen;
     var quiet = true;
-    const requested = tickBeforeRenderNode(node, offset_x, offset_y, clip_opt, allocator, dt_ms, now_ms, &quiet);
+    const requested = tickBeforeRenderNode(node, offset_x, offset_y, clip_opt, allocator, dt_ms, now_ms, false, &quiet);
     noteTickEnded();
     return requested;
 }
 
-fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?ComputedRect, allocator: Allocator, dt_ms: f32, now_ms: f64, parent_quiet: *bool) bool {
+fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?ComputedRect, allocator: Allocator, dt_ms: f32, now_ms: f64, ancestor_layout_dirty: bool, parent_quiet: *bool) bool {
     var subtree_quiet = true;
     defer {
         // Stamp only after every child was visited or proven quiet; any early return leaves the
@@ -613,8 +632,12 @@ fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
     // more conservative, the safe direction.
     if (node.hasBeforeRenderHooks()) {
         node.markSubtreeBeforeRenderHook();
-        if (!node.beforeRenderHooksCacheTrusted())
+        if (!node.beforeRenderHooksCacheTrusted()) {
             @import("../node_interaction.zig").markSubtreeUntrustedBeforeRenderHook(node);
+            // Its writes this tick must be verified even if the hook is gone by the paint
+            // (render_engine/raw_shadow.zig visitChain).
+            node.meta.per_frame.caches.hook_verify.ran_untrusted = true;
+        }
     }
 
     // Read rect from global World hook.
@@ -697,7 +720,10 @@ fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
         }
     }
 
-    if (node.style.overflow_hidden and
+    // A 0x0 rect may be stale until pending layout runs after the tick.
+    const layout_pending = ancestor_layout_dirty or node.frame_state.state_bits.dirty.core.layout or
+        node.frame_state.state_bits.dirty.core.subtree_layout;
+    if (!layout_pending and node.style.clipsOverflow() and
         (local_rect.w <= 0.1 or local_rect.h <= 0.1) and
         !subtreeHasActiveAnimation(node))
     {
@@ -710,7 +736,7 @@ fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
     const tbr_tx = node.style.translate_x;
     const tbr_ty = node.style.translate_y;
     var effective_clip = clip_opt;
-    if (node.style.overflow_hidden) {
+    if (node.style.clipsOverflow()) {
         const node_clip = ComputedRect.init(
             local_rect.x + tbr_tx + node.frame_state.frame_local.runtime.sticky.x + offset_x,
             local_rect.y + tbr_ty + node.frame_state.frame_local.runtime.sticky.y + offset_y,
@@ -755,12 +781,16 @@ fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
         }
         // Read rect from global hook.
         const child_rect = child.rectFromWorldOrFallback();
-        if (child.style.overflow_hidden and
+        // Re-read layout dirtiness for each child because an earlier hook may have changed it.
+        const child_ancestor_layout_dirty = ancestor_layout_dirty or node.frame_state.state_bits.dirty.core.layout;
+        const child_layout_pending = child_ancestor_layout_dirty or child.frame_state.state_bits.dirty.core.layout or
+            child.frame_state.state_bits.dirty.core.subtree_layout;
+        if (!child_layout_pending and child.style.clipsOverflow() and
             (child_rect.w <= 0.1 or child_rect.h <= 0.1) and
             !child.hasBeforeRenderHooks() and
             !subtreeHasActiveAnimation(child))
         {
-            clearHiddenSubtreeDirty(child);
+            clearHiddenSubtreeSceneDirty(child);
             if (child.frame_state.frame_local.runtime.tick_quiet_epoch != g_tick_quiet_epoch) subtree_quiet = false;
             continue;
         }
@@ -777,12 +807,9 @@ fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
             (child.frame_state.frame_local.runtime.commands == null or child.frame_state.frame_local.runtime.commands.?.count == 0))
         {
             if (child.frame_state.frame_local.runtime.tick_quiet_epoch != g_tick_quiet_epoch) subtree_quiet = false;
-            if (subtreeHasActiveAnimation(child)) {
-                tickOffscreenAnimationsInSubtree(child, allocator, now_ms);
-                if (isRetiring(node)) {
-                    subtree_quiet = false;
-                    return true;
-                }
+            if (tickOffscreenAnimationsInSubtree(child, allocator, now_ms) and isRetiring(node)) {
+                subtree_quiet = false;
+                return true;
             }
             continue;
         }
@@ -821,8 +848,7 @@ fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
                 subtree_quiet = false;
                 // Out of viewport: still tick active transitions in subtree to prevent
                 // any_active stuck at true
-                tickOffscreenAnimationsInSubtree(child, allocator, now_ms);
-                if (isRetiring(node)) {
+                if (tickOffscreenAnimationsInSubtree(child, allocator, now_ms) and isRetiring(node)) {
                     subtree_quiet = false;
                     return true;
                 }
@@ -834,7 +860,7 @@ fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
             g_tick_quiet_skip_count += 1;
             continue;
         }
-        if (tickBeforeRenderNode(child, child_offset_x, child_offset_y, effective_clip, allocator, dt_ms, now_ms, &subtree_quiet)) {
+        if (tickBeforeRenderNode(child, child_offset_x, child_offset_y, effective_clip, allocator, dt_ms, now_ms, child_ancestor_layout_dirty, &subtree_quiet)) {
             redraw_requested = true;
         }
         if (isRetiring(node)) {
@@ -845,26 +871,8 @@ fn tickBeforeRenderNode(node: *Node, offset_x: f32, offset_y: f32, clip_opt: ?Co
     return redraw_requested;
 }
 
-fn clearHiddenSubtreeDirty(node: *Node) void {
-    // Cleaned without being rendered: a cross-frame copy recorded before this change would be
-    // spliced as clean once the subtree shows again.
-    @import("../node_render_cache.zig").dropCachesForUnrenderedClean(node);
-    node.frame_state.state_bits.dirty.core.layout = false;
-    node.frame_state.state_bits.dirty.core.subtree_layout = false;
-    node.frame_state.state_bits.dirty.core.render = false;
-    node.frame_state.state_bits.dirty.core.subtree_render = false;
-    node.frame_state.state_bits.dirty.pipeline.composite = false;
-    node.frame_state.state_bits.dirty.pipeline.subtree_composite = false;
-    node.frame_state.state_bits.dirty.pipeline.interaction = false;
-    node.frame_state.state_bits.dirty.pipeline.subtree_interaction = false;
-    tick_node_dirty.bumpLooseInteractionGen();
-
-    for (node.children.items) |child| {
-        clearHiddenSubtreeDirty(child);
-    }
-}
-
 fn clearHiddenSubtreeSceneDirty(node: *Node) void {
+    // The layout engine settles hidden layout bits and records them for restoration on reveal.
     // Cleaned without being rendered: a cross-frame copy recorded before this change would be
     // spliced as clean once the subtree shows again.
     @import("../node_render_cache.zig").dropCachesForUnrenderedClean(node);
@@ -872,29 +880,51 @@ fn clearHiddenSubtreeSceneDirty(node: *Node) void {
     node.frame_state.state_bits.dirty.core.subtree_render = false;
     node.frame_state.state_bits.dirty.pipeline.composite = false;
     node.frame_state.state_bits.dirty.pipeline.subtree_composite = false;
+    if (node.frame_state.state_bits.dirty.pipeline.interaction) tick_node_dirty.bumpLooseInteractionGen();
+    node.frame_state.state_bits.dirty.pipeline.transform = false;
     node.frame_state.state_bits.dirty.pipeline.interaction = false;
     node.frame_state.state_bits.dirty.pipeline.subtree_interaction = false;
-    tick_node_dirty.bumpLooseInteractionGen();
 
     for (node.children.items) |child| {
         clearHiddenSubtreeSceneDirty(child);
     }
 }
 
-/// Recursively advance active animations in out-of-viewport subtree to
-/// prevent stuck-active state disabling idle-skip.
-fn tickOffscreenAnimationsInSubtree(node: *Node, allocator: Allocator, now_ms: f64) void {
-    if (isRetiring(node)) return;
+/// Recursively advance active animations in an out-of-viewport subtree to
+/// prevent stuck-active state disabling idle-skip. Returns whether any tick
+/// ran (user callbacks may have mutated the tree).
+///
+/// Visit each child once: pre-scanning every child for an active descendant
+/// revisits a deep branch once per ancestor (quadratic when the only
+/// animation is near its leaf). No cross-frame summary is cached; completion
+/// callbacks may mutate siblings or start another animation during this
+/// traversal.
+fn tickOffscreenAnimationsInSubtree(node: *Node, allocator: Allocator, now_ms: f64) bool {
+    if (isRetiring(node)) return false;
+    // Static hidden content is common: a read-only scan is cheaper than the
+    // mutation-safe tick traversal. Check once here, never at every ancestor.
+    if (!subtreeHasActiveAnimation(node)) return false;
+    return tickOffscreenAnimationBranch(node, allocator, now_ms);
+}
+
+/// The parent was checked before entering this branch. Only an animation tick
+/// can run user callbacks here; inactive nodes need no ancestor retirement walk.
+/// Return whether a tick ran so parents recheck lifetime after possible callbacks.
+fn tickOffscreenAnimationBranch(node: *Node, allocator: Allocator, now_ms: f64) bool {
+    if (node.pending_free_cx != null or node.freeing) return false;
+    var ticked = false;
     if (node.frame_state.frame_local.runtime.transitions) |slots| {
         if (slots.any_active) {
+            ticked = true;
             _ = tickTransitions(node, slots, allocator, now_ms);
-            if (isRetiring(node)) return;
+            if (isRetiring(node)) return true;
         }
     }
     if (node.frame_state.frame_local.runtime.commands) |anims| {
         if (nodeAnimationsActive(anims)) {
+            ticked = true;
             _ = anims.tick(node, allocator, now_ms);
-            if (isRetiring(node)) return;
+            if (isRetiring(node)) return true;
         }
         if (anims.count == 0) {
             anims.deinit();
@@ -908,10 +938,12 @@ fn tickOffscreenAnimationsInSubtree(node: *Node, allocator: Allocator, now_ms: f
         defer {
             if (child_idx < node.children.items.len and node.children.items[child_idx] == child) child_idx += 1;
         }
-        if (!subtreeHasActiveAnimation(child)) continue;
-        tickOffscreenAnimationsInSubtree(child, allocator, now_ms);
-        if (isRetiring(node)) return;
+        if (tickOffscreenAnimationBranch(child, allocator, now_ms)) {
+            ticked = true;
+            if (isRetiring(node)) return true;
+        }
     }
+    return ticked;
 }
 
 fn nodeAnimationsActive(anims: *const @import("../../animation/node_animator.zig").NodeAnimations) bool {

@@ -1,7 +1,7 @@
 //! Rate style layer, star color / star grid geometry (zenit-styling-revamp).
 //! mount and runtime updates (tint rewrite in applyDisplayValue) share single starColor color
 //! source.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 

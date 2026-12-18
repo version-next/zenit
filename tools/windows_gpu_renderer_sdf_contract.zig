@@ -5,7 +5,10 @@ const r = d12.renderer_resources;
 const c = d12.renderer_commands;
 const a = std.heap.page_allocator;
 const clip_reference = @import("windows_gpu_renderer_image_contract.zig");
-const Uniforms = extern struct { clip: clip_reference.Uniforms, frame_seed: u32 = 17 };
+const Uniforms = extern struct { clip: clip_reference.Uniforms, frame_seed: u32 = 17, raster_clip_pos: u32 = 0 };
+comptime {
+    @import("windows_gpu_contract_abi.zig").expectSameLayout(Uniforms, @import("render").SdfUniforms);
+}
 const Instance = extern struct {
     rect: [4]f32 = .{ 0, 0, 8, 8 },
     clip: [4]f32 = .{ 0, 0, -1, -1 },
@@ -30,7 +33,8 @@ const Instance = extern struct {
 };
 const Stop = extern struct { color: [4]f32, position: f32, padding: [3]f32 = .{ 0, 0, 0 } };
 comptime {
-    if (@sizeOf(Uniforms) != 356 or @sizeOf(Instance) != 176 or @offsetOf(Instance, "shape") != 128 or @sizeOf(Stop) != 32) @compileError("SDF renderer ABI mismatch");
+    if (@sizeOf(Stop) != 32) @compileError("SDF gradient stop ABI mismatch");
+    @import("windows_gpu_contract_abi.zig").expectSameLayout(Instance, @import("render").SDFInstance);
 }
 /// Coverage as the shader's `aa_step`: smoothstep over ±`aa` around the edge.
 fn mask(distance: f64, aa: f64) f64 {

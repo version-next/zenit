@@ -16,21 +16,22 @@
 //! coords in the offscreen composite layer, so glass + blurred backdrop composite as a whole.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const Padding = core.Padding;
-const Scope = @import("../../reactive.zig").Scope;
-const svg_assets = @import("../../svg_assets.zig");
+const Scope = @import("core").internal.reactive.Scope;
+const svg_assets = @import("icons").assets;
 const icons = @import("zenit_system_icons");
-const render_engine = @import("../../core/render_engine/mod.zig");
+const render_engine = @import("core").internal.render_engine;
 const DrawContext = render_engine.DrawContext;
 const button_mod = @import("../button/mod.zig");
-const hooks = @import("../../hooks.zig");
+const hooks = @import("core").internal.hooks;
 const input_mod = @import("../input/mod.zig");
+const scroll_area_mod = @import("../scroll_area/mod.zig");
 const TextInputState = @import("../input/state.zig").TextInputState;
 
 const model = @import("model.zig");
@@ -56,6 +57,8 @@ pub const Lead = enum {
 };
 
 pub const Action = struct {
+    pub const Capture = struct { callback: *const fn (*anyopaque) void, context: *anyopaque };
+
     label: []const u8,
     /// Primary button: heavier neutral backing + 600 weight, still uncolored.
     primary: bool = false,
@@ -63,6 +66,29 @@ pub const Action = struct {
     tag: []const u8 = "",
     /// Button-embedded keycap (capsule hint button only, e.g. "Cmd+Z").
     shortcut: []const u8 = "",
+    /// Latch state on the input stack, before the deferred action event. This callback must not mutate the UI.
+    on_capture: ?Capture = null,
+};
+
+/// Test ids for a notification's parts (empty = none). Strings are copied with the content and
+/// reapplied on every in-place transform.
+pub const TestIds = struct {
+    /// The card / capsule (its positioner).
+    root: []const u8 = "",
+    title: []const u8 = "",
+    body: []const u8 = "",
+    /// Detail text, its bounded scroll frame and the disclosure button (`detail`).
+    detail: []const u8 = "",
+    detail_frame: []const u8 = "",
+    detail_toggle: []const u8 = "",
+    /// The footer row holding the action buttons / reply box.
+    footer: []const u8 = "",
+    /// The life bar (remaining time; zero height on sticky cards and hints).
+    life_bar: []const u8 = "",
+    /// The close button (cards only).
+    close: []const u8 = "",
+    /// Every action button.
+    action: []const u8 = "",
 };
 
 pub const Progress = struct {
@@ -88,6 +114,9 @@ pub const ContentSpec = struct {
     avatar: []const u8 = "",
     title: []const u8 = "",
     body: []const u8 = "",
+    /// Expandable details below the body (empty = none): a disclosure button reveals them in a
+    /// bounded scroll area (`Metrics.detail_max_height`).
+    detail: []const u8 = "",
     actions: []const Action = &.{},
     reply: bool = false,
     quote: ?[]const u8 = null,
@@ -97,6 +126,7 @@ pub const ContentSpec = struct {
     /// Caption hint (kind = .hint) line-start marker and keycap row.
     hint_mark: hint_mod.Mark = .none,
     keycap: ?hint_mod.Keycap = null,
+    test_ids: TestIds = .{},
 };
 
 pub const Strings = struct {
@@ -108,6 +138,9 @@ pub const Strings = struct {
     undo: []const u8 = "Undo",
     reply_placeholder: []const u8 = "Reply…",
     send: []const u8 = "Send",
+    /// Detail disclosure button (collapsed / expanded).
+    show_details: []const u8 = "Show details",
+    hide_details: []const u8 = "Hide details",
     close: []const u8 = "Dismiss notification",
     /// Collapsed-state badge: `{d}` = remaining count.
     more: []const u8 = "{d} more · hover to expand",
@@ -152,6 +185,10 @@ pub fn formatCount(buf: []u8, template: []const u8, n: u64) []const u8 {
 // Content layer
 
 /// Button click -> Notifier. Fixed context per button (card address + index).
+/// Card footer holds at most this many action buttons (one row, each fills its share); extra actions are
+/// dropped. A text hint holds one.
+pub const max_actions: usize = 3;
+
 pub const ButtonContext = struct {
     card: *Card,
     index: u8,
@@ -175,14 +212,22 @@ pub const Content = struct {
     /// Rotating indicator (custom draw, constant rotation needs per-frame redraw).
     spinner: ?*Node = null,
     body: ?*Node = null,
+    /// Detail disclosure (`ContentSpec.detail` non-empty): toggle button, bounded frame around the
+    /// scroll area, detail text, and the button label source.
+    detail_toggle: ?*Node = null,
+    detail_frame: ?*Node = null,
+    /// The ScrollArea inside `detail_frame`; carries the same max height as the frame.
+    detail_area: ?*Node = null,
+    detail_text: ?*Node = null,
+    detail_label: ?*core.Signal([]const u8) = null,
     quote: ?*Node = null,
     progress_block: ?*Node = null,
     progress_fill: ?*Node = null,
     ring_secs: ?*Node = null,
     footer: ?*Node = null,
     reply_row: ?*Node = null,
-    buttons: [2]?*Node = .{ null, null },
-    button_contexts: [2]ButtonContext = undefined,
+    buttons: [max_actions]?*Node = .{ null, null, null },
+    button_contexts: [max_actions]ButtonContext = undefined,
     send_button: ?*Node = null,
     send_context: ButtonContext = undefined,
     reply_input: ?*Node = null,
@@ -232,6 +277,10 @@ pub const Card = struct {
     born_ms: f64 = 0,
     born_wall_ms: i64 = 0,
     life: model.Life = .{},
+    /// `life`'s expiry on the Cx's awake clock (timers run on it; the frame clock stands still
+    /// while no frame runs). Set when the life starts or resumes, null while paused, sticky or
+    /// not yet measured. Expiry happens at whichever of the two comes first.
+    expire_at_ns: ?i128 = null,
     leaving: bool = false,
     /// Frame clock when exit starts; null = requested, awaiting next real frame timestamp (see
     /// mod.zig frame).
@@ -243,6 +292,11 @@ pub const Card = struct {
     fling_x: f32 = 0,
     /// Whether this card closed by user (x / drag), callback distinguishes auto expiry.
     closed_by_user: bool = false,
+    /// Details expanded (disclosure state survives an in-place morph that keeps details).
+    detail_open: bool = false,
+    /// The user opened the details (disclosure button): while any card's are, the stack's timers
+    /// hold. Details shown expanded from the start (`detail_expanded`) do not hold the timers.
+    detail_held: bool = false,
 
     // -- In-place morph --
     icon_pop_at_ms: ?f64 = null,
@@ -257,7 +311,7 @@ pub const Card = struct {
     drag_base: f32 = 0,
     dragging: bool = false,
     /// Drag binding (proactively cancel in-progress gesture on exit).
-    drag_binding: ?*@import("../../interaction/drag.zig").Binding = null,
+    drag_binding: ?*@import("core").internal.drag.Binding = null,
     /// destroyCard in progress: callbacks only reset state, no more access to Notifier / nodes.
     destroying: bool = false,
     /// Trackpad two-finger sweep drives drag (ends with gesture ended/cancelled).
@@ -350,7 +404,7 @@ pub fn styledText(content: []const u8, style: core.TextStyle, box_style: core.Bo
 pub const NodeTweak = struct { name: []const u8 };
 
 pub fn tweakNode(t: NodeTweak, node: *Node) void {
-    node.meta.ownership.meta.component_name = t.name;
+    node.component_name = t.name;
 }
 
 /// Shell: positioner + glass (GlassBox) + lifebar + close button. Content layer separate.
@@ -437,16 +491,16 @@ pub fn buildShell(card: *Card, p: BuildParams) !void {
         })),
     }));
     errdefer cx.freeNode(positioner);
-    positioner.meta.ownership.meta.component_name = "Notification";
+    positioner.component_name = "Notification";
     const glass_root = s.glass.box;
     glass_root.style.width = .fill();
     glass_root.style.flex_shrink = 0;
-    glass_root.meta.ownership.meta.component_name = "Notification.glass";
+    glass_root.component_name = "Notification.glass";
     // Collapse clips root to front height: glass surface clips excess content by corner radius
-    s.glass.state.surface.style.overflow_hidden = true;
+    s.glass.state.surface.style.overflow = .hidden;
     const surface = s.glass.body;
-    surface.meta.ownership.meta.component_name = "Notification.surface";
-    s.close.meta.ownership.meta.component_name = "Notification.close";
+    surface.component_name = "Notification.surface";
+    s.close.component_name = "Notification.close";
     // Raw events (bottom-level on_event + context): DSL only has on_click
     s.close.behavior.events.on_event = closeEvent;
     s.close.behavior.events.event_context = @ptrCast(card);
@@ -516,6 +570,7 @@ pub fn buildContent(card: *Card, p: BuildParams) !Content {
 
     var content = Content{ .scope = scope, .root = undefined, .title = undefined };
     var actions_row: ?*Node = null;
+    var detail_slot: ?*Node = null;
     const lead_px: f32 = if (spec.lead == .ring) M.ring_size else M.lead_size;
     const tone = pal.tone(spec.tone);
     const prog = spec.progress orelse Progress{};
@@ -588,7 +643,9 @@ pub fn buildContent(card: *Card, p: BuildParams) !Content {
                 } }, {})) else null,
             })),
             // -- Text row --
-            view.col(.{ .style = .{ .width = fill, .gap = M.content_gap } }, .{
+            // min_width 0: a long unbroken token (path, hash) wraps instead of widening the column
+            // past the card (CSS min-width: auto).
+            view.col(.{ .style = .{ .width = fill, .min_width = 0, .gap = M.content_gap } }, .{
                 view.capture(&content.title_row, view.row(.{ .style = .{ .width = fill, .align_items = .center, .gap = M.title_gap } }, .{
                     view.capture(&content.title, plainText(spec.title, .{
                         .color = pal.ink,
@@ -611,6 +668,7 @@ pub fn buildContent(card: *Card, p: BuildParams) !Content {
                     .wrap = .word_break,
                     .max_lines = M.body_max_lines,
                 })) else null,
+                if (spec.detail.len > 0) view.capture(&detail_slot, view.col(.{ .style = .{ .width = fill, .min_width = 0, .height = fit, .gap = 2 } }, {})) else null,
                 if (spec.quote) |q| view.capture(&content.quote, view.row(.{ .style = .{
                     .width = fill,
                     .gap = 6,
@@ -631,7 +689,7 @@ pub fn buildContent(card: *Card, p: BuildParams) !Content {
                         .background = pal.track,
                         .border = .{ .overlay = true, .width = 0, .color = pal.track, .radius = M.progress_track / 2 },
                         .corner_radius = M.progress_track / 2,
-                        .overflow_hidden = true,
+                        .overflow = .hidden,
                     } }, view.capture(&content.progress_fill, view.box(.{ .style = .{
                         .width = core.Sizing.pct(model.clamp01(prog.value) * 100),
                         .height = fill,
@@ -660,12 +718,14 @@ pub fn buildContent(card: *Card, p: BuildParams) !Content {
                 .align_items = .center,
                 .gap = M.footer_gap,
                 .padding = M.footer_padding,
-            } }, if (!spec.reply) view.items(ActionCtx{ .content = &content, .pal = pal }, spec.actions[0..@min(spec.actions.len, 2)], actionElement) else null)),
+            } }, if (!spec.reply) view.items(ActionCtx{ .content = &content, .pal = pal }, spec.actions[0..@min(spec.actions.len, max_actions)], actionElement) else null)),
         })) else null,
     }));
     errdefer cx.freeNode(root);
-    root.meta.ownership.meta.component_name = "Notification.content";
+    root.component_name = "Notification.content";
     content.root = root;
+
+    if (detail_slot) |slot| try buildDetail(card, p, scope, slot, &content);
 
     if (actions_row) |actions| {
         if (spec.reply) {
@@ -685,7 +745,7 @@ pub fn buildContent(card: *Card, p: BuildParams) !Content {
 const ActionCtx = struct { content: *Content, pal: styles.Palette };
 const ActionButton = view.NodeCapture(*?*Node, view.Setup(button_mod.ButtonBuilder, NodeTweak, tweakNode));
 
-/// Action buttons (up to 2). Event context points to stable address in card.content: content
+/// Action buttons (up to `max_actions`, one row). Event context points to stable address in card.content: content
 /// returns by value,
 /// caller calls rebindButtons after content lands to write it.
 fn actionElement(c: ActionCtx, action: Action, i: usize) ActionButton {
@@ -700,8 +760,11 @@ fn actionElement(c: ActionCtx, action: Action, i: usize) ActionButton {
         .block = true,
         .on_event = buttonEvent,
         .event_context = null,
-        .base_style = core.StyleOverride{
+        .base_style = core.BoxStyle{
             .width = .fill(),
+            // Shrinks below its label: a long label truncates instead of pushing the row past the
+            // card.
+            .min_width = 0,
             .height = .fixed(M.button_height),
             .background = bg,
             .border = .{ .overlay = true, .width = if (action.primary) @as(f32, 0) else @as(f32, 1), .color = pal.separator, .radius = M.button_radius },
@@ -729,11 +792,84 @@ fn setLifebarHeight(card: *Card, bar_h: f32) void {
     }
 }
 
+/// Detail disclosure: a ghost button (label follows the open state) and a frame clipped to
+/// `Metrics.detail_max_height` holding a vertical ScrollArea with the detail text. The frame is
+/// hidden while collapsed; the card re-measures its height every frame, so the stack reflows.
+fn buildDetail(card: *Card, p: BuildParams, scope: *Scope, slot: *Node, content: *Content) !void {
+    const cx = p.cx;
+    const pal = p.palette;
+    const label = try scope.createSignal([]const u8, detailLabel(card));
+    content.detail_label = label;
+    var toggle: *Node = undefined;
+    var frame: *Node = undefined;
+    try view.mountScoped(scope, cx, slot, .{
+        // In a row: the button keeps its own width (a column would stretch it).
+        view.row(.{ .style = .{ .width = fill, .height = fit } }, view.capture(&toggle, view.setup(button_mod.Button(.{
+            .label = label,
+            .variant = .ghost,
+            .size = .xs,
+            .on_event = detailEvent,
+            .event_context = @as(?*anyopaque, @ptrCast(card)),
+        }), NodeTweak{ .name = "Notification.detailToggle" }, tweakNode))),
+        view.capture(&frame, view.col(.{ .style = .{ .width = fill, .min_width = 0, .height = fit, .overflow = .hidden } }, {})),
+    });
+    (try frame.style.ensureExtFallible(cx.allocator)).max_height = M.detail_max_height;
+    frame.component_name = "Notification.detail";
+    const area = try scroll_area_mod.ScrollArea(.{ .direction = .vertical }).mount(scope, cx);
+    area.container.style.width = fill;
+    area.container.style.height = fit;
+    area.container.style.flex_shrink = 1;
+    // The bound belongs on the scroll area as well: a fit-height frame does not shrink its child, so with
+    // the max height on the frame alone the area stays as tall as its text, the frame only clips it and
+    // nothing scrolls. `Notifier.fitDetails` keeps both in step.
+    (try area.container.style.ensureExtFallible(cx.allocator)).max_height = M.detail_max_height;
+    frame.appendChild(cx.allocator, area.container) catch |err| {
+        cx.freeNode(area.container);
+        return err;
+    };
+    var text: *Node = undefined;
+    try view.mountScoped(scope, cx, area.content, view.capture(&text, styledText(card.spec.detail, .{
+        .color = pal.ink_2,
+        .font_size = M.body_size,
+        .line_height = M.body_line_height,
+        .wrap = .word_break,
+    }, .{ .width = fill })));
+    content.detail_toggle = toggle;
+    content.detail_frame = frame;
+    content.detail_area = area.container;
+    content.detail_text = text;
+    applyDetailState(card, content);
+}
+
+fn detailLabel(card: *const Card) []const u8 {
+    return if (card.detail_open) card.strings.hide_details else card.strings.show_details;
+}
+
+/// Writes the open state to the frame display and the button label (the label is also the
+/// button's accessible name, so it announces the state).
+pub fn applyDetailState(card: *Card, content: *Content) void {
+    const frame = content.detail_frame orelse return;
+    frame.setDisplay(if (card.detail_open) .flex else .none);
+    if (content.detail_label) |label| label.set(detailLabel(card));
+}
+
+fn detailEvent(event: core.Event, context: ?*anyopaque) core.EventResult {
+    if (event != .click) return .ignored;
+    const card: *Card = @ptrCast(@alignCast(context orelse return .ignored));
+    if (card.leaving or card.destroying) return .stop;
+    card.detail_open = !card.detail_open;
+    card.detail_held = card.detail_open;
+    applyDetailState(card, &card.content);
+    card.cx.requestRedraw();
+    if (card.positioner.parent) |container| container.markRenderDirty();
+    return .stop;
+}
+
 fn buildReply(card: *Card, p: BuildParams, scope: *Scope, row: *Node, content: *Content) !void {
     const cx = p.cx;
     const pal = p.palette;
     var field: *Node = undefined;
-    try view.mount(scope, cx, row, view.capture(&field, view.row(.{ .style = .{
+    try view.mountScoped(scope, cx, row, view.capture(&field, view.row(.{ .style = .{
         .width = fill,
         .height = fixed(M.reply_height),
         .align_items = .center,
@@ -776,9 +912,9 @@ fn buildReply(card: *Card, p: BuildParams, scope: *Scope, row: *Node, content: *
     content.reply_input = result.input_container;
     content.reply_state = result.state;
     content.reply_value = result.value;
-    result.node.meta.ownership.meta.component_name = "Notification.reply";
+    result.node.component_name = "Notification.reply";
 
-    try view.mount(scope, cx, field, .{
+    try view.mountScoped(scope, cx, field, .{
         styledText("↵", .{ .color = pal.ink_3, .font_size = M.timestamp_size }, .{ .flex_shrink = 0 }),
         view.capture(&content.send_button, view.attrs(.{ .style = core.BoxStyle{ .flex_shrink = 0 } }, view.setup(button_mod.Button(.{
             .label = p.strings.send,
@@ -787,7 +923,7 @@ fn buildReply(card: *Card, p: BuildParams, scope: *Scope, row: *Node, content: *
             .on_event = buttonEvent,
             // With type name: props collapse via anytype, nested literals' `.fixed(...)` need known
             // result type
-            .base_style = core.StyleOverride{
+            .base_style = core.BoxStyle{
                 .height = .fixed(M.send_height),
                 .padding = Padding.symmetric(0, 10),
                 .background = pal.button_primary,
@@ -810,6 +946,29 @@ fn replyKeyDown(key: core.KeyCode, _: core.Modifiers, context: ?*anyopaque) core
     if (state.imeIsComposing()) return .ignored;
     card.button_sink(card, send_index);
     return .stop;
+}
+
+fn setTestId(node: ?*Node, id: []const u8) void {
+    const n = node orelse return;
+    n.setTestId(if (id.len == 0) null else id);
+}
+
+/// Writes `spec.test_ids` (arena strings) to the shell and the current content; called after the
+/// content lands (build and in-place transform).
+pub fn applyTestIds(card: *Card, previous: TestIds) void {
+    const ids = card.spec.test_ids;
+    // A retained shell may carry a caller's node id. Replace or clear it only if the
+    // notification spec owns the id, so in-place transforms also preserve caller tags.
+    if (ids.root.len != 0 or previous.root.len != 0) setTestId(card.positioner, ids.root);
+    if (ids.close.len != 0 or previous.close.len != 0) setTestId(card.close, ids.close);
+    setTestId(card.content.title, ids.title);
+    setTestId(card.content.body, ids.body);
+    setTestId(card.content.detail_text, ids.detail);
+    setTestId(card.content.detail_frame, ids.detail_frame);
+    setTestId(card.content.detail_toggle, ids.detail_toggle);
+    setTestId(card.content.footer, ids.footer);
+    setTestId(card.lifebar, ids.life_bar);
+    for (card.content.buttons) |b| setTestId(b, ids.action);
 }
 
 /// Button context points to array element in card.content; called after content lands.
@@ -854,6 +1013,10 @@ pub fn destroyContent(cx: *Cx, parent: *Node, content: *Content) void {
         }
     }
     if (content.send_button) |btn| {
+        btn.behavior.events.on_event = null;
+        btn.behavior.events.event_context = null;
+    }
+    if (content.detail_toggle) |btn| {
         btn.behavior.events.on_event = null;
         btn.behavior.events.event_context = null;
     }

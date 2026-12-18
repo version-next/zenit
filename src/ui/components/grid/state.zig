@@ -11,10 +11,10 @@
 /// scope.dispose (pool arrays released, etc).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Node = core.Node;
 const Cx = core.Cx;
-const Scope = @import("../../reactive.zig").Scope;
+const Scope = @import("core").internal.reactive.Scope;
 const scroll_area = @import("../scroll_area/mod.zig");
 const ScrollState = scroll_area.ScrollState;
 const ScrollDirection = scroll_area.ScrollDirection;
@@ -67,6 +67,12 @@ pub const GridProps = struct {
     height: ?f32 = null,
     /// Inner ScrollArea scroll direction; default both axes, caller can narrow to single axis.
     scroll_direction: ScrollDirection = .both,
+    /// Nested scrolling at the edges, thumb visibility and the scroller gutter, as on the grid's ScrollArea
+    /// (`ScrollAreaProps.overscroll_y` / `overscroll_x` / `scrollbars` / `scrollbar_gutter`).
+    overscroll_y: scroll_area.OverscrollBehavior = .auto,
+    overscroll_x: scroll_area.OverscrollBehavior = .auto,
+    scrollbars: scroll_area.ScrollbarVisibility = .auto,
+    scrollbar_gutter: scroll_area.ScrollbarGutter = .none,
     /// Cell render callback (required)
     cell_render_fn: ?CellRenderFn = null,
     cell_render_ctx: ?*anyopaque = null,

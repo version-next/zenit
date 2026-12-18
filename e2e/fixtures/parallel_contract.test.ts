@@ -1,7 +1,10 @@
-/// Fixture for scripts/test_storybook_e2e_parallel_contract.sh: no app, no RPC. Every test appends
+/// Fixture for scripts/test_storybook_e2e_parallel_contract.sh: no real app, no RPC. Every test appends
 /// "<ms> <pid> <name>" to $FIXTURE_TRACE so the contract can check placement and ordering;
-/// FIXTURE_FAIL names a test that throws.
+/// FIXTURE_FAIL names a test that throws. The preflight waits for the fake app
+/// (e2e/fixtures/fake_app.sh) to claim the file-RPC dir, as the real suite's preflight waits for
+/// the app's health: the supervisor judges how a ready app quits.
 import { appendFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
 import { test, run } from "../runner";
 
 function step(name: string, ms = 30) {
@@ -12,15 +15,14 @@ function step(name: string, ms = 30) {
   };
 }
 
+async function appReady(): Promise<void> {
+  const owner = join(process.env.ZENIT_E2E_FILE_RPC_DIR!, "owner.json");
+  for (let i = 0; i < 100 && !existsSync(owner); i++) await new Promise((r) => setTimeout(r, 100));
+  if (!existsSync(owner)) throw new Error("app never claimed its RPC dir");
+}
+
 test("preflight", async () => {
-  // The fake suite can finish before a newly launched shell gets scheduled.
-  // Require the fake app to start before doing any work, like the real suite.
-  const ready = `${process.env.ZENIT_E2E_FILE_RPC_DIR}/fixture-app-ready`;
-  const deadline = Date.now() + 5000;
-  while (!existsSync(ready) && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  if (!existsSync(ready)) throw new Error("fake app did not start");
+  await appReady();
   await step("preflight", 5)();
 }, { fatal: true });
 for (let i = 0; i < 12; i++) test(`work ${i}`, step(`work ${i}`, 20 + i * 10));

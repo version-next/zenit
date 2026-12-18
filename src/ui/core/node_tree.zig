@@ -19,7 +19,8 @@ const Allocator = std.mem.Allocator;
 /// Subscribe before creating nodes; callbacks may copy patches but MUST NOT mutate
 /// nodes or subscriptions. This is a forest protocol, independent of Cx.root:
 /// detached retained nodes and rootless overlays stay alive until destroy.
-pub const host_enabled = @import("builtin").is_test or @import("zenit_environment").dev_preview;
+/// Enabled for tests and the Web host, its only consumers; live preview does not subscribe.
+pub const host_enabled = @import("builtin").is_test or @import("zenit_environment").web_host;
 pub const HostId = u64;
 pub const HostPatch = union(enum) {
     create: struct { id: HostId, world: u16, element: u32, tag: @import("types.zig").ElementTag, node: *const Node },
@@ -131,6 +132,28 @@ pub fn structureRevision() u64 {
     return g_structure_revision;
 }
 
+/// Advance the global serial and the serial of `node`'s owner World, so retained topology
+/// consumers in one window are not invalidated by another window's tree changes.
+pub fn recordStructureChange(node: *Node) void {
+    g_structure_revision +%= 1;
+    if (node.world_ref) |world| world.structure_revision +%= 1;
+}
+
+/// `NodeRuntime.hidden.settle_pending` up from `parent` (whose children just changed) until an
+/// ancestor already has it. Not stopped by layout isolation (layout-dirty marks are) nor by
+/// display: none (hidden roots nest): the hidden settlement above must learn about every shape
+/// change below it. A set bit implies set ancestors, except where a settlement has since cleared
+/// the whole set part of a subtree, so stopping at the first set ancestor misses no hidden root;
+/// amortized O(1). Called at the tree mutations themselves (append / insert / reorder / remove),
+/// not from `recordStructureChange`, which also serves metadata-only invalidation.
+fn markHiddenSettlePending(parent: *Node) void {
+    var cur: ?*Node = parent;
+    while (cur) |n| : (cur = n.parent) {
+        if (n.frame_state.frame_local.runtime.hidden.settle_pending) return;
+        n.frame_state.frame_local.runtime.hidden.settle_pending = true;
+    }
+}
+
 /// Sync one parent-child chain change to the node's owner World's elements table.
 ///
 /// Prefers the direct `world_ref`; null (cx-less mock) falls back to the global
@@ -198,7 +221,8 @@ pub fn appendChild(self: *Node, allocator: Allocator, child: *Node) !void {
     }
     if (child.parent) |old_parent| old_parent.removeChildRetained(child);
     self.children.appendAssumeCapacity(child);
-    g_structure_revision +%= 1;
+    recordStructureChange(self);
+    markHiddenSettlePending(self);
     child.parent = self;
     // Child has custom_draw -> bubble mark.
     if (child.frame_state.state_bits.flags.has_custom_draw_subtree) {
@@ -209,6 +233,9 @@ pub fn appendChild(self: *Node, allocator: Allocator, child: *Node) !void {
     if (child.frame_state.state_bits.flags.has_text_subtree) self.markSubtreeText();
     if (child.frame_state.state_bits.flags.has_before_render_subtree) self.markSubtreeBeforeRenderHook();
     if (child.frame_state.state_bits.flags.has_untrusted_before_render_subtree) node_interaction_untrusted.markSubtreeUntrustedBeforeRenderHook(self);
+    // A pending translate-only move inside the attached subtree must stay reachable from the
+    // root (the commit walk follows subtree_translation).
+    if (child.frame_state.state_bits.dirty.hit.subtree_translation) @import("node_dirty.zig").bubbleSubtreeTranslation(self);
     child.frame_state.state_bits.dirty.runtime.dirty = true;
     child.frame_state.state_bits.dirty.runtime.subtree_dirty = true;
     child.frame_state.state_bits.dirty.runtime.full_rebuild = false;
@@ -240,12 +267,16 @@ pub fn insertChildBefore(self: *Node, allocator: Allocator, child: *Node, before
     // shifts down.
     const index = std.mem.indexOfScalar(*Node, self.children.items, anchor) orelse unreachable;
     self.children.insertAssumeCapacity(index, child);
-    g_structure_revision +%= 1;
+    recordStructureChange(self);
+    markHiddenSettlePending(self);
     child.parent = self;
     if (child.frame_state.state_bits.flags.has_custom_draw_subtree) self.markCustomDrawSubtree();
     if (child.frame_state.state_bits.flags.has_text_subtree) self.markSubtreeText();
     if (child.frame_state.state_bits.flags.has_before_render_subtree) self.markSubtreeBeforeRenderHook();
     if (child.frame_state.state_bits.flags.has_untrusted_before_render_subtree) node_interaction_untrusted.markSubtreeUntrustedBeforeRenderHook(self);
+    // A pending translate-only move inside the attached subtree must stay reachable from the
+    // root (the commit walk follows subtree_translation).
+    if (child.frame_state.state_bits.dirty.hit.subtree_translation) @import("node_dirty.zig").bubbleSubtreeTranslation(self);
     child.frame_state.state_bits.dirty.runtime.dirty = true;
     child.frame_state.state_bits.dirty.runtime.subtree_dirty = true;
     child.frame_state.state_bits.dirty.runtime.full_rebuild = false;
@@ -312,11 +343,15 @@ pub fn replaceChildOrder(self: *Node, allocator: Allocator, ordered_children: []
     // Ownership stays with the caller; this operation never runs cleanup.
     for (self.children.items) |child| {
         syncWorldStructure(self, child, .unlink);
+        // Omitted from the new order: it leaves self, like removeChildRetained (raw writes made
+        // to it in a verified hook subtree must not replay where it goes, raw_shadow.onDetached).
+        if (!seen.contains(child)) @import("render_engine/raw_shadow.zig").onDetached(child);
         child.parent = null;
         hostRetained(child);
     }
     self.children.clearRetainingCapacity();
-    g_structure_revision +%= 1;
+    recordStructureChange(self);
+    markHiddenSettlePending(self);
     for (order) |child| {
         if (child.parent) |old_parent| old_parent.removeChildRetained(child);
         self.children.appendAssumeCapacity(child);
@@ -325,6 +360,9 @@ pub fn replaceChildOrder(self: *Node, allocator: Allocator, ordered_children: []
         if (child.frame_state.state_bits.flags.has_text_subtree) self.markSubtreeText();
         if (child.frame_state.state_bits.flags.has_before_render_subtree) self.markSubtreeBeforeRenderHook();
         if (child.frame_state.state_bits.flags.has_untrusted_before_render_subtree) node_interaction_untrusted.markSubtreeUntrustedBeforeRenderHook(self);
+        // A pending translate-only move inside the attached subtree must stay reachable from the
+        // root (the commit walk follows subtree_translation).
+        if (child.frame_state.state_bits.dirty.hit.subtree_translation) @import("node_dirty.zig").bubbleSubtreeTranslation(self);
         if (membership_changed) {
             child.frame_state.state_bits.dirty.runtime.dirty = true;
             child.frame_state.state_bits.dirty.runtime.subtree_dirty = true;
@@ -363,7 +401,11 @@ fn removeChildRetainedInternal(self: *Node, child: *Node, full_runtime_rebuild: 
     if (child.parent != self) return;
     const index = std.mem.indexOfScalar(*Node, self.children.items, child) orelse return;
     _ = self.children.orderedRemove(index);
-    g_structure_revision +%= 1;
+    recordStructureChange(self);
+    markHiddenSettlePending(self);
+    // A subtree leaving (or moving within) a verified hook subtree may carry raw writes its new
+    // place never verifies: its caches go, it re-records once (render_engine/raw_shadow.zig).
+    @import("render_engine/raw_shadow.zig").onDetached(child);
     if (full_runtime_rebuild) {
         self.markRuntimeIndexFullRebuild();
     }

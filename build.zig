@@ -65,6 +65,9 @@ fn macosNativeFlags(owner: *std.Build, source: *std.Build) []const []const u8 {
     }
     return owner.allocator.dupe([]const u8, &.{
         "-fobjc-arc",
+        // native/macos/automation_environment.h: process-environment overrides
+        // reach the bridges only in automation builds (see `automationBuild`).
+        owner.fmt("-DZENIT_AUTOMATION_ENVIRONMENT={d}", .{@intFromBool(automationBuild(source))}),
         owner.fmt("-DZENIT_MACOS_RENDER_REV=0x{x}ULL", .{digest.final()}),
         // An API newer than the target's deployment version must sit behind
         // @available: unguarded it is a hard error, not a launch-time crash on
@@ -115,6 +118,44 @@ const macos_bundle = @import("src/system_sdk/bundle/macos_app.zig");
 
 // Zig's x86 PE linker defaults to a 2 GiB process address space. Produce a
 // separate installation image with LAA; never modify the compilation cache.
+/// Pixel cases of the point layer and of the point_cloud example's material, as
+/// one executable (or test) root for `target`'s GPU backend.
+fn pointLayerProbeRoot(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.OptimizeMode, gpu_backend: []const u8, gpu: *std.Build.Module, app: *std.Build.Module) *std.Build.Module {
+    const cases = b.createModule(.{ .root_source_file = b.path("examples/point_cloud/globe_cases.zig"), .target = target, .optimize = optimize });
+    cases.addImport("zenit_app", app);
+    cases.addImport("globe_shader", demoGlobeShader(b, target, gpu_backend));
+    const root = b.createModule(.{ .root_source_file = b.path("tools/point_layer_probe.zig"), .target = target, .optimize = optimize });
+    root.addImport("gpu", gpu);
+    root.addImport("zenit_app", app);
+    root.addImport("globe_cases", cases);
+    return root;
+}
+
+/// Native bridges and system libraries of an application executable on Windows.
+fn addWindowsNativeLibs(b: *std.Build, exe: *std.Build.Step.Compile) void {
+    exe.stack_size = windowsStackReserve(exe.stack_size);
+    const mod = exe.root_module;
+    for ([_][]const u8{ "recording_bridge", "file_dialog", "drop_bridge", "drag_data", "drag_source", "accessibility_bridge", "dwrite_bridge" }) |name|
+        mod.addCSourceFile(.{ .file = b.path(b.fmt("native/windows/{s}.cpp", .{name})), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
+    mod.addCSourceFile(.{ .file = b.path("native/windows/window_bridge.c"), .flags = &.{} });
+    mod.addCSourceFile(.{ .file = b.path("native/windows/d3d11_probe.c"), .flags = &.{"-O2"} });
+    mod.addCSourceFile(.{ .file = b.path("native/windows/d2d_composite.cpp"), .flags = windowsD2DFlags(b, b) });
+    for ([_][]const u8{ "mfuuid", "user32", "dwmapi", "gdi32", "imm32", "d3d11", "d2d1", "dxgi", "dwrite", "dxguid", "ole32", "shell32", "uuid", "windowscodecs", "uiautomationcore", "oleaut32" }) |lib| mod.linkSystemLibrary(lib, .{});
+    mod.link_libc = true;
+    mod.link_libcpp = true;
+}
+
+/// The point_cloud example's material (also its GPU tests').
+fn demoGlobeShader(b: *std.Build, target: std.Build.ResolvedTarget, gpu_backend: []const u8) *std.Build.Module {
+    return pointShaderModule(b, b, .{
+        .name = "globe",
+        .metal = b.path("examples/point_cloud/shaders/globe.metal"),
+        .hlsl = b.path("examples/point_cloud/shaders/globe.hlsl"),
+        .target = target,
+        .linux_backend = if (std.mem.eql(u8, gpu_backend, "opengl")) .opengl else .vulkan,
+    });
+}
+
 fn installWindowsExecutable(b: *std.Build, exe: *std.Build.Step.Compile) *std.Build.Step {
     if (exe.root_module.resolved_target.?.result.cpu.arch != .x86)
         return &b.addInstallArtifact(exe, .{}).step;
@@ -156,7 +197,7 @@ fn windowsD2DFlags(owner: *std.Build, source: *std.Build) []const []const u8 {
         const bytes = source.root.root_dir.handle.readFileAlloc(owner.graph.io, path, owner.allocator, .limited(1024 * 1024)) catch @panic("read Windows effect header");
         digest.update(bytes);
     }
-    return owner.allocator.dupe([]const u8, &.{ "-O2", "-std=c++17", "-fno-exceptions", "-fno-rtti", owner.fmt("-DZENIT_D2D_CONTENT=0x{x}", .{digest.final()}) }) catch @panic("Windows effect flags");
+    return owner.allocator.dupe([]const u8, &.{ nativeAutomationFlag(source), "-O2", "-std=c++17", "-fno-exceptions", "-fno-rtti", owner.fmt("-DZENIT_D2D_CONTENT=0x{x}", .{digest.final()}) }) catch @panic("Windows effect flags");
 }
 
 /// A complete externally owned icon provider.
@@ -188,14 +229,39 @@ pub fn generateTheme(
     input: std.Build.LazyPath,
     options: struct { target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode = .debug },
 ) *std.Build.Module {
+    return generateThemeLayers(b, dep, &.{input}, .{ .target = options.target, .optimize = options.optimize });
+}
+
+/// Generate a theme provider from an ordered stack of theme JSON layers: the base first, then
+/// overlays (`zenit-tokens generate BASE OVERLAY... --out`). Overlays add tokens and modes;
+/// replacing a lower layer's token needs `{"$override": true, "$value": ...}` (see
+/// docs/DESIGN_SYSTEM_TOKENS.md "应用主题分层"). One layer is the same as `generateTheme`.
+///
+///     const theme = zenit.generateThemeLayers(b, dep, &.{
+///         zenit.defaultThemePath(dep),
+///         b.path("src/ui/theme/app.tokens.json"),
+///     }, .{ .target = target, .optimize = optimize });
+pub fn generateThemeLayers(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    layers: []const std.Build.LazyPath,
+    options: struct { target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode = .debug },
+) *std.Build.Module {
+    if (layers.len == 0) @panic("generateThemeLayers: at least one layer");
     const run = b.addRunArtifact(dep.artifact("zenit-tokens"));
     run.addArg("generate");
-    run.addFileArg(input);
+    for (layers) |layer| run.addFileArg(layer);
     run.addArg("--out");
     const output = run.addOutputFileArg("theme.gen.zig");
     const module = b.createModule(.{ .root_source_file = output, .target = options.target, .optimize = options.optimize });
     module.addImport("zenit_style_values", dep.module("zenit_style_values"));
     return module;
+}
+
+/// Zenit's default theme JSON inside the dependency package, the usual base layer for
+/// `generateThemeLayers`.
+pub fn defaultThemePath(dep: *std.Build.Dependency) std.Build.LazyPath {
+    return dep.path("src/tokens/default.json");
 }
 
 /// One provider per UI module. Repeating the same choice is safe; conflicting
@@ -208,6 +274,7 @@ pub fn wireThemeProvider(ui_module: *std.Build.Module, provider: *std.Build.Modu
     provider.addImport("zenit_style_values", ui_module.import_table.get("zenit_style_values").?);
     ui_module.addImport("zenit_selected_theme", provider);
     ui_module.addImport("zenit_theme_provider", provider);
+    if (ui_module.import_table.get("core")) |core| core.addImport("zenit_theme_provider", provider);
 }
 
 fn cloneModule(b: *std.Build, source: *std.Build.Module) *std.Build.Module {
@@ -215,6 +282,222 @@ fn cloneModule(b: *std.Build, source: *std.Build.Module) *std.Build.Module {
     var it = source.import_table.iterator();
     while (it.next()) |entry| result.addImport(entry.key_ptr.*, entry.value_ptr.*);
     return result;
+}
+
+const TextPackages = struct {
+    primitives: *std.Build.Module,
+    piece_tree: *std.Build.Module,
+    facade: *std.Build.Module,
+
+    fn init(b: *std.Build, i18n: *std.Build.Module, export_modules: bool) TextPackages {
+        const options: PackageOptions = .{ .target = i18n.resolved_target, .optimize = i18n.optimize };
+        const primitives = packageModule(b, export_modules, "text_primitives", b.path("src/text_core/text_primitives.zig"), options);
+        const piece_tree = packageModule(b, export_modules, "zenit_piece_tree", b.path("src/text_core/piece_tree_pkg.zig"), options);
+        if (export_modules) b.modules.put(b.allocator, "piece_tree", piece_tree) catch @panic("OOM");
+        piece_tree.addImport("text_primitives", primitives);
+        piece_tree.addImport("i18n", i18n);
+        const facade = packageModule(b, export_modules, "text_core", b.path("src/text_core/text_core.zig"), options);
+        facade.addImport("text_primitives", primitives);
+        facade.addImport("zenit_piece_tree", piece_tree);
+        return .{ .primitives = primitives, .piece_tree = piece_tree, .facade = facade };
+    }
+};
+
+const PackageOptions = struct {
+    target: ?std.Build.ResolvedTarget,
+    optimize: ?std.builtin.OptimizeMode,
+};
+
+fn packageModule(b: *std.Build, exported: bool, name: []const u8, path: std.Build.LazyPath, options: PackageOptions) *std.Build.Module {
+    const config: std.Build.Module.CreateOptions = .{
+        .root_source_file = path,
+        .target = options.target,
+        .optimize = options.optimize,
+    };
+    return if (exported) b.addModule(name, config) else b.createModule(config);
+}
+
+fn copyImports(dest: *std.Build.Module, source: *std.Build.Module, names: []const []const u8) void {
+    for (names) |name| {
+        if (source.import_table.get(name)) |dependency| dest.addImport(name, dependency);
+    }
+}
+
+/// Assemble layers around a single runtime so Node, Cx and Scope keep their type identity.
+fn wireUiPackages(b: *std.Build, ui: *std.Build.Module, text: TextPackages, export_modules: bool) void {
+    const options: PackageOptions = .{ .target = ui.resolved_target, .optimize = ui.optimize };
+    const core = packageModule(b, export_modules, "core", b.path("src/ui/core.zig"), options);
+    copyImports(core, ui, &.{
+        "build_options",      "system_sdk",           "icon_ir",            "trace",                "platform",          "i18n", "text", "svg_safety", "svg",
+        "zenit_style_values", "zenit_theme_provider", "zenit_yss_compiler", "zenit_token_resolver", "zenit_token_model",
+    });
+    core.addImport("text_primitives", text.primitives);
+
+    const icons = packageModule(b, export_modules, "icons", b.path("src/ui/icons_pkg.zig"), options);
+    copyImports(icons, ui, &.{ "icon_ir", "zenit_icons", "zenit_system_icons" });
+
+    const ui_libs = packageModule(b, export_modules, "ui_libs", b.path("src/ui/components/mod.zig"), options);
+    ui_libs.addImport("core", core);
+    ui_libs.addImport("icons", icons);
+    ui_libs.addImport("zenit_piece_tree", text.piece_tree);
+    ui_libs.addImport("text_core", text.facade);
+    ui_libs.addImport("text_primitives", text.primitives);
+    // Components see only the semantic icon set; the full provider catalog is
+    // for applications (`ui.icons`).
+    copyImports(ui_libs, ui, &.{ "build_options", "icon_ir", "system_sdk", "trace", "zenit_system_icons" });
+
+    const devtools = packageModule(b, export_modules, "devtools", b.path("src/ui/devtools.zig"), options);
+    devtools.addImport("core", core);
+    devtools.addImport("ui_libs", ui_libs);
+    devtools.addImport("icons", icons);
+    devtools.addImport("text_primitives", text.primitives);
+    copyImports(devtools, ui, &.{ "build_options", "icon_ir", "system_sdk", "trace", "text", "zenit_system_icons" });
+    ui.addImport("core", core);
+    ui.addImport("ui_libs", ui_libs);
+    ui.addImport("icons", icons);
+    ui.addImport("devtools", devtools);
+    ui.addImport("zenit_piece_tree", text.piece_tree);
+}
+
+fn cloneUi(b: *std.Build, source: *std.Build.Module) *std.Build.Module {
+    const ui = cloneModule(b, source);
+    const core = cloneModule(b, source.import_table.get("core").?);
+    const ui_libs = cloneModule(b, source.import_table.get("ui_libs").?);
+    const devtools = cloneModule(b, source.import_table.get("devtools").?);
+    ui_libs.addImport("core", core);
+    devtools.addImport("core", core);
+    devtools.addImport("ui_libs", ui_libs);
+    ui.addImport("core", core);
+    ui.addImport("ui_libs", ui_libs);
+    ui.addImport("devtools", devtools);
+    return ui;
+}
+
+/// Zig discovers tests only in the root module. Assemble the same files in an
+/// integration module so mixed core/widget contracts keep their existing filters.
+fn wireUiIntegrationTests(b: *std.Build, root: *std.Build.Module, text: TextPackages) void {
+    root.addImport("core", root);
+    root.addImport("ui_libs", root);
+    root.addImport("devtools", root);
+    root.addImport("text_primitives", text.primitives);
+    root.addImport("zenit_piece_tree", text.piece_tree);
+    const icons = b.createModule(.{ .root_source_file = b.path("src/ui/icons_pkg.zig"), .target = root.resolved_target, .optimize = root.optimize });
+    copyImports(icons, root, &.{ "icon_ir", "zenit_icons", "zenit_system_icons" });
+    root.addImport("icons", icons);
+}
+
+/// Test runner for suites run in shards: Zig's default runner plus
+/// `--zenit-shard=K/N` (tools/sharded_test_runner.zig).
+fn shardedTestRunner(b: *std.Build) std.Build.Step.Compile.TestRunner {
+    return .{ .path = b.path("tools/sharded_test_runner.zig"), .mode = .server };
+}
+
+/// The runs of one suite compiled once and executed as parallel shards.
+const ShardedTestRuns = struct {
+    runs: []const *std.Build.Step.Run,
+
+    fn addTo(self: ShardedTestRuns, step: *std.Build.Step) void {
+        for (self.runs) |run| step.dependOn(&run.step);
+    }
+};
+
+/// Runs `tests` (built with `shardedTestRunner`) as `shards` processes; each
+/// test runs in the shard its name hashes to. The shards partition the list,
+/// so the suite runs every test exactly once, in declaration order within a
+/// shard; only the wall time of the longest serial chain changes. A test keeps
+/// its shard however the suite around it changes.
+fn addShardedTestRuns(b: *std.Build, tests: *std.Build.Step.Compile, shards: u32) ShardedTestRuns {
+    std.debug.assert(tests.test_runner != null);
+    const runs = b.allocator.alloc(*std.Build.Step.Run, shards) catch @panic("OOM");
+    for (runs, 0..) |*run, index| {
+        run.* = b.addRunArtifact(tests);
+        run.*.addArg(b.fmt("--zenit-shard={d}/{d}", .{ index, shards }));
+        run.*.setName(b.fmt("run test {s} {d}/{d}", .{ tests.name, index + 1, shards }));
+    }
+    return .{ .runs = runs };
+}
+
+/// Test binaries built from shared sources with different build options, which
+/// test-headless runs on purpose: each is its own configuration, so its tests
+/// may also run in a default-configured binary. Key: the binary's name.
+const headless_test_variants = [_]struct { name: []const u8, options: []const u8 }{
+    .{ .name = "environment-formal", .options = "formal-environment" },
+};
+
+/// The configuration a test binary's tests run in: optimize mode, target, and
+/// a declared option variant (headless_test_variants), if any.
+fn headlessTestConfig(b: *std.Build, tests: *std.Build.Step.Compile) []const u8 {
+    const target = tests.rootModuleTarget();
+    const optimize = tests.root_module.optimize orelse .debug;
+    for (headless_test_variants) |variant| {
+        if (std.mem.eql(u8, tests.name, variant.name))
+            return b.fmt("{t}-{t}-{t}+{s}", .{ optimize, target.cpu.arch, target.os.tag, variant.options });
+    }
+    return b.fmt("{t}-{t}-{t}", .{ optimize, target.cpu.arch, target.os.tag });
+}
+
+fn collectTestRuns(
+    b: *std.Build,
+    step: *std.Build.Step,
+    visited: *std.AutoHashMapUnmanaged(*std.Build.Step, void),
+    tests: *std.ArrayList(*std.Build.Step.Compile),
+) void {
+    if ((visited.getOrPut(b.allocator, step) catch @panic("OOM")).found_existing) return;
+    if (step.cast(std.Build.Step.Run)) |run| if (run.producer) |producer| if (producer.kind == .@"test") {
+        // A sharded suite has one run per shard but is one binary.
+        if (std.mem.indexOfScalar(*std.Build.Step.Compile, tests.items, producer) == null)
+            tests.append(b.allocator, producer) catch @panic("OOM");
+    };
+    for (step.dependencies.items) |dependency| collectTestRuns(b, dependency, visited, tests);
+}
+
+/// A step that fails if two test binaries `step` runs in one configuration
+/// share a test (scripts/check_test_overlap.py): a suite runs each test once
+/// per configuration. Call after `step`'s graph is complete. The check lists
+/// each binary's tests through the build runner protocol without running them,
+/// writes them all to a manifest, and is cached until a binary or the script
+/// changes.
+fn testOverlapGate(b: *std.Build, step: *std.Build.Step) TestOverlapGate {
+    var visited: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    var tests: std.ArrayList(*std.Build.Step.Compile) = .empty;
+    collectTestRuns(b, step, &visited, &tests);
+    const check = b.addSystemCommand(&.{ "python3", "scripts/check_test_overlap.py" });
+    check.setName(b.fmt("check {s} test overlap", .{step.name}));
+    const manifest = check.addPrefixedOutputFileArg("--manifest=", "tests.tsv");
+    check.addFileInput(b.path("scripts/check_test_overlap.py"));
+    for (tests.items) |compile| {
+        const source = if (compile.root_module.root_source_file) |root| root.getDisplayName() else "?";
+        check.addPrefixedArtifactArg(b.fmt("{s}|{s}:{s}|{s}|", .{ headlessTestConfig(b, compile), compile.name, source, source }), compile);
+    }
+    check.expectExitCode(0);
+    const contract = b.addSystemCommand(&.{ "python3", "scripts/test_check_test_overlap.py" });
+    contract.setName("test check_test_overlap.py");
+    contract.addFileInput(b.path("scripts/check_test_overlap.py"));
+    contract.addFileInput(b.path("scripts/test_check_test_overlap.py"));
+    contract.expectExitCode(0);
+    check.step.dependOn(&contract.step);
+    return .{ .step = &check.step, .manifest = manifest };
+}
+
+const TestOverlapGate = struct {
+    step: *std.Build.Step,
+    /// Every test the inspected binaries hold: config, source file, name, binary.
+    manifest: std.Build.LazyPath,
+};
+
+const PreviewTestUi = struct {
+    root: *std.Build.Module,
+    facade: *std.Build.Module,
+};
+
+fn previewTestUi(b: *std.Build, source: *std.Build.Module, text: TextPackages) PreviewTestUi {
+    const root = cloneModule(b, source);
+    root.root_source_file = b.path("src/ui/preview_tests_root.zig");
+    wireUiIntegrationTests(b, root, text);
+    const facade = cloneModule(b, source);
+    copyImports(facade, root, &.{ "core", "ui_libs", "devtools", "icons" });
+    root.addImport("ui", facade);
+    return .{ .root = root, .facade = facade };
 }
 
 /// Wire an externally owned icon provider into a `ui` module.
@@ -232,6 +515,12 @@ pub fn wireIconProvider(
     provider.system_icons.addImport("zenit_icons", provider.icons);
     ui_module.addImport("zenit_icons", provider.icons);
     ui_module.addImport("zenit_system_icons", provider.system_icons);
+    if (ui_module.import_table.get("icons")) |icons| {
+        icons.addImport("zenit_icons", provider.icons);
+        icons.addImport("zenit_system_icons", provider.system_icons);
+    }
+    if (ui_module.import_table.get("ui_libs")) |libs| libs.addImport("zenit_system_icons", provider.system_icons);
+    if (ui_module.import_table.get("devtools")) |devtools| devtools.addImport("zenit_system_icons", provider.system_icons);
 }
 
 /// Wire zenit into a consumer executable in one call: adds the `ui` and
@@ -263,6 +552,55 @@ pub fn attachWithOptions(
     addNativeLibs(zenit_dep, exe);
 }
 
+pub const PointShaderOptions = struct {
+    /// Program name (a Zig identifier), also the import name apps usually pick.
+    name: []const u8,
+    /// Metal and HLSL source of the same material, without the prelude
+    /// (`src/render/shaders/point_layer_prelude.metal` and its HLSL twin).
+    metal: std.Build.LazyPath,
+    hlsl: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    /// Linux compiles the HLSL at build time for the renderer it runs on: pass
+    /// the `gpu-backend` given to the zenit dependency.
+    linux_backend: enum { vulkan, opengl } = .vulkan,
+    glslc: []const u8 = "glslc",
+    spirv_val: []const u8 = "spirv-val",
+    spirv_cross: []const u8 = "spirv-cross",
+};
+
+/// Shader program of a custom point layer material as an importable module:
+/// `gpu_layer.Program.of(@import("my_shader"))`.
+pub fn addPointShader(b: *std.Build, zenit_dep: *std.Build.Dependency, options: PointShaderOptions) *std.Build.Module {
+    return pointShaderModule(b, zenit_dep.builder, options);
+}
+
+fn pointShaderModule(b: *std.Build, zenit: *std.Build, options: PointShaderOptions) *std.Build.Module {
+    if (options.target.result.os.tag != .linux) {
+        const files = b.addWriteFiles();
+        const windows = options.target.result.os.tag == .windows;
+        _ = files.addCopyFile(if (windows) options.hlsl else options.metal, "source.txt");
+        return b.createModule(.{ .root_source_file = files.add("shader.zig", "pub const source = @embedFile(\"source.txt\");\n"), .target = options.target });
+    }
+    // The program is named after its file.
+    const named = b.addWriteFiles().addCopyFile(options.hlsl, b.fmt("{s}.hlsl", .{options.name}));
+    const vulkan = b.addSystemCommand(&.{"python3"});
+    vulkan.addFileArg(zenit.path("scripts/compile_vulkan_ui_shaders.py"));
+    vulkan.addArgs(&.{ "--glslc", options.glslc, "--spirv-val", options.spirv_val, "--material", "--prelude" });
+    vulkan.addFileArg(zenit.path("src/gpu/d3d12/shaders/point_layer_prelude.hlsl"));
+    vulkan.addArg("--out");
+    var dir = vulkan.addOutputDirectoryArg(b.fmt("{s}-vulkan", .{options.name}));
+    vulkan.addFileArg(named);
+    if (options.linux_backend == .opengl) {
+        const opengl = b.addSystemCommand(&.{"python3"});
+        opengl.addFileArg(zenit.path("scripts/compile_opengl_ui_shaders.py"));
+        opengl.addArgs(&.{ "--app", "--spirv-cross", options.spirv_cross, "--input" });
+        opengl.addDirectoryArg(dir);
+        opengl.addArg("--out");
+        dir = opengl.addOutputDirectoryArg(b.fmt("{s}-opengl", .{options.name}));
+    }
+    return b.createModule(.{ .root_source_file = dir.path(b, "shaders.zig"), .target = options.target });
+}
+
 /// Just the native side of `attach` (bridges + frameworks), for consumers who
 /// wire module imports themselves. Safe to call on any target.
 pub fn addNativeLibs(zenit_dep: *std.Build.Dependency, exe: *std.Build.Step.Compile) void {
@@ -270,17 +608,18 @@ pub fn addNativeLibs(zenit_dep: *std.Build.Dependency, exe: *std.Build.Step.Comp
         // Consumer apps use the same renderer initialization as the examples.
         // Preserve a larger caller reserve while ensuring enough stack in Debug.
         exe.stack_size = windowsStackReserve(exe.stack_size);
-        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/window_bridge.c"), .flags = &.{} });
-        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/recording_bridge.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
+        const automation_flag = nativeAutomationFlag(zenit_dep.builder);
+        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/window_bridge.c"), .flags = &.{automation_flag} });
+        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/recording_bridge.cpp"), .flags = &.{ automation_flag, "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
         exe.root_module.linkSystemLibrary("mfuuid", .{});
-        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/file_dialog.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
-        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/drop_bridge.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
-        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/drag_data.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
-        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/drag_source.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
-        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/accessibility_bridge.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
-        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/d3d11_probe.c"), .flags = &.{"-O2"} });
+        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/file_dialog.cpp"), .flags = &.{ automation_flag, "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
+        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/drop_bridge.cpp"), .flags = &.{ automation_flag, "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
+        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/drag_data.cpp"), .flags = &.{ automation_flag, "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
+        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/drag_source.cpp"), .flags = &.{ automation_flag, "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
+        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/accessibility_bridge.cpp"), .flags = &.{ automation_flag, "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
+        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/d3d11_probe.c"), .flags = &.{ automation_flag, "-O2" } });
         exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/d2d_composite.cpp"), .flags = windowsD2DFlags(exe.step.owner, zenit_dep.builder) });
-        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/dwrite_bridge.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
+        exe.root_module.addCSourceFile(.{ .file = zenit_dep.path("native/windows/dwrite_bridge.cpp"), .flags = &.{ automation_flag, "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
         exe.root_module.linkSystemLibrary("user32", .{});
         exe.root_module.linkSystemLibrary("dwmapi", .{});
         exe.root_module.linkSystemLibrary("gdi32", .{});
@@ -303,7 +642,7 @@ pub fn addNativeLibs(zenit_dep: *std.Build.Dependency, exe: *std.Build.Step.Comp
     if (exe.rootModuleTarget().os.tag == .linux) {
         const mod = exe.root_module;
         for ([_][]const u8{ "vendor/vulkan-headers/include", "vendor/wayland/include", "vendor/xkbcommon-headers/include", "vendor/wayland/protocols" }) |path| mod.addIncludePath(zenit_dep.path(path));
-        for ([_][]const u8{ "native/linux/vulkan_device.c", "native/linux/opengl_device.c", "native/linux/wayland/window.c", "native/linux/font_discovery.c", "native/linux/text_layout.c", "vendor/wayland/protocols/wayland-protocol.c", "vendor/wayland/protocols/xdg-shell-protocol.c", "vendor/wayland/protocols/fractional-scale-v1-protocol.c", "vendor/wayland/protocols/viewporter-protocol.c", "vendor/wayland/protocols/cursor-shape-v1-protocol.c", "vendor/wayland/protocols/tablet-v2-protocol.c", "vendor/wayland/protocols/text-input-unstable-v3-protocol.c" }) |path| mod.addCSourceFile(.{ .file = zenit_dep.path(path), .flags = &.{ linux_native_revision_flag, "-std=c11", "-D_POSIX_C_SOURCE=200809L" } });
+        for ([_][]const u8{ "native/linux/vulkan_device.c", "native/linux/opengl_device.c", "native/linux/wayland/window.c", "native/linux/font_discovery.c", "native/linux/text_layout.c", "vendor/wayland/protocols/wayland-protocol.c", "vendor/wayland/protocols/xdg-shell-protocol.c", "vendor/wayland/protocols/fractional-scale-v1-protocol.c", "vendor/wayland/protocols/viewporter-protocol.c", "vendor/wayland/protocols/cursor-shape-v1-protocol.c", "vendor/wayland/protocols/tablet-v2-protocol.c", "vendor/wayland/protocols/text-input-unstable-v3-protocol.c" }) |path| mod.addCSourceFile(.{ .file = zenit_dep.path(path), .flags = &.{ linux_native_revision_flag, nativeAutomationFlag(zenit_dep.builder), "-std=c11", "-D_POSIX_C_SOURCE=200809L" } });
         mod.linkSystemLibrary("dl", .{});
         mod.linkSystemLibrary("fontconfig", .{});
         addFreeTypeLibs(mod);
@@ -437,9 +776,11 @@ pub fn build(b: *std.Build) void {
     const blend_fragment = blend_fragment_compile.addOutputFileArg("blend_probe.frag.spv");
     const ui_shader_compile = b.addSystemCommand(&.{"python3"});
     ui_shader_compile.addFileArg(b.path("scripts/compile_vulkan_ui_shaders.py"));
-    ui_shader_compile.addArgs(&.{ "--glslc", glslc, "--spirv-val", b.option([]const u8, "spirv-val", "Host SPIR-V validator") orelse "spirv-val", "--out" });
+    ui_shader_compile.addArgs(&.{ "--glslc", glslc, "--spirv-val", b.option([]const u8, "spirv-val", "Host SPIR-V validator") orelse "spirv-val", "--prelude" });
+    ui_shader_compile.addFileArg(b.path("src/gpu/d3d12/shaders/point_layer_prelude.hlsl"));
+    ui_shader_compile.addArg("--out");
     const ui_shader_dir = ui_shader_compile.addOutputDirectoryArg("vulkan-ui-shaders");
-    for ([_][]const u8{ "blur", "composite", "path", "image", "damage_clear", "icon", "text", "sdf_primitives", "glass" }) |program| {
+    for ([_][]const u8{ "blur", "composite", "path", "image", "damage_clear", "icon", "text", "sdf_primitives", "glass", "point_layer" }) |program| {
         ui_shader_compile.addFileArg(b.path(b.fmt("src/gpu/d3d12/shaders/{s}.hlsl", .{program})));
     }
     b.step("linux-vulkan-shaders", "Compile and validate all UI shader entries for Vulkan")
@@ -592,7 +933,10 @@ pub fn build(b: *std.Build) void {
     // in repo; hand-written imports directly; ui relative import, downstream build
     // doesn't need Yix compiler, ZLS / GitHub / any editor reads directly.
     // gen-yix regenerate; check-yix diff only, stale or hand-changed fail (join test-headless).
-    const yix_source_roots = [_][]const u8{ "src/ui", "examples", "tests/yix" };
+    // tests/yix_runtime: runtime-only Yix fixtures for tests/yix/runtime_tests.zig. Unlike tests/yix
+    // they are not LP3 equivalence inputs (scripts/gen_template_manifest.py BASES), whose new
+    // components need a reviewed golden regeneration.
+    const yix_source_roots = [_][]const u8{ "src/ui", "examples", "tests/yix", "tests/yix_runtime" };
     // Explicit gen-yix / check-yix: always run
     const gen_yix_run = b.addRunArtifact(yix_exe);
     gen_yix_run.setCwd(b.path("."));
@@ -648,6 +992,9 @@ pub fn build(b: *std.Build) void {
     const test_mode = b.option(bool, "test-mode", "Enable e2e test harness (file RPC server)") orelse false;
     const dev_preview = b.option(bool, "dev-preview", "Enable independent live preview control and snapshots") orelse false;
     const e2e_port = b.option(u16, "e2e-port", "E2E server port (used in default RPC dir name)") orelse 19816;
+    // Read back through `automationBuild`, which also serves bridge helpers
+    // called with a dependency's builder.
+    _ = b.option(bool, "automation-env", "Accept process-environment overrides (diagnostic switches, e2e RPC paths) in Zig and native code (default: -Dtest-mode, -Ddev-preview or Debug)");
 
     // GPU backend choice (C1). `metal` production; `null` no-device deterministic reference
     // implementation, prove `gpu.Backend.*` abstraction—only second impl compiles proves
@@ -668,6 +1015,9 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "lp3b_template", b.option(bool, "lp3b-template", "Measure the comptime template release candidate") orelse false);
     build_opts.addOption(bool, "engine_diagnostics", b.option(bool, "engine-diagnostics", "Enable opt-in per-frame GPU engine diagnostics in development builds") orelse test_mode or optimize == .debug);
     build_opts.addOption(u16, "e2e_port", e2e_port);
+    // Test knob: a small inline text line table sends every text test through the spilled
+    // (heap) line table as well. 0 = 1024.
+    build_opts.addOption(u16, "text_inline_lines", b.option(u16, "text-inline-lines", "Test knob: lines a TextLayout holds inline (0 = default 1024)") orelse 0);
     build_opts.addOption([]const u8, "gpu_backend", gpu_backend);
     const build_options_module = build_opts.createModule();
 
@@ -785,7 +1135,15 @@ pub fn build(b: *std.Build) void {
     b.step("windows-arm64-font-smoke", "Cross-compile DirectWrite discovery and measurement on ARM64")
         .dependOn(&b.addInstallArtifact(windows_font_smoke, .{}).step);
     const windows_drop_contract = b.addExecutable(.{ .name = "zenit-windows-drop-contract", .root_module = b.createModule(.{ .target = windows_arm64, .optimize = optimize }) });
-    windows_drop_contract.root_module.addCSourceFile(.{ .file = b.path("native/windows/drop_bridge_tests.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
+    // Header-only contracts and their included implementation must invalidate
+    // the cross-build even when the compiler reuses a cached translation unit.
+    var a11y_contract_hash = std.hash.Wyhash.init(0);
+    for ([_][]const u8{ "accessibility_bridge.cpp", "accessibility_bridge.h", "a11y_snapshot.h", "a11y_text_range.h", "a11y_snapshot_tests.h", "accessibility_provider_tests.h", "accessibility_demand_tests.h" }) |name| {
+        const path = b.pathJoin(&.{ b.root.sub_path, "native/windows", name });
+        const bytes = b.root.root_dir.handle.readFileAlloc(b.graph.io, path, b.allocator, .limited(4 * 1024 * 1024)) catch @panic("read UIA contract source");
+        a11y_contract_hash.update(bytes);
+    }
+    windows_drop_contract.root_module.addCSourceFile(.{ .file = b.path("native/windows/drop_bridge_tests.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", b.fmt("-DZENIT_UIA_CONTRACT_CONTENT=0x{x}", .{a11y_contract_hash.final()}) } });
     for ([_][]const u8{ "ole32", "uuid", "user32", "shell32", "gdi32", "windowscodecs", "uiautomationcore", "oleaut32" }) |library| windows_drop_contract.root_module.linkSystemLibrary(library, .{});
     windows_drop_contract.root_module.link_libc = true;
     windows_drop_contract.root_module.link_libcpp = true;
@@ -861,12 +1219,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     system_sdk_module.addImport("platform", platform_module);
-
-    const text_core_module = b.createModule(.{
-        .root_source_file = b.path("src/text_core/text_core.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
 
     const trace_module = b.createModule(.{
         .root_source_file = b.path("src/trace/mod.zig"),
@@ -1049,12 +1401,12 @@ pub fn build(b: *std.Build) void {
         const gen_exe = b.addExecutable(.{ .name = "gen_component_index", .root_module = gen_mod });
         const run_gen = b.addRunArtifact(gen_exe);
         run_gen.addArgs(&.{
-            "src/ui/component_index_generated.zig",
+            "src/ui/devtools/component_index_generated.zig",
             "src/ui:zenit:src/ui",
         });
         const gen_step = b.step(
             "gen-component-index",
-            "Regenerate src/ui/component_index_generated.zig by AST-scanning src/ui",
+            "Regenerate src/ui/devtools/component_index_generated.zig by AST-scanning src/ui",
         );
         gen_step.dependOn(&run_gen.step);
     }
@@ -1068,13 +1420,17 @@ pub fn build(b: *std.Build) void {
 
     // wrap_map precise break rules reuse i18n.linebreak (UAX #14 pair table +
     // isCJK); kept in sync with text_layout.findLineBreak.
-    text_core_module.addImport("i18n", i18n_module);
+    const text_packages = TextPackages.init(b, i18n_module, true);
+    const text_core_module = text_packages.facade;
 
     // Bring the actual Zenit UI graph into Windows executables. All modules
     // share the selected Windows target (x86_64 or aarch64).
-    const windows_i18n = b.createModule(.{ .root_source_file = b.path("src/i18n/mod.zig"), .target = windows_arm64, .optimize = optimize });
-    const windows_text_core = b.createModule(.{ .root_source_file = b.path("src/text_core/text_core.zig"), .target = windows_arm64, .optimize = optimize });
-    windows_text_core.addImport("i18n", windows_i18n);
+    // Exported graphs reuse text_packages, whose piece_tree imports i18n_module;
+    // a second i18n module here would put src/i18n/mod.zig in two modules.
+    const windows_i18n = if (export_windows_modules) i18n_module else b.createModule(.{ .root_source_file = b.path("src/i18n/mod.zig"), .target = windows_arm64, .optimize = optimize });
+    const windows_text_packages = if (export_windows_modules) text_packages else TextPackages.init(b, windows_i18n, false);
+    const windows_text_core = windows_text_packages.facade;
+    d12_render.addImport("text_primitives", windows_text_packages.primitives);
     const windows_text = b.createModule(.{ .root_source_file = b.path("src/text/text.zig"), .target = windows_arm64, .optimize = optimize });
     windows_font_smoke_root.addImport("text", windows_text);
     const windows_fallback_stack = b.createModule(.{
@@ -1170,6 +1526,7 @@ pub fn build(b: *std.Build) void {
     const windows_render = b.createModule(.{ .root_source_file = b.path("src/render/render.zig"), .target = windows_arm64, .optimize = optimize });
     windows_render.addImport("gpu", windows_gpu);
     windows_render.addImport("text", windows_text);
+    windows_render.addImport("text_primitives", windows_text_packages.primitives);
     windows_render.addImport("trace", windows_trace);
     windows_render.addImport("icon_ir", windows_icon_ir);
     windows_render.addImport("svg_safety", windows_svg_safety);
@@ -1193,9 +1550,9 @@ pub fn build(b: *std.Build) void {
     // Use -Dnative-debug=true for unoptimized C++ with UBSan.
     const native_debug = b.option(bool, "native-debug", "Compile the Windows GPU backend C++ unoptimized, with UBSan (debugging it)") orelse false;
     const gpu_cpp_flags: []const []const u8 = if (native_debug)
-        &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" }
+        &.{ nativeAutomationFlag(b), "-std=c++17", "-fno-exceptions", "-fno-rtti" }
     else
-        &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-O2", "-fno-sanitize=undefined" };
+        &.{ nativeAutomationFlag(b), "-std=c++17", "-fno-exceptions", "-fno-rtti", "-O2", "-fno-sanitize=undefined" };
     if (std.mem.eql(u8, gpu_backend, "d3d12")) {
         for ([_][]const u8{ "native/windows/d3d12_resources.cpp", "native/windows/d3d12_shader.cpp", "native/windows/d3d12_pipeline.cpp", "native/windows/d3d12_png.cpp", "native/windows/compositor_sprites.cpp" }) |source|
             windows_app.addCSourceFile(.{ .file = b.path(source), .flags = gpu_cpp_flags });
@@ -1350,6 +1707,22 @@ pub fn build(b: *std.Build) void {
     b.step("windows-adaptive-window", "Build the platform-adaptive window example")
         .dependOn(&b.addInstallArtifact(windows_window, .{}).step);
 
+    const windows_point_cloud_root = b.createModule(.{ .root_source_file = b.path("examples/point_cloud/main.zig"), .target = windows_arm64, .optimize = optimize });
+    windows_point_cloud_root.addImport("ui", windows_ui);
+    windows_point_cloud_root.addImport("zenit_app", windows_app);
+    windows_point_cloud_root.addImport("globe_shader", demoGlobeShader(b, windows_arm64, gpu_backend));
+    const windows_point_cloud = b.addExecutable(.{ .name = "zenit-windows-point-cloud", .root_module = windows_point_cloud_root });
+    addWindowsNativeLibs(b, windows_point_cloud);
+    b.step("windows-point-cloud", "Cross-compile the point_cloud example (-Dgpu-backend=d3d12 or d3d11)")
+        .dependOn(installWindowsExecutable(b, windows_point_cloud));
+    const windows_point_probe = b.addExecutable(.{
+        .name = "zenit-windows-point-layer-probe",
+        .root_module = pointLayerProbeRoot(b, windows_arm64, optimize, gpu_backend, windows_gpu, windows_app),
+    });
+    addWindowsNativeLibs(b, windows_point_probe);
+    b.step("windows-point-layer-probe", "Cross-compile the point layer pixel cases (-Dgpu-backend=d3d12 or d3d11)")
+        .dependOn(installWindowsExecutable(b, windows_point_probe));
+
     // i18n unit tests
     const i18n_test_module = b.createModule(.{
         .root_source_file = b.path("src/i18n/mod.zig"),
@@ -1472,19 +1845,10 @@ pub fn build(b: *std.Build) void {
     const reactive_test_step = b.step("test-reactive", "Run reactive system tests");
     reactive_test_step.dependOn(&run_reactive_tests.step);
 
-    // text_core unit tests
-    const text_core_test_module = b.createModule(.{
-        .root_source_file = b.path("src/text_core/text_core.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    text_core_test_module.addImport("i18n", i18n_module);
-    const text_core_tests = b.addTest(.{
-        .root_module = text_core_test_module,
-    });
-    const run_text_core_tests = b.addRunArtifact(text_core_tests);
-    const text_core_test_step = b.step("test-text-core", "Run text_core module tests");
-    text_core_test_step.dependOn(&run_text_core_tests.step);
+    const text_core_test_step = b.step("test-text-core", "Run text primitive, document storage and facade tests");
+    for ([_]*std.Build.Module{ text_packages.primitives, text_packages.piece_tree, text_core_module }) |module| {
+        text_core_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    }
 
     // text module test root. Tests without an addTest entry never run.
     // MUST point the root to font_catalog.zig, not text.zig: text.zig is a re-export, and Zig
@@ -1599,7 +1963,9 @@ pub fn build(b: *std.Build) void {
         module.addImport("zenit_style_values", windows_style_values);
         module.addImport("zenit_theme_provider", windows_default_theme);
     }
-    if (target.result.os.tag == .windows) addWasmGate(b, windows_ui);
+    wireUiPackages(b, windows_ui, windows_text_packages, export_windows_modules);
+    wireUiPackages(b, d12_ui, windows_text_packages, false);
+    if (target.result.os.tag == .windows) _ = addWasmGate(b, windows_ui.import_table.get("core").?);
     const example_theme_run = b.addRunArtifact(token_exe);
     example_theme_run.addArgs(&.{"generate"});
     example_theme_run.addFileArg(b.path("examples/theme.json"));
@@ -1616,12 +1982,14 @@ pub fn build(b: *std.Build) void {
     const emitter_tests_module = b.createModule(.{ .root_source_file = b.path("tests/tokens/emit_tests.zig"), .target = b.graph.host });
     emitter_tests_module.addImport("token_model", token_model);
     emitter_tests_module.addImport("token_emitter", token_emitter);
+    emitter_tests_module.addImport("token_resolver", token_resolver);
     test_tokens.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = emitter_tests_module })).step);
     const preset_tests = b.addTest(.{ .root_module = preset_fixture });
     test_tokens.dependOn(&b.addRunArtifact(preset_tests).step);
     const generated_tests_module = b.createModule(.{ .root_source_file = b.path("tests/tokens/provider_tests.zig"), .target = b.graph.host });
     generated_tests_module.addImport("zenit_style_values", token_values_host);
     generated_tests_module.addImport("preset_fixture", preset_fixture);
+    generated_tests_module.addImport("token_resolver", token_resolver);
     for ([_][]const u8{ "example", "edge", "empty", "default" }) |fixture| {
         const run = b.addRunArtifact(token_exe);
         run.addArg("generate");
@@ -1632,6 +2000,16 @@ pub fn build(b: *std.Build) void {
         generated.addImport("zenit_style_values", token_values_host);
         generated_tests_module.addImport(fixture, generated);
     }
+    // Application theme layers: default.json + an app overlay (new tokens, a new mode, an override).
+    const layered_theme_run = b.addRunArtifact(token_exe);
+    layered_theme_run.addArg("generate");
+    layered_theme_run.addFileArg(b.path("src/tokens/default.json"));
+    layered_theme_run.addFileArg(b.path("tests/tokens/app_overlay.json"));
+    layered_theme_run.addArg("--out");
+    const layered_theme_src = layered_theme_run.addOutputFileArg("theme.gen.zig");
+    const layered_theme_host = b.createModule(.{ .root_source_file = layered_theme_src, .target = b.graph.host });
+    layered_theme_host.addImport("zenit_style_values", token_values_host);
+    generated_tests_module.addImport("layered", layered_theme_host);
     test_tokens.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = generated_tests_module })).step);
     const token_type_error = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("tests/tokens/type_error.zig"), .target = b.graph.host }) });
     token_type_error.root_module.addImport("example", generated_tests_module.import_table.get("example").?);
@@ -1761,6 +2139,7 @@ pub fn build(b: *std.Build) void {
         });
         render_module.addImport("gpu", gpu_module);
         render_module.addImport("text", text_module);
+        render_module.addImport("text_primitives", text_packages.primitives);
         render_module.addImport("trace", trace_module);
         render_module.addImport("icon_ir", icon_ir_module);
         render_module.addImport("svg_safety", svg_safety_module);
@@ -1803,9 +2182,111 @@ pub fn build(b: *std.Build) void {
         // svg.rasterize, passes to system_sdk.
         ui_module.addImport("svg", svg_raster_module);
 
-        addWasmGate(b, ui_module);
+        wireUiPackages(b, ui_module, text_packages, true);
+        const core_module = ui_module.import_table.get("core").?;
+        const wasm_gate = addWasmGate(b, core_module);
+        {
+            const web_optimize: std.builtin.OptimizeMode = if (b.option(bool, "web-safe", "Build Web DOM host wasm with safety checks (ReleaseSafe)") orelse false) .ReleaseSafe else .ReleaseSmall;
+            const install_web_runtime = b.addInstallDirectory(.{ .source_dir = b.path("web/runtime"), .install_dir = .prefix, .install_subdir = "web/runtime" });
+            const install_web_atoms = b.addInstallFile(webAtomsCss(b, b, core_module, null), "web/runtime/zenit-atoms.css");
+            const demo = addWebWasm(b, ui_module, "web-dom-demo", "examples/web_dom/app.zig", web_optimize);
+            const gpu_demo = addWebWasm(b, ui_module, "web-gpu-demo", "examples/web_gpu/app.zig", web_optimize);
+            const core_demo = webCoreExecutable(b, b, core_module, "web-core-demo", b.path("examples/web_core/app.zig"), web_optimize);
+            const core_step = b.step("web-core-demo", "Build the core-only browser counter (DOM and Canvas)");
+            core_step.dependOn(&b.addInstallArtifact(core_demo, .{ .dest_dir = .{ .override = .{ .custom = "web/web_core" } } }).step);
+            core_step.dependOn(&b.addInstallFile(b.path("examples/web_core/index.html"), "web/web_core/index.html").step);
+            core_step.dependOn(&install_web_runtime.step);
+            core_step.dependOn(&install_web_atoms.step);
 
-        @import("tools/layout_css_conformance/build.zig").add(b, ui_module, twins.path("src/ui/core.zig"), addCoreTextBridge);
+            addCoreGraphCheck(b, wasm_gate, core_demo.root_module);
+            addWebGraphReport(b, wasm_gate, &.{ core_demo, demo, gpu_demo });
+            const wasm_sizes = b.addSystemCommand(&.{"node"});
+            wasm_sizes.addFileArg(b.path("scripts/measure_web_wasm.mjs"));
+            for ([_]*std.Build.Step.Compile{ core_demo, demo, gpu_demo }) |binary| wasm_sizes.addFileArg(binary.getEmittedBin());
+            wasm_gate.dependOn(&wasm_sizes.step);
+
+            for ([_]*std.Build.Step.Compile{ demo, gpu_demo, core_demo }) |web_demo| {
+                const check_demo_imports = b.addSystemCommand(&.{"node"});
+                check_demo_imports.addFileArg(b.path("scripts/check_web_dom_imports.mjs"));
+                check_demo_imports.addFileArg(web_demo.getEmittedBin());
+                wasm_gate.dependOn(&check_demo_imports.step);
+            }
+            const replay_contract = b.addSystemCommand(&.{"node"});
+            replay_contract.addFileArg(b.path("scripts/check_web_replay.test.mjs"));
+            wasm_gate.dependOn(&replay_contract.step);
+            const glass_reuse_contract = b.addSystemCommand(&.{"node"});
+            glass_reuse_contract.addFileArg(b.path("scripts/check_web_glass_reuse.test.mjs"));
+            wasm_gate.dependOn(&glass_reuse_contract.step);
+
+            const step = b.step("web-dom-demo", "Build the Web DOM host demo (wasm + JS runtime) into zig-out/web/web_dom");
+            step.dependOn(&b.addInstallArtifact(demo, .{ .dest_dir = .{ .override = .{ .custom = "web/web_dom" } } }).step);
+            step.dependOn(&install_web_runtime.step);
+            step.dependOn(&install_web_atoms.step);
+            step.dependOn(&b.addInstallFile(b.path("examples/web_dom/index.html"), "web/web_dom/index.html").step);
+            const demo_styles = b.createModule(.{ .root_source_file = b.path("examples/web_dom/styles.zig"), .target = target, .optimize = optimize });
+            demo_styles.addImport("ui", ui_module);
+            const demo_css = webCssImpl(b, b, ui_module, .{ .styles = demo_styles, .prefix = "S" }, null);
+            step.dependOn(&b.addInstallFile(demo_css, "web/web_dom/styles.css").step);
+
+            const gpu_step = b.step("web-gpu-demo", "Build the full-viewport Canvas demo into zig-out/web/web_gpu");
+            gpu_step.dependOn(&b.addInstallArtifact(gpu_demo, .{ .dest_dir = .{ .override = .{ .custom = "web/web_gpu" } } }).step);
+            gpu_step.dependOn(&b.addInstallFile(b.path("examples/web_gpu/index.html"), "web/web_gpu/index.html").step);
+            gpu_step.dependOn(&install_web_runtime.step);
+            gpu_step.dependOn(&install_web_atoms.step);
+
+            const replay_probe = b.addSystemCommand(&.{"node"});
+            replay_probe.addFileArg(b.path("scripts/check_web_replay.mjs"));
+            replay_probe.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "web" } });
+            replay_probe.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "web-replay" } });
+            replay_probe.step.dependOn(step);
+            replay_probe.step.dependOn(gpu_step);
+
+            const gpu_smoke = b.addSystemCommand(&.{"node"});
+            gpu_smoke.addFileArg(b.path("examples/web_gpu/e2e/smoke.mjs"));
+            gpu_smoke.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "web" } });
+            gpu_smoke.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "web-gpu-e2e" } });
+            gpu_smoke.step.dependOn(&replay_probe.step);
+
+            const dom_smoke = b.addSystemCommand(&.{"node"});
+            dom_smoke.addFileArg(b.path("examples/web_dom/e2e/smoke.mjs"));
+            dom_smoke.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "web" } });
+            dom_smoke.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "web-e2e" } });
+            dom_smoke.step.dependOn(&gpu_smoke.step);
+            const core_smoke = b.addSystemCommand(&.{"node"});
+            core_smoke.addFileArg(b.path("examples/web_core/e2e/smoke.mjs"));
+            core_smoke.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "web" } });
+            core_smoke.addFileArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "web-core-e2e" } });
+            core_smoke.step.dependOn(core_step);
+            b.step("test-web-core", "Verify the core-only DOM and Canvas demo in Chrome").dependOn(&core_smoke.step);
+            const browser_smoke = b.step("test-web-gpu", "Verify Web DOM and Canvas replay, pixels, and input in Chrome");
+            browser_smoke.dependOn(&dom_smoke.step);
+            browser_smoke.dependOn(&core_smoke.step);
+
+            // Storybook in the browser: same mountUI/stories as native (examples/storybook/web_main.zig).
+            const sb_target = webTarget(b);
+            const sb_ui = webUiModule(b, ui_module, sb_target, web_optimize);
+            const sb_root = b.createModule(.{ .root_source_file = b.path("examples/storybook/web_main.zig"), .target = sb_target, .optimize = web_optimize });
+            sb_root.addImport("ui", sb_ui);
+            const sb_app = b.createModule(.{ .root_source_file = b.path("src/web_app/app.zig"), .target = sb_target, .optimize = web_optimize });
+            sb_app.addImport("ui", sb_ui);
+            if (sb_ui.import_table.get("system_sdk")) |sdk| sb_app.addImport("system_sdk", sdk);
+            sb_root.addImport("zenit_app", sb_app);
+            sb_root.addOptions("storybook_options", storybook_options);
+            if (sb_ui.import_table.get("zenit_environment")) |env| sb_root.addImport("zenit_environment", env);
+            const sb = webExecutable(b, "storybook", sb_root);
+            const sb_step = b.step("web-storybook", "Build the zenit Storybook for the Web DOM host into zig-out/web/storybook");
+            sb_step.dependOn(&b.addInstallArtifact(sb, .{ .dest_dir = .{ .override = .{ .custom = "web/storybook" } } }).step);
+            sb_step.dependOn(&install_web_runtime.step);
+            sb_step.dependOn(&install_web_atoms.step);
+            sb_step.dependOn(&b.addInstallFile(b.path("examples/storybook/web_index.html"), "web/storybook/index.html").step);
+            const sb_nav = b.addSystemCommand(&.{"node"});
+            sb_nav.addFileArg(b.path("e2e/web-storybook-nav.smoke.mjs"));
+            sb_nav.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "web" } });
+            sb_nav.step.dependOn(sb_step);
+            b.step("test-web-storybook", "Mount every story of the Web Storybook in Chrome; fail on a page error or a deep wasm stack").dependOn(&sb_nav.step);
+        }
+
+        @import("tools/layout_css_conformance/build.zig").add(b, core_module, addCoreTextBridge);
 
         // .yss schema (properties / enum values / default theme tokens) generated
         // from ui style type reflection and committed. Shared with .yss compiler
@@ -1827,8 +2308,24 @@ pub fn build(b: *std.Build) void {
         check_yss_schema_run.has_side_effects = true;
         b.step("check-yss-schema", "Fail when src/yix/style_schema_generated.zig is stale relative to the ui style types").dependOn(&check_yss_schema_run.step);
 
-        const example_ui = cloneModule(b, ui_module);
+        const example_ui = cloneUi(b, ui_module);
         wireThemeProvider(example_ui, example_theme);
+        // Application theme layers, consumed: a ui wired to default.json + tests/tokens/app_overlay.json,
+        // a .yss recipe that names the overlay's tokens (compiled by the yix CLI into the cache; the
+        // fixture is `.yss.in` so repository-wide .yss gates, which use the default theme, skip it).
+        const layered_theme = b.createModule(.{ .root_source_file = layered_theme_src, .target = target, .optimize = optimize });
+        const layered_ui = cloneUi(b, ui_module);
+        wireThemeProvider(layered_ui, layered_theme);
+        const layer_probe_yss = b.addWriteFiles().addCopyFile(b.path("tests/tokens/layer_probe.yss.in"), "layer_probe.yss");
+        const layer_probe_run = b.addRunArtifact(yix_exe);
+        layer_probe_run.addFileArg(layer_probe_yss);
+        const layer_probe = b.createModule(.{ .root_source_file = layer_probe_run.addOutputFileArg("layer_probe.zig"), .target = target, .optimize = optimize });
+        layer_probe.addImport("ui", layered_ui);
+        const layer_ui_tests = b.addTest(.{ .name = "theme-layer-ui", .root_module = b.createModule(.{ .root_source_file = b.path("tests/tokens/layer_ui_tests.zig"), .target = target, .optimize = optimize }) });
+        layer_ui_tests.root_module.addImport("ui", layered_ui);
+        layer_ui_tests.root_module.addImport("layer_probe", layer_probe);
+        addCoreTextBridge(b, layer_ui_tests);
+        test_tokens.dependOn(&b.addRunArtifact(layer_ui_tests).step);
         // LP2 has a separate dev graph so ordinary release tests still prove erasure.
         const lp2_options = b.addOptions();
         lp2_options.addOption(bool, "dev_preview", true);
@@ -1837,45 +2334,14 @@ pub fn build(b: *std.Build) void {
         lp2_options.addOption(bool, "engine_diagnostics", false);
         lp2_options.addOption(u16, "e2e_port", e2e_port);
         lp2_options.addOption([]const u8, "gpu_backend", gpu_backend);
-        const lp2_ui = cloneModule(b, example_ui);
+        const lp2_graph = previewTestUi(b, example_ui, text_packages);
+        const lp2_ui = lp2_graph.root;
         lp2_ui.addImport("build_options", lp2_options.createModule());
+        copyImports(lp2_graph.facade, lp2_ui, &.{"build_options"});
         lp2_ui.addImport("zenit_yss_compiler", runtime_yss);
         lp2_ui.addImport("zenit_token_resolver", runtime_tokens);
         lp2_ui.addImport("zenit_token_model", runtime_token_model);
-        const lp2_sources = [_][]const u8{
-            "examples/console_probe/styles.yss",
-            "examples/devtools_probe/styles.yss",
-            "examples/hello_button/styles.yss",
-            "examples/multi_window/styles.yss",
-            "examples/storybook/controls/styles.yss",
-            "examples/storybook/corner_clip/styles.yss",
-            "examples/text_input/styles.yss",
-            "examples/virtual_list_perf/styles.yss",
-            "examples/yix_counter/styles.yss",
-            "src/ui/components/alert/styles.yss",
-            "src/ui/components/badge/styles.yss",
-            "src/ui/components/breadcrumb/styles.yss",
-            "src/ui/components/button/styles.yss",
-            "src/ui/components/card/styles.yss",
-            "src/ui/components/checkbox/styles.yss",
-            "src/ui/components/chip/styles.yss",
-            "src/ui/components/control_shell/styles.yss",
-            "src/ui/components/divider/styles.yss",
-            "src/ui/components/menu/styles.yss",
-            "src/ui/components/modal/styles.yss",
-            "src/ui/components/progress/styles.yss",
-            "src/ui/components/skeleton/styles.yss",
-            "src/ui/components/spinner/styles.yss",
-            "src/ui/components/stack/styles.yss",
-            "src/ui/components/steps/styles.yss",
-            "src/ui/components/tag/styles.yss",
-            "src/ui/components/timeline/styles.yss",
-            "tests/yix/doc_chip.yss",
-            "tests/yix/params.yss",
-            "tests/yix/review_style.yss",
-            "tests/yix/states.yss",
-            "tests/yix/tokens_probe.yss",
-        };
+        const lp2_sources = @import("tools/style_reload_sources.zig").sources;
         // Repository fixtures belong to the test adapter, never UI's import surface.
         const lp2_fixtures = b.createModule(.{ .root_source_file = b.path("tools/style_reload_fixtures.zig"), .target = target, .optimize = optimize });
         lp2_ui.addImport("lp2_fixtures", lp2_fixtures);
@@ -1884,7 +2350,7 @@ pub fn build(b: *std.Build) void {
             const parent = std.fs.path.dirname(path).?;
             const twin = b.fmt("{s}/_{s}.zig", .{ parent, std.fs.path.basename(path) });
             const fixture = b.createModule(.{ .root_source_file = twins.path(twin), .target = target, .optimize = optimize });
-            fixture.addImport("ui", lp2_ui);
+            fixture.addImport("ui", lp2_graph.facade);
             lp2_fixtures.addImport(b.fmt("lp2_fixture_{d}", .{i}), fixture);
             const source_options = b.addOptions();
             const bytes = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, path }), b.allocator, .limited(8 * 1024 * 1024)) catch @panic("read LP2 fixture");
@@ -1910,13 +2376,15 @@ pub fn build(b: *std.Build) void {
         lp4_options.addOption(bool, "lp4_gate", true);
         lp4_options.addOption(bool, "test_mode", false);
         lp4_options.addOption(bool, "engine_diagnostics", false);
-        const lp4_ui = cloneModule(b, example_ui);
+        const lp4_graph = previewTestUi(b, example_ui, text_packages);
+        const lp4_ui = lp4_graph.root;
         lp4_ui.addImport("zenit_yss_compiler", runtime_yss);
         lp4_ui.addImport("zenit_token_resolver", runtime_tokens);
         lp4_ui.addImport("zenit_token_model", runtime_token_model);
         lp4_ui.addImport("build_options", lp4_options.createModule());
+        copyImports(lp4_graph.facade, lp4_ui, &.{"build_options"});
         const lp4_fixture = b.createModule(.{ .root_source_file = twins.path("examples/template_probe/fixture.zig"), .target = target, .optimize = optimize });
-        lp4_fixture.addImport("ui", lp4_ui);
+        lp4_fixture.addImport("ui", lp4_graph.facade);
         lp4_ui.addImport("lp4_fixture", lp4_fixture);
         const lp4_tests = b.addTest(.{ .name = "template-reload-gate", .root_module = lp4_ui, .filters = &.{"LP4"} });
         addCoreTextBridge(b, lp4_tests);
@@ -1934,6 +2402,18 @@ pub fn build(b: *std.Build) void {
         lp4_launcher.setCwd(b.path("."));
         lp4_launcher.has_side_effects = true;
         lp4_step.dependOn(&lp4_launcher.step);
+        const hit_translation_bench_root = b.createModule(.{ .root_source_file = b.path("tools/hit_translation_bench.zig"), .target = target, .optimize = optimize });
+        hit_translation_bench_root.addImport("ui", ui_module);
+        const hit_translation_bench = b.addExecutable(.{ .name = "hit-translation-bench", .root_module = hit_translation_bench_root });
+        addCoreTextBridge(b, hit_translation_bench);
+        b.step("hit-translation-bench", "Build headless S4 hit-index translate benchmark (use -Doptimize=ReleaseFast)").dependOn(&b.addInstallArtifact(hit_translation_bench, .{}).step);
+        inline for (.{ .{ "s4-frame-bench", "tools/s4_frame_bench.zig" }, .{ "s1-list-bench", "tools/s1_list_bench.zig" } }) |bench| {
+            const bench_root = b.createModule(.{ .root_source_file = b.path(bench[1]), .target = target, .optimize = optimize });
+            bench_root.addImport("ui", ui_module);
+            const bench_exe = b.addExecutable(.{ .name = bench[0], .root_module = bench_root });
+            addCoreTextBridge(b, bench_exe);
+            b.step(bench[0], "Headless frame benchmark (use -Doptimize=ReleaseFast)").dependOn(&b.addInstallArtifact(bench_exe, .{}).step);
+        }
         const yix_counter_module = b.createModule(.{ .root_source_file = twins.path("examples/yix_counter/_counter.yix.zig"), .target = target, .optimize = optimize });
         yix_counter_module.addImport("ui", example_ui);
         const yix_runtime_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = twins.path("tests/yix/runtime_tests.zig"), .target = target, .optimize = optimize }) });
@@ -1941,6 +2421,30 @@ pub fn build(b: *std.Build) void {
         // Example yix_counter outside test dir (uses named module); sibling
         // stories import twins directly.
         yix_runtime_tests.root_module.addImport("yix_counter", yix_counter_module);
+        const yix_recipe_dims_module = b.createModule(.{ .root_source_file = twins.path("tests/yix_runtime/_recipe_dims.yix.zig"), .target = target, .optimize = optimize });
+        yix_recipe_dims_module.addImport("ui", example_ui);
+        yix_runtime_tests.root_module.addImport("yix_recipe_dims", yix_recipe_dims_module);
+        const yix_popups_module = b.createModule(.{ .root_source_file = twins.path("tests/yix_runtime/_popups.yix.zig"), .target = target, .optimize = optimize });
+        yix_popups_module.addImport("ui", example_ui);
+        yix_runtime_tests.root_module.addImport("yix_popups", yix_popups_module);
+        const yix_looks_module = b.createModule(.{ .root_source_file = twins.path("tests/yix_runtime/_looks.yix.zig"), .target = target, .optimize = optimize });
+        yix_looks_module.addImport("ui", example_ui);
+        yix_runtime_tests.root_module.addImport("yix_looks", yix_looks_module);
+        const yix_subtree_order_module = b.createModule(.{ .root_source_file = twins.path("tests/yix_runtime/_subtree_order.yix.zig"), .target = target, .optimize = optimize });
+        yix_subtree_order_module.addImport("ui", example_ui);
+        yix_runtime_tests.root_module.addImport("yix_subtree_order", yix_subtree_order_module);
+        const yix_parts_exprs_module = b.createModule(.{ .root_source_file = twins.path("tests/yix_runtime/_parts_exprs.yix.zig"), .target = target, .optimize = optimize });
+        yix_parts_exprs_module.addImport("ui", example_ui);
+        yix_runtime_tests.root_module.addImport("yix_parts_exprs", yix_parts_exprs_module);
+        const yix_builder_values_module = b.createModule(.{ .root_source_file = twins.path("tests/yix_runtime/_builder_values.yix.zig"), .target = target, .optimize = optimize });
+        yix_builder_values_module.addImport("ui", example_ui);
+        yix_runtime_tests.root_module.addImport("yix_builder_values", yix_builder_values_module);
+        const yix_chrome_module = b.createModule(.{ .root_source_file = twins.path("tests/yix_runtime/_chrome.yix.zig"), .target = target, .optimize = optimize });
+        yix_chrome_module.addImport("ui", example_ui);
+        yix_runtime_tests.root_module.addImport("yix_chrome", yix_chrome_module);
+        const yix_focus_within_module = b.createModule(.{ .root_source_file = twins.path("tests/yix_runtime/_focus_within.yix.zig"), .target = target, .optimize = optimize });
+        yix_focus_within_module.addImport("ui", example_ui);
+        yix_runtime_tests.root_module.addImport("yix_focus_within", yix_focus_within_module);
         addCoreTextBridge(b, yix_runtime_tests);
         const run_yix_runtime_tests = b.addRunArtifact(yix_runtime_tests);
         test_yix_step.dependOn(&run_yix_runtime_tests.step);
@@ -1977,8 +2481,10 @@ pub fn build(b: *std.Build) void {
             lp3_options.addOption(bool, "engine_diagnostics", false);
             lp3_options.addOption(u16, "e2e_port", e2e_port);
             lp3_options.addOption([]const u8, "gpu_backend", gpu_backend);
-            const lp3_ui = cloneModule(b, example_ui);
+            const lp3_graph = previewTestUi(b, example_ui, text_packages);
+            const lp3_ui = lp3_graph.root;
             lp3_ui.addImport("build_options", lp3_options.createModule());
+            copyImports(lp3_graph.facade, lp3_ui, &.{"build_options"});
             if (lp3_preview) {
                 lp3_ui.addImport("zenit_yss_compiler", runtime_yss);
                 lp3_ui.addImport("zenit_token_resolver", runtime_tokens);
@@ -2007,7 +2513,7 @@ pub fn build(b: *std.Build) void {
                     break :blk adapter.addOutputFileArg("lp3_lsp_fixture.zig");
                 } else twins.path(source);
                 const fixture = b.createModule(.{ .root_source_file = fixture_source, .target = target, .optimize = optimize });
-                fixture.addImport("ui", lp3_ui);
+                fixture.addImport("ui", lp3_graph.facade);
                 lp3_fixtures.addImport(b.fmt("lp3_fixture_{d}", .{index}), fixture);
             }
             const lp3_tests = b.addTest(.{ .name = if (lp3_preview) "template-equivalence-preview" else "template-equivalence-release", .root_module = lp3_ui, .filters = &.{"LP3 template"} });
@@ -2074,6 +2580,19 @@ pub fn build(b: *std.Build) void {
             .{ "text_child_reactive_label", "Yix: this component takes its text as the `label` parameter, which needs static text; use label={source} for reactive text" },
             .{ "event_prop_literal", "Yix: .on_click of this component is an event; give it a statement such as `{save()}` or `{n += 1}`, not a literal value" },
             .{ "value_prop_statement", "Yix: .block of this component takes a value, not an event; pass a value expression (statements like `x = 1` or `save()` only go to Handler parameters)" },
+            .{ "button_children", "has no children slot; pass its content through its parameters (W.Button: label / iconAsset), or use a slotted component (W.Pressable: a look-less clickable row whose children are its content)" },
+            .{ "props_source_to_value", "Props.count: the field is a plain i32 but receives a reactive source reactive.source.Source(i32) (a Yix attribute that reads a parameter or row variable); declare it ui.Source(i32) and read it with .peek() at mount or .get() in an effect" },
+            .{ "props_plain_source_mismatch", "InputProps.width: this prop is a plain ?f32 (read once when the widget is built), but got a source of []const u8 (reactive.source.Source([]const u8))" },
+            .{ "props_handler_to_value", ".on_pick: an event handler (Yix onX={…}) was passed, but the field is bool; declare it ?ui.Handler(T) (or ui.Handler(T) when required)" },
+            .{ "props_camel_field", "has no field .field_id (it has .fieldId): a Yix attribute `fieldId` arrives as the snake_case field .field_id; name the Props field .field_id" },
+            .{ "parts_source_not_string", "ui.view .parts.inner: expected a source of []const u8, got reactive.source.Source(i32)" },
+            .{ "parts_test_id_not_string", "ui.view .test_id: expected a string or a source of []const u8, got reactive.source.Source(i32)" },
+            .{ "parts_unexposed_part", "ui.view .parts.internal_only: parts_unexposed_part.Panel.Result does not expose public part .internal_only" },
+            .{ "parts_disallowed_prop", "ui.view .parts.close_button: property .on_click is not permitted on part .close_button of modal.mod.ModalResult" },
+            .{ "scroll_offset_not_f32", "ScrollAreaProps.scroll_y: expected a source of f32, got reactive.source.Source([]const u8) (value type []const u8)" },
+            .{ "interp_reactive_field", "Yix {…}: the interpolated value is a reactive source (*reactive.signal.Signal([]const u8)), e.g. a signal field read through a parameter ({vm.title}); write {vm.title.get()} (tracked) or use a selector function" },
+            .{ "look_transition", "declares a transition, which a look does not carry; put the transition in a style on the element (W.Button style=…)" },
+            .{ "look_conditional_style", "ui.view.Look: a ConditionalStyle is too large to carry as a look; give the per-state values through the component's concrete style parameters (W.Button: baseStyle / hoverStyle / pressedStyle), or write the look as a YSS style or recipe" },
         };
         inline for (css_error_cases) |c| {
             const negative = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("tests/css_errors/" ++ c[0] ++ ".zig"), .target = target, .optimize = optimize }) });
@@ -2128,6 +2647,12 @@ pub fn build(b: *std.Build) void {
         // SEPARATE root module required: addCSourceFile/linkFramework forward to the root;
         // reusing render_module injects the bridge .m twice into storybook etc.
         // (duplicate symbol error).
+        const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");
+        const test_filters = if (test_filter) |f| b.dupeStrings(&.{f}) else &.{};
+        // The largest suites run as this many parallel shards (addShardedTestRuns).
+        // Shard count changes only wall time: every test runs once either way.
+        const test_shards = b.option(u32, "test-shards", "Parallel shards for the largest test suites (default 8; 1 = one process per suite)") orelse 8;
+        if (test_shards == 0) std.debug.panic("-Dtest-shards must be at least 1", .{});
         const render_test_module = b.createModule(.{
             .root_source_file = b.path("src/render/render.zig"),
             .target = target,
@@ -2135,12 +2660,13 @@ pub fn build(b: *std.Build) void {
         });
         render_test_module.addImport("gpu", gpu_module);
         render_test_module.addImport("text", text_module);
+        render_test_module.addImport("text_primitives", text_packages.primitives);
         render_test_module.addImport("trace", trace_module);
         render_test_module.addImport("icon_ir", icon_ir_module);
         render_test_module.addImport("svg_safety", svg_safety_module);
         // svg module dependency same as render_module (icon_renderer imports svg)
         render_test_module.addImport("svg", svg_raster_module);
-        const render_tests = b.addTest(.{ .root_module = render_test_module });
+        const render_tests = b.addTest(.{ .root_module = render_test_module, .filters = test_filters });
         addCoreTextBridge(b, render_tests);
         render_tests.root_module.addCSourceFile(.{
             .file = b.path("native/macos/metal_bridge.m"),
@@ -2167,7 +2693,7 @@ pub fn build(b: *std.Build) void {
         const run_frame_damage_fast_tests = b.addRunArtifact(frame_damage_fast_tests);
         const frame_damage_fast_step = b.step("test-frame-damage-fast", "Run device-free frame damage regressions in production mode");
         frame_damage_fast_step.dependOn(&run_frame_damage_fast_tests.step);
-        render_test_step.dependOn(frame_damage_fast_step);
+        if (test_filter == null) render_test_step.dependOn(frame_damage_fast_step);
 
         const lcd_validation = b.addExecutable(.{
             .name = "zenit-text-dual-source-validation",
@@ -2176,7 +2702,7 @@ pub fn build(b: *std.Build) void {
         lcd_validation.root_module.addCSourceFile(.{ .file = b.path("tools/windows_dual_source_validation_test.cpp"), .flags = &.{ "-std=c++17", "-DZENIT_TEST_ZIG_ENTRY=1" } });
         const run_lcd_validation = b.addRunArtifact(lcd_validation);
         b.step("test-text-dual-source", "Validate LCD secondary shader signatures on the host").dependOn(&run_lcd_validation.step);
-        render_test_step.dependOn(&run_lcd_validation.step);
+        if (test_filter == null) render_test_step.dependOn(&run_lcd_validation.step);
 
         // Live-device Metal integration tests are a separate infrastructure
         // contract. They must never be hidden as SkipZigTest/no-op cases inside
@@ -2211,6 +2737,7 @@ pub fn build(b: *std.Build) void {
         });
         metal_integration_module.addImport("gpu", gpu_module);
         metal_integration_module.addImport("text", text_module);
+        metal_integration_module.addImport("text_primitives", text_packages.primitives);
         metal_integration_module.addImport("trace", trace_module);
         // text_ink_tests drive the encoder's own text arm (command_encoder.zig).
         metal_integration_module.addImport("icon_ir", icon_ir_module);
@@ -2219,6 +2746,7 @@ pub fn build(b: *std.Build) void {
         const metal_integration_tests = b.addTest(.{
             .name = "metal-integration-tests",
             .root_module = metal_integration_module,
+            .filters = test_filters,
         });
         addCoreTextBridge(b, metal_integration_tests);
         metal_integration_tests.root_module.addCSourceFile(.{
@@ -2243,6 +2771,20 @@ pub fn build(b: *std.Build) void {
         run_metal_integration_tests.step.dependOn(&run_metal_preflight.step);
         const metal_integration_step = b.step("test-metal", "Run tests that require a live Metal device");
         metal_integration_step.dependOn(&run_metal_integration_tests.step);
+        const caret_patch_native = b.addExecutable(.{
+            .name = "caret-patch-native-test",
+            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+        });
+        caret_patch_native.root_module.addCSourceFile(.{
+            .file = b.path("native/macos/tests/caret_patch_test.m"),
+            .flags = b.dupeStrings(&.{ "-fobjc-arc", "-UNDEBUG" }),
+        });
+        for ([_][]const u8{ "AppKit", "QuartzCore", "Metal", "IOSurface", "ImageIO" }) |framework| {
+            caret_patch_native.root_module.linkFramework(framework, .{});
+        }
+        const caret_patch_native_step = b.step("test-caret-patch-native", "Verify Metal caret patch textures, compositing and layer lifecycle");
+        caret_patch_native_step.dependOn(&b.addRunArtifact(caret_patch_native).step);
+        if (test_filter == null) metal_integration_step.dependOn(caret_patch_native_step);
 
         const lc3_story_module = b.createModule(.{
             .root_source_file = b.path("examples/storybook/lc3_layout_tests.zig"),
@@ -2263,7 +2805,7 @@ pub fn build(b: *std.Build) void {
 
         // UI tests (with system_sdk + text_core + trace + icon_ir)
         const ui_test_module = b.createModule(.{
-            .root_source_file = twins.path("src/ui/ui.zig"),
+            .root_source_file = twins.path("src/ui/ui_test_root.zig"),
             .target = target,
             .optimize = optimize,
         });
@@ -2280,25 +2822,54 @@ pub fn build(b: *std.Build) void {
         ui_test_module.addImport("zenit_style_values", style_values_module);
         ui_test_module.addImport("zenit_theme_provider", default_theme);
         ui_test_module.addImport("text_core", text_core_module);
+        wireUiIntegrationTests(b, ui_test_module, text_packages);
         ui_test_module.addImport("trace", trace_module);
         ui_test_module.addImport("i18n", i18n_module);
         ui_test_module.addImport("platform", platform_module);
         ui_test_module.addImport("text", text_module); // v0.5 §5 GlyphRun pipeline
         ui_test_module.addImport("svg_safety", svg_safety_module);
+        ui_test_module.addImport("svg", svg_raster_module);
         // zig build test-ui -Dtest-filter=<substring> runs only matching tests;
-        // full run ~10 min. Omit for all tests.
-        const ui_test_filter = b.option([]const u8, "test-filter", "Only run test-ui/test-ui-core tests whose name contains this substring");
+        // Omit for all tests.
         const ui_tests = b.addTest(.{
+            .name = "ui-tests",
             .root_module = ui_test_module,
-            .filters = if (ui_test_filter) |f| b.dupeStrings(&.{f}) else &.{},
+            .filters = test_filters,
+            .test_runner = shardedTestRunner(b),
         });
         // v0.5 §5: cx.shapeText calls TextShaper -> CoreText bridge; test
         // target links.
         addCoreTextBridge(b, ui_tests);
         useDarwinUnwindTables(ui_tests);
-        const run_ui_tests = b.addRunArtifact(ui_tests);
+        const run_ui_tests = addShardedTestRuns(b, ui_tests, test_shards);
         const ui_test_step = b.step("test-ui", "Run UI system tests");
-        ui_test_step.dependOn(&run_ui_tests.step);
+        run_ui_tests.addTo(ui_test_step);
+        const locator_tests = b.addTest(.{
+            .root_module = cloneModule(b, ui_test_module),
+            .filters = &.{ "devtools locator", "inspector label", "pick_completed_seq" },
+        });
+        wireUiIntegrationTests(b, locator_tests.root_module, text_packages);
+        addCoreTextBridge(b, locator_tests);
+        const locator_gate = b.step("test-devtools-locator", "Verify DevTools locator input, source navigation and overlay");
+        locator_gate.dependOn(&b.addRunArtifact(locator_tests).step);
+        const facade_defaults = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/devtools_defaults.zig"),
+            .target = target,
+            .optimize = optimize,
+        }) });
+        facade_defaults.root_module.addImport("ui", ui_module);
+        facade_defaults.root_module.addImport("core", core_module);
+        addCoreTextBridge(b, facade_defaults);
+        locator_gate.dependOn(&b.addRunArtifact(facade_defaults).step);
+        // The shared `trace` module (work counters) has no
+        // host of its own; its tests run with the UI suite that counts through it (test-ui and
+        // test-headless).
+        const trace_tests = b.addTest(.{
+            .root_module = trace_module,
+            .filters = test_filters,
+        });
+        const run_trace_tests = b.addRunArtifact(trace_tests);
+        ui_test_step.dependOn(&run_trace_tests.step);
 
         // ui_core integration tests (src/ui/core/tests.zig), cx-mount tests.
         // Separate test target: root = src/ui/tests_root.zig (imports core/tests.zig); tests.zig
@@ -2322,6 +2893,7 @@ pub fn build(b: *std.Build) void {
         ui_core_tests_root.addImport("zenit_style_values", style_values_module);
         ui_core_tests_root.addImport("zenit_theme_provider", default_theme);
         ui_core_tests_root.addImport("text_core", text_core_module);
+        wireUiIntegrationTests(b, ui_core_tests_root, text_packages);
         ui_core_tests_root.addImport("trace", trace_module);
         ui_core_tests_root.addImport("i18n", i18n_module);
         ui_core_tests_root.addImport("platform", platform_module);
@@ -2329,15 +2901,40 @@ pub fn build(b: *std.Build) void {
         ui_core_tests_root.addImport("svg_safety", svg_safety_module);
         ui_core_tests_root.addImport("svg", svg_raster_module); // core.zig (via tests.zig) needs
         const ui_core_tests = b.addTest(.{
+            .name = "ui-core-tests",
             .root_module = ui_core_tests_root,
-            .filters = if (ui_test_filter) |f| b.dupeStrings(&.{f}) else &.{},
+            .filters = test_filters,
+            .test_runner = shardedTestRunner(b),
         });
         // v0.5 §5: cx.shapeText calls TextShaper -> CoreText bridge; test
         // target links.
         addCoreTextBridge(b, ui_core_tests);
-        const run_ui_core_tests = b.addRunArtifact(ui_core_tests);
+        // Without synchronous tables every DebugAllocator stack trace interprets DWARF CFI:
+        // this suite's allocation-heavy tests ran about 4x slower than the same tests in test-ui.
+        useDarwinUnwindTables(ui_core_tests);
+        const run_ui_core_tests = addShardedTestRuns(b, ui_core_tests, test_shards);
         const ui_core_tests_step = b.step("test-ui-core", "Run ui_core integration tests (src/ui/core/tests.zig)");
-        ui_core_tests_step.dependOn(&run_ui_core_tests.step);
+        run_ui_core_tests.addTo(ui_core_tests_step);
+
+        // test-headless runs both UI roots as one binary. ui_test_root.zig (test-ui) and
+        // tests_root.zig (test-ui-core) share their sources and build configuration (the
+        // same imports, options and target), and about 3000 tests are reachable from both:
+        // as two binaries they compiled and ran twice. The union runs every test of either
+        // root once, under the same names; test-ui and test-ui-core still build their root
+        // alone (for -Dtest-filter).
+        const ui_suite_root = cloneModule(b, ui_test_module);
+        ui_suite_root.root_source_file = twins.path("src/ui/ui_suite_tests_root.zig");
+        wireUiIntegrationTests(b, ui_suite_root, text_packages);
+        const ui_suite_tests = b.addTest(.{
+            .name = "ui-suite-tests",
+            .root_module = ui_suite_root,
+            .filters = test_filters,
+            .test_runner = shardedTestRunner(b),
+        });
+        addCoreTextBridge(b, ui_suite_tests);
+        useDarwinUnwindTables(ui_suite_tests);
+        const run_ui_suite_tests = addShardedTestRuns(b, ui_suite_tests, test_shards);
+        run_ui_suite_tests.addTo(b.step("test-ui-suite", "Run the test-ui and test-ui-core roots as one suite, each test once (part of test-headless)"));
 
         // OOM transaction campaign is a named gate instead of an accidental
         // side effect of the broad suite. Each target enumerates allocator
@@ -2356,7 +2953,7 @@ pub fn build(b: *std.Build) void {
         const run_allocation_reactive = b.addRunArtifact(allocation_reactive_tests);
 
         const allocation_ui_module = b.createModule(.{
-            .root_source_file = twins.path("src/ui/ui.zig"),
+            .root_source_file = twins.path("src/ui/ui_test_root.zig"),
             .target = target,
             .optimize = optimize,
         });
@@ -2373,11 +2970,13 @@ pub fn build(b: *std.Build) void {
         allocation_ui_module.addImport("zenit_style_values", style_values_module);
         allocation_ui_module.addImport("zenit_theme_provider", default_theme);
         allocation_ui_module.addImport("text_core", text_core_module);
+        wireUiIntegrationTests(b, allocation_ui_module, text_packages);
         allocation_ui_module.addImport("trace", trace_module);
         allocation_ui_module.addImport("i18n", i18n_module);
         allocation_ui_module.addImport("platform", platform_module);
         allocation_ui_module.addImport("text", text_module);
         allocation_ui_module.addImport("svg_safety", svg_safety_module);
+        allocation_ui_module.addImport("svg", svg_raster_module);
         const allocation_ui_tests = b.addTest(.{
             .name = "allocation-campaign-ui",
             .root_module = allocation_ui_module,
@@ -2404,11 +3003,13 @@ pub fn build(b: *std.Build) void {
         allocation_core_module.addImport("zenit_style_values", style_values_module);
         allocation_core_module.addImport("zenit_theme_provider", default_theme);
         allocation_core_module.addImport("text_core", text_core_module);
+        wireUiIntegrationTests(b, allocation_core_module, text_packages);
         allocation_core_module.addImport("trace", trace_module);
         allocation_core_module.addImport("i18n", i18n_module);
         allocation_core_module.addImport("platform", platform_module);
         allocation_core_module.addImport("text", text_module);
         allocation_core_module.addImport("svg_safety", svg_safety_module);
+        allocation_core_module.addImport("svg", svg_raster_module);
         const allocation_core_tests = b.addTest(.{
             .name = "allocation-campaign-core",
             .root_module = allocation_core_module,
@@ -2458,7 +3059,8 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }) });
-        window_lifecycle_test_step.dependOn(&b.addRunArtifact(owned_window_tests).step);
+        const run_owned_window_tests = b.addRunArtifact(owned_window_tests);
+        window_lifecycle_test_step.dependOn(&run_owned_window_tests.step);
 
         // Process-level text hook stack (multi-app: closing window doesn't
         // tear down other apps' measure hooks). runtime.zig pulls Metal/ObjC
@@ -2545,7 +3147,8 @@ pub fn build(b: *std.Build) void {
 
         const dev_tests_module = b.createModule(.{ .root_source_file = b.path("src/zenit_app/dev_control/tests.zig"), .target = target, .optimize = optimize, .link_libc = true });
         dev_tests_module.addImport("build_options", build_options_module);
-        const dev_tests = b.addRunArtifact(b.addTest(.{ .root_module = dev_tests_module }));
+        const dev_tests_exe = b.addTest(.{ .root_module = dev_tests_module });
+        const dev_tests = b.addRunArtifact(dev_tests_exe);
         const dev_test_step = b.step("test-dev-control", "Run preview snapshot, session and deadline tests");
         dev_test_step.dependOn(&dev_tests.step);
 
@@ -2569,9 +3172,29 @@ pub fn build(b: *std.Build) void {
         // (build-time code used only by build.zig), zenit_app module root
         // refAllDecls (no test target rooted it before).
         const info_plist_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/system_sdk/bundle/info_plist.zig"), .target = b.graph.host }) }));
-        const app_tests_exe = b.addTest(.{ .root_module = cloneModule(b, app_module) });
+        // -Dtest-filter applies here too: CI runs the dev-preview lifecycle cases by name,
+        // which the default headless graph builds with
+        // dev-preview off.
+        const app_tests_exe = b.addTest(.{
+            .root_module = cloneModule(b, app_module),
+            .filters = test_filters,
+        });
         addMacOSNativeLibs(b, app_tests_exe);
         const app_tests = b.addRunArtifact(app_tests_exe);
+        const point_root = pointLayerProbeRoot(b, target, optimize, gpu_backend, gpu_module, app_module);
+        if (target.result.os.tag == .linux) {
+            point_root.addImport("platform", platform_module);
+            const point_probe = b.addExecutable(.{ .name = "zenit-linux-point-layer-probe", .root_module = point_root });
+            addLinuxNativeLibs(b, point_probe);
+            b.step("linux-point-layer-probe", "Build the point layer pixel cases (run on the target; OpenGL needs a Wayland session)")
+                .dependOn(&b.addInstallArtifact(point_probe, .{}).step);
+        } else {
+            const point_tests = b.addTest(.{ .root_module = point_root });
+            addMacOSNativeLibs(b, point_tests);
+            b.step("test-point-layer", "Run the point_cloud example's pixel and unit tests")
+                .dependOn(&b.addRunArtifact(point_tests).step);
+        }
+
         const app_test_step = b.step("test-app", "Run zenit_app module tests and the bundle Info.plist tests");
         app_test_step.dependOn(&info_plist_tests.step);
         app_test_step.dependOn(&app_tests.step);
@@ -2581,40 +3204,65 @@ pub fn build(b: *std.Build) void {
         const support_step = b.step("test-support", "Run portable environment, clock, reflection, SVG safety and corner-radius tests");
         // Named-module references, even inside a root test, do not collect the
         // referenced module's tests. Each support file must be an actual test root.
-        for ([_][]const u8{ "src/environment.zig", "src/time.zig", "src/reflection.zig", "src/svg_safety.zig", "src/corner_radii.zig" }) |path| {
+        for ([_][]const u8{ "src/environment.zig", "src/time.zig", "src/reflection.zig", "src/svg_safety.zig", "src/corner_radii.zig", "src/genie_warp.zig" }) |path| {
             const support_root = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize, .link_libc = true });
+            if (buildPathEqual(path, "src/environment.zig")) support_root.addOptions("automation_options", automationOptions(b, automationBuild(b), false));
             const run_support = b.addRunArtifact(b.addTest(.{ .root_module = support_root }));
             support_step.dependOn(&run_support.step);
         }
+        // Formal-build contract: tests normally accept the process environment,
+        // so verify the disabled configuration in its own test graph.
+        const formal_environment = b.createModule(.{ .root_source_file = b.path("src/environment.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        formal_environment.addOptions("automation_options", automationOptions(b, false, true));
+        support_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "environment-formal", .root_module = formal_environment })).step);
         test_headless_step.dependOn(support_step);
+        // Release Apps compile out ZENIT_* environment overrides; fail on any
+        // read that bypasses the boundary (the script self-tests its scanner).
+        const automation_boundary = b.addSystemCommand(&.{ "python3", "scripts/check_automation_boundary.py" });
+        automation_boundary.setCwd(b.path("."));
+        automation_boundary.has_side_effects = true;
+        b.step("check-automation-boundary", "Fail when a ZENIT_* environment read bypasses the automation boundary").dependOn(&automation_boundary.step);
+        test_headless_step.dependOn(&automation_boundary.step);
         const pe_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("tools/windows_large_address_test.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
         }) });
         test_headless_step.dependOn(&b.addRunArtifact(pe_tests).step);
+        const shard_runner_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/sharded_test_runner_test.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }) });
+        test_headless_step.dependOn(&b.addRunArtifact(shard_runner_tests).step);
         test_headless_step.dependOn(&run_lc3_story_tests.step);
-        test_headless_step.dependOn(dev_test_step);
         test_headless_step.dependOn(app_test_step);
-        test_headless_step.dependOn(window_lifecycle_test_step);
+        test_headless_step.dependOn(&run_owned_window_tests.step);
         test_headless_step.dependOn(test_tokens);
         test_headless_step.dependOn(&run_harness_tests.step);
         test_headless_step.dependOn(&usage_contract.step);
         test_headless_step.dependOn(&compositor_scroll_contract.step);
-        test_headless_step.dependOn(&run_timing_ring_tests.step);
-        test_headless_step.dependOn(&run_window_lifecycle_tests.step);
+        // timing_ring.zig, window_lifecycle.zig, dev_control/tests.zig, system_sdk.zig
+        // and reactive.zig also build as roots of their own (test-timing-ring,
+        // test-window-lifecycle, test-dev-control, test-system-sdk, test-reactive):
+        // here those roots only compile, proving the files stand alone, because
+        // test-app, test-system-sdk-backends and the UI suite already run every one
+        // of their tests in the same configuration (check_test_overlap.py).
+        test_headless_step.dependOn(&dev_tests_exe.step);
+        test_headless_step.dependOn(&timing_ring_tests.step);
+        test_headless_step.dependOn(&window_lifecycle_tests.step);
         test_headless_step.dependOn(&run_text_hook_owner_tests.step);
         test_headless_step.dependOn(&run_selector_scale_tests.step);
         test_headless_step.dependOn(&run_system_sdk_backend_tests.step);
-        test_headless_step.dependOn(&run_system_sdk_tests.step);
-        test_headless_step.dependOn(&run_text_core_tests.step);
+        test_headless_step.dependOn(&system_sdk_tests.step);
+        test_headless_step.dependOn(text_core_test_step);
         test_headless_step.dependOn(&run_text_property.step);
-        test_headless_step.dependOn(&run_reactive_tests.step);
-        test_headless_step.dependOn(&run_ui_tests.step);
+        test_headless_step.dependOn(&reactive_tests.step);
+        run_ui_suite_tests.addTo(test_headless_step);
+        test_headless_step.dependOn(&run_trace_tests.step);
         test_headless_step.dependOn(&run_gpu_tests.step);
         test_headless_step.dependOn(&run_render_tests.step);
         test_headless_step.dependOn(frame_damage_fast_step);
-        test_headless_step.dependOn(&run_ui_core_tests.step);
         test_headless_step.dependOn(&run_i18n_tests.step);
         test_headless_step.dependOn(&run_svg_tests.step);
         test_headless_step.dependOn(&run_bidi_conformance.step);
@@ -2629,6 +3277,11 @@ pub fn build(b: *std.Build) void {
         test_headless_step.dependOn(template_equivalence_step);
         test_headless_step.dependOn(lp4_step);
         test_headless_step.dependOn(css_errors_step);
+        // Last: it inspects every test binary the steps above run.
+        const overlap_gate = testOverlapGate(b, test_headless_step);
+        test_headless_step.dependOn(overlap_gate.step);
+        b.step("test-headless-manifest", "Install zig-out/test-headless.tsv: every test test-headless runs, by configuration and source file")
+            .dependOn(&b.addInstallFile(overlap_gate.manifest, "test-headless.tsv").step);
 
         const test_step = b.step("test", "Alias for deterministic test-headless suite");
         test_step.dependOn(test_headless_step);
@@ -2761,10 +3414,22 @@ pub fn build(b: *std.Build) void {
                 .step_desc = "Build the counter from Yix source (M0 compiler)",
             },
             .{
+                .name = "point_cloud",
+                .display_name = "Ash Tracker (GPU Layer)",
+                .step_name = "point-cloud",
+                .step_desc = "Build point_cloud example (custom GPU layer: 1.5M ash particles + aircraft, globe/Murdoch)",
+            },
+            .{
                 .name = "virtual_list_perf",
                 .display_name = "100k Virtual List",
                 .step_name = "virtual-list-perf",
                 .step_desc = "Build virtual_list_perf example (100k row VirtualList stress test)",
+            },
+            .{
+                .name = "stream_perf",
+                .display_name = "Stream Perf",
+                .step_name = "stream-perf",
+                .step_desc = "Build stream_perf example (growing document; work counters vs document length)",
             },
             .{
                 .name = "text_input",
@@ -2808,6 +3473,12 @@ pub fn build(b: *std.Build) void {
                 .step_name = "design-probe",
                 .step_desc = "Build design_probe (pencil 视觉稿还原比对靶场)",
             },
+            .{
+                .name = "edge_fade_demo",
+                .display_name = "EdgeFade Demo",
+                .step_name = "edge-fade-demo",
+                .step_desc = "Build standalone Phase 1 EdgeFade alpha feather mask verification demo",
+            },
         };
         for (examples) |spec| {
             const example_mod = b.createModule(.{
@@ -2819,6 +3490,8 @@ pub fn build(b: *std.Build) void {
             example_mod.addImport("zenit_app", example_app);
             if (std.mem.eql(u8, spec.name, "storybook"))
                 example_mod.addOptions("storybook_options", storybook_options);
+            if (std.mem.eql(u8, spec.name, "point_cloud"))
+                example_mod.addImport("globe_shader", demoGlobeShader(b, target, gpu_backend));
 
             const example_exe = b.addExecutable(.{
                 .name = spec.name,
@@ -2890,6 +3563,7 @@ pub fn build(b: *std.Build) void {
         zenit_facade_bench_module.addImport("zenit_style_values", style_values_module);
         zenit_facade_bench_module.addImport("zenit_theme_provider", default_theme);
         zenit_facade_bench_module.addImport("text_core", text_core_module);
+        wireUiIntegrationTests(b, zenit_facade_bench_module, text_packages);
         zenit_facade_bench_module.addImport("trace", trace_module);
         zenit_facade_bench_module.addImport("platform", platform_module);
         zenit_facade_bench_module.addImport("i18n", i18n_module);
@@ -3143,6 +3817,48 @@ fn createUiEnvironment(b: *std.Build, source: *std.Build.Module, native: *std.Bu
     return environment;
 }
 
+/// Whether process-environment overrides (diagnostic switches, e2e RPC paths)
+/// reach src/environment.zig and the macOS bridges. Defaults to automation
+/// (-Dtest-mode), dev-preview and Debug builds so formal release Apps use framework
+/// defaults; -Dautomation-env=true/false overrides. build() declares the
+/// options; this reads them back from the owning Zenit builder, so bridge
+/// helpers given a dependency's builder see that dependency's arguments.
+/// Explicit native automation boundary for consumer App sources; see
+/// native/automation_environment.h.
+fn nativeAutomationFlag(b: *std.Build) []const u8 {
+    return if (automationBuild(b)) "-DZENIT_AUTOMATION_ENVIRONMENT=1" else "-DZENIT_AUTOMATION_ENVIRONMENT=0";
+}
+
+fn automationBuild(b: *std.Build) bool {
+    if (userBoolOption(b, "automation-env")) |explicit| return explicit;
+    if (userBoolOption(b, "test-mode") orelse false) return true;
+    // Dev preview sessions are configured through ZENIT_DEV_* (dev_control).
+    if (userBoolOption(b, "dev-preview") orelse false) return true;
+    const mode: std.builtin.Optimize = if (b.user_input_options.get("optimize")) |value| switch (value) {
+        .scalar => |text| std.builtin.Optimize.fromString(text) orelse .debug,
+        else => .debug,
+    } else if (b.graph.release_mode == .off) .debug else .fast;
+    return mode == .debug;
+}
+
+fn userBoolOption(b: *std.Build, name: []const u8) ?bool {
+    const value = b.user_input_options.get(name) orelse return null;
+    return switch (value) {
+        .flag => true,
+        .scalar => |text| std.mem.eql(u8, text, "true"),
+        else => null,
+    };
+}
+
+fn automationOptions(b: *std.Build, enabled: bool, formal_probe: bool) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(bool, "enabled", enabled);
+    // Lets the dedicated test graph observe the formal configuration, which
+    // ordinary test builds otherwise override.
+    options.addOption(bool, "formal_probe", formal_probe);
+    return options;
+}
+
 fn isUiModule(mod: *std.Build.Module) bool {
     const root = mod.root_source_file orelse return false;
     return switch (root) {
@@ -3157,7 +3873,7 @@ fn isSelfContainedSupportModule(mod: *std.Build.Module) bool {
         .src_path => |sp| sp.sub_path,
         else => return false,
     };
-    for ([_][]const u8{ "src/environment.zig", "src/time.zig", "src/reflection.zig", "src/svg_safety.zig", "src/corner_radii.zig" }) |path| {
+    for ([_][]const u8{ "src/environment.zig", "src/time.zig", "src/reflection.zig", "src/svg_safety.zig", "src/corner_radii.zig", "src/genie_warp.zig" }) |path| {
         if (buildPathEqual(source, path)) return true;
     }
     return false;
@@ -3171,16 +3887,18 @@ fn wireReflection(b: *std.Build) void {
     defer headers.deinit();
     const clock = b.createModule(.{ .root_source_file = b.path("src/time.zig") });
     const corner_radii = b.createModule(.{ .root_source_file = b.path("src/corner_radii.zig") });
+    const genie_warp = b.createModule(.{ .root_source_file = b.path("src/genie_warp.zig") });
     const environment = b.createModule(.{ .root_source_file = b.path("src/environment.zig"), .link_libc = true });
+    environment.addOptions("automation_options", automationOptions(b, automationBuild(b), false));
     var environments: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
     defer environments.deinit();
-    for (b.modules.values()) |mod| wireReflectionModule(b, mod, reflection, clock, environment, corner_radii, &environments, &headers, &seen);
+    for (b.modules.values()) |mod| wireReflectionModule(b, mod, reflection, clock, environment, corner_radii, genie_warp, &environments, &headers, &seen);
     var steps: std.AutoHashMap(*std.Build.Step, void) = .init(b.allocator);
     defer steps.deinit();
-    for (b.top_level_steps.values()) |top| wireReflectionStep(b, &top.step, reflection, clock, environment, corner_radii, &environments, &headers, &seen, &steps);
+    for (b.top_level_steps.values()) |top| wireReflectionStep(b, &top.step, reflection, clock, environment, corner_radii, genie_warp, &environments, &headers, &seen, &steps);
 }
 
-fn wireReflectionModule(b: *std.Build, root: *std.Build.Module, reflection: *std.Build.Module, clock: *std.Build.Module, environment: *std.Build.Module, corner_radii: *std.Build.Module, environments: *std.AutoHashMap(*std.Build.Module, *std.Build.Module), headers: *std.StringHashMap(*std.Build.Module), seen: *std.AutoHashMap(*std.Build.Module, void)) void {
+fn wireReflectionModule(b: *std.Build, root: *std.Build.Module, reflection: *std.Build.Module, clock: *std.Build.Module, environment: *std.Build.Module, corner_radii: *std.Build.Module, genie_warp: *std.Build.Module, environments: *std.AutoHashMap(*std.Build.Module, *std.Build.Module), headers: *std.StringHashMap(*std.Build.Module), seen: *std.AutoHashMap(*std.Build.Module, void)) void {
     const graph = root.getGraph();
     for (graph.modules) |mod| {
         const entry = seen.getOrPut(mod) catch @panic("OOM");
@@ -3188,14 +3906,17 @@ fn wireReflectionModule(b: *std.Build, root: *std.Build.Module, reflection: *std
         // Freestanding graphs supply their own target-specific support modules;
         // attaching the shared native environment would pull libc back in.
         if (mod.resolved_target) |t| {
-            if (t.result.os.tag == .freestanding) continue;
+            if (t.result.os.tag == .freestanding or t.result.cpu.arch.isWasm()) continue;
         }
         // These roots import only std/builtin. Injecting the shared environment
         // into an environment unit-test root gives one file to two modules.
-        if (mod.owner == b and mod != reflection and !isSelfContainedSupportModule(mod)) {
+        // C/C++-only contract executables have no Zig root. Injecting Zig
+        // imports creates a source-less -Mroot rejected by Zig 0.17's startup.
+        if (mod.root_source_file != null and mod.owner == b and mod != reflection and !isSelfContainedSupportModule(mod)) {
             mod.addImport("zenit_reflection", reflection);
             if (mod != clock) mod.addImport("zenit_time", clock);
             if (mod != corner_radii) mod.addImport("zenit_corner_radii", corner_radii);
+            if (mod != genie_warp) mod.addImport("zenit_genie_warp", genie_warp);
             if (mod != environment) {
                 var selected = environment;
                 if (isUiModule(mod)) {
@@ -3213,11 +3934,11 @@ fn wireReflectionModule(b: *std.Build, root: *std.Build.Module, reflection: *std
     }
 }
 
-fn wireReflectionStep(b: *std.Build, step: *std.Build.Step, reflection: *std.Build.Module, clock: *std.Build.Module, environment: *std.Build.Module, corner_radii: *std.Build.Module, environments: *std.AutoHashMap(*std.Build.Module, *std.Build.Module), headers: *std.StringHashMap(*std.Build.Module), seen: *std.AutoHashMap(*std.Build.Module, void), steps: *std.AutoHashMap(*std.Build.Step, void)) void {
+fn wireReflectionStep(b: *std.Build, step: *std.Build.Step, reflection: *std.Build.Module, clock: *std.Build.Module, environment: *std.Build.Module, corner_radii: *std.Build.Module, genie_warp: *std.Build.Module, environments: *std.AutoHashMap(*std.Build.Module, *std.Build.Module), headers: *std.StringHashMap(*std.Build.Module), seen: *std.AutoHashMap(*std.Build.Module, void), steps: *std.AutoHashMap(*std.Build.Step, void)) void {
     const entry = steps.getOrPut(step) catch @panic("OOM");
     if (entry.found_existing) return;
-    for (step.dependencies.items) |dep| wireReflectionStep(b, dep, reflection, clock, environment, corner_radii, environments, headers, seen, steps);
-    if (step.cast(std.Build.Step.Compile)) |compile| wireReflectionModule(b, compile.root_module, reflection, clock, environment, corner_radii, environments, headers, seen);
+    for (step.dependencies.items) |dep| wireReflectionStep(b, dep, reflection, clock, environment, corner_radii, genie_warp, environments, headers, seen, steps);
+    if (step.cast(std.Build.Step.Compile)) |compile| wireReflectionModule(b, compile.root_module, reflection, clock, environment, corner_radii, genie_warp, environments, headers, seen);
 }
 
 fn windowsStackReserve(existing: ?u64) u64 {
@@ -3260,10 +3981,16 @@ fn wireCHeaders(b: *std.Build, mod: *std.Build.Module, cache: *std.StringHashMap
     const target = mod.resolved_target orelse b.graph.host;
     const triple = target.query.zigTriple(b.allocator) catch @panic("OOM");
     if (buildPathEqual(source, "src/ui/ui.zig") or
+        buildPathEqual(source, "src/ui/components/mod.zig") or
         buildPathEqual(source, "src/ui/tests_root.zig") or
+        buildPathEqual(source, "src/ui/ui_test_root.zig") or
+        buildPathEqual(source, "src/ui/ui_suite_tests_root.zig") or
+        buildPathEqual(source, "src/ui/preview_tests_root.zig") or
         buildPathEqual(source, "src/ui/bench_facade.zig") or
         buildPathEqual(source, "src/ui/components/calendar/mod.zig"))
     {
+        // Browser builds read the date from the host (calendar/mod.zig is_wasm).
+        if (target.result.cpu.arch.isWasm()) return;
         const key = b.fmt("calendar-{s}", .{triple});
         if (cache.get(key)) |cached| {
             mod.addImport("calendar_time", cached);
@@ -3278,7 +4005,7 @@ fn wireCHeaders(b: *std.Build, mod: *std.Build.Module, cache: *std.StringHashMap
         cache.put(key, c_module) catch @panic("OOM");
         mod.addImport("calendar_time", c_module);
     }
-    if (buildPathEqual(source, "src/text/text.zig") and target.result.os.tag != .macos and target.result.os.tag != .windows and target.result.os.tag != .freestanding) {
+    if (buildPathEqual(source, "src/text/text.zig") and target.result.os.tag != .macos and target.result.os.tag != .windows and target.result.os.tag != .freestanding and !target.result.cpu.arch.isWasm()) {
         const key = b.fmt("freetype-{s}", .{triple});
         if (cache.get(key)) |cached| {
             mod.addImport("text_freetype_c", cached);
@@ -3308,7 +4035,241 @@ fn wasmModule(b: *std.Build, source: *std.Build.Module, target: std.Build.Resolv
     return module;
 }
 
-fn addWasmGate(b: *std.Build, ui: *std.Build.Module) void {
+fn webTarget(b: *std.Build) std.Build.ResolvedTarget {
+    return b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasi,
+        .cpu_model = .{ .explicit = &std.Target.wasm.cpu.generic },
+        .cpu_features_add = std.Target.wasm.featureSet(&.{ .simd128, .reference_types, .bulk_memory }),
+    });
+}
+
+/// wasm32 clone of the `ui` closure for the Web DOM host. `zb` is zenit's own
+/// builder (paths resolve inside the zenit package, also when used as a dependency).
+fn webUiModule(zb: *std.Build, ui: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    var seen: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(zb.allocator);
+    defer seen.deinit();
+    const ui_wasm = wasmModule(zb, ui, target, &seen);
+    const core_wasm = ui_wasm.import_table.get("core") orelse ui_wasm;
+    const native_environment = zb.createModule(.{ .root_source_file = zb.path("src/environment.zig"), .target = target, .optimize = optimize });
+    // As the wasm smoke build: a target keeps wireReflection from attaching the libc environment.
+    const wasm_automation = automationOptions(zb, automationBuild(zb), false).createModule();
+    wasm_automation.resolved_target = target;
+    native_environment.addImport("automation_options", wasm_automation);
+    const environment = createUiEnvironment(zb, core_wasm, native_environment);
+    const clock = zb.createModule(.{ .root_source_file = zb.path("src/time.zig"), .target = target, .optimize = optimize });
+    const corner_radii = zb.createModule(.{ .root_source_file = zb.path("src/corner_radii.zig"), .target = target, .optimize = optimize });
+    const genie_warp = zb.createModule(.{ .root_source_file = zb.path("src/genie_warp.zig"), .target = target, .optimize = optimize });
+    const reflection = zb.createModule(.{ .root_source_file = zb.path("src/reflection.zig"), .target = target, .optimize = optimize });
+    var modules = seen.valueIterator();
+    while (modules.next()) |module| {
+        module.*.optimize = optimize;
+        module.*.addImport("zenit_environment", environment);
+        module.*.addImport("zenit_time", clock);
+        module.*.addImport("zenit_corner_radii", corner_radii);
+        module.*.addImport("zenit_genie_warp", genie_warp);
+        module.*.addImport("zenit_reflection", reflection);
+    }
+    // Glass (docs/WEB_GLASS_DESIGN.md §5): zenit's own renderer on the record GPU
+    // backend; the browser replays the stream (web/runtime/zenit-glass.mjs).
+    const gpu_options = zb.addOptions();
+    gpu_options.addOption([]const u8, "gpu_backend", "record");
+    const web_gpu = zb.createModule(.{ .root_source_file = zb.path("src/gpu/gpu.zig"), .target = target, .optimize = optimize });
+    web_gpu.addOptions("build_options", gpu_options);
+    const web_render = zb.createModule(.{ .root_source_file = zb.path("src/render/render.zig"), .target = target, .optimize = optimize });
+    web_render.addImport("gpu", web_gpu);
+    for ([_][]const u8{ "text", "text_primitives", "trace", "icon_ir", "svg_safety", "svg" }) |name| {
+        web_render.addImport(name, core_wasm.import_table.get(name) orelse @panic("web render: core lacks module"));
+    }
+    for ([_]*std.Build.Module{ web_gpu, web_render }) |module| {
+        // The renderer reads its debug switches from the native environment module.
+        module.addImport("zenit_environment", native_environment);
+        module.addImport("zenit_time", clock);
+        module.addImport("zenit_corner_radii", corner_radii);
+        module.addImport("zenit_genie_warp", genie_warp);
+        module.addImport("zenit_reflection", reflection);
+    }
+    core_wasm.addImport("render", web_render);
+    core_wasm.addImport("gpu", web_gpu);
+    return ui_wasm;
+}
+
+fn addCoreGraphCheck(b: *std.Build, gate: *std.Build.Step, root: *std.Build.Module) void {
+    const tool = b.addExecutable(.{ .name = "check-core-graph", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/check_core_graph.zig"),
+        .target = b.graph.host,
+    }) });
+    const run = b.addRunArtifact(tool);
+    for (root.getGraph().modules) |module| {
+        if (module.root_source_file) |source| {
+            run.addArg("--source");
+            run.addFileArg(source);
+        }
+        for (module.import_table.keys()) |name| run.addArgs(&.{ "--import", name });
+    }
+    // Relative imports are read by the checker rather than declared as Run
+    // input files, so rerun the checker even if all module roots are unchanged.
+    run.has_side_effects = true;
+    gate.dependOn(&run.step);
+    const negative_cases = b.addSystemCommand(&.{"node"});
+    negative_cases.addFileArg(b.path("scripts/check_core_graph.test.mjs"));
+    negative_cases.addArtifactArg(tool);
+    gate.dependOn(&negative_cases.step);
+}
+
+fn addWebGraphReport(b: *std.Build, gate: *std.Build.Step, demos: []const *std.Build.Step.Compile) void {
+    var report = std.Io.Writer.Allocating.init(b.allocator);
+    const out = &report.writer;
+    out.writeAll("wasm\tmodule_id\tsource\timport_name\ttarget_module_id\n") catch @panic("OOM");
+    for (demos) |demo| {
+        const graph = demo.root_module.getGraph();
+        for (graph.modules, 0..) |module, id| {
+            const source = if (module.root_source_file) |file| switch (file) {
+                .src_path => |path| path.sub_path,
+                else => "<generated>",
+            } else "<none>";
+            out.print("{s}\t{d}\t{s}\t\t\n", .{ demo.name, id, source }) catch @panic("OOM");
+            for (module.import_table.keys(), module.import_table.values()) |name, dependency| {
+                const target_id = std.mem.indexOfScalar(*std.Build.Module, graph.modules, dependency).?;
+                out.print("{s}\t{d}\t{s}\t{s}\t{d}\n", .{ demo.name, id, source, name, target_id }) catch @panic("OOM");
+            }
+        }
+    }
+    const file = b.addWriteFiles().add("web-wasm-module-graphs.tsv", report.written());
+    gate.dependOn(&b.addInstallFile(file, "share/zenit/web-wasm-module-graphs.tsv").step);
+}
+
+fn webCoreExecutable(b: *std.Build, zb: *std.Build, core: *std.Build.Module, name: []const u8, source: std.Build.LazyPath, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const target = webTarget(b);
+    const root = b.createModule(.{ .root_source_file = source, .target = target, .optimize = optimize });
+    root.addImport("core", webUiModule(zb, core, target, optimize));
+    return webExecutable(b, name, root);
+}
+
+pub const WebCoreAppOptions = struct {
+    name: []const u8,
+    root_source_file: std.Build.LazyPath,
+    optimize: std.builtin.OptimizeMode = .ReleaseSmall,
+};
+
+/// Build a browser app whose root imports core. Use core.web.exportApp and
+/// installWebRuntime to host the same binary with either DOM or Canvas.
+pub fn addWebCoreApp(b: *std.Build, zenit_dep: *std.Build.Dependency, options: WebCoreAppOptions) *std.Build.Step.Compile {
+    return webCoreExecutable(b, zenit_dep.builder, zenit_dep.module("core"), options.name, options.root_source_file, options.optimize);
+}
+
+/// Linear-memory stack of a Web host app: the reserve of the desktop main thread
+/// (8 MiB on macOS and Linux), so a view that mounts on desktop also mounts in the
+/// browser. A ui.view tree is a by-value comptime-typed struct, built and copied in
+/// the frame of the function that declares it (megabytes for a large view); below
+/// that frame an overflow traps as "memory access out of bounds" and leaves
+/// __stack_pointer unwound, so every later call into the instance traps too.
+/// A consumer may raise `stack_size` on the step addWebApp / addWebCoreApp returns.
+/// Gate: `zig build test-web-storybook` mounts every story and bounds the peak.
+const web_stack_size: u64 = 8 * 1024 * 1024;
+
+fn webExecutable(b: *std.Build, name: []const u8, root: *std.Build.Module) *std.Build.Step.Compile {
+    const wasm = b.addExecutable(.{ .name = name, .root_module = root });
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    wasm.stack_size = web_stack_size;
+    return wasm;
+}
+
+/// Web DOM host demo inside this repository.
+fn addWebWasm(b: *std.Build, ui: *std.Build.Module, name: []const u8, root_path: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const target = webTarget(b);
+    const root = b.createModule(.{ .root_source_file = b.path(root_path), .target = target, .optimize = optimize });
+    root.addImport("ui", webUiModule(b, ui, target, optimize));
+    return webExecutable(b, name, root);
+}
+
+pub const WebAppOptions = struct {
+    name: []const u8,
+    root_source_file: std.Build.LazyPath,
+    optimize: std.builtin.OptimizeMode = .ReleaseSmall,
+    icon_provider: ?IconProvider = null,
+    theme_provider: ?*std.Build.Module = null,
+};
+
+/// Consumer API: build an app's wasm for the Web DOM host. The root file imports
+/// `ui` and declares `panic`, `std_options_debug_io` and `ui.web.exportApp(App)`
+/// (see examples/web_dom/app.zig). Add further wasm-targeted imports to
+/// `result.root_module` (use `webTargetFor(b)`). Pair with `installWebRuntime`.
+pub fn addWebApp(b: *std.Build, zenit_dep: *std.Build.Dependency, options: WebAppOptions) *std.Build.Step.Compile {
+    const ui_module = zenit_dep.module("ui");
+    if (options.theme_provider) |provider| wireThemeProvider(ui_module, provider);
+    if (options.icon_provider) |provider| wireIconProvider(ui_module, zenit_dep.module("icon_ir"), provider);
+    const target = webTarget(b);
+    const root = b.createModule(.{ .root_source_file = options.root_source_file, .target = target, .optimize = options.optimize });
+    const ui_wasm = webUiModule(zenit_dep.builder, ui_module, target, options.optimize);
+    root.addImport("ui", ui_wasm);
+    // Same icon_ir instance as ui (app icon assets must share the Asset type).
+    if (ui_wasm.import_table.get("icon_ir")) |icon_ir| root.addImport("icon_ir", icon_ir);
+    // Browser zenit_app: same API names, browser-driven run loop.
+    const web_app = b.createModule(.{ .root_source_file = zenit_dep.path("src/web_app/app.zig"), .target = target, .optimize = options.optimize });
+    web_app.addImport("ui", ui_wasm);
+    if (ui_wasm.import_table.get("system_sdk")) |sdk| web_app.addImport("system_sdk", sdk);
+    root.addImport("zenit_app", web_app);
+    return webExecutable(b, options.name, root);
+}
+
+pub const WebCssOptions = struct {
+    /// Module whose pub decls are ui.css / ui.cva values (a styles.zig or YSS twin).
+    styles: *std.Build.Module,
+    /// Class prefix (`.<prefix>-<decl>`).
+    prefix: []const u8,
+    /// Output file name.
+    name: []const u8 = "styles.css",
+};
+
+/// Consumer API: build-time CSS for the Web DOM host (zero runtime). Returns the
+/// generated stylesheet; install it next to the wasm. `styles` must import `ui`
+/// from this zenit dependency (host target).
+pub fn addWebCss(b: *std.Build, zenit_dep: *std.Build.Dependency, options: WebCssOptions) std.Build.LazyPath {
+    return webCssImpl(b, zenit_dep.builder, zenit_dep.module("ui"), options, zenit_dep);
+}
+
+fn webCssImpl(b: *std.Build, zb: *std.Build, ui: *std.Build.Module, options: WebCssOptions, zenit_dep: ?*std.Build.Dependency) std.Build.LazyPath {
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "prefix", options.prefix);
+    const root = b.createModule(.{ .root_source_file = zb.path("tools/web_css/main.zig"), .target = b.graph.host, .optimize = .Debug });
+    root.addImport("ui", ui);
+    root.addImport("styles", options.styles);
+    root.addImport("web_css_options", opts.createModule());
+    const exe = b.addExecutable(.{ .name = "zenit-web-css", .root_module = root });
+    if (zenit_dep) |dep| addNativeLibs(dep, exe) else addCoreTextBridge(b, exe);
+    const run = b.addRunArtifact(exe);
+    const out = run.addOutputFileArg(options.name);
+    run.addArg(options.prefix);
+    return out;
+}
+
+pub fn webTargetFor(b: *std.Build) std.Build.ResolvedTarget {
+    return webTarget(b);
+}
+
+/// Install zenit's JS runtime (zenit-dom.mjs) under `<prefix>/<subdir>`.
+pub fn installWebRuntime(b: *std.Build, zenit_dep: *std.Build.Dependency, subdir: []const u8) *std.Build.Step {
+    const step = b.step(b.fmt("zenit-web-runtime-{s}", .{subdir}), "Install zenit's Web DOM runtime + build-time atomic stylesheet");
+    step.dependOn(&b.addInstallDirectory(.{ .source_dir = zenit_dep.path("web/runtime"), .install_dir = .prefix, .install_subdir = subdir }).step);
+    const atoms = webAtomsCss(b, zenit_dep.builder, zenit_dep.module("core"), zenit_dep);
+    step.dependOn(&b.addInstallFile(atoms, b.fmt("{s}/zenit-atoms.css", .{subdir})).step);
+    return step;
+}
+
+/// Build-time atomic stylesheet for the Web DOM host (tools/web_css/atoms.zig):
+/// every enumerable atom + theme-token colour as a class rule. Zero runtime.
+fn webAtomsCss(b: *std.Build, zb: *std.Build, core: *std.Build.Module, zenit_dep: ?*std.Build.Dependency) std.Build.LazyPath {
+    const root = b.createModule(.{ .root_source_file = zb.path("tools/web_css/atoms.zig"), .target = b.graph.host, .optimize = .Debug });
+    root.addImport("core", core);
+    const exe = b.addExecutable(.{ .name = "zenit-web-atoms", .root_module = root });
+    if (zenit_dep) |dep| addNativeLibs(dep, exe) else addCoreTextBridge(b, exe);
+    const run = b.addRunArtifact(exe);
+    return run.addOutputFileArg("zenit-atoms.css");
+}
+
+fn addWasmGate(b: *std.Build, ui: *std.Build.Module) *std.Build.Step {
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
@@ -3320,15 +4281,21 @@ fn addWasmGate(b: *std.Build, ui: *std.Build.Module) void {
     const root = wasmModule(b, ui, target, &seen);
     root.root_source_file = b.path("src/ui/wasm_smoke.zig");
     const native_environment = b.createModule(.{ .root_source_file = b.path("src/environment.zig"), .target = target, .optimize = .ReleaseSmall });
+    // A target keeps wireReflection from attaching the libc environment to it.
+    const wasm_automation = automationOptions(b, automationBuild(b), false).createModule();
+    wasm_automation.resolved_target = target;
+    native_environment.addImport("automation_options", wasm_automation);
     const environment = createUiEnvironment(b, root, native_environment);
     const clock = b.createModule(.{ .root_source_file = b.path("src/time.zig"), .target = target, .optimize = .ReleaseSmall });
     const corner_radii = b.createModule(.{ .root_source_file = b.path("src/corner_radii.zig"), .target = target, .optimize = .ReleaseSmall });
+    const genie_warp = b.createModule(.{ .root_source_file = b.path("src/genie_warp.zig"), .target = target, .optimize = .ReleaseSmall });
     const reflection = b.createModule(.{ .root_source_file = b.path("src/reflection.zig"), .target = target, .optimize = .ReleaseSmall });
     var modules = seen.valueIterator();
     while (modules.next()) |module| {
         module.*.addImport("zenit_environment", environment);
         module.*.addImport("zenit_time", clock);
         module.*.addImport("zenit_corner_radii", corner_radii);
+        module.*.addImport("zenit_genie_warp", genie_warp);
         module.*.addImport("zenit_reflection", reflection);
     }
     const wasm = b.addExecutable(.{ .name = "zenit-smoke", .root_module = root });
@@ -3355,10 +4322,11 @@ fn addWasmGate(b: *std.Build, ui: *std.Build.Module) void {
     run.step.dependOn(&run_tests.step);
     run.step.dependOn(&install.step);
     run.step.dependOn(&b.addInstallFile(expected, "share/zenit/wasm-native-oracle.json").step);
-    const gate = b.step("check-wasm", "Link and execute wasm32-freestanding reactive/layout smoke against native Zig results");
+    const gate = b.step("check-wasm", "Verify WebAssembly build and runtime contracts");
     gate.dependOn(&run.step);
     const controller_tests = b.addSystemCommand(&.{ "node", "scripts/check_wasm.test.mjs" });
     gate.dependOn(&controller_tests.step);
+    return gate;
 }
 
 fn addWasmOracleBridge(b: *std.Build, exe: *std.Build.Step.Compile) void {

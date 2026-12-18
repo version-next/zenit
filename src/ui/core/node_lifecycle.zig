@@ -174,8 +174,26 @@ pub var legacy_node_create_hits: u64 = 0;
 
 /// Unified write entry for component layer 'changing own child rects'.
 /// Writes to World.LayoutTable and maintains standalone fallback storage.
+/// Web DOM host (layout domains): rects written outside a layout-engine pass are
+/// component placements (input caret/selection, scrollbars, overlays) that CSS
+/// cannot derive from Style; the host pins those nodes at their zenit box.
+/// Null on native builds.
+pub var component_rect_hook: ?*const fn (node: *Node) void = null;
+/// >0 while layout_engine.layoutNode runs (engine-owned rect writes).
+pub var engine_layout_depth: u32 = 0;
+
 pub fn setLayoutRect(self: *Node, r: ComputedRect) void {
     assertOwnedByActiveWorld(self, "setLayoutRect");
+    if (component_rect_hook) |hook| if (engine_layout_depth == 0) hook(self);
+    // Every rect change reaches the hit index from here, the one write entry (layout engine and
+    // component placements alike); see node_dirty.markLayoutPlacementDirty.
+    const old = rectFromWorldOrFallback(self);
+    if (old.x != r.x or old.y != r.y or old.w != r.w or old.h != r.h)
+        @import("node_dirty.zig").markLayoutPlacementDirty(self);
+    // A position the engine did not derive: the layout shortcuts must not keep it (see
+    // NodeRuntime.placed_outside_layout).
+    if (engine_layout_depth == 0 and (old.x != r.x or old.y != r.y))
+        self.frame_state.frame_local.runtime.placed_outside_layout = true;
     // P0-3 phase 3: write directly to owner World (semantic equivalent of original
     // core.zig:onRectWrite).
     if (self.world_ref) |w| {
@@ -250,6 +268,9 @@ pub fn create(allocator: Allocator, id: u32, tag: ElementTag, style: Style) !*No
         .style = style,
         .children = .empty,
     };
+    // The standalone rect store is keyed by address. A mock freed without
+    // releaseStandaloneState must not hand its rect to a node reusing it.
+    if (g_standalone_rects_init) _ = g_standalone_rects.remove(@intFromPtr(node));
     // If the current active cx registered the hook, auto linkNodeToWorld (setLayoutRect truly
     // writes the World table, so the fallback field never becomes source-of-truth).
     //
@@ -262,6 +283,7 @@ pub fn create(allocator: Allocator, id: u32, tag: ElementTag, style: Style) !*No
         hook(node);
     }
     @import("node_tree.zig").hostCreated(node);
+    @import("trace").work_counters.bump(.nodes_created);
     return node;
 }
 
@@ -312,6 +334,7 @@ pub fn createIn(
     node.world_id = world_id;
     node.world_ref = world;
     @import("node_tree.zig").hostCreated(node);
+    @import("trace").work_counters.bump(.nodes_created);
     return node;
 }
 
@@ -359,15 +382,10 @@ pub fn destroy(self: *Node, allocator: Allocator) void {
     self.invalidateRenderCache();
     self.invalidatePromotedRenderCache();
     self.invalidateSubtreePayloadCache();
+    @import("render_engine/raw_shadow.zig").dropShadow(self);
 
     // Free dynamically allocated test_id.
-    if (self.frame_state.state_bits.flags.test_id_owned) {
-        if (self.meta.ownership.meta.test_id) |tid| {
-            allocator.free(tid);
-        }
-        self.meta.ownership.meta.test_id = null;
-        self.frame_state.state_bits.flags.test_id_owned = false;
-    }
+    self.clearTestId();
 
     // Free StyleExt extension (contains Grid config pointer).
     if (self.style.ext) |ext| {
@@ -403,6 +421,7 @@ pub fn destroy(self: *Node, allocator: Allocator) void {
 
     releasePathGeometry(self, allocator);
     releaseStrokeGeometry(self, allocator);
+    releaseShapeGeometry(self, allocator);
     releaseCustomClipGeometry(self, allocator);
 
     if (self.world_ref) |w| {
@@ -416,11 +435,13 @@ pub fn destroy(self: *Node, allocator: Allocator) void {
     if (self.world_ref) |w| w.clearStyleOrigins(self.element_id_raw);
 
     @import("layout_engine.zig").forgetIntrinsicCache(self.world_id, self.id);
+    @import("layout_engine.zig").forgetDeferredTextParent(self);
     self.children.deinit(allocator);
     // Poison: if freed node used as live, sentinel check panics immediately rather
     // than relying on 0xaa to make `freeing` read true for silent early-return.
     self.alive_sentinel = node_mod.DEAD_SENTINEL;
     allocator.destroy(self);
+    @import("trace").work_counters.bump(.nodes_destroyed);
 }
 
 /// Called by both standalone destroy and Cx reclamation, after owned payloads.
@@ -468,6 +489,15 @@ pub fn releasePathGeometry(self: *Node, allocator: Allocator) void {
     }
 }
 
+pub fn releaseShapeGeometry(self: *Node, allocator: Allocator) void {
+    const lo = self.layoutOutputPtr() orelse return;
+    const shape = lo.vector.shape orelse return;
+    lo.vector.shape = null;
+    if (shape.fill.owned and shape.fill.commands.len > 0) allocator.free(shape.fill.commands);
+    if (shape.border) |b| if (b.owned and b.commands.len > 0) allocator.free(b.commands);
+    allocator.destroy(shape);
+}
+
 pub fn releaseStrokeGeometry(self: *Node, allocator: Allocator) void {
     const lo = self.layoutOutputPtr() orelse return;
     if (lo.vector.stroke.geometry) |geometry| {
@@ -498,6 +528,7 @@ pub fn releaseCustomClipGeometry(self: *Node, allocator: Allocator) void {
 pub fn releaseAllGeometry(self: *Node, allocator: Allocator) void {
     releasePathGeometry(self, allocator);
     releaseStrokeGeometry(self, allocator);
+    releaseShapeGeometry(self, allocator);
     releaseCustomClipGeometry(self, allocator);
 }
 
@@ -554,6 +585,7 @@ pub fn fireCleanupCallbacks(node: *Node) void {
 /// For scenarios freeing root_scope before node memory, avoids accessing freed Scope.
 pub fn clearNodeScopes(node: *Node) void {
     if (node.meta.ownership.scope.node_slot) |slot| {
+        @import("cx_node_lifetime.zig").NodeScopeBinding.slotCleared(slot);
         slot.* = null;
         node.meta.ownership.scope.node_slot = null;
     }

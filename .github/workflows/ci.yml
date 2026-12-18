@@ -48,7 +48,12 @@ jobs:
         working-directory: templates/minimal-app
         run: zig build -Dtarget=x86_64-windows-gnu -Doptimize=debug
 
-  oss-boundary:
+  # The macOS framework gates run as two parallel jobs, each well inside its timeout:
+  #   framework-checks  contracts, generated-file drift, tooling, consumers, examples, cross builds, bench
+  #   framework-tests   the deterministic suites (Metal and Null backends), wasm, web, Metal, native bridge
+  # A new gate goes to the job whose failure meaning it shares; `required` must list every job
+  # (scripts/check_ci_contract.sh fails otherwise).
+  framework-checks:
     name: Framework checks
     runs-on: macos-latest
     timeout-minutes: 20
@@ -62,7 +67,7 @@ jobs:
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
-          cache-key: ${{ hashFiles('build.zig', 'build.zig.zon') }}
+          cache-key: framework-checks-${{ hashFiles('build.zig', 'build.zig.zon') }}
       - name: Verify installed Zig toolchain
         shell: bash
         run: |
@@ -112,7 +117,7 @@ jobs:
       - name: Verify generated component source index
         run: |
           zig build gen-component-index
-          git diff --exit-code -- src/ui/component_index_generated.zig
+          git diff --exit-code -- src/ui/devtools/component_index_generated.zig
 
       # Sibling and YSS prop table explicit verify, don't depend CI env-var infer -Dyix-gen default
       - name: Verify generated Yix twins and YSS schema
@@ -179,49 +184,6 @@ jobs:
             echo "✓ $app: ${exe##*/} linked + executable"
           done
 
-      # Deterministic tests and live-device integration have different failure
-      # semantics. Keep them as separate CI steps so a missing Metal device is
-      # reported as infrastructure, not buried inside thousands of unit tests.
-      - name: Run deterministic framework tests
-        env:
-          ZENIT_TEST_SEED: "0x5eedcafe20260731"
-        run: |
-          bash scripts/run_gate_with_evidence.sh \
-            .ci-evidence/test-headless test-headless \
-            zig build test-headless
-
-      # -- RHI second backend gate (C1) --
-      # Runs the same renderer code on the device-free Null backend. Not 'run tests again' but
-      # **keeping gpu.Backend abstract**: any Metal semantic welded into the render layer or backend
-      # signature change fails here immediately instead of at real port time. Catches leaks such as
-      # Surface.init taking *CAMetalLayer, test stubs writing the .raw field directly, and the
-      # renderer directly @importing metal_bindings.
-      - name: Verify executable wasm32-freestanding core (reactive, layout, text, i18n)
-        run: zig build check-wasm
-      - name: Run deterministic tests on the Null GPU backend
-        env:
-          ZENIT_TEST_SEED: "0x5eedcafe20260731"
-        run: |
-          bash scripts/run_gate_with_evidence.sh \
-            .ci-evidence/test-headless-null-backend test-headless-null-backend \
-            zig build -Dgpu-backend=null test-headless
-
-      - name: Run live-device Metal integration tests
-        run: |
-          bash scripts/run_gate_with_evidence.sh \
-            .ci-evidence/test-metal test-metal \
-            zig build test-metal
-
-      # ── Native ObjC bridge test (native/macos/tests) ──
-      # clipboard/text/drag/global/menu queue and input pump in-process test,
-      # before only scripts/test_native_*.sh manual entry, never run in CI.
-      # Same class test-metal: need macOS session (NSApplication/MetalView), so list separate step.
-      - name: Run native macOS bridge tests
-        run: |
-          bash scripts/run_gate_with_evidence.sh \
-            .ci-evidence/test-native test-native \
-            zig build test-native
-
       # ── Cross-platform compile-check (system_sdk Linux/Windows backend) ──
       - name: Cross-platform compile check
         run: zig build check-system-sdk-cross
@@ -270,11 +232,11 @@ jobs:
           path: .bench-output/current.json
           retention-days: 30
 
-      - name: Upload deterministic/Metal gate evidence
+      - name: Upload framework check evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gate-evidence-${{ github.sha }}
+          name: check-evidence-${{ github.sha }}
           path: .ci-evidence/
           retention-days: 30
           if-no-files-found: warn
@@ -298,6 +260,99 @@ jobs:
       # Implementation file length is review information, not a CI threshold.
       - name: Verify architecture migration invariants
         run: bash scripts/check_v04_deletions.sh all
+
+      # ── Node lifetime: no module-level *Node holders ──
+      # A global outlives every tree and unmount; it must hold a NodeHandle. The script
+      # self-tests its verdicts before scanning, and the launcher's input discovery is unit-tested.
+      - name: Node globals lint
+        run: python3 scripts/check_node_globals.py
+      # dev_control lifecycle cases need -Ddev-preview=true, which the headless graph leaves off.
+      # Each filter must match its cases (the script fails when a required name is missing).
+      - name: Dev preview keepSignal and scroll restore
+        run: bash scripts/check_dev_preview_cases.sh
+      - name: Preview launcher input discovery
+        run: python3 scripts/test_preview_inputs.py
+
+  framework-tests:
+    name: Framework tests
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Zig 0.17.0
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+          cache-key: framework-tests-${{ hashFiles('build.zig', 'build.zig.zon') }}
+      - name: Verify installed Zig toolchain
+        shell: bash
+        run: |
+          test "$(zig version)" = "0.17.0"
+          zig env
+
+      # Deterministic tests and live-device integration have different failure
+      # semantics. Keep them as separate CI steps so a missing Metal device is
+      # reported as infrastructure, not buried inside thousands of unit tests.
+      - name: Run deterministic framework tests
+        env:
+          ZENIT_TEST_SEED: "0x5eedcafe20260731"
+        run: |
+          bash scripts/run_gate_with_evidence.sh \
+            .ci-evidence/test-headless test-headless \
+            zig build test-headless
+
+      # -- RHI second backend gate (C1) --
+      # Runs the same renderer code on the device-free Null backend. Not 'run tests again' but
+      # **keeping gpu.Backend abstract**: any Metal semantic welded into the render layer or backend
+      # signature change fails here immediately instead of at real port time. Catches leaks such as
+      # Surface.init taking *CAMetalLayer, test stubs writing the .raw field directly, and the
+      # renderer directly @importing metal_bindings.
+      - name: Verify executable wasm32-freestanding core (reactive, layout, text, i18n)
+        run: zig build check-wasm
+      - name: Run full-viewport Canvas smoke in Chrome
+        run: |
+          npm ci --ignore-scripts --prefix tools/layout_css_conformance
+          driver="$PWD/tools/layout_css_conformance/node_modules/playwright-core"
+          if [ ! -x '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' ]; then
+            node "$driver/cli.js" install chromium
+          fi
+          PLAYWRIGHT_CORE="$driver" zig build test-web-gpu
+      - name: Run deterministic tests on the Null GPU backend
+        env:
+          ZENIT_TEST_SEED: "0x5eedcafe20260731"
+        run: |
+          bash scripts/run_gate_with_evidence.sh \
+            .ci-evidence/test-headless-null-backend test-headless-null-backend \
+            zig build -Dgpu-backend=null test-headless
+
+      - name: Run live-device Metal integration tests
+        run: |
+          bash scripts/run_gate_with_evidence.sh \
+            .ci-evidence/test-metal test-metal \
+            zig build test-metal
+
+      # ── Native ObjC bridge test (native/macos/tests) ──
+      # clipboard/text/drag/global/menu queue and input pump in-process test,
+      # before only scripts/test_native_*.sh manual entry, never run in CI.
+      # Same class test-metal: need macOS session (NSApplication/MetalView), so list separate step.
+      - name: Run native macOS bridge tests
+        run: |
+          bash scripts/run_gate_with_evidence.sh \
+            .ci-evidence/test-native test-native \
+            zig build test-native
+
+      - name: Upload deterministic/Metal test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence-${{ github.sha }}
+          path: .ci-evidence/
+          retention-days: 30
+          if-no-files-found: warn
 
   # Storybook e2e -- real window launch + interaction + screenshot pixel assert.
   #
@@ -345,11 +400,18 @@ jobs:
       # won't turn it red (CPU-side timing jitters up to 15x, hence no cpu_p95 gate).
       # If the gate still fakes red, read `[perf:*]` lines in artifact test.log, then adjust the
       # threshold; don't delete the gate.
+      #
+      # Two background instances share the suite (scripts/run_storybook_e2e_parallel.sh, see
+      # docs/HARNESS.md): the same tests, assertions and timeouts, each instance with its own
+      # preflight, leak gate and paint invariant, and the `serial` perf gates in a lane of their own
+      # after both instances exit. The plan comes from e2e/storybook.durations.json, so it is the
+      # same on every run. To go back to one instance: `bash scripts/run_storybook_e2e.sh`.
       - name: Run storybook e2e
         env:
           ZENIT_E2E_TIMEOUT_MS: "30000"
-          ZENIT_E2E_EVIDENCE_DIR: "/tmp/zenit_e2e_evidence"
-        run: bash scripts/run_storybook_e2e.sh
+          ZENIT_E2E_JOBS: "2"
+          ZENIT_E2E_OUT: "/tmp/zenit_e2e_test/storybook"
+        run: bash scripts/run_storybook_e2e_parallel.sh
 
       - name: Run interaction lifecycle e2e
         env:
@@ -408,16 +470,18 @@ jobs:
   required:
     name: required / all gates
     if: always()
-    needs: [oss-boundary, storybook-e2e, windows-build]
+    needs: [framework-checks, framework-tests, storybook-e2e, windows-build]
     runs-on: macos-latest
     timeout-minutes: 5
     steps:
       - name: Fail closed on every required job
         env:
-          CORE_RESULT: ${{ needs.oss-boundary.result }}
+          CHECKS_RESULT: ${{ needs.framework-checks.result }}
+          TESTS_RESULT: ${{ needs.framework-tests.result }}
           E2E_RESULT: ${{ needs.storybook-e2e.result }}
           WINDOWS_RESULT: ${{ needs.windows-build.result }}
         run: |
-          test "$CORE_RESULT" = success
+          test "$CHECKS_RESULT" = success
+          test "$TESTS_RESULT" = success
           test "$E2E_RESULT" = success
           test "$WINDOWS_RESULT" = success

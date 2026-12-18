@@ -1,7 +1,7 @@
 //! Alert styles: variant determines accent; background and border are accent toward bg-primary
 //! blend.
 //! View in alert.yix; AlertVariant is public API defined in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 
 mixin tone(c, bg, edge) {
   root { background: bg; border-color: edge; }
@@ -24,9 +24,11 @@ recipe Alert slots(root, accent) {
 }
 
 style status_alignment { width: 20; height: 22; justify: center; align-items: center; }
-style content { width: fill; height: fit; direction: column; gap: space100; }
-style title { color: fg-primary; font-size: md; font-weight: 600; line-height: 1.4; }
-style message { color: fg-secondary; font-size: md; font-weight: 400; line-height: 1.5; }
+/// Content column shrinks with the alert (min-width 0) so a long title / message wraps inside the
+/// banner instead of overflowing it.
+style content { width: fill; min-width: 0; height: fit; direction: column; gap: space100; }
+style title { color: fg-primary; font-size: md; font-weight: 600; line-height: 1.4; wrap: word; }
+style message { color: fg-secondary; font-size: md; font-weight: 400; line-height: 1.5; wrap: word; }
 
 /// Close button: hover floats bg-hover (150ms fade-in)
 style close {
@@ -61,3 +63,12 @@ recipe Action slots(label, icon) {
     error { label { color: danger; } icon { icon-color: danger; } }
   }
 }
+
+/// `actions` slot: native buttons in a row under the message, 6 apart (4 more above, as the
+/// contextual action).
+style actions { width: fill; min-width: 0; height: fit; direction: row; flex-wrap: wrap; align-items: center; gap: space150; padding: space100 0 0 0; }
+/// `details` slot: folded content under the message.
+style details { width: fill; min-width: 0; height: fit; direction: column; gap: space100; }
+/// Details: the toggle row, then the folded content.
+style details_block { width: fill; min-width: 0; height: fit; direction: column; gap: space100; }
+style details_toggle { width: fit; height: fit; direction: row; no-cross-stretch: true; }

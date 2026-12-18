@@ -1,10 +1,7 @@
 const std = @import("std");
 
-pub fn add(b: *std.Build, ui: *std.Build.Module, core_source: std.Build.LazyPath, bridge: anytype) void {
-    const core = b.createModule(.{ .root_source_file = core_source, .target = ui.resolved_target, .optimize = ui.optimize });
-    var imports = ui.import_table.iterator();
-    while (imports.next()) |entry| core.addImport(entry.key_ptr.*, entry.value_ptr.*);
-    const root = b.createModule(.{ .root_source_file = b.path("tools/layout_css_conformance/zenit.zig"), .target = ui.resolved_target, .optimize = ui.optimize });
+pub fn add(b: *std.Build, core: *std.Build.Module, bridge: anytype) void {
+    const root = b.createModule(.{ .root_source_file = b.path("tools/layout_css_conformance/zenit.zig"), .target = core.resolved_target, .optimize = core.optimize });
     root.addImport("core", core);
     const exe = b.addExecutable(.{ .name = "layout-css-zenit", .root_module = root });
     bridge(b, exe);

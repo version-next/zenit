@@ -2,8 +2,8 @@
 //! Steps styling: circles / numbers / titles / connectors change appearance by step state (done /
 //! current); horizontal and vertical layouts share the same structure.
 //! Views in steps.yix; StepItem / StepsDirection are public API, defined in mod.zig.
-const core = @import("../../core.zig");
-const ui = @import("../../ui.zig");
+const core = @import("core").ui_core;
+const ui = @import("../component_ui.zig");
 const mod = @import("mod.zig");
 
 pub const circle_size: f32 = 24;

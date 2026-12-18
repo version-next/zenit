@@ -20,7 +20,7 @@ const Allocator = std.mem.Allocator;
 const FenwickTree = @import("fenwick_tree.zig").FenwickTree;
 const prepared_wrap_line = @import("prepared_wrap_line.zig");
 const PreparedWrapLine = prepared_wrap_line.PreparedWrapLine;
-const grapheme = @import("grapheme.zig");
+const grapheme = @import("text_primitives").grapheme;
 const i18n = @import("i18n");
 
 fn saturatingU32(value: usize) u32 {
@@ -121,6 +121,12 @@ fn prevCharLead(text: []const u8, i: usize) u8 {
     return 0;
 }
 
+/// WrapMap.bg_wake: how the background rewrap worker wakes its host when done.
+pub const BgWake = struct {
+    ctx: u64 = 0,
+    f: ?*const fn (ctx: u64) void = null,
+};
+
 fn SnapshotType(comptime Doc: type) type {
     // snapshot(self: *const Doc, alloc: Allocator) !SomeSnapshot
     const SnapshotFn = @TypeOf(Doc.snapshot);
@@ -181,6 +187,11 @@ pub fn WrapMap(comptime Doc: type) type {
         // ── Background rewrap state (only active when Doc provides snapshot) ──.
         bg_thread: if (has_snapshot) ?std.Thread else void = if (has_snapshot) null else {},
         bg_done: if (has_snapshot) std.atomic.Value(bool) else void = if (has_snapshot) std.atomic.Value(bool).init(false) else {},
+        /// Called from the worker after it publishes (`bg_done`), so the host loop wakes to run
+        /// `pollBackgroundRewrap` instead of waiting for the next input. `f(ctx)` must be safe
+        /// from any thread and after the map is gone: a ui `Inbox` (`ctx` = the inbox value,
+        /// `f` = a function that calls `notify`) is, since a closed inbox ignores notifies.
+        bg_wake: BgWake = .{},
         /// Background thread return (buffer_line, breaks) result list.
         bg_result: if (has_snapshot) std.ArrayListUnmanaged(BgRewrapResult) else void = if (has_snapshot) .empty else {},
         /// Parameter snapshot when spawn task.
@@ -752,7 +763,12 @@ pub fn WrapMap(comptime Doc: type) type {
 
         fn bgRewrapThread(self: *Self) void {
             if (!has_snapshot) return;
-            defer self.bg_done.store(true, .release);
+            // Read before publishing: once bg_done is set the UI thread may join and reuse self.
+            const wake = self.bg_wake;
+            defer {
+                self.bg_done.store(true, .release);
+                if (wake.f) |f| f(wake.ctx);
+            }
 
             const snap = &self.bg_doc_snapshot.?;
             const line_count = snap.lineCount();
@@ -1713,7 +1729,7 @@ test "soft wrap 断点落在 grapheme cluster 边界（emoji/ZWJ/肤色/组合�
         while (d < n) : (d += 1) {
             const info = wm.displayLineInfo(d, &doc);
             const bs = @min(info.byte_start, txt.len);
-            try testing.expect(@import("text_coordinates.zig").isGraphemeBoundary(txt, bs));
+            try testing.expect(@import("text_primitives").text_coordinates.isGraphemeBoundary(txt, bs));
         }
     }
 }
@@ -1993,4 +2009,62 @@ test "WrapMap background publication rejects obsolete mapping epochs" {
             try testing.expectEqual(@as(usize, 0), wm.line_wraps.items[0].breaks.len);
         }
     }
+}
+
+var test_bg_wakes = std.atomic.Value(u32).init(0);
+
+test "WrapMap background rewrap wakes the host after it publishes" {
+    const OneLineDoc = struct {
+        const text = "hello background rewrap";
+        const Snapshot = struct {
+            pub fn deinit(_: *@This()) void {}
+            pub fn lineCount(_: *const @This()) usize {
+                return 1;
+            }
+            pub fn totalLength(_: *const @This()) usize {
+                return text.len;
+            }
+            pub fn getLineStart(_: *const @This(), _: usize) usize {
+                return 0;
+            }
+            pub fn getLineLength(_: *const @This(), _: usize) usize {
+                return text.len;
+            }
+            pub fn getTextBuf(_: *const @This(), start: usize, len: usize, buf: []u8) ![]const u8 {
+                @memcpy(buf[0..len], text[start..][0..len]);
+                return buf[0..len];
+            }
+        };
+        pub fn snapshot(_: *@This(), _: Allocator) !Snapshot {
+            return .{};
+        }
+    };
+    const Wake = struct {
+        fn wake(ctx: u64) void {
+            _ = test_bg_wakes.fetchAdd(@intCast(ctx), .acq_rel);
+        }
+    };
+    test_bg_wakes.store(0, .release);
+    var doc: OneLineDoc = .{};
+    var wm = WrapMap(OneLineDoc).init(testing.allocator, @import("std").testing.io);
+    defer wm.deinit();
+    wm.enabled = true;
+    wm.wrap_width = 80;
+    wm.char_width = 8;
+    try wm.line_wraps.append(testing.allocator, .{ .is_interpolated = true });
+    wm.has_interpolated_lines = true;
+    wm.total_display_lines = 1;
+    wm.bg_wake = .{ .ctx = 1, .f = Wake.wake };
+    wm.startBackgroundRewrap(&doc, 0);
+    try testing.expect(wm.hasBackgroundRewrap());
+    // The worker wakes exactly once, after bg_done is visible: a host that wakes on it and
+    // polls must see the result.
+    var spins: usize = 0;
+    while (test_bg_wakes.load(.acquire) == 0) : (spins += 1) {
+        if (spins > 2_000_000) return error.WorkerNeverWoke;
+        std.atomic.spinLoopHint();
+    }
+    try testing.expect(wm.bg_done.load(.acquire));
+    try testing.expect(wm.pollBackgroundRewrap(0) == .applied);
+    try testing.expectEqual(@as(u32, 1), test_bg_wakes.load(.acquire));
 }

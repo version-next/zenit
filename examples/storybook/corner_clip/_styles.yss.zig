@@ -13,11 +13,11 @@ pub const caption = ui.previewCss("examples/storybook/corner_clip/styles.yss", "
 pub const attached = ui.previewCss("examples/storybook/corner_clip/styles.yss", "attached", @embedFile("styles.yss"), .{ .no_cross_stretch = true, .direction = .row, });
 
 /// 120x64 clip owner: overflow hidden, no paint of its own.
-pub const specimen = ui.previewCss("examples/storybook/corner_clip/styles.yss", "specimen", @embedFile("styles.yss"), .{ .width = 120, .height = 64, .overflow_hidden = true, .flex_shrink = 0, });
+pub const specimen = ui.previewCss("examples/storybook/corner_clip/styles.yss", "specimen", @embedFile("styles.yss"), .{ .width = 120, .height = 64, .overflow = .hidden, .flex_shrink = 0, });
 /// Attached group items: rounded outer corners, square inner ones.
-pub const first = ui.previewCss("examples/storybook/corner_clip/styles.yss", "first", @embedFile("styles.yss"), .{ .width = 80, .height = 64, .overflow_hidden = true, .flex_shrink = 0, .corner_radii = ui.CornerRadius{ .each = .{ 16, 0, 0, 16 } }, });
-pub const middle = ui.previewCss("examples/storybook/corner_clip/styles.yss", "middle", @embedFile("styles.yss"), .{ .width = 80, .height = 64, .overflow_hidden = true, .flex_shrink = 0, });
-pub const last = ui.previewCss("examples/storybook/corner_clip/styles.yss", "last", @embedFile("styles.yss"), .{ .width = 80, .height = 64, .overflow_hidden = true, .flex_shrink = 0, .corner_radii = ui.CornerRadius{ .each = .{ 0, 16, 16, 0 } }, });
+pub const first = ui.previewCss("examples/storybook/corner_clip/styles.yss", "first", @embedFile("styles.yss"), .{ .width = 80, .height = 64, .overflow = .hidden, .flex_shrink = 0, .corner_radii = ui.CornerRadius{ .each = .{ 16, 0, 0, 16 } }, });
+pub const middle = ui.previewCss("examples/storybook/corner_clip/styles.yss", "middle", @embedFile("styles.yss"), .{ .width = 80, .height = 64, .overflow = .hidden, .flex_shrink = 0, });
+pub const last = ui.previewCss("examples/storybook/corner_clip/styles.yss", "last", @embedFile("styles.yss"), .{ .width = 80, .height = 64, .overflow = .hidden, .flex_shrink = 0, .corner_radii = ui.CornerRadius{ .each = .{ 0, 16, 16, 0 } }, });
 
 /// TL 24, TR 0, BR 10, BL 0 (asymmetric, so a corner swap or a half turn is visible).
 pub const corners = ui.previewCss("examples/storybook/corner_clip/styles.yss", "corners", @embedFile("styles.yss"), .{ .corner_radii = ui.CornerRadius{ .each = .{ 24, 0, 10, 0 } }, });
@@ -34,10 +34,10 @@ pub const fill = ui.previewCss("examples/storybook/corner_clip/styles.yss", "fil
 pub const glass = ui.previewCss("examples/storybook/corner_clip/styles.yss", "glass", @embedFile("styles.yss"), .{ .glass = ui.GlassParams{ .backdrop_blur = 16, .glass_intensity = 0 }, });
 /// Uniformly rounded clip around a nested specimen: an outer shape clip is active, so the inner
 /// rounded_clip takes the offscreen layer path (composite mask) instead of the shader mask.
-pub const outer = ui.previewCss("examples/storybook/corner_clip/styles.yss", "outer", @embedFile("styles.yss"), .{ .no_cross_stretch = true, .padding = 8, .corner_radius = 6, .overflow_hidden = true, });
+pub const outer = ui.previewCss("examples/storybook/corner_clip/styles.yss", "outer", @embedFile("styles.yss"), .{ .no_cross_stretch = true, .padding = 8, .corner_radius = 6, .overflow = .hidden, });
 
 /// 100x40 clip owner for nested-chain cases (no paint of its own).
-pub const band = ui.previewCss("examples/storybook/corner_clip/styles.yss", "band", @embedFile("styles.yss"), .{ .width = 100, .height = 40, .overflow_hidden = true, .flex_shrink = 0, });
+pub const band = ui.previewCss("examples/storybook/corner_clip/styles.yss", "band", @embedFile("styles.yss"), .{ .width = 100, .height = 40, .overflow = .hidden, .flex_shrink = 0, });
 pub const round20 = ui.previewCss("examples/storybook/corner_clip/styles.yss", "round20", @embedFile("styles.yss"), .{ .corner_radius = 20, });
 pub const only_tr10 = ui.previewCss("examples/storybook/corner_clip/styles.yss", "only_tr10", @embedFile("styles.yss"), .{ .corner_radii = ui.CornerRadius{ .each = .{ 0, 10, 0, 0 } }, });
 pub const only_tl20 = ui.previewCss("examples/storybook/corner_clip/styles.yss", "only_tl20", @embedFile("styles.yss"), .{ .corner_radii = ui.CornerRadius{ .each = .{ 20, 0, 0, 0 } }, });

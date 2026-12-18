@@ -9,8 +9,8 @@
 //! Tone, geometry, slots). A slot the caller leaves out builds nothing. Caller-specific looks
 //! stack on the element's `style` (overlay layer); Group attaches through Node.frameNode().
 const std = @import("std");
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -26,6 +26,8 @@ pub const ControlShell = @import("_control_shell.yix.zig").ControlShell;
 pub const ControlMetrics = styles.ControlMetrics;
 pub const metrics = styles.metrics;
 pub const glyphSize = styles.glyphSize;
+pub const iconOnlyGlyphSize = styles.iconOnlyGlyphSize;
+pub const geometryGap = styles.geometryGap;
 pub const IconFit = styles.IconFit;
 
 // Component style and size contract unified in styles.yss, exported at entry.
@@ -64,7 +66,7 @@ test "control_shell: mount 在任意分配点失败时不泄漏（sweep）" {
     try sw.sweepMount("control_shell", struct {
         fn m(scope: *sw.Scope, cx: *sw.Cx) anyerror!?*sw.Node {
             const invalid = try scope.createSignal(bool, false);
-            return try view.render(scope, cx, view.col(.{}, view.with(ControlShell(.{ .variant = .field, .invalid = invalid, .focus_ring = @as(?@import("../../hooks.zig").FocusRingConfig, .{}) }), .{}).slots(.{
+            return try view.render(scope, cx, view.col(.{}, view.with(ControlShell(.{ .variant = .field, .invalid = invalid, .focus_ring = @as(?@import("core").internal.hooks.FocusRingConfig, .{}) }), .{}).slots(.{
                 .icon = view.box(.{ .style = .{ .width = .{ .px = 12 } } }, {}),
                 .content = view.text(.{}, "Label"),
                 .append = view.text(.{}, "x"),
@@ -81,7 +83,7 @@ test "control_shell(states+overlay): mount 成功即外观完整，任意分配�
         fn m(scope: *sw.Scope, cx: *sw.Cx) anyerror!?*sw.Node {
             const invalid = try scope.createSignal(bool, true);
             const disabled = try scope.createSignal(bool, false);
-            return try view.render(scope, cx, view.attrs(.{ .style = core.BoxStyle{ .padding = Padding.all(6) } }, view.with(ControlShell(.{ .variant = .field, .invalid = invalid, .disabled = disabled, .focus_ring = @as(?@import("../../hooks.zig").FocusRingConfig, .{}) }), .{}).slots(.{
+            return try view.render(scope, cx, view.attrs(.{ .style = core.BoxStyle{ .padding = Padding.all(6) } }, view.with(ControlShell(.{ .variant = .field, .invalid = invalid, .disabled = disabled, .focus_ring = @as(?@import("core").internal.hooks.FocusRingConfig, .{}) }), .{}).slots(.{
                 .icon = view.box(.{ .style = .{ .width = .{ .px = 12 } } }, {}),
                 .content = view.text(.{}, "Label"),
             })));
@@ -190,7 +192,7 @@ test "ControlShell (Yix): field 的 hover / focus / expanded 为 accent，invali
 }
 
 test "ControlShell (Yix): focusRing 为 null 不装焦点环；给配置按配置画，信号更新配置；Button 的 focusRing 透传到外壳" {
-    const hooks = @import("../../hooks.zig");
+    const hooks = @import("core").internal.hooks;
     const env = try TestEnv.init(std.testing.allocator);
     defer env.deinit();
     const red = Color.hex(0xFF0000);

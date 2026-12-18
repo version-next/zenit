@@ -8,11 +8,11 @@
 //! keeping the same shell-free node and result API.
 
 const std = @import("std");
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Signal = reactive.Signal;
 const Model = reactive.Model;
@@ -115,7 +115,7 @@ pub const EditableTextResult = struct {
         if (state.multiline) {
             state.syncMultilineAutoHeight();
         } else {
-            self.node.setStyle(null, .height, .{ .px = line_height_px + state.padding_v * 2 });
+            self.node.setStyleInline(state.allocator, .{ .height = .{ .px = line_height_px + state.padding_v * 2 } });
         }
         state.updateScrollX();
         state.resetBlink();
@@ -138,7 +138,7 @@ pub const EditableTextResult = struct {
         // setWrapWidth only marks lines interpolated; rebuild now so the
         // caller-visible line count / auto height are correct this frame.
         wrap.rebuildAll(doc);
-        self.node.setStyle(null, .width, .{ .px = safe_width });
+        self.node.setStyleInline(state.allocator, .{ .width = .{ .px = safe_width } });
         state.syncMultilineAutoHeight();
         state.updateScrollX();
         self.node.markRenderDirty();
@@ -293,7 +293,7 @@ pub const EditableTextBuilder = struct {
                     @as(f32, @floatFromInt(@max(@as(u32, 1), state.textarea_wrap.?.displayLineCount()))) * line_height_px
                 else
                     line_height_px },
-                .overflow_hidden = true,
+                .overflow = .hidden,
                 .min_width = 0,
             },
             .a11y = core.A11yProps{ .role = .textbox, .label = null, .disabled = false, .multiline = multiline },
@@ -332,7 +332,7 @@ pub const EditableTextBuilder = struct {
         errdefer cx.freeNode(node);
         // view doesn't declare node tag: edit area is input semantic node
         node.tag = .input;
-        node.meta.ownership.meta.component_name = "EditableText";
+        node.component_name = "EditableText";
         node.behavior.events.event_context = state;
         try core.bindScopeToNode(my_scope, node);
         scope_bound = true;
@@ -398,11 +398,13 @@ pub const EditableTextBuilder = struct {
             const pad_y = @max(@as(f32, 0), (t.tokens.size.control_md - line_height_px) / 2);
             state.padding_h = t.tokens.space.space300;
             state.padding_v = pad_y;
-            node.setStyle(cx.allocator, .height, .{ .px = node.style.height.px + pad_y * 2 });
-            node.setStyle(cx.allocator, .padding, .{ .top = pad_y, .bottom = pad_y });
-            node.setStyle(cx.allocator, .overflow_hidden, false);
-            const hovered = try @import("../../hooks.zig").useHover(my_scope, node);
-            const focused = try @import("../../hooks.zig").useFocusState(my_scope, cx, node);
+            node.setStyleInline(cx.allocator, .{
+                .height = .{ .px = node.style.height.px + pad_y * 2 },
+                .padding = .{ .top = pad_y, .bottom = pad_y },
+                .overflow = .visible,
+            });
+            const hovered = try @import("core").internal.hooks.useHover(my_scope, node);
+            const focused = try @import("core").internal.hooks.useFocusState(my_scope, cx, node);
             try my_scope.createEffect(.{ .node = node, .cx = cx, .hovered = hovered, .focused = focused.focused }, struct {
                 // first run is part of the mount: all or nothing, its error fails it
                 fn update(c: anytype) error{OutOfMemory}!void {
@@ -410,7 +412,7 @@ pub const EditableTextBuilder = struct {
                     try c.node.setStyleInlineFallible(c.cx.allocator, visual);
                 }
             }.update);
-            try @import("../../hooks.zig").useFocusRing(my_scope, cx, node, .{ .width = t.tokens.border_width.focus, .offset = t.tokens.size.focus_offset, .color = t.tokens.color.focus_ring });
+            try @import("core").internal.hooks.useFocusRing(my_scope, cx, node, .{ .width = t.tokens.border_width.focus, .offset = t.tokens.size.focus_offset, .color = t.tokens.color.focus_ring });
         }
         try my_scope.createEffect(binding, Binding.valueEffect);
         return .{ .node = node, .state = state, .value = value.asSignal(), .binding = binding };
@@ -851,7 +853,7 @@ test "EditableText renders text typed after a hard newline" {
     const layout = result.state.text_display_node.?.layoutTextLayout() orelse
         return error.TestExpectedEqual;
     var laid_out_second_line = false;
-    for (layout.lines[0..layout.line_count]) |line| {
+    for (layout.lines()) |line| {
         if (line.byte_end > "first line\n".len and line.width > 0) laid_out_second_line = true;
     }
     try std.testing.expect(laid_out_second_line);
@@ -905,9 +907,9 @@ test "EditableText renders and positions the caret after consecutive hard newlin
 
     const layout = result.state.text_display_node.?.layoutTextLayout() orelse
         return error.TestExpectedEqual;
-    try std.testing.expectEqual(@as(u16, 3), layout.line_count);
+    try std.testing.expectEqual(@as(u32, 3), layout.line_count);
     var laid_out_third_line = false;
-    for (layout.lines[0..layout.line_count]) |line| {
+    for (layout.lines()) |line| {
         if (line.byte_end > "first line\nsecond line\n".len and line.width > 0) laid_out_third_line = true;
     }
     try std.testing.expect(laid_out_third_line);

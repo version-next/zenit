@@ -23,7 +23,7 @@ pub fn mount(app: *zenit_app.App, out: []u8) ![]const u8 {
     try place(stage, cx, 400, 350);
     const texture = try app.renderer.image_renderer.loadTexture(1, 1, &[_]u8{ 0, 0, 255, 255 });
     const shadow_image = try ui.image(cx, texture, .{ .width = .{ .px = 5 }, .height = .{ .px = 10 } });
-    shadow_image.meta.ownership.meta.test_id = "review.sort.shadow-image";
+    shadow_image.setTestId("review.sort.shadow-image");
     try stage.appendChild(cx.allocator, shadow_image);
     try place(shadow_image, cx, 65, 40);
     const shadow = try ui.box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 10 } }, .{});
@@ -40,7 +40,7 @@ pub fn mount(app: *zenit_app.App, out: []u8) ![]const u8 {
     try stage.appendChild(cx.allocator, letters);
     try place(letters, cx, 0, 170);
     const text_image = try ui.image(cx, texture, .{ .width = .{ .px = 20 }, .height = .{ .px = 80 } });
-    text_image.meta.ownership.meta.test_id = "review.sort.text-image";
+    text_image.setTestId("review.sort.text-image");
     try stage.appendChild(cx.allocator, text_image);
     try place(text_image, cx, 150, 170);
     root.markLayoutDirty();

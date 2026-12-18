@@ -3,13 +3,13 @@
 //! Messages are written to stderr and to a bounded in-memory store. DevTools
 //! and the E2E harness consume the store using a monotonic sequence cursor.
 const std = @import("std");
-const utf8 = @import("text_core").utf8;
+const utf8 = @import("text_primitives").utf8;
 const builtin = @import("builtin");
 
 // The freestanding core is single-threaded (no shared-memory/atomics target).
-const ThreadId = if (builtin.os.tag == .freestanding) u32 else std.Thread.Id;
+const ThreadId = if (builtin.cpu.arch.isWasm()) u32 else std.Thread.Id;
 fn currentThreadId() ThreadId {
-    if (builtin.os.tag == .freestanding) return 0;
+    if (builtin.cpu.arch.isWasm()) return 0;
     return std.Thread.getCurrentId();
 }
 

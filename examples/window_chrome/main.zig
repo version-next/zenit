@@ -120,7 +120,7 @@ fn smokeMount(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
     return v.render(scope, cx, W.WindowHeader(.{}, .{"Independent window"}));
 }
 fn findTestId(node: *ui.Node, id: []const u8) ?*ui.Node {
-    if (node.meta.ownership.meta.test_id) |value| if (std.mem.eql(u8, value, id)) return node;
+    if (node.testId()) |value| if (std.mem.eql(u8, value, id)) return node;
     for (node.children.items) |child| if (findTestId(child, id)) |found| return found;
     return null;
 }
@@ -152,7 +152,7 @@ fn smokeDestroy(window: *app.App) void {
 var shared_texture_id: u32 = 0;
 fn sharedRoot(cx: *ui.Cx, _: *ui.Scope) anyerror!*ui.Node {
     const image = try ui.image(cx, shared_texture_id, .{ .width = .fixed(64), .height = .fixed(64) });
-    image.meta.ownership.meta.test_id = "smoke.shared-image";
+    image.setTestId("smoke.shared-image");
     return image;
 }
 fn sharedSmoke(allocator: std.mem.Allocator, io: std.Io) !void {
@@ -640,7 +640,7 @@ fn lifetimeSmoke(allocator: std.mem.Allocator, io: std.Io) !void {
                     target.behavior.events.on_click = ui.Cx.simpleHandler(lifetimeClose, &state);
                     const rect = target.globalRect();
                     source.cx.handleMouseDown(rect.x + rect.w / 2, rect.y + rect.h / 2, .{});
-                    source.cx.handleMouseUp(rect.x + rect.w / 2, rect.y + rect.h / 2);
+                    source.cx.handleMouseUpEx(rect.x + rect.w / 2, rect.y + rect.h / 2, .left, .{});
                 },
                 .focus => {
                     target.behavior.events.on_focus = ui.Cx.simpleHandler(lifetimeClose, &state);
@@ -701,7 +701,7 @@ pub fn main(init: std.process.Init) !void {
             if (comptime app.build_environment.os == .linux) config.require_gpu_validation = true;
         } else return error.InvalidArgument;
     }
-    if (strict) switch (config.window.chrome.?) {
+    if (strict) switch (config.window.chrome) {
         .custom => |*c| c.unsupported = .fail,
         .frameless => |*c| c.unsupported = .fail,
         .native => {},

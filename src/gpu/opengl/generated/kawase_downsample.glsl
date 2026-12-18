@@ -15,13 +15,13 @@ layout(location = 0) out vec4 _entryPointOutput;
 
 void main()
 {
-    vec2 _200 = _39.kawase_texel_size * 0.5;
-    vec2 _209 = mix(_39.kawase_valid_uv.xy - _200, _39.kawase_valid_uv.zw + _200, input_uv);
-    vec2 _215 = _39.kawase_texel_size * (0.75 * _39.kawase_offset_scale);
-    float _224 = _215.x;
-    float _225 = -_224;
-    float _227 = _215.y;
+    vec2 _203 = _39.kawase_texel_size * 0.5;
+    vec2 _212 = mix(_39.kawase_valid_uv.xy - _203, _39.kawase_valid_uv.zw + _203, input_uv);
+    vec2 _218 = _39.kawase_texel_size * (0.75 * _39.kawase_offset_scale);
+    float _227 = _218.x;
     float _228 = -_227;
-    _entryPointOutput = (((((textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_209, _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 4.0) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_209 + vec2(_225, _228), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_209 + vec2(_224, _228), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_209 + vec2(_225, _227), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_209 + _215, _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) * vec4(0.125);
+    float _230 = _218.y;
+    float _231 = -_230;
+    _entryPointOutput = (((((textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_212, _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 4.0) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_212 + vec2(_228, _231), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_212 + vec2(_227, _231), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_212 + vec2(_228, _230), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_212 + _218, _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) * vec4(0.125);
 }
 

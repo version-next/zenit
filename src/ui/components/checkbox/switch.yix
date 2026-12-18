@@ -1,5 +1,5 @@
 //! Switch view. Styles in styles.yss (SwitchParts), tests in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const S = @import("styles.yss");
 const mod = @import("mod.zig");
 const SwitchSize = mod.SwitchSize;

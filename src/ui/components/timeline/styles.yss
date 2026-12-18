@@ -1,7 +1,7 @@
 //! Timeline styles: status determines dot / connector color and title color / font-weight; all
 //! colors reference tokens.
 //! View in timeline.yix; TimelineStatus is public API defined in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 
 pub const dot_size: f32 = 10;
 

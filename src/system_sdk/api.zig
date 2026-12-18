@@ -1,9 +1,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 // Freestanding core hosts execute on a single thread without shared memory.
-const ThreadId = if (@import("builtin").os.tag == .freestanding) u32 else std.Thread.Id;
+const ThreadId = if (@import("builtin").cpu.arch.isWasm()) u32 else std.Thread.Id;
 fn currentThreadId() ThreadId {
-    if (@import("builtin").os.tag == .freestanding) return 0;
+    if (@import("builtin").cpu.arch.isWasm()) return 0;
     return std.Thread.getCurrentId();
 }
 

@@ -50,8 +50,8 @@ test "text publication: FormField error text updates measured width" {
     const form = try fm.FormOf(Data).create(scope, .{ .name = "" }, .{});
     const field = try fm.FormFieldOf(Data).field(.name, .{ .helper = "ok" }, form, scope, cx);
     // Opt into intrinsic width; the default helper stretches to its parent.
-    field.helper_node.setStyle(null, .width, .{ .fit = .{} });
-    field.wrapper.setStyle(null, .align_items, .start);
+    field.helper_node.setStyleInline(cx.allocator, .{ .width = .{ .fit = .{} } });
+    field.wrapper.setStyleInline(cx.allocator, .{ .align_items = .start });
     try root.appendChild(cx.allocator, field.wrapper);
     cx.layout();
     _ = cx.render();
@@ -181,4 +181,26 @@ test "text publication: setContent 长文本经节点替换 / 销毁不泄漏、
         node.setText(t);
         try std.testing.expectEqualStrings(s, node.getText().?.content);
     }
+}
+
+test "getText lifetime: a write-back keeps the borrowed slice; the node's own text may feed setTextContent" {
+    var cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const label = try ui.text(cx, "initial", .{ .font_size = 14 });
+    cx.root = try ui.box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 40 } }, .{label});
+    try label.setTextContent(cx.allocator, "owned label text");
+    // Read -> change a style field -> write the same content back: the node keeps its (owned)
+    // bytes, so the slice read before the write is still the node's text.
+    const before = label.getText().?;
+    var restyled = before;
+    restyled.font_size = 18;
+    label.setText(restyled);
+    try std.testing.expect(label.getTextRaw().?.owned);
+    try std.testing.expect(label.getText().?.content.ptr == before.content.ptr);
+    try std.testing.expectEqualStrings("owned label text", before.content);
+    // The node's own text as the input of a write that replaces it: copied before the write
+    // releases the old bytes.
+    try label.setTextContent(cx.allocator, label.getText().?.content[6..11]);
+    try std.testing.expectEqualStrings("label", label.getText().?.content);
+    try std.testing.expectEqual(@as(f32, 18), label.getText().?.font_size);
 }

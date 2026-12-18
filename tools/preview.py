@@ -187,11 +187,83 @@ class Inputs:
     roots = ('src', 'examples', 'native', 'tools', 'scripts', 'tests', 'vendor', 'templates', 'assets', 'themes')
     excluded = {'.git', '.zig-cache', 'zig-cache', 'zig-out', 'zig-pkg', 'node_modules', '__pycache__', '.preview-locks'}
 
+    # Absolute paths in build manifests that are toolchain/SDK/system files, never app inputs.
+    toolchain_markers = ('/.cache/zig/', '/.local/share/zig/', '/lib/zig/', '/zig/lib/', '/Applications/', '/Library/Developer/',
+                         '/usr/', '/System/', '/opt/homebrew/', '/nix/store/', '/Program Files', '/Windows/')
+    # Each file record ends with a prefix index byte and the NUL-terminated path; index 0 means
+    # "no prefix", i.e. an absolute path, which is exactly what is wanted. Requiring that 0 byte
+    # before the path keeps relative records (index 1..n, any characters) from yielding a fake
+    # absolute path cut out of their middle.
+    manifest_posix = re.compile(rb'(?<=\x00)(/[^\x00\n\r]{1,4095}?)\x00')
+    manifest_windows = re.compile(rb'(?<=\x00)([A-Za-z]:[\\/][^\x00\n\r]{1,4095}?)\x00')
+
     def __init__(self, root, extra=(), ignore=()):
         self.root = root
         self.ignored = {path.resolve() for path in ignore}
         self.paths = [root / p for p in self.roots] + list(extra)
         self.cache = {}
+        # Files the build read from outside the watched roots:
+        # an application's sibling checkout of a dependency, a path dependency, a generated
+        # input. Found in the compiler's cache manifests after each successful build.
+        self.external = set()
+
+    @classmethod
+    def manifest_paths(cls, data):
+        """Absolute paths recorded in one compiler cache manifest (its binary format is the
+        compiler's own; only absolute NUL-terminated records are taken)."""
+        out = []
+        for pattern in (cls.manifest_posix, cls.manifest_windows):
+            for match in pattern.finditer(data):
+                text = match.group(1).decode('utf-8', errors='ignore')
+                if text:
+                    out.append(text)
+        return out
+
+    def discover_external(self):
+        """Add files builds of this project read outside the watched roots; return how many
+        are new.
+
+        Reads every manifest under `.zig-cache/h`, not only those the last build wrote: a build
+        that hit the cache reuses an old manifest without touching it. Files outside the build
+        root are recorded with absolute paths, which is exactly the set this adds. Toolchain,
+        SDK and system files are left out. The set only grows during a launcher run: manifests
+        of a dependency since removed stay in the cache, so such a file may still trigger a
+        rebuild (one too many, never one too few).
+        """
+        manifests = self.root / '.zig-cache' / 'h'
+        found = set()
+        try:
+            entries = list(os.scandir(manifests))
+        except OSError:
+            return 0
+        root = self.root.resolve()
+        for entry in entries:
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                with open(entry.path, 'rb') as file:
+                    data = file.read(64 << 20)
+            except OSError:
+                continue
+            for text in self.manifest_paths(data):
+                if any(marker in text.replace('\\', '/') for marker in self.toolchain_markers):
+                    continue
+                try:
+                    resolved = Path(text).resolve()
+                    if not resolved.is_file():
+                        continue
+                except OSError:
+                    continue
+                if resolved == root or root in resolved.parents:
+                    continue  # the watched roots already cover the build root
+                if any(resolved == ignored or ignored in resolved.parents for ignored in self.ignored):
+                    continue
+                if any(part in self.excluded for part in resolved.parts):
+                    continue
+                found.add(resolved)
+        new = found - self.external
+        self.external |= new
+        return len(new)
 
     def _scan_files(self):
         files = [self.root / p for p in ('build.zig', 'build.zig.zon')]
@@ -205,6 +277,7 @@ class Inputs:
                 for base, dirs, names in os.walk(root, followlinks=False):
                     dirs[:] = sorted(d for d in dirs if d not in self.excluded and (Path(base) / d).resolve() not in self.ignored)
                     files.extend(Path(base) / name for name in names if name != '.DS_Store' and not name.endswith(('.pyc', '.tmp', '~', '.swp')))
+        files.extend(self.external)
         return sorted(set(files))
 
     def _entry(self, path):
@@ -246,10 +319,17 @@ class Inputs:
             if entry is not None:
                 current[path] = entry
         self.cache = current
-        self._styles = [path for path in current if is_style_source(Path(os.path.relpath(path, self.root)).as_posix())]
+        self._styles = [path for path in current if is_style_source(self.relative(path))]
         self._templates = [path for path in current if path.suffix == ".yix"]
         self._last_digest = self._digest()
         return self._last_digest
+
+    def relative(self, path):
+        """Posix path relative to the root; an input on another drive stays absolute."""
+        try:
+            return Path(os.path.relpath(path, self.root)).as_posix()
+        except ValueError:
+            return Path(path).as_posix()
 
     def template_paths(self):
         return list(getattr(self, "_templates", ()))
@@ -573,6 +653,8 @@ class Preview:
                     if time.time() - path.stat().st_mtime > 60:
                         path.unlink(missing_ok=True)
 
+    grew_last_build = False
+
     def build(self, digest):
         self.sequence += 1
         revision = f'{self.sequence}-{digest}'
@@ -630,6 +712,21 @@ class Preview:
         if self.inputs.snapshot() != digest:
             self.event('discarded', layer='L3', revision=revision, reason='inputs changed before launch')
             return
+        # Inputs the build read outside the watched roots join the watch set. Files that were
+        # not watched while it compiled may have changed after the compiler read them, so a
+        # build that grew the set is not launched: the next round rebuilds with every input
+        # watched. Twice in a row (another build writing manifests meanwhile) launches anyway.
+        added = self.inputs.discover_external()
+        if added:
+            self.event('watching', layer='L3', revision=revision, external_inputs=len(self.inputs.external), added=added)
+            if not self.grew_last_build:
+                self.grew_last_build = True
+                self.event('discarded', layer='L3', revision=revision, reason='watch set grew; rebuilding with the new inputs watched')
+                return
+            # Second growth in a row: launch anyway. The digest this candidate is held to from
+            # here on includes the new inputs (the core set was just checked unchanged).
+            digest = self.inputs.snapshot()
+        self.grew_last_build = False
         generation = str(self.sequence)
         env = dict(os.environ, ZENIT_DEV_SESSION_DIR=str(directory), ZENIT_DEV_REVISION=revision, ZENIT_DEV_GENERATION=generation)
         env.pop('ZENIT_DEV_RESTORE', None)
@@ -643,7 +740,7 @@ class Preview:
             env['ZENIT_DEV_FAIL_START'] = '1'
         exe_name = 'zenit-windows-' + self.args.app + '.exe' if os.name == 'nt' else self.args.app.replace('-', '_')
         try:
-            child = self.spawn([str(prefix / 'bin' / exe_name)], directory / 'app.log', env=env, cwd=self.root)
+            child = self.spawn([str(prefix / 'bin' / exe_name), *self.args.app_arg], directory / 'app.log', env=env, cwd=self.root)
         except OSError as exc:
             self.show_error('preview:1: could not start candidate: ' + str(exc))
             return
@@ -790,6 +887,7 @@ def parse_args(argv=None):
     parser.add_argument('--mapper', type=Path)
     parser.add_argument('--watch-dir', type=Path, action='append', default=[])
     parser.add_argument('--build-option', action='append', default=[], help='repeat --build-option=-Dname=value')
+    parser.add_argument('--app-arg', action='append', default=[], help='argument passed to every started candidate (repeat for more), e.g. a project directory')
     parser.add_argument('--poll', type=float, default=.1)
     parser.add_argument('--debounce', type=float, default=.25)
     parser.add_argument('--style-debounce', type=float, default=.01, help='quiet interval for L1 style batches (seconds)')

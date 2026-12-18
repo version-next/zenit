@@ -12,7 +12,7 @@
 const std = @import("std");
 const shaping_cache = @import("shaping_cache.zig");
 const text_module = @import("text");
-const utf8 = @import("text_core").utf8;
+const utf8 = @import("text_primitives").utf8;
 
 pub const ShapingKey = shaping_cache.ShapingKey;
 

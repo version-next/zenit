@@ -144,10 +144,10 @@ pub fn mount(p: Props, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
     const right = if (!is_mac) try W.WindowControls(.{ .state = p.state, .side = .right, .fullscreen_controls = true, .native_regions = !p.preview, .on_action = cx.on(Context, c, Context.caption) }).mount(scope, cx) else null;
     for ([_]?*ui.Node{ left, right }) |root| if (root) |node| {
         for (node.children.items) |button| {
-            if (button.meta.ownership.meta.test_id) |id| {
-                if (std.mem.eql(u8, id, "window.controls.minimize")) button.meta.ownership.meta.test_id = p.control_ids[0];
-                if (std.mem.eql(u8, id, "window.controls.maximize")) button.meta.ownership.meta.test_id = p.control_ids[1];
-                if (std.mem.eql(u8, id, "window.controls.close")) button.meta.ownership.meta.test_id = p.control_ids[2];
+            if (button.testId()) |id| {
+                if (std.mem.eql(u8, id, "window.controls.minimize")) button.setTestId(p.control_ids[0]);
+                if (std.mem.eql(u8, id, "window.controls.maximize")) button.setTestId(p.control_ids[1]);
+                if (std.mem.eql(u8, id, "window.controls.close")) button.setTestId(p.control_ids[2]);
             }
         }
     };
@@ -185,7 +185,7 @@ pub fn mount(p: Props, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
         }),
     };
     const root = if (p.preview) try v.render(scope, cx, v.row(.{ .test_id = p.test_id, .style = S.header }, children)) else try W.WindowHeader(.{ .test_id = p.test_id, .style = S.header }, children).mount(scope, cx);
-    if (p.preview and p.radius > 0) root.setStyleInlineFallible(cx.allocator, .{ .corner_radii = .{ .each = .{ p.radius, p.radius, 0, 0 } }, .overflow_hidden = true }) catch |err| {
+    if (p.preview and p.radius > 0) root.setStyleInlineFallible(cx.allocator, .{ .corner_radii = .{ .each = .{ p.radius, p.radius, 0, 0 } }, .overflow = .hidden }) catch |err| {
         cx.freeNode(root);
         return err;
     };

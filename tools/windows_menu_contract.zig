@@ -243,7 +243,7 @@ pub fn mountLive(app: *App, cx: *ui.Cx, scope: *ui.Scope, parent: *ui.Node) !*Li
     const panel = try ui.box(cx, .{ .display = .none, .width = .{ .grow = .{} }, .height = .{ .px = 110 }, .direction = .column, .gap = 12 }, .{});
     try parent.appendChild(cx.allocator, panel);
     const status = try ui.text(cx, "old=0 new=0 disabled=0", .{ .font_size = 18, .color = ui.Color.WHITE });
-    status.meta.ownership.meta.test_id = "menu.live.status";
+    status.setTestId("menu.live.status");
     try panel.appendChild(cx.allocator, status);
     const state = try cx.bindState(Live, .{ .app = app, .panel = panel, .status = status });
     panel.behavior.interaction.key_context = "win-menu-live";
@@ -261,7 +261,7 @@ pub fn mountLive(app: *App, cx: *ui.Cx, scope: *ui.Scope, parent: *ui.Node) !*Li
     };
     inline for (specs) |spec| {
         const button = try ui.widgets.Button(.{ .label = spec[0], .on_click = cx.on(Live, state, spec[2]) }).mount(scope, cx);
-        button.meta.ownership.meta.test_id = spec[1];
+        button.setTestId(spec[1]);
         try row.appendChild(cx.allocator, button);
     }
     return state;

@@ -8,6 +8,11 @@ struct Uniforms {
     float4 clip_radii; // TL, TR, BR, BL (logical px)
     uint clip_fill_rule; uint clip_point_count; uint clip_contour_count; uint clip_pad;
     uint4 clip_polygon_end_points[2]; float4 clip_polygon_points[16];
+    float4 edge_fade_rect;
+    float4 edge_fade_width;
+    float4 edge_fade_clear;
+    float4 edge_fade_strength;
+    float4 edge_fade_uv_map;
 };
 cbuffer ImageParams : register(b0, space0) { Uniforms uniforms; };
 cbuffer ZenitDrawInfo : register(b0, space4) { uint first_vertex; uint first_instance; uint2 reserved; };
@@ -166,6 +171,32 @@ float clip_alpha(float2 screen_pos, float4 rect_clip, Uniforms uniforms) {
     return rect_clip_alpha(screen_pos, rect_clip, uniforms.scale_factor) * shape_clip_alpha(screen_pos, uniforms);
 }
 
+float edge_fade_ramp(float d, float clear_px, float fade_px, float strength) {
+    if (strength <= 0.0 || (fade_px <= 0.0 && clear_px <= 0.0)) return 1.0;
+    float ramp;
+    if (d <= clear_px) {
+        ramp = 0.0;
+    } else if (fade_px <= 0.0) {
+        ramp = 1.0;
+    } else {
+        float t = clamp((d - clear_px) / max(fade_px, 1e-4), 0.0, 1.0);
+        ramp = t * t * (3.0 - 2.0 * t);
+    }
+    return 1.0 - strength * (1.0 - ramp);
+}
+
+float edge_fade_coverage(float2 quad_local_pos, Uniforms u) {
+    if (u.edge_fade_rect.z <= 0.0 || u.edge_fade_rect.w <= 0.0) return 1.0;
+    float d_top    = quad_local_pos.y - u.edge_fade_rect.y;
+    float d_right  = (u.edge_fade_rect.x + u.edge_fade_rect.z) - quad_local_pos.x;
+    float d_bottom = (u.edge_fade_rect.y + u.edge_fade_rect.w) - quad_local_pos.y;
+    float d_left   = quad_local_pos.x - u.edge_fade_rect.x;
+    return edge_fade_ramp(d_top,    u.edge_fade_clear.x, u.edge_fade_width.x, u.edge_fade_strength.x)
+         * edge_fade_ramp(d_right,  u.edge_fade_clear.y, u.edge_fade_width.y, u.edge_fade_strength.y)
+         * edge_fade_ramp(d_bottom, u.edge_fade_clear.z, u.edge_fade_width.z, u.edge_fade_strength.z)
+         * edge_fade_ramp(d_left,   u.edge_fade_clear.w, u.edge_fade_width.w, u.edge_fade_strength.w);
+}
+
 // ============================================================================
 // Vertex shader
 // ============================================================================
@@ -244,6 +275,10 @@ float4 image_fragment_impl(ImageVertexOutput input, bool unmasked) {
     }
 
     coverage *= clip_alpha(input.screen_pos, input.rect_clip, clip_uniforms);
+    if (uniforms.edge_fade_rect.z > 0.0 && uniforms.edge_fade_rect.w > 0.0) {
+        float2 quad_local_pos = (input.local_pos + input.size) / max(uniforms.scale_factor, 1e-4);
+        coverage *= edge_fade_coverage(quad_local_pos, uniforms);
+    }
     coverage *= input.material.x;
 
     if (input.material.y > 0.5) {

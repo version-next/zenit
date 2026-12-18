@@ -87,7 +87,7 @@ pub fn mount(cx: *ui.Cx) !*ui.Node {
         }
         const slab = try ui.box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 80 }, .position = .absolute, .corner_radius = if (i == 21) 24 else 0 }, .{});
         slabs[i] = slab;
-        slab.meta.ownership.meta.test_id = id;
+        slab.setTestId(id);
         const ext = try slab.style.ensureExtFallible(cx.allocator);
         ext.inset = .{ .left = .{ .px = 15 }, .top = .{ .px = 15 } };
         ext.glass = glass;

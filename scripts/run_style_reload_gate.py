@@ -37,7 +37,7 @@ def assess(code, output):
         return False
     passed = re.search(r'All (\d+) tests passed\.', output)
     if not passed or int(passed.group(1)) < len(REQUIRED):return False
-    if 'LP2 differential files=32, supported=159, frozen_checks=79, evaluations=121892, box_projections=156, text_hovers=2' not in output:return False
+    if 'LP2 differential files=38, supported=219, frozen_checks=94, evaluations=186960, box_projections=228, text_hovers=2' not in output:return False
     if re.search(r'\bFAIL\b|panic:|memory address .* leaked|\[gpa\].*leak|error:.*leak',output,re.I):return False
     return True
 

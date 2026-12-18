@@ -22,10 +22,10 @@
 //!   carries on. `ZENIT_SWEEP_TRACE=<label>:<point>` prints the stack of the transient failure
 //!   at that point.
 const std = @import("std");
-const core = @import("../core.zig");
+const core = @import("core").ui_core;
 pub const Cx = core.Cx;
 pub const Node = core.Node;
-pub const Scope = @import("../reactive.zig").Scope;
+pub const Scope = @import("core").internal.reactive.Scope;
 
 /// Tested mount unified shape: return root node caller must free (null = no root to free).
 pub const MountFn = *const fn (scope: *Scope, cx: *Cx) anyerror!?*Node;
@@ -90,7 +90,7 @@ fn sweep(comptime label: []const u8, mount: MountFn, verify: ?VerifyFn) !void {
     // During injection, control flow regions (For / Show...) on allocation failure mid-effect
     // downgrade to "log error, keep old row" by design, not leak; its err log fails the test,
     // suppress here (leaks still judged by GPA).
-    const control_flow = @import("../control_flow.zig");
+    const control_flow = @import("core").internal.control_flow;
     control_flow.control_flow_suppress_error_log = true;
     defer control_flow.control_flow_suppress_error_log = false;
 
@@ -267,7 +267,7 @@ pub const Appearance = struct {
     allocator: std.mem.Allocator,
     nodes: []Look,
 
-    const types = @import("../core/types.zig");
+    const types = @import("core").internal.types;
 
     /// One node: structure, style (ext block by value), paint state, content and declared
     /// transitions. Identity (ids, World slots) and per-run pointers are left out.
@@ -415,7 +415,7 @@ pub const Where = struct {
 /// Structural equality through optionals, arrays, unions, slices and single pointers;
 /// type-erased (`anyopaque`) pointers only compare presence.
 fn deepEql(comptime T: type, a: T, b: T, where: *Where) bool {
-    if (T == @import("../core/types.zig").GridConfig) {
+    if (T == @import("core").internal.types.GridConfig) {
         // tracks past the counts are undefined
         return a.column_count == b.column_count and a.row_count == b.row_count and
             a.column_gap == b.column_gap and a.row_gap == b.row_gap and

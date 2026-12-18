@@ -8,26 +8,19 @@
 #  3. a dead app in the instances turns into exit 86 promptly, as in the sequential gate.
 #  4. one dead instance among failing ones still yields 86.
 #  5. a seed shuffles deterministically: the same seed gives the same plans.
+# The fake app (e2e/fixtures/fake_app.sh) follows the real protocol: it claims its RPC dir once
+# its SIGTERM handler is in place, and the fixture's preflight waits for that claim.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TEST_DIR="$(mktemp -d /tmp/zenit-e2e-parallel-contract.XXXXXX)"
 trap 'rm -rf "$TEST_DIR"' EXIT
-cat >"$TEST_DIR/app" <<'APP'
-#!/usr/bin/env bash
-if [[ -n "${FIXTURE_CRASH_PORT:-}" && "$ZENIT_E2E_PORT" == "$FIXTURE_CRASH_PORT" ]]; then
-  exit 3
-fi
-touch "$ZENIT_E2E_FILE_RPC_DIR/fixture-app-ready"
-trap 'exit 0' TERM
-while true; do sleep 0.1 & wait "$!"; done
-APP
-chmod +x "$TEST_DIR/app"
+FAKE_APP="$PWD/e2e/fixtures/fake_app.sh"
 
 run_case() { # name expected_rc [env...]
   local name="$1" expected="$2"; shift 2
   local rc=0
   : >"$TEST_DIR/$name.trace"
-  env ZENIT_E2E_SKIP_BUILD=1 ZENIT_E2E_APP="$TEST_DIR/app" \
+  env ZENIT_E2E_SKIP_BUILD=1 ZENIT_E2E_APP="$FAKE_APP" \
     ZENIT_E2E_TEST_FILE=e2e/fixtures/parallel_contract.test.ts \
     ZENIT_E2E_OUT="$TEST_DIR/$name" ZENIT_E2E_DURATIONS="$TEST_DIR/durations.json" \
     ZENIT_CRASH_REPORT_DIR="$TEST_DIR/no-crash-reports" \
@@ -84,19 +77,26 @@ if grep -q ' work ' "$TEST_DIR/preflight.trace"; then echo "work ran after a fai
 echo "PASS: a failed preflight aborts its instance and leaves its tests not run"
 
 T0=$SECONDS
-run_case dead 86 ZENIT_E2E_JOBS=3 ZENIT_E2E_APP=/usr/bin/false ZENIT_E2E_BUN="$TEST_DIR/app"
+run_case dead 86 ZENIT_E2E_JOBS=3 ZENIT_E2E_APP=/usr/bin/false ZENIT_E2E_BUN="$PWD/e2e/fixtures/fake_runner.sh" \
+  FAKE_RUNNER_NO_WAIT=1 FAKE_RUNNER_SECONDS=30
 (( SECONDS - T0 < 10 )) || { echo "app death took $((SECONDS - T0))s" >&2; exit 1; }
 grep -q 'app_process_exited_1' "$TEST_DIR/dead/manifest.json"
 echo "PASS: dead app instances exit 86"
 
 # One instance dies while the others fail an assertion: the dead app still decides the code.
-run_case mixed 86 ZENIT_E2E_JOBS=3 FIXTURE_CRASH_PORT=19901 FIXTURE_FAIL="invariant"
+# Shard-1's app dies at launch; its preflight waits for a claim that never comes, so the death is
+# seen before that instance's suite can end, however slowly the app starts.
+run_case mixed 86 ZENIT_E2E_JOBS=3 FAKE_APP_EXIT_AT_START=3 FAKE_APP_ONLY_PORT=19901 FIXTURE_FAIL="invariant"
 grep -q 'shard-1:app_process_exited_3' "$TEST_DIR/mixed/manifest.json"
 echo "PASS: one dead instance outranks assertion failures elsewhere"
 
-run_case seed-a 0 ZENIT_E2E_JOBS=3 ZENIT_E2E_SHUFFLE_SEED=7
-run_case seed-b 0 ZENIT_E2E_JOBS=3 ZENIT_E2E_SHUFFLE_SEED=7
-run_case seed-c 0 ZENIT_E2E_JOBS=3 ZENIT_E2E_SHUFFLE_SEED=8
+# A plan is a function of the seed and the recorded durations, and every passing run
+# records new durations. Each seed run therefore reads its own copy of one snapshot, so
+# the comparison holds the durations fixed and varies only the seed.
+for name in seed-a seed-b seed-c; do cp "$TEST_DIR/durations.json" "$TEST_DIR/$name.durations.json"; done
+run_case seed-a 0 ZENIT_E2E_JOBS=3 ZENIT_E2E_SHUFFLE_SEED=7 ZENIT_E2E_DURATIONS="$TEST_DIR/seed-a.durations.json"
+run_case seed-b 0 ZENIT_E2E_JOBS=3 ZENIT_E2E_SHUFFLE_SEED=7 ZENIT_E2E_DURATIONS="$TEST_DIR/seed-b.durations.json"
+run_case seed-c 0 ZENIT_E2E_JOBS=3 ZENIT_E2E_SHUFFLE_SEED=8 ZENIT_E2E_DURATIONS="$TEST_DIR/seed-c.durations.json"
 plans() { bun -e 'const s = await Bun.file(process.argv[1]).json(); console.log(JSON.stringify(s.shards.map((x) => x.tests)))' "$1"; }
 [[ "$(plans "$TEST_DIR/seed-a/schedule.json")" == "$(plans "$TEST_DIR/seed-b/schedule.json")" ]] || { echo "same seed, different plans" >&2; exit 1; }
 [[ "$(plans "$TEST_DIR/seed-a/schedule.json")" != "$(plans "$TEST_DIR/seed-c/schedule.json")" ]] || { echo "different seeds, same plans" >&2; exit 1; }

@@ -8,14 +8,14 @@
 ///   framerate)
 /// - customizable size and count (count can come from signal)
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const theme = core.theme;
 const ConditionalStyle = core.ConditionalStyle;
-const Scope = @import("../../reactive.zig").Scope;
+const Scope = @import("core").internal.reactive.Scope;
 
 // -- Style layer in styles.yss --
 const styles = @import("_styles.yss.zig");
@@ -32,7 +32,7 @@ pub const Skeleton = @import("_skeleton.yix.zig").Skeleton;
 
 // ========== Tests ==========
 
-const render_engine = @import("../../core/render_engine/mod.zig");
+const render_engine = @import("core").internal.render_engine;
 
 const Fixture = struct {
     cx: *Cx,

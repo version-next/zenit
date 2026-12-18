@@ -22,11 +22,14 @@ uint64_t zenit_text_input_utf8_for_utf16(uint32_t w,uint64_t o) { return o; }
 @interface FocusAppProbe : NSObject
 @property BOOL active;
 @property NSUInteger activations;
+@property NSUInteger wakes;
 @property(strong) NSWindow *keyWindow;
 @end
 @implementation FocusAppProbe
 - (BOOL)isActive { return self.active; }
 - (void)activateIgnoringOtherApps:(BOOL)force { self.activations++; }
+// The deferred focus-loss callback ends the event pump's wait with a wake event.
+- (void)postEvent:(NSEvent *)event atStart:(BOOL)atStart { if (zenitIsWakeEvent(event)) self.wakes++; }
 @end
 
 static int calls, loss;
@@ -56,11 +59,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         // alone must not dismiss the panel and begin a close/focus-handoff chain.
         app.active=NO; app.keyWindow=(NSWindow *)owner;
         [w windowDidResignKey:nil]; drain();
-        assert(calls==1 && loss==0);
+        assert(calls==1 && loss==0 && app.wakes==1);
         app.active=YES; [w windowDidResignKey:nil]; drain();
-        assert(calls==2 && loss==1);
+        assert(calls==2 && loss==1 && app.wakes==2);
         [w windowDidResignKey:nil]; [w windowDidBecomeKey:nil]; drain();
-        assert(calls==2); // superseded delayed callback must not dismiss the panel
+        assert(calls==2 && app.wakes==2); // superseded delayed callback must not dismiss the panel
     } else if (!strcmp(which,"destroy")) {
         g_requested_key_window=101; unregisterWindowWrapper((NSWindow *)target);
         assert(g_requested_key_window==0);

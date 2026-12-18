@@ -6,12 +6,13 @@ const reactive = @import("../reactive.zig");
 const recipe_mod = @import("../recipe.zig");
 const types = @import("types.zig");
 const text_change = @import("text_change.zig");
+const layout_engine = @import("layout_engine.zig");
 const text_layout_mod = @import("text_layout.zig");
 const redraw = @import("redraw.zig");
 const render_engine = @import("render_engine/mod.zig");
 const render_cache = @import("render_cache.zig");
 const svg_path = @import("svg_path.zig");
-const debug_trace = @import("debug_trace.zig");
+const debug_trace = @import("trace").ui_diagnostics;
 /// World is Node property source of truth (rect/paint/content/layout_output). node.zig imports it
 /// **no cycle**, world.zig and its dependencies don't back-import node.zig (verified).
 /// This is premise for removing 19 process-level global callbacks: Node can get owner World
@@ -26,7 +27,7 @@ var bracket_debug_node_cache: ?u32 = null;
 
 fn bracketDebugNodeFilter() ?u32 {
     if (bracket_debug_node_cache) |v| return if (v == std.math.maxInt(u32)) null else v;
-    const raw = @import("zenit_environment").getNative("ZENIT_TEXT_BRACKET_NODE") orelse {
+    const raw = @import("zenit_environment").getRaw("ZENIT_TEXT_BRACKET_NODE") orelse {
         bracket_debug_node_cache = std.math.maxInt(u32);
         return null;
     };
@@ -87,6 +88,109 @@ pub const createSvgDocumentPathGeometry = svg_path.createSvgDocumentPathGeometry
 const computePathBounds = svg_path.computePathBounds;
 const parseSvgPathCommands = svg_path.parseSvgPathCommands;
 const parseSvgDocumentPathCommands = svg_path.parseSvgDocumentPathCommands;
+
+/// Unified test identifier storage combining the value and its ownership.
+/// Replacements and teardown always release any previously owned allocation,
+/// and fallible allocations preserve the existing identifier on failure.
+///
+/// An owned identifier lives in one block that starts with the Allocator that
+/// owns it, followed by the bytes. Keeping the allocator in the block rather
+/// than in the union saves 16 bytes on every Node; owned identifiers are rare
+/// (dynamic test ids), so only they pay for it.
+pub const TestId = struct {
+    storage: Storage = .none,
+
+    pub const Storage = union(enum) {
+        none,
+        borrowed: []const u8,
+        /// The bytes of an owned block (see `TestId`).
+        owned: []u8,
+    };
+
+    const block_alignment: std.mem.Alignment = .of(Allocator);
+    /// Bytes before the identifier: the Allocator, padded so the block keeps its alignment.
+    const header_len = block_alignment.forward(@sizeOf(Allocator));
+    const Block = []align(block_alignment.toByteUnits()) u8;
+
+    /// Allocate a block for `len` identifier bytes; returns the bytes.
+    fn allocOwned(allocator: Allocator, len: usize) Allocator.Error![]u8 {
+        const total = std.math.add(usize, header_len, len) catch return error.OutOfMemory;
+        const block: Block = try allocator.alignedAlloc(u8, block_alignment, total);
+        std.mem.bytesAsValue(Allocator, block[0..@sizeOf(Allocator)]).* = allocator;
+        return block[header_len..];
+    }
+
+    /// Free the block holding `bytes` with the allocator stored in it, at the same
+    /// alignment and total length it was allocated with.
+    fn freeOwned(bytes: []u8) void {
+        const base: [*]align(block_alignment.toByteUnits()) u8 = @alignCast(bytes.ptr - header_len);
+        const block: Block = base[0 .. header_len + bytes.len];
+        const allocator = std.mem.bytesAsValue(Allocator, block[0..@sizeOf(Allocator)]).*;
+        allocator.free(block);
+    }
+
+    pub fn slice(self: TestId) ?[]const u8 {
+        return switch (self.storage) {
+            .none => null,
+            .borrowed => |s| s,
+            .owned => |bytes| bytes,
+        };
+    }
+
+    pub fn isOwned(self: TestId) bool {
+        return self.storage == .owned;
+    }
+
+    pub fn clear(self: *TestId) void {
+        switch (self.storage) {
+            .owned => |bytes| freeOwned(bytes),
+            .none, .borrowed => {},
+        }
+        self.storage = .none;
+    }
+
+    fn sameAsOwned(self: TestId, s: []const u8) bool {
+        return self.storage == .owned and self.storage.owned.ptr == s.ptr and self.storage.owned.len == s.len;
+    }
+
+    pub fn setBorrowed(self: *TestId, value: ?[]const u8) void {
+        const s = value orelse {
+            self.clear();
+            return;
+        };
+        if (self.sameAsOwned(s)) return;
+        self.clear();
+        self.storage = .{ .borrowed = s };
+    }
+
+    /// Copy `value`; the previous identifier is released only once the copy exists.
+    pub fn setOwned(self: *TestId, allocator: Allocator, value: []const u8) Allocator.Error!void {
+        const copy = try allocOwned(allocator, value.len);
+        @memcpy(copy, value);
+        self.clear();
+        self.storage = .{ .owned = copy };
+    }
+
+    /// Format into an owned identifier; the previous one is released only on success.
+    pub fn setOwnedFmt(self: *TestId, allocator: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        const len = std.math.cast(usize, std.fmt.count(fmt, args)) orelse return error.OutOfMemory;
+        const copy = try allocOwned(allocator, len);
+        _ = std.fmt.bufPrint(copy, fmt, args) catch unreachable;
+        self.clear();
+        self.storage = .{ .owned = copy };
+    }
+
+    /// Take ownership of `bytes`, allocated with `allocator`: they are moved into an
+    /// owned block and freed. On failure nothing changes and the caller still owns them.
+    pub fn adoptOwned(self: *TestId, allocator: Allocator, bytes: []u8) Allocator.Error!void {
+        if (self.sameAsOwned(bytes)) return;
+        const copy = try allocOwned(allocator, bytes.len);
+        @memcpy(copy, bytes);
+        allocator.free(bytes);
+        self.clear();
+        self.storage = .{ .owned = copy };
+    }
+};
 
 /// Core UI tree data structure, runtime representation of all visible elements. Contains style,
 /// layout result (rect), children, dirty marks, render cache, event handling, all runtime state.
@@ -273,7 +377,13 @@ pub const HitDirty = packed struct(u8) {
     geometry: bool = false,
     semantics: bool = false,
     structure: bool = false,
-    _reserved: u5 = 0,
+    /// Only the node's translate changed since its hit geometry was indexed
+    /// (node_dirty.markOwnTranslationDirty): the index moves its proxies in place
+    /// (hit_runtime.translateSubtree) instead of rebuilding the subtree.
+    translation: bool = false,
+    /// Some node in this subtree (or this node) has `translation` set.
+    subtree_translation: bool = false,
+    _reserved: u3 = 0,
 };
 
 /// Runtime-index dirty bits (v0.5: 4 bool fields collapsed -> 1 packed struct).
@@ -309,6 +419,17 @@ pub const NodeInteraction = struct {
     focusable: bool = false,
     tab_index: ?i32 = null,
     focus_scope: ?focus_mod.FocusScopeConfig = null,
+    /// Keyboard-inert subtree (HTML `inert`, keyboard and a11y half): Tab / Shift+Tab and scope
+    /// auto-focus skip every node in it and assistive tech does not see it. Pointer hit-testing is
+    /// unchanged (pair with `hit_behavior = .pass_through` / Yix `hitTest={false}` when the subtree
+    /// must not take clicks either); explicit `setFocus` still works. Yix: `inert={bool or source}`.
+    inert: bool = false,
+    /// Wheel-transparent subtree: a wheel / trackpad scroll whose pointer target lies in it is
+    /// routed as if the subtree were not there, to the scroll owner of what is under it (an edge
+    /// resize strip laid over a scrolling list, a grip over a viewport). Pointer events (hover,
+    /// cursor, press, drag) are unchanged. Only the pointer route is affected: the subtree's own
+    /// scroll owners (none for a handle) still take a wheel whose pointer target is outside it.
+    wheel_transparent: bool = false,
     /// Whether the default left-click focus behavior applies to nodes in this parent chain.
     ///
     /// On click the framework walks from the hit node up the parent chain: the first `.preserve`
@@ -429,11 +550,23 @@ pub const BeforeRenderHooks = struct {
 /// reused across frames. `.subtree` (default): anything; the render pass stops
 /// prebuilding at this node. Debug/ReleaseSafe builds audit `.self` claims.
 ///
-/// `.dirty_marking`: the hook may change this node, its transform included, but only through
-/// dirty-marking entries (markRenderDirty after a raw write, setters, markCompositePropDirty), and
-/// writes no other node. It still stops prebuilding at this node like `.subtree`, but caches of the
-/// node and of subtrees containing it stay valid: they see every change through dirty bits, as
-/// they see event-handler writes (custom-draw / loop animation ticks).
+/// `.dirty_marking`: the hook may change this node and its own subtree (descendants included,
+/// transforms included), but every write must go through a dirty-marking entry: a setter, or a
+/// raw write followed by the matching mark on the written node (markRenderDirty,
+/// markSizingDirty / markLayoutDirty for layout inputs, markCompositePropDirty /
+/// markCompositeAnimFrameDirty for translate / scale / opacity). It writes nothing outside its
+/// subtree. It still stops prebuilding at this node like `.subtree`, but caches of the node and of
+/// subtrees containing it stay valid: they see every change through dirty bits, as they see
+/// event-handler writes (custom-draw / loop animation ticks). Nothing verifies the claim at run
+/// time: the raw-state shadow (render_engine/raw_shadow.zig) skips trusted hooks, and the
+/// sampled Debug/ReleaseSafe audit (tick.zig runBeforeRenderHook) only hashes background,
+/// opacity and border, so an unmarked layout / text / radius / translate write goes unnoticed and
+/// a cache replays the old value. That includes user callbacks the hook calls synchronously
+/// (Popover's VirtualAnchor.getRect and avoid_rects_provider; its on_open_change and the
+/// open's split-model write-back when the hook closes a hover / anchor-scroll panel; focus and
+/// blur handlers a trap_focus open or close runs): a raw
+/// write they make to the overlay's subtree is not verified either and must use a dirty-marking
+/// API.
 pub const BeforeRenderScope = enum { subtree, self, dirty_marking };
 
 /// Scope state associated with node: scope ptr + binding back-pointer. scope +
@@ -445,6 +578,26 @@ pub const ScopeBinding = struct {
     node_slot: ?*?*Node = null,
 };
 
+/// Result of render_engine/raw_shadow.zig's verification pass for one node (raw_shadow.NodeState).
+pub const HookVerifyState = packed struct(u64) {
+    /// CxState.seq of the pass that wrote this (0: never).
+    seq: u32 = 0,
+    /// The node's own before_render hooks are covered this frame (it or an enclosing hook node
+    /// was verified).
+    trusted: bool = false,
+    /// Every untrusted hook in this subtree (the node's own included) is covered this frame.
+    chain_ok: bool = false,
+    /// World id of the Cx whose pass wrote this (raw_shadow.Current.token).
+    token: u16 = 0,
+    /// An outermost untrusted hook node of this pass (verified or excluded): the next pass walks
+    /// it once more if its hook is gone / trusted by then (raw_shadow visitChain).
+    root: bool = false,
+    /// The tick ran an undeclared (not cache-trusted) hook on this node since the last pass; set
+    /// before the hook runs, so it holds even if the hook unregistered itself (raw_shadow).
+    ran_untrusted: bool = false,
+    _pad: u12 = 0,
+};
+
 /// Node version (content/composite) for paint cache invalidation. content_version +
 /// composite_version 2 fields collapsed -> 1.
 pub const NodeVersions = struct {
@@ -452,11 +605,49 @@ pub const NodeVersions = struct {
     composite: u32 = 1,
 };
 
-/// Node metadata: component type name + test identifier (DevTools/test_harness use). component_name
-/// + test_id 2 fields collapsed -> 1.
-pub const NodeMeta = struct {
-    component_name: ?[]const u8 = null,
-    test_id: ?[]const u8 = null,
+/// What the layout pass needs to know about a node inside (or once inside) a `display: none`
+/// subtree. A hidden subtree is not laid out; the pass clears its layout-dirty marks so they do not
+/// keep frames coming (layout_engine.settleHiddenSubtree) and records here what it dropped, so the
+/// node's first measurement or layout once it is displayed again restores exactly that
+/// (layout_engine.restoreHiddenLayout).
+pub const HiddenLayout = packed struct(u8) {
+    /// The hidden settlement must visit this subtree: its shape changed (a child attached,
+    /// removed or reordered somewhere below, itself included) since a settlement last visited
+    /// it, or the node is new. Set at every tree mutation and carried up to the ancestors (across
+    /// layout isolation and display: none) until one already has it; read and cleared only by
+    /// the settlement, so an unchanged hidden subtree is not walked again whatever changes
+    /// elsewhere in the tree.
+    settle_pending: bool = true,
+    /// A hidden settlement cleared this node's own `layout` mark.
+    lost_layout: bool = false,
+    /// A descendant carries a lost record (it lost a mark, or one below it did): restoration
+    /// walks down this way and gives each node on the way `subtree_layout`.
+    lost_below: bool = false,
+    _pad: u5 = 0,
+
+    pub fn hasLostRecord(self: HiddenLayout) bool {
+        return self.lost_layout or self.lost_below;
+    }
+};
+
+/// L3 text re-measure debouncing (layout_engine.deferTextResize / resolveTextResizes). Publishing
+/// new single-line content normally marks the parent for a full relayout (markSizingDirty). When
+/// the text's last measured box is known, the parent's mark is held back instead and the layout
+/// pass, which alone can measure as layout does, compares the new content's box with that one:
+/// equal, the text is only laid out (and repainted) in place; different, the parent gets the mark
+/// it would have had. Any other layout mark on the text in between gives the parent its mark at
+/// once (node_dirty).
+pub const TextResizeDeferral = struct {
+    /// On the text: its parent's layout mark is held back until the pass measures it.
+    deferred: bool = false,
+    /// On the text: the pass measured the new content to the same box, so its parent may lay it
+    /// out alone. Cleared when the text is laid out.
+    verified: bool = false,
+    /// On a parent: one of its children has a held-back mark.
+    child_deferred: bool = false,
+    /// On the text: its max-content box as the parent last measured it (padding included).
+    width: f32 = 0,
+    height: f32 = 0,
 };
 
 /// Layout phase output (layout pass artifacts). children_bbox + text_layout 2 fields collapsed ->
@@ -484,6 +675,11 @@ pub const CustomHooks = struct {
 pub const NodeCaches = struct {
     /// content/composite version (paint cache invalidation)
     versions: NodeVersions = .{},
+    /// render_engine/raw_shadow.zig Shadow: copy of the raw render input last verified for an
+    /// undeclared before_render hook subtree (type-erased, like retained_memo).
+    raw_shadow: ?*anyopaque = null,
+    /// render_engine/raw_shadow.zig result of the current verification pass for this node.
+    hook_verify: HookVerifyState = .{},
     /// text hash cache (skip per-frame re-hash)
     text_hash: TextHashCache = .{},
     /// Last published semantics, including borrowed text/span contents.
@@ -504,13 +700,9 @@ pub const NodeMedia = struct {
 // NodeContent/NodeVisuals deleted, content (§a) + layout_output (§L) all SoA to World, Node no
 // visuals field.
 
-/// Node ownership: identity + lifetime merged collection. P-Node-SoA-2: NodeIdentity (meta +
-/// debug_slots) + NodeLifetime (hooks + scope + delegate) 5 fields collapsed -> 1 NodeOwnership
-/// (save 1 field slot).
+/// State associated with a node's lifetime.
 pub const NodeOwnership = struct {
-    /// component_name + test_id (identity.meta)
-    meta: NodeMeta = .{},
-    /// DevTools debug state/signal association slots (identity.debug_slots)
+    /// DevTools debug state/signal association slots
     debug_slots: DebugSlots = .{},
     /// on_mount + on_cleanup hooks (lifetime.hooks)
     hooks: NodeLifecycle = .{},
@@ -518,6 +710,9 @@ pub const NodeOwnership = struct {
     scope: ScopeBinding = .{},
     /// interaction/inspect delegate node (lifetime.delegate)
     delegate: NodeDelegate = .{},
+    /// Fixed colour scheme of this subtree (`Cx.setColorScheme`): theme replay hands the subtree
+    /// the scheme's tokens (`Cx.schemeTokens`) instead of the app theme. null = inherit.
+    color_scheme: ?types.ColorScheme = null,
 };
 
 /// Node spatial index (world transform + paint order + hit index 3 index data). world_xform +
@@ -610,14 +805,16 @@ pub const StagedStyleInline = struct {
     created_ext: bool,
     /// direct path: staging created the node's theme inline record (abort frees it again)
     created_theme_inline: bool = false,
+    origin_address: usize = 0,
 
     pub fn commit(self: StagedStyleInline) void {
+        if (self.origin_address != 0) self.node.recordInlineStyleOrigins(&self.partial, self.origin_address);
         if (self.via_host) {
             const h = self.node.meta.per_frame.hooks.style_host.?;
             return h.commit_inline(h.ptr);
         }
         if (self.node.meta.per_frame.hooks.theme_inline) |rec| rec.style = rec.style.merge(self.partial);
-        self.node.applyStyleInlineDirect(self.allocator, self.partial);
+        self.node.applyStyleInlineDirect(self.allocator, &self.partial);
     }
 
     pub fn abort(self: StagedStyleInline) void {
@@ -636,11 +833,27 @@ pub const StagedStyleInline = struct {
     }
 };
 
+/// Layout-phase observer (`Node.setLayoutObserver`). Runs once after every top-level layout pass
+/// (`layout_engine.layoutNode`) in which this node or something below it was laid out, whether or
+/// not the node is on screen: the place for state derived from the finished layout (a scroll
+/// area's extents and the offset clamped to them). Contrast `before_render`, a visual tick that
+/// the render tick skips below a box outside the clip. The callback reads rects and writes the
+/// observing component's own state / paint inputs; it must not change the tree's structure or
+/// release nodes (it runs before layout mounts are published).
+pub const LayoutObserver = struct {
+    run: *const fn (node: *Node, ctx: ?*anyopaque) void,
+    ctx: ?*anyopaque = null,
+    /// Already queued in the current pass (layout_engine; one call per pass).
+    queued: bool = false,
+};
+
 /// Node hook collection (before_render hooks + hook-owned state slots). before_render + hook_slots
 /// 2 fields collapsed -> 1 NodeHooks (save 1 field slot).
 pub const NodeHooks = struct {
     /// on_before_render main + extra hook ring
     before_render: BeforeRenderHooks = .{},
+    /// Layout-phase observer (see LayoutObserver).
+    layout_observer: ?LayoutObserver = null,
     /// setTheme-only theme replay hook (boxStyled/textStyled etc named style function mount)
     on_theme: ?ThemeHook = null,
     /// What `on_theme` declares (box styles only), for a style host stacking on this node
@@ -704,6 +917,16 @@ pub const NodeRuntime = struct {
     /// Conservative subtree summary, set on cleanup, refreshed during layout and consumed by mount publication.
     /// Kept true across deferred/OOM passes and interrupted callbacks.
     layout_mount_pending: bool = true,
+    /// The stored position was last written outside a layout pass (a component placement,
+    /// node_lifecycle.setLayoutRect), not derived by the engine. The layout shortcuts that keep a
+    /// box's stored rects (position-only moves, sealed boundaries) do not trust such a box: its
+    /// parent places it and lays its subtree out again. Cleared when the engine places it.
+    placed_outside_layout: bool = false,
+    /// A content change of this single-line text whose effect on its parent waits for the layout
+    /// pass to measure it (layout_engine.deferTextResize).
+    text_resize: TextResizeDeferral = .{},
+    /// Hidden-subtree settlement state (structure change summary, dropped layout marks).
+    hidden: HiddenLayout = .{},
     /// sticky position x/y
     sticky: StickyOffset = .{},
     /// animation linger frame count (composite/opacity/transform)
@@ -740,7 +963,7 @@ pub const HookSlots = struct {
 
 /// scattered bool flags (v0.5: 11 bool collapsed -> 1 packed struct). Excludes dirty propagation
 /// bits (those in CoreDirty/PipelineDirty/RuntimeIndexFlags/HitDirty).
-pub const NodeFlags = packed struct(u16) {
+pub const NodeFlags = packed struct(u15) {
     out_of_viewport: bool = false,
     hit_test_visible: bool = true,
     text_stabilize_subtree: bool = false,
@@ -757,7 +980,6 @@ pub const NodeFlags = packed struct(u16) {
     /// hasBeforeRenderHookSubtree.
     has_before_render_subtree: bool = false,
     disable_render_cache: bool = false,
-    test_id_owned: bool = false,
     is_mounted: bool = false,
     inspectable: bool = true,
     inspect_pick_disabled: bool = false,
@@ -815,7 +1037,14 @@ pub const PipelineDirty = packed struct(u8) {
     subtree_interaction: bool = false,
     composite: bool = true,
     subtree_composite: bool = true,
-    _reserved: u2 = 0,
+    /// Only the node's own translate changed since it was last painted
+    /// (node_dirty.markOwnTranslationDirty fast path): its recorded content is node-local and
+    /// the property tree is rebuilt every frame, so the node-local caches stay valid (own payload,
+    /// its own subtree payload, a retained memo rooted at it, see render_engine). Every other
+    /// consumer of the node's own render / composite bits treats this bit like `composite`.
+    /// Ancestors carry the usual subtree_render / subtree_composite. Cleared with the render bits.
+    transform: bool = false,
+    _reserved: u1 = 0,
 };
 
 /// Devtools debug slots, state pointer pool + signal ref pool, inspector/devtools only consume.
@@ -881,6 +1110,11 @@ pub const Node = struct {
 
     children: std.ArrayList(*Node),
     parent: ?*Node = null,
+
+    /// Component name shown in DevTools. The caller keeps the string alive while it is assigned.
+    component_name: ?[]const u8 = null,
+    /// Identifier used by the test harness; value and ownership live together in TestId.
+    test_id_storage: TestId = .{},
     /// Stable request storage shared by reactive and frame-deferred queues.
     deferred_disposal: @import("../reactive/deferred_disposal.zig").Entry = .{},
     pending_free_cx: ?*anyopaque = null,
@@ -922,10 +1156,54 @@ pub const Node = struct {
     /// P-Node-SoA-5b: events + interaction merge -> behavior.
     behavior: NodeBehavior = .{},
 
+    /// Current test identifier slice (borrowed or owned).
+    pub fn testId(self: *const Node) ?[]const u8 {
+        return self.test_id_storage.slice();
+    }
+
+    pub fn hasOwnedTestId(self: *const Node) bool {
+        return self.test_id_storage.isOwned();
+    }
+
+    /// Assign a borrowed test identifier (caller keeps it alive while assigned), or null to clear.
+    /// Releases any previously owned identifier.
+    pub fn setTestId(self: *Node, id: ?[]const u8) void {
+        self.test_id_storage.setBorrowed(id);
+    }
+
+    /// Clear the node's test identifier, releasing any owned allocation.
+    pub fn clearTestId(self: *Node) void {
+        self.test_id_storage.clear();
+    }
+
+    /// Copy `id` into node-owned storage. On allocation failure the previous test_id remains intact.
+    pub fn setTestIdOwned(self: *Node, allocator: Allocator, id: []const u8) Allocator.Error!void {
+        try self.test_id_storage.setOwned(allocator, id);
+    }
+
+    /// Format a dynamic test identifier into node-owned storage. On allocation failure the
+    /// previous test_id remains intact.
+    pub fn setTestIdFmt(self: *Node, allocator: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        try self.test_id_storage.setOwnedFmt(allocator, fmt, args);
+    }
+
+    /// Take ownership of a test identifier slice allocated with `allocator`. On allocation
+    /// failure the previous test_id remains intact and the caller still owns `bytes`.
+    pub fn adoptTestId(self: *Node, allocator: Allocator, bytes: []u8) Allocator.Error!void {
+        try self.test_id_storage.adoptOwned(allocator, bytes);
+    }
+
     /// read rect from global World, fallback standalone fallback storage on fail. For cx-less
     /// functions (computeStickyOffset/tickBeforeRender etc) use.
     pub fn rectFromWorldOrFallback(self: *const Node) ComputedRect {
         return node_lifecycle.rectFromWorldOrFallback(self);
+    }
+
+    /// Install (or with null remove) this node's layout-phase observer (see LayoutObserver). It
+    /// first runs after the next layout pass that lays the node out.
+    pub fn setLayoutObserver(self: *Node, run: ?*const fn (node: *Node, ctx: ?*anyopaque) void, ctx: ?*anyopaque) void {
+        self.meta.per_frame.hooks.layout_observer = if (run) |f| .{ .run = f, .ctx = ctx } else null;
+        self.markLayoutDirty();
     }
 
     /// component-layer "change own child rect" unified write entry. Write World.LayoutTable +
@@ -961,7 +1239,42 @@ pub const Node = struct {
     /// Publishes text and invalidates measurement or paint as needed. Re-publish
     /// borrowed content/spans after mutating them; identical writes are inert.
     /// Ownership changes still reach the storage layer even when pixels match.
+    /// UI-thread tree topology serial (append/detach/reorder), shared by
+    /// retained consumers that cache node references. Check it before
+    /// dereferencing such a cache across tree changes.
+    pub fn treeStructureRevision() u64 {
+        return node_tree.structureRevision();
+    }
+
+    /// Window-local topology serial: advances only for structure changes in this node's
+    /// owner World. Nodes without a World (cx-less tests) read the global serial.
+    pub fn ownedTreeStructureRevision(self: *const Node) u64 {
+        return if (self.world_ref) |world| world.structure_revision else node_tree.structureRevision();
+    }
+
+    /// Advance the owner World's (and the global) topology serial by hand, e.g. after
+    /// structural metadata indexed by retained consumers changed on an existing node.
+    pub fn invalidateTreeStructure(self: *Node) void {
+        node_tree.recordStructureChange(self);
+    }
+
     pub fn setText(self: *Node, t_in: ?TextProps) void {
+        self.publishText(t_in, false);
+    }
+
+    /// Publish single-line text whose absolute pixel box is supplied by the
+    /// caller (for example a terminal grid run). Content and font changes still
+    /// invalidate paint/shaping, but cannot reflow siblings or move hit bounds.
+    /// Other layout modes fall back to the ordinary sizing invalidation.
+    pub fn setTextFixedBounds(self: *Node, t_in: ?TextProps) void {
+        const fixed_bounds = self.children.items.len == 0 and
+            self.style.position == .absolute and self.style.width == .px and self.style.height == .px and
+            (if (t_in) |t| t.wrap == .none else false) and
+            (if (self.getTextRaw()) |t| t.wrap == .none else true);
+        self.publishText(t_in, fixed_bounds);
+    }
+
+    fn publishText(self: *Node, t_in: ?TextProps, fixed_bounds: bool) void {
         var t = t_in;
         // ownership: explicit owned=true writer declare transfer; without declare but write back
         // node already owned same content (getText -> change style fields -> setText) preserve
@@ -979,6 +1292,8 @@ pub const Node = struct {
         }
         const next = text_change.signature(t);
         const previous = self.meta.per_frame.caches.text_signature;
+        // What the text's box was measured from, read before the write replaces it.
+        const before = layout_engine.textBoxBeforeWrite(self);
         pca.writeText(self.world_ref, self.element_id_raw, @intFromPtr(self), t);
         // subtree text flag: non-empty setText set and bubble (the bit is never cleared, see
         // NodeFlags note).
@@ -988,7 +1303,12 @@ pub const Node = struct {
         node_render_cache.invalidateTextHashCache(self);
         self.meta.per_frame.caches.text_signature = next;
         if (next.layout != previous.layout) {
-            self.markSizingDirty();
+            if (fixed_bounds) {
+                // The box is fixed: drop the shaped lines and repaint. The
+                // content version bump also retires intrinsic measurements.
+                self.clearTextLayout();
+                self.markRenderDirty();
+            } else if (!layout_engine.deferTextResize(self, before)) self.markSizingDirty();
         } else if (next.paint != previous.paint) {
             self.markRenderDirty();
         }
@@ -1007,7 +1327,9 @@ pub const Node = struct {
         t.owned = true;
         t.inline_len = 0;
         self.setText(t);
-        if (changed) self.markSizingDirty();
+        // setText already marked a change it saw (its signature hashes the content); a deferred
+        // re-measure is such a mark and must not be turned into the parent's layout mark here.
+        if (changed and !self.frame_state.frame_local.runtime.text_resize.deferred) self.markSizingDirty();
     }
 
     pub fn setImage(self: *Node, img: ?ImageProps) void {
@@ -1059,20 +1381,34 @@ pub const Node = struct {
             img.tint = tint;
             img.tint_current_color = current_color;
             self.setImage(img);
-            return true; // setImage already invalidated the retained paint.
         } else return false;
-        self.markRenderDirty();
         return true;
     }
 
     pub fn setIcon(self: *Node, ic: ?IconProps) void {
+        if (std.meta.eql(self.getIcon(), ic)) return;
         pca.writeIcon(self.world_ref, self.element_id_raw, @intFromPtr(self), ic);
+        self.markRenderDirty();
     }
 
-    /// read text (value copy). Returned copy **no ownership** (`owned`/`spans_owned` always false):
-    /// ownership only writer declare fresh-allocate content, read-modify-write copy can't bring it
-    /// back - else caller change `.content` to own buffer then `setText`, node destroy will free
-    /// caller memory. Original write-back same pointer setText keep node original ownership.
+    /// Read the node's text: a value copy of its TextProps.
+    ///
+    /// Ownership: the copy owns nothing (`owned` / `spans_owned` are false). Only a writer that
+    /// allocated fresh content declares ownership; a read-modify-write copy cannot bring it back,
+    /// or a caller that pointed `.content` at its own buffer would have it freed with the node.
+    /// Writing the same `content` / `spans` back (read -> change style fields -> `setText`) keeps
+    /// the node's ownership.
+    ///
+    /// Lifetime: `content` and `spans` are borrowed from the node. They stay valid until the
+    /// node's text is next written -- by anyone: `setText`, `setTextContent`,
+    /// `setTextFixedBounds`, `setTextColor`, a binding or the component that owns the node --
+    /// or the node is destroyed. Text the node owns is released by that write at once (there is
+    /// no deferral to the end of the frame). Text kept inline in TextProps
+    /// (`setContent` / `setInlineContent`, at most 16 bytes) lives in the window's content table,
+    /// which moves when it grows, so such a slice is also invalidated by creating a node in the
+    /// same window. Compare or copy before writing (`allocator.dupe` what must outlive the
+    /// write); never read the old slice after it. Passing the node's own text to
+    /// `setTextContent` is fine: it copies before it writes.
     pub fn getText(self: *const Node) ?TextProps {
         var t = pca.readText(self.world_ref, self.element_id_raw, @intFromPtr(self)) orelse return null;
         t.owned = false;
@@ -1123,6 +1459,14 @@ pub const Node = struct {
         return pca.storeTextLayout(self.world_ref, self.element_id_raw, @intFromPtr(self), text);
     }
 
+    /// Scratch line table for computing this node's text layout (see text_layout.LineScratch).
+    pub fn layoutLineScratch(self: *const Node) *@import("text_layout.zig").LineScratch {
+        return pca.lineScratch(self.world_ref);
+    }
+    /// A text-layout allocation failed before storeTextLayout: abandon the frame (layout_oom).
+    pub fn noteLayoutAllocationFailure(self: *const Node) void {
+        pca.noteLayoutAllocationFailure(self.world_ref);
+    }
     pub fn clearTextLayout(self: *Node) void {
         pca.clearTextLayout(self.world_ref, self.element_id_raw, @intFromPtr(self));
     }
@@ -1203,6 +1547,14 @@ pub const Node = struct {
         }
     }
 
+    /// `hook` is in this node's registered (scoped) hook list; false when it is only the `main`
+    /// hook or addBeforeRenderScoped dropped it (all 8 slots taken).
+    pub fn hasScopedBeforeRender(self: *const Node, hook: *const fn (*Node) void) bool {
+        const hooks = &self.meta.per_frame.hooks.before_render;
+        for (hooks.hooks[0..hooks.count]) |existing| if (existing == hook) return true;
+        return false;
+    }
+
     pub fn removeBeforeRender(self: *Node, hook: *const fn (*Node) void) void {
         const hooks = &self.meta.per_frame.hooks.before_render;
         if (hooks.count == 0) return;
@@ -1266,6 +1618,16 @@ pub const Node = struct {
 
     pub fn hasBeforeRenderHooks(self: *const Node) bool {
         return self.meta.per_frame.hooks.before_render.main != null or self.meta.per_frame.hooks.before_render.count > 0;
+    }
+
+    /// Keyboard-inert subtree (`NodeInteraction.inert`).
+    pub fn setInert(self: *Node, inert: bool) void {
+        node_interaction.setInert(self, inert);
+    }
+
+    /// See `NodeInteraction.wheel_transparent`.
+    pub fn setWheelTransparent(self: *Node, transparent: bool) void {
+        node_interaction.setWheelTransparent(self, transparent);
     }
 
     pub fn setTabIndex(self: *Node, tab_index: ?i32) void {
@@ -1340,6 +1702,22 @@ pub const Node = struct {
 
     pub fn setClonedPathGeometry(self: *Node, allocator: Allocator, geometry: PathGeometry) !void {
         return node_interaction.setClonedPathGeometry(self, allocator, geometry);
+    }
+
+    /// Paint shape of the box as a path (see `NodeShape`); `clearShapePath` restores the
+    /// rounded rectangle.
+    pub fn setShapePath(self: *Node, allocator: Allocator, fill: PathGeometry, border: ?PathGeometry) !void {
+        return node_interaction.setShapePath(self, allocator, fill, border);
+    }
+
+    pub fn clearShapePath(self: *Node, allocator: Allocator) void {
+        node_interaction.clearShapePath(self, allocator);
+    }
+
+    /// The box's path paint shape, null when it paints its rounded rectangle.
+    pub fn shapePath(self: *const Node) ?*const PathGeometry {
+        const lo = self.layoutOutput() orelse return null;
+        return if (lo.vector.shape) |shape| &shape.fill else null;
     }
 
     fn setCustomClipGeometry(self: *Node, allocator: Allocator, commands: []const PathCommand, fill_rule: PathFillRule) !void {
@@ -1424,6 +1802,11 @@ pub const Node = struct {
         w.recordStyleBase(self.element_id_raw, fields, .{ .address = address, .kind = kind });
     }
 
+    pub fn replaceStyleBaseOrigin(self: *Node, address: usize, kind: world_mod.StyleOriginKind) void {
+        const w = self.world_ref orelse return;
+        w.replaceStyleBaseOrigin(self.element_id_raw, .{ .address = address, .kind = kind });
+    }
+
     /// read some field last-writer; null field for TextStyle.line_height etc unenter StyleField
     /// yet, then query public source only.
     pub fn styleOrigin(self: *const Node, field: ?types.StyleField) ?world_mod.StyleOrigin {
@@ -1432,66 +1815,123 @@ pub const Node = struct {
         return w.styleOrigin(self.element_id_raw, field_index);
     }
 
-    /// set single style field, compile-time pick correct dirty level. Low-freq field auto-allocate
-    /// StyleExt (need provide allocator). ext field + literal null -> compile error; ext field +
-    /// runtime null -> debug assert + error log (prior silent skip let downstream 10 z_index all
-    /// mute no signal, downstream regression).
-    pub fn setStyle(self: *Node, maybe_allocator: anytype, comptime field: types.StyleField, value: types.StyleFieldType(field)) void {
-        node_tree.hostDirty(self);
-        const AllocArg = @TypeOf(maybe_allocator);
-        if (comptime AllocArg != std.mem.Allocator and AllocArg != ?std.mem.Allocator and AllocArg != @TypeOf(null)) {
-            @compileError("setStyle 的 allocator 参数必须是 Allocator / ?Allocator / null，收到 " ++ @typeName(AllocArg));
-        }
-        if (comptime types.isExtField(field) and AllocArg == @TypeOf(null)) {
-            @compileError("setStyle(." ++ @tagName(field) ++ ") 是 StyleExt 字段：allocator 传 null 会丢弃写入，必须传实际 allocator");
-        }
-        // background/opacity not in Style -> SoA raw write path.
-        if (comptime field == .background) {
-            self.setBackgroundRaw(value);
-        } else if (comptime field == .opacity) {
-            self.setOpacityRaw(value);
-        } else if (comptime types.isExtField(field)) {
-            const maybe: ?std.mem.Allocator = maybe_allocator;
-            if (maybe) |allocator| {
-                const ext = self.style.ensureExtPanic(allocator);
-                @field(ext, @tagName(field)) = value;
-            } else {
-                // runtime null: write can't happen. Prior silent skip, now must visible.
-                std.log.err("setStyle(.{s}) 需要 allocator，写入被丢弃", .{@tagName(field)});
-                std.debug.assert(false);
-                return;
-            }
-        } else {
-            @field(self.style, @tagName(field)) = value;
-        }
-        if (self.world_ref) |w| {
-            w.recordStyleField(self.element_id_raw, @intCast(@backingInt(field)), .{
-                .address = @returnAddress(),
+    /// Record compile-time Yix template source location for DevTools Locator.
+    pub fn recordSourceSite(
+        self: *Node,
+        file: []const u8,
+        line: u32,
+        col: u32,
+        component: []const u8,
+        receiver: []const u8,
+    ) void {
+        const w = self.world_ref orelse return;
+        w.recordSourceSite(self.element_id_raw, file, line, col, component, receiver);
+    }
+
+    /// Record associated `.yss` style location for DevTools Locator (`Alt+Click`).
+    pub fn recordStyleSource(self: *Node, file: []const u8, name: []const u8, line: u32) void {
+        const w = self.world_ref orelse return;
+        w.recordStyleSource(self.element_id_raw, file, name, line);
+    }
+
+    /// Query Yix / Yss source site recorded on this node.
+    pub fn sourceSite(self: *const Node) ?world_mod.SourceSite {
+        const w = self.world_ref orelse return null;
+        return w.sourceSite(self.element_id_raw);
+    }
+
+    fn recordInlineStyleOrigins(self: *Node, partial: *const types.BoxStyle, address: usize) void {
+        const w = self.world_ref orelse return;
+        var mask = partial.styleFieldMask();
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            w.recordStyleField(self.element_id_raw, bit, .{
+                .address = address,
                 .kind = .set_style,
             });
+            mask &= mask - 1;
         }
-        switch (comptime types.styleDirtyLevel(field)) {
-            .sizing => {
-                self.markSizingDirty();
-                debug_trace.maybeRecordRender(self.id, .sizing_triggered, "setStyle");
-            },
-            .layout => {
-                self.markLayoutDirty();
-                debug_trace.maybeRecordRender(self.id, .layout_triggered, "setStyle");
-            },
-            .interaction => {
-                self.markInteractionDirty();
-                self.markRenderDirtyTracked(.style_change, "setStyle");
-            },
-            .render => self.markRenderDirtyTracked(.style_change, "setStyle"),
-            .none => {},
+    }
+
+    fn inStyleFieldNames(comptime name: []const u8, comptime names: []const []const u8) bool {
+        for (names) |candidate| if (std.mem.eql(u8, name, candidate)) return true;
+        return false;
+    }
+
+    /// Fine-grained dirty invalidation for a partial `BoxStyle` write on a hostless node
+    /// (matches `StyleHost.markStyleChanges` so runtime writes trigger layout/sizing, hit,
+    /// translation, composite, z-order, paint, and inherited-text invalidation accurately).
+    pub fn markBoxStyleInvalidation(self: *Node, partial: *const types.BoxStyle, comptime skip_transition_fields: bool) void {
+        @setEvalBranchQuota(10000);
+        var layout = false;
+        var repaint = false;
+        var composite = false;
+        var moved = false;
+        var interaction = false;
+        var display_changed = false;
+        inline for (@import("zenit_reflection").fields(types.BoxStyle)) |f| {
+            if (@field(partial, f.name) != null) {
+                const name = f.name;
+                if (comptime std.mem.eql(u8, name, "background")) {
+                    if (!skip_transition_fields) repaint = true;
+                } else if (comptime std.mem.eql(u8, name, "opacity")) {
+                    if (!skip_transition_fields) composite = true;
+                } else if (comptime std.mem.eql(u8, name, "border_color")) {
+                    if (!skip_transition_fields) repaint = true;
+                } else if (comptime std.mem.eql(u8, name, "translate_x")) {
+                    if (!skip_transition_fields) moved = true;
+                } else if (comptime std.mem.eql(u8, name, "translate_y")) {
+                    moved = true;
+                } else if (comptime std.mem.eql(u8, name, "layout_isolation")) {
+                    // Already marked hostDirty; no layout/render invalidation needed.
+                } else if (comptime std.mem.eql(u8, name, "display")) {
+                    display_changed = true;
+                    interaction = true;
+                } else if (comptime inStyleFieldNames(name, &.{ "scale_x", "scale_y", "rotate", "transform_origin", "z_index", "edge_fade" })) {
+                    composite = true;
+                } else if (comptime inStyleFieldNames(name, &.{ "cursor", "hit_behavior", "hit_roles", "hit_shape", "tab_index" })) {
+                    interaction = true;
+                    if (comptime std.mem.eql(u8, name, "tab_index")) self.markRuntimeIndexDirty();
+                } else if (comptime inStyleFieldNames(name, &.{ "corner_radius", "corner_radii", "clip_shape", "shape" })) {
+                    repaint = true;
+                    interaction = true;
+                } else if (comptime std.mem.eql(u8, name, "overflow")) {
+                    layout = true;
+                    interaction = true;
+                } else if (comptime inStyleFieldNames(name, &.{ "border_top_color", "border_right_color", "border_bottom_color", "border_left_color", "shadow", "shadows", "inset_shadow", "inset_shadows", "outline", "gradient", "multi_gradient", "noise", "text_color", "overflow_fade", "icon_color" })) {
+                    repaint = true;
+                } else {
+                    layout = true;
+                }
+            }
         }
-        if (comptime field == .text_color) self.markInheritedTextDirty(.{ .color = true });
-        if (comptime field == .text_font_size or field == .text_font_weight) self.markInheritedTextDirty(.{ .metrics = true });
+        if (skip_transition_fields and partial.translate_x != null and (layout or interaction or display_changed)) {
+            composite = true;
+        }
+        if (display_changed) {
+            self.markLayoutDirty();
+            if (self.parent) |p| p.markLayoutDirty();
+            self.markRenderDirty();
+            self.markHitStructureDirty();
+        } else if (layout) {
+            self.markSizingDirty();
+        } else if (repaint) {
+            self.markRenderDirty();
+        }
+        self.markInheritedTextDirty(.of(partial.*));
+        if (composite or (moved and (interaction or layout or display_changed))) {
+            self.markCompositePropDirty();
+        } else if (moved) {
+            self.markOwnTranslationDirty();
+        } else if (interaction) {
+            self.markInteractionDirty();
+        }
+        if (partial.z_index != null) self.markOrderDirty();
     }
 
     /// set full value margin, clear any auto margin mark.
     pub fn setMargin(self: *Node, margin: types.Padding) void {
+        if (self.routeInlineStyle(&.{ .margin = margin })) return;
         if (std.meta.eql(self.style.margin, margin) and self.style.marginAutoMask() == 0) return;
         self.style.margin = margin;
         self.style.clearAutoMargins();
@@ -1500,6 +1940,7 @@ pub const Node = struct {
 
     /// set full margin declaration (support auto).
     pub fn setMarginSpec(self: *Node, allocator: Allocator, margin: types.Margin) void {
+        if (self.routeInlineStyle(&.{ .margin_spec = margin })) return;
         if (types.Margin.eql(self.style.marginSpec(), margin)) return;
         self.style.setMarginSpec(allocator, margin);
         self.markSizingDirty();
@@ -1507,6 +1948,11 @@ pub const Node = struct {
 
     /// set margin.left, clear left auto mark.
     pub fn setMarginLeft(self: *Node, value: f32) void {
+        if (self.meta.per_frame.hooks.style_host != null or self.meta.per_frame.hooks.on_theme != null) {
+            var m = self.style.margin;
+            m.left = value;
+            if (self.routeInlineStyle(&.{ .margin = m })) return;
+        }
         if (@abs(self.style.margin.left - value) < 0.001 and !self.style.marginLeftIsAuto()) return;
         self.style.margin.left = value;
         if (self.style.marginLeftIsAuto()) self.style.setMarginLeftAutoFallback(false);
@@ -1515,6 +1961,11 @@ pub const Node = struct {
 
     /// set margin.top, clear top auto mark.
     pub fn setMarginTop(self: *Node, value: f32) void {
+        if (self.meta.per_frame.hooks.style_host != null or self.meta.per_frame.hooks.on_theme != null) {
+            var m = self.style.margin;
+            m.top = value;
+            if (self.routeInlineStyle(&.{ .margin = m })) return;
+        }
         if (@abs(self.style.margin.top - value) < 0.001 and !self.style.marginTopIsAuto()) return;
         self.style.margin.top = value;
         if (self.style.marginTopIsAuto()) self.style.setMarginTopAutoFallback(false);
@@ -1525,6 +1976,11 @@ pub const Node = struct {
     /// through sizing propagation. Virtualized pools already have fixed child
     /// dimensions; only their layout position changes during scrolling.
     pub fn setMarginTopLayout(self: *Node, value: f32) void {
+        if (self.meta.per_frame.hooks.style_host != null or self.meta.per_frame.hooks.on_theme != null) {
+            var m = self.style.margin;
+            m.top = value;
+            if (self.routeInlineStyle(&.{ .margin = m })) return;
+        }
         if (@abs(self.style.margin.top - value) < 0.001 and !self.style.marginTopIsAuto()) return;
         self.style.margin.top = value;
         if (self.style.marginTopIsAuto()) self.style.setMarginTopAutoFallback(false);
@@ -1533,7 +1989,7 @@ pub const Node = struct {
 
     /// set border.color (auto interpolate if transition configured)
     pub fn setBorderColor(self: *Node, color: types.Color) void {
-        if (self.routeInlineStyle(.{ .border_color = color })) return;
+        if (self.routeInlineStyle(&.{ .border_color = color })) return;
         if (self.frame_state.frame_local.runtime.transitions) |slots| {
             if (slots.find(.border_color)) |slot| {
                 if (!types.Color.eql(color, if (slot.active) slot.to_color else self.style.border.color)) {
@@ -1555,6 +2011,7 @@ pub const Node = struct {
 
     /// set border.width (auto interpolate if transition configured)
     pub fn setBorderWidth(self: *Node, width: f32) void {
+        if (self.routeInlineStyle(&.{ .border_width = width })) return;
         if (self.frame_state.frame_local.runtime.transitions) |slots| {
             if (slots.find(.border_width)) |slot| {
                 if (@abs(width - (if (slot.active) slot.to_value else self.style.border.width)) > 0.01) {
@@ -1583,6 +2040,16 @@ pub const Node = struct {
         bottom: ?types.Color,
         left: ?types.Color,
     ) void {
+        if (self.meta.per_frame.hooks.style_host != null) {
+            if (top != null or right != null or bottom != null or left != null) {
+                if (self.routeInlineStyle(&.{
+                    .border_top_color = top,
+                    .border_right_color = right,
+                    .border_bottom_color = bottom,
+                    .border_left_color = left,
+                })) return;
+            }
+        }
         const ext = self.style.ensureExtPanic(allocator);
         ext.border_side_colors = .{
             .top = top,
@@ -1616,7 +2083,7 @@ pub const Node = struct {
     /// style.background field deleted; source of truth is World.paint_state
     /// (element_id!=0xFFFFFFFF) or standalone fallback (mock).
     pub fn setBackground(self: *Node, color: types.Color) void {
-        if (self.routeInlineStyle(.{ .background = color })) return;
+        if (self.routeInlineStyle(&.{ .background = color })) return;
         if (self.frame_state.frame_local.runtime.transitions) |slots| {
             if (slots.find(.background)) |slot| {
                 // idle compare current: slot built to_color default, not compare current, write
@@ -1640,7 +2107,7 @@ pub const Node = struct {
 
     /// set opacity (auto interpolate if transition configured)
     pub fn setOpacity(self: *Node, value: f32) void {
-        if (self.routeInlineStyle(.{ .opacity = value })) return;
+        if (self.routeInlineStyle(&.{ .opacity = value })) return;
         if (self.frame_state.frame_local.runtime.transitions) |slots| {
             if (slots.find(.opacity)) |slot| {
                 if (@abs(value - (if (slot.active) slot.to_value else self.getOpacity())) > 0.001) {
@@ -1657,7 +2124,10 @@ pub const Node = struct {
                 return;
             }
         }
-        if (@abs(self.getOpacity() - value) < 0.001) return;
+        // Exact compare: a motion converging on its target (exponential follow, spring) lands with
+        // a last step far below any tolerance, and dropping it leaves the node short of the target
+        // for good (0.9993 instead of 1).
+        if (self.getOpacity() == value) return;
         self.setOpacityRaw(value);
         self.markCompositePropDirty();
     }
@@ -1665,17 +2135,35 @@ pub const Node = struct {
     /// node has view style host, component imperative style write become host component inline
     /// layer (overlay own style, lose caller stack, undo cascade back); no host return false,
     /// caller direct write.
-    pub fn routeInlineStyle(self: *Node, partial: types.BoxStyle) bool {
+    /// By pointer: BoxStyle is ~1.5KB and this runs for every imperative write of every frame.
+    pub fn routeInlineStyle(self: *Node, partial: *const types.BoxStyle) bool {
         const h = self.meta.per_frame.hooks.style_host orelse {
             self.recordThemeInline(partial);
             return false;
         };
-        return h.write_inline(h.ptr, &partial);
+        return h.write_inline(h.ptr, partial);
+    }
+
+    fn routeInlineTransform(self: *Node, comptime field: []const u8, value: anytype) bool {
+        const hooks = &self.meta.per_frame.hooks;
+        if (hooks.style_host == null) {
+            if (hooks.on_theme == null) return false;
+            // Only a recorded override can skip the merge. An equal displayed value may
+            // still come from the theme and change on its next replay.
+            if (hooks.theme_inline) |rec| {
+                if (@field(rec.style, field)) |recorded| {
+                    if (std.meta.eql(recorded, value)) return false;
+                }
+            }
+        }
+        var partial: types.BoxStyle = .{};
+        @field(partial, field) = value;
+        return self.routeInlineStyle(&partial);
     }
 
     /// Hostless node whose declared style replays on theme switch: remember the inline write so
     /// the replay keeps it (best effort, like the write itself; see `ThemeInlineStyle`).
-    fn recordThemeInline(self: *Node, partial: types.BoxStyle) void {
+    fn recordThemeInline(self: *Node, partial: *const types.BoxStyle) void {
         if (self.meta.per_frame.hooks.on_theme == null) return;
         const rec = self.meta.per_frame.hooks.theme_inline orelse blk: {
             const allocator = (self.world_ref orelse return).allocator;
@@ -1687,7 +2175,7 @@ pub const Node = struct {
             self.meta.per_frame.hooks.theme_inline = created;
             break :blk created;
         };
-        rec.style = rec.style.merge(partial);
+        rec.style = rec.style.merge(partial.*);
     }
 
     /// Theme replay of this node's `on_theme` declaration: through its style host when the host
@@ -1715,8 +2203,8 @@ pub const Node = struct {
         rest.applyTo(&self.style, allocator);
         if (partial.background) |c| self.setBackgroundRaw(c);
         if (partial.opacity) |o| self.setOpacityRaw(o);
-        self.markLayoutDirty();
-        self.markInheritedTextDirty(.of(partial));
+        if (partial.icon_color) |c| _ = self.setTint(c);
+        self.markBoxStyleInvalidation(&partial, false);
     }
 
     /// imperative set style fields group (component inline style). With view style host go
@@ -1727,27 +2215,31 @@ pub const Node = struct {
     /// node's host retries a failed recalculation on its next write). For effects / callbacks
     /// that cannot report errors; mount paths use `setStyleInlineFallible`.
     pub fn setStyleInline(self: *Node, allocator: std.mem.Allocator, partial: types.BoxStyle) void {
-        if (self.routeInlineStyle(partial)) return;
+        self.recordInlineStyleOrigins(&partial, @returnAddress());
+        if (self.routeInlineStyle(&partial)) return;
         // the ext block is the direct write's only allocation: without it the whole write is
         // dropped, never just its ext fields
         if (partial.needsExt()) _ = self.style.ensureExtFallible(allocator) catch {
             std.log.warn("ui: inline style write dropped (out of memory)", .{});
             return;
         };
-        self.applyStyleInlineDirect(allocator, partial);
+        self.applyStyleInlineDirect(allocator, &partial);
     }
 
     /// `setStyleInline` that reports allocation failure: the write lands completely or the node
     /// is left unchanged (mount paths).
     pub fn setStyleInlineFallible(self: *Node, allocator: std.mem.Allocator, partial: types.BoxStyle) error{OutOfMemory}!void {
-        (try self.stageStyleInline(allocator, partial)).commit();
+        var staged = try self.stageStyleInline(allocator, partial);
+        staged.origin_address = @returnAddress();
+        staged.commit();
     }
 
     /// First half of a fallible inline write: every allocation happens here, nothing visible
     /// changes until `commit` (see `StagedStyleInline`).
     pub fn stageStyleInline(self: *Node, allocator: std.mem.Allocator, partial: types.BoxStyle) error{OutOfMemory}!StagedStyleInline {
+        const origin = @returnAddress();
         if (self.meta.per_frame.hooks.style_host) |h| {
-            if (try h.stage_inline(h.ptr, &partial)) return .{ .node = self, .allocator = allocator, .partial = partial, .via_host = true, .created_ext = false };
+            if (try h.stage_inline(h.ptr, &partial)) return .{ .node = self, .allocator = allocator, .partial = partial, .via_host = true, .created_ext = false, .origin_address = origin };
         }
         // Direct write: the ext block (and a themed node's inline record) are the only
         // allocations applyTo / the setters make.
@@ -1764,12 +2256,12 @@ pub const Node = struct {
             self.meta.per_frame.hooks.theme_inline = rec;
             created_theme_inline = true;
         }
-        return .{ .node = self, .allocator = allocator, .partial = partial, .via_host = false, .created_ext = !had_ext and self.style.ext != null, .created_theme_inline = created_theme_inline };
+        return .{ .node = self, .allocator = allocator, .partial = partial, .via_host = false, .created_ext = !had_ext and self.style.ext != null, .created_theme_inline = created_theme_inline, .origin_address = origin };
     }
 
-    fn applyStyleInlineDirect(self: *Node, allocator: std.mem.Allocator, partial: types.BoxStyle) void {
+    fn applyStyleInlineDirect(self: *Node, allocator: std.mem.Allocator, partial: *const types.BoxStyle) void {
         node_tree.hostDirty(self);
-        var rest = partial;
+        var rest = partial.*;
         rest.background = null;
         rest.opacity = null;
         rest.border_color = null;
@@ -1779,19 +2271,74 @@ pub const Node = struct {
         if (partial.opacity) |o| self.setOpacity(o);
         if (partial.border_color) |c| self.setBorderColor(c);
         if (partial.translate_x) |x| self.setTranslateX(x);
-        self.markLayoutDirty();
-        self.markInheritedTextDirty(.of(partial));
+        if (partial.icon_color) |c| _ = self.setTint(c);
+        self.markBoxStyleInvalidation(partial, true);
     }
 
     /// strip prior setStyleInline/interpolate setter write component inline style (`fields`
     /// non-null fields; value self ignore), let properties cascade back (own element
-    /// style/default). No view style host nothing to do.
+    /// style/default). On a hostless node, clears the fields from `theme_inline` and resets them
+    /// to `Style` defaults with matching dirty invalidation.
     pub fn unsetStyleInline(self: *Node, fields: types.BoxStyle) void {
         const h = self.meta.per_frame.hooks.style_host orelse {
-            // Hostless: nothing cascades back now, but the next theme replay stops keeping them.
-            const rec = self.meta.per_frame.hooks.theme_inline orelse return;
+            if (self.meta.per_frame.hooks.theme_inline) |rec| {
+                inline for (@import("zenit_reflection").fields(types.BoxStyle)) |f| {
+                    if (@field(fields, f.name) != null) @field(rec.style, f.name) = null;
+                }
+            }
+            const d: types.Style = .{};
+            const ext_d: types.StyleExt = .{};
+            var touched = false;
+            var border_touched = false;
+            @setEvalBranchQuota(6000);
             inline for (@import("zenit_reflection").fields(types.BoxStyle)) |f| {
-                if (@field(fields, f.name) != null) @field(rec.style, f.name) = null;
+                if (@field(fields, f.name) != null) {
+                    touched = true;
+                    const name = f.name;
+                    if (comptime std.mem.startsWith(u8, name, "border")) {
+                        border_touched = true;
+                    } else if (comptime std.mem.eql(u8, name, "icon_color")) {
+                        // Hostless icon tint reset is caller-owned.
+                    } else if (comptime std.mem.eql(u8, name, "background")) {
+                        self.setBackgroundRaw(types.Color.TRANSPARENT);
+                    } else if (comptime std.mem.eql(u8, name, "opacity")) {
+                        self.setOpacityRaw(1.0);
+                    } else if (comptime std.mem.eql(u8, name, "margin_spec")) {
+                        self.style.margin = d.margin;
+                        if (self.style.ext) |e| e.margin_auto_mask = ext_d.margin_auto_mask;
+                    } else if (comptime @hasField(types.Style, name)) {
+                        @field(self.style, name) = @field(d, name);
+                    } else if (self.style.ext) |e| {
+                        if (comptime std.mem.eql(u8, name, "corner_radius") or std.mem.eql(u8, name, "corner_radii")) {
+                            e.corner_radius = ext_d.corner_radius;
+                        } else if (comptime std.mem.eql(u8, name, "shadow") or std.mem.eql(u8, name, "shadows")) {
+                            e.shadows = ext_d.shadows;
+                            e.shadow_count = ext_d.shadow_count;
+                        } else if (comptime std.mem.eql(u8, name, "inset_shadows")) {
+                            e.inset_shadow = ext_d.inset_shadow;
+                            e.extra_inset_shadows = ext_d.extra_inset_shadows;
+                            e.extra_inset_count = ext_d.extra_inset_count;
+                        } else if (comptime std.mem.eql(u8, name, "text_color")) {
+                            e.text_color = ext_d.text_color;
+                        } else if (comptime std.mem.eql(u8, name, "font_size")) {
+                            e.text_font_size = ext_d.text_font_size;
+                        } else if (comptime std.mem.eql(u8, name, "font_weight")) {
+                            e.text_font_weight = ext_d.text_font_weight;
+                        } else if (comptime @hasField(types.StyleExt, name)) {
+                            @field(e, name) = @field(ext_d, name);
+                        } else {
+                            @compileError("Node.unsetStyleInline: no reset rule for BoxStyle." ++ name);
+                        }
+                    }
+                }
+            }
+            if (border_touched) {
+                self.style.border = d.border;
+                if (self.style.ext) |e| e.border_side_colors = ext_d.border_side_colors;
+            }
+            if (touched) {
+                node_tree.hostDirty(self);
+                self.markBoxStyleInvalidation(&fields, false);
             }
             return;
         };
@@ -1837,6 +2384,7 @@ pub const Node = struct {
 
     /// display switch: change sibling layout (occupy/gap), mark self and parent layout re-draw.
     pub fn setDisplay(self: *Node, d: types.Display) void {
+        if (self.routeInlineStyle(&.{ .display = d })) return;
         if (self.style.display == d) return;
         self.style.display = d;
         self.markLayoutDirty();
@@ -1866,6 +2414,7 @@ pub const Node = struct {
                 return;
             }
         }
+        if (types.Color.eql(cur.color, color)) return;
         var tp = cur;
         tp.color = color;
         self.setText(tp);
@@ -1874,7 +2423,7 @@ pub const Node = struct {
 
     /// set translate_x (auto interpolate if transition configured)
     pub fn setTranslateX(self: *Node, value: f32) void {
-        if (self.routeInlineStyle(.{ .translate_x = value })) return;
+        if (self.routeInlineStyle(&.{ .translate_x = value })) return;
         if (self.frame_state.frame_local.runtime.transitions) |slots| {
             if (slots.find(.translate_x)) |slot| {
                 if (@abs(value - (if (slot.active) slot.to_value else self.style.translate_x)) > 0.1) {
@@ -1898,11 +2447,44 @@ pub const Node = struct {
         // hover against the new scene epoch and requests the next frame.
         if (self.style.translate_x == value) return;
         self.style.translate_x = value;
-        self.markCompositePropDirty();
+        self.markOwnTranslationDirty();
+    }
+
+    /// set translate_y (auto interpolate if transition configured)
+    pub fn setTranslateY(self: *Node, value: f32) void {
+        if (self.routeInlineStyle(&.{ .translate_y = value })) return;
+        if (self.frame_state.frame_local.runtime.transitions) |slots| {
+            if (slots.find(.translate_y)) |slot| {
+                if (@abs(value - (if (slot.active) slot.to_value else self.style.translate_y)) > 0.1) {
+                    slot.from_value = self.style.translate_y;
+                    slot.to_value = value;
+                    slot.start_time_ms = render_engine.current_frame_time_ms;
+                    slot.active = true;
+                    slots.any_active = true;
+                    node_interaction.invalidateTickQuietChain(self);
+                    self.markCompositePropDirty();
+                }
+                return;
+            }
+        }
+        if (self.style.translate_y == value) return;
+        self.style.translate_y = value;
+        self.markOwnTranslationDirty();
+    }
+
+    /// set uniform or non-uniform scale (paint/composite-only transform)
+    pub fn setScale(self: *Node, allocator: Allocator, sx: f32, sy: f32) void {
+        const ext = self.style.ensureExtFallible(allocator) catch return;
+        if (ext.scale_x == sx and ext.scale_y == sy) return;
+        ext.scale_x = sx;
+        ext.scale_y = sy;
+        self.markInteractionDirty();
+        self.markCompositeDirty();
     }
 
     /// set rotate (auto interpolate if transition configured)
     pub fn setRotate(self: *Node, allocator: Allocator, value: f32) void {
+        if (self.routeInlineTransform("rotate", value)) return;
         if (self.frame_state.frame_local.runtime.transitions) |slots| {
             if (slots.find(.rotate)) |slot| {
                 if (@abs(value - (if (slot.active) slot.to_value else self.style.rotate())) > 0.001) {
@@ -1918,6 +2500,7 @@ pub const Node = struct {
                 return;
             }
         }
+        if (self.style.rotate() == value) return;
         self.style.ensureExtPanic(allocator).rotate = value;
         self.markInteractionDirty();
         self.markCompositeDirty();
@@ -1969,6 +2552,8 @@ pub const Node = struct {
 
     /// set transform_origin (affect scale/rotate baseline)
     pub fn setTransformOrigin(self: *Node, allocator: Allocator, value: types.TransformOrigin) void {
+        if (self.routeInlineTransform("transform_origin", value)) return;
+        if (std.meta.eql(self.style.transform_origin(), value)) return;
         const ext = self.style.ensureExtPanic(allocator);
         ext.transform_origin = value;
         self.markInteractionDirty();
@@ -1977,6 +2562,7 @@ pub const Node = struct {
 
     /// set width (auto interpolate if transition configured)
     pub fn setWidth(self: *Node, value: f32) void {
+        if (self.routeInlineStyle(&.{ .width = .{ .px = value } })) return;
         if (self.frame_state.frame_local.runtime.transitions) |slots| {
             if (slots.find(.width)) |slot| {
                 if (@abs(value - slot.to_value) > 0.1) {
@@ -2097,10 +2683,50 @@ pub const Node = struct {
         node_dirty.markCompositeDirty(self);
     }
 
+    /// Update the node's per-edge alpha feather mask (`StyleExt.edge_fade`) with canonical
+    /// normalization and minimal invalidation:
+    /// - No-op when normalized values are identical.
+    /// - `active <-> inactive`: marks render + composite dirty (adds/removes opacity layer).
+    /// - `active -> active`: marks composite dirty only, rebuilding cached CPU command wrappers
+    ///   while preserving `versions.content` so eligible GPU retained textures can hit cache.
+    pub fn setEdgeFade(self: *Node, allocator: Allocator, fade: ?types.EdgeFade) void {
+        const next_opt: ?types.EdgeFade = if (fade) |f| blk: {
+            const norm = f.normalize();
+            break :blk if (norm.isActive()) norm else null;
+        } else null;
+        const prev_opt: ?types.EdgeFade = if (self.style.edgeFade()) |f| blk: {
+            const norm = f.normalize();
+            break :blk if (norm.isActive()) norm else null;
+        } else null;
+        if (prev_opt == null and next_opt == null) return;
+        if (prev_opt != null and next_opt != null and prev_opt.?.eql(next_opt.?)) return;
+
+        if (next_opt) |next| {
+            const ext = self.style.ensureExtFallible(allocator) catch return;
+            ext.edge_fade = next;
+        } else if (self.style.ext) |ext| {
+            ext.edge_fade = null;
+        }
+
+        const was_active = prev_opt != null;
+        const is_active = next_opt != null;
+        if (was_active != is_active) {
+            self.markRenderDirty();
+            self.markCompositeDirty();
+        } else {
+            self.markCompositeDirty();
+        }
+    }
+
     /// composite property (opacity/translate/scale/rotate) write unique authority invalidation
     /// composition.
     pub fn markCompositePropDirty(self: *Node) void {
         node_dirty.markCompositePropDirty(self);
+    }
+
+    /// A style host moved this node by translate alone (see node_dirty.markOwnTranslationDirty).
+    pub fn markOwnTranslationDirty(self: *Node) void {
+        node_dirty.markOwnTranslationDirty(self);
     }
 
     /// composite property per-frame animation drive (don't bump content version, keep surface
@@ -2263,6 +2889,10 @@ pub const Node = struct {
         node_lifecycle.releaseStrokeGeometry(self, allocator);
     }
 
+    pub fn releaseShapeGeometry(self: *Node, allocator: Allocator) void {
+        node_lifecycle.releaseShapeGeometry(self, allocator);
+    }
+
     pub fn releaseCustomClipGeometry(self: *Node, allocator: Allocator) void {
         node_lifecycle.releaseCustomClipGeometry(self, allocator);
     }
@@ -2287,7 +2917,3 @@ pub const Node = struct {
 pub const fireMountIfNeeded = node_lifecycle.fireMountIfNeeded;
 pub const fireCleanupCallbacks = node_lifecycle.fireCleanupCallbacks;
 pub const clearNodeScopes = node_lifecycle.clearNodeScopes;
-
-test {
-    _ = @import("text_update_tests.zig");
-}

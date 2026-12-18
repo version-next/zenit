@@ -36,7 +36,7 @@ extern "user32" fn IsZoomed(*anyopaque) callconv(.winapi) c_int;
 extern "user32" fn GetMenuItemCount(*anyopaque) callconv(.winapi) c_int;
 extern "user32" fn GetMenuStringW(*anyopaque, u32, [*]u16, c_int, u32) callconv(.winapi) c_int;
 extern "user32" fn CreateWindowExW(u32, [*:0]const u16, [*:0]const u16, u32, c_int, c_int, c_int, c_int, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern fn zenit_win_custom_frame(*anyopaque, c_int, f32, f32) c_int;
+extern fn zenit_win_custom_frame(*anyopaque, c_int, f32) c_int;
 extern "user32" fn DestroyWindow(*anyopaque) callconv(.winapi) c_int;
 
 // Independent native HWND: no Zenit WndProc, sizing helper, or renderer.
@@ -123,7 +123,7 @@ pub fn run(app: *App) !void {
     try require(GetWindowRect(hwnd, &before) != 0, @src());
     const menu = CreateMenu() orelse return error.WindowSizeContractFailed;
     defer {
-        _ = zenit_win_custom_frame(hwnd, @intFromBool(old_custom), if (old_titlebar > 0) old_titlebar else 52, 0);
+        _ = zenit_win_custom_frame(hwnd, @intFromBool(old_custom), if (old_titlebar > 0) old_titlebar else 52);
         _ = SetMenu(hwnd, old_menu);
         _ = WindowLong.set(hwnd, -16, old_style);
         _ = WindowLong.set(hwnd, -20, old_ex_style);
@@ -176,12 +176,12 @@ pub fn run(app: *App) !void {
     }
     try require(found_threshold, @src());
     // Repeat both the wrap boundary and oversize with the other chrome policy.
-    try require(zenit_win_custom_frame(hwnd, @intFromBool(!old_custom), 52, 0) != 0, @src());
+    try require(zenit_win_custom_frame(hwnd, @intFromBool(!old_custom), 52) != 0, @src());
     try sized(app, threshold_width - 1, 301);
     try sized(app, threshold_width, 301);
     try sized(app, threshold_width + 1, 301);
     try sized(app, 10000, 10000);
-    try require(zenit_win_custom_frame(hwnd, @intFromBool(old_custom), if (old_titlebar > 0) old_titlebar else 52, 0) != 0, @src());
+    try require(zenit_win_custom_frame(hwnd, @intFromBool(old_custom), if (old_titlebar > 0) old_titlebar else 52) != 0, @src());
     _ = WindowLong.set(hwnd, -16, old_style & ~@as(isize, 0x40000)); // No WS_THICKFRAME.
     _ = WindowLong.set(hwnd, -20, old_ex_style | 0x200); // WS_EX_CLIENTEDGE.
     _ = SetWindowPos(hwnd, null, 0, 0, 0, 0, 0x37);

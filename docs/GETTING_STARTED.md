@@ -105,7 +105,17 @@ If you want to see (or customize) the manual wiring, read `attach` /
 helper replaces.
 
 The forwarded Harness options default to disabled and do not affect production
-builds. `installHarnessClient` puts the optional TypeScript controller at a
+builds.
+
+Zenit's `ZENIT_*` diagnostic and test overrides are read from the process
+environment only in automation builds: `-Dtest-mode=true`, `-Ddev-preview=true`
+or a Debug build of the dependency. Release Apps compile those reads out on the
+Zig side and in the native bridges, so a launched App cannot be reconfigured
+through its environment. Forward `.optimize` to `b.dependency("zenit", ...)` as
+above; an omitted `optimize` leaves the dependency in Debug, which keeps the
+overrides. Pass `.@"automation-env" = true` (or `false`) to the dependency to
+choose explicitly, for example to keep diagnostics in a Release acceptance
+build. `installHarnessClient` puts the optional TypeScript controller at a
 stable path under `zig-out`; see [`HARNESS.md`](HARNESS.md) for automated input,
 virtual cursor, screenshot, and application-surface recording examples.
 

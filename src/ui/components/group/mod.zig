@@ -9,8 +9,8 @@
 /// Reference: React Group (CMC UI Kit) attached mode.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -18,7 +18,7 @@ const Color = core.Color;
 const Sizing = core.Sizing;
 const Scope = core.Scope;
 const Padding = core.Padding;
-const BorderSideColors = @import("../../core/types.zig").BorderSideColors;
+const BorderSideColors = @import("core").internal.types.BorderSideColors;
 
 /// Group direction.
 pub const GroupOrientation = enum {
@@ -54,7 +54,7 @@ pub const GroupResult = struct {
 };
 
 pub fn Group(props: anytype) GroupBuilder {
-    return .{ .props = @import("../../reactive.zig").props.coerce(GroupProps, props) };
+    return .{ .props = @import("core").internal.reactive.props.coerce(GroupProps, props) };
 }
 
 pub const GroupBuilder = struct {
@@ -72,7 +72,7 @@ pub const GroupBuilder = struct {
             .no_cross_stretch = p.width == .fit,
             .gap = 0,
         } }, {}));
-        container.meta.ownership.meta.component_name = "Group";
+        container.component_name = "Group";
 
         return .{ .container = container };
     }

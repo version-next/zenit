@@ -1,5 +1,5 @@
 //! DataTable style layer, all visual decisions here, mod.zig's mount only consumes.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Padding = core.Padding;
 
 pub fn dataTableRootStyle(w: f32) core.BoxStyle {
@@ -92,7 +92,7 @@ pub fn dataTableCellStyle(w: f32) core.BoxStyle {
         .direction = .row,
         .align_items = .center,
         .padding = Padding.symmetric(0, 12),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     };
 }
 

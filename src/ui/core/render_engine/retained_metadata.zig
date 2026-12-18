@@ -42,14 +42,16 @@ fn debugOverlayEnvEnabled() bool {
 
 pub fn shouldDebugOverlayNode(node: *Node) bool {
     if (!debugOverlayEnvEnabled()) return false;
-    if (node.style.composited_group() or node.style.contentWarp() != null) return true;
-    const name = node.meta.ownership.meta.component_name orelse return false;
+    if (node.style.composited_group() or node.style.contentWarp() != null or node.style.hasActiveEdgeFade()) return true;
+    const name = node.component_name orelse return false;
     return std.mem.eql(u8, name, "Select") or
         std.mem.eql(u8, name, "Popover") or
         std.mem.eql(u8, name, "PopoverContent") or
         std.mem.eql(u8, name, "DatePicker") or
+        std.mem.eql(u8, name, "DateTimePicker") or
         std.mem.eql(u8, name, "DateRangePicker") or
         std.mem.eql(u8, name, "DatePickerPanel") or
+        std.mem.eql(u8, name, "DateTimePickerPanel") or
         std.mem.eql(u8, name, "DateRangePickerPanel");
 }
 
@@ -67,7 +69,7 @@ pub fn debugOverlayPlan(
         .{
             cx.scene_runtime.frame_epoch,
             stage,
-            node.meta.ownership.meta.component_name orelse "?",
+            node.component_name orelse "?",
             node.id,
             node.frame_state.state_bits.dirty.core.render,
             node.frame_state.state_bits.dirty.core.subtree_render,
@@ -209,21 +211,27 @@ pub fn appendRetainedMetadata(
             .polygon = display_list_mod.ClipPolygon.of(render_state.clip_polygon),
             .bounds_fallback = render_state.clip_bounds_fallback,
             .owner_content_exempt = !hasExternalClip(cx, node),
-            .owner_wraps_children = !render_state.use_blur and clip_mod.ownerPaintsOutsideChildClip(node),
+            // Glass owners included: a glass capsule's own drop shadow sits outside the clip its
+            // children get (CSS overflow clips descendants only).
+            .owner_wraps_children = clip_mod.ownerPaintsOutsideChildClip(node),
         }) catch parent_clip_id;
     }
 
     var effect_id = parent_effect_id;
     if (render_state.use_opacity_layer) {
+        const edge_fade = if (node.style.edgeFade()) |ef| ef.normalize() else types.EdgeFade{};
+        const edge_fade_active = edge_fade.isActive();
         effect_id = cx.property_tree.appendEffect(.{
             .parent = effect_id,
             .transform_id = transform_id,
             .node_id = node.id,
-            .kind = if (node.style.composited_group() or node.style.contentWarp() != null) .composited_group else .opacity,
+            .kind = if (node.style.composited_group() or node.style.contentWarp() != null or edge_fade_active) .composited_group else .opacity,
             .opacity = render_state.node_opacity,
             .blend_mode = node.style.blendMode(),
             .warp = node.style.contentWarp() orelse .{},
-            // (a content_warp alone promotes: see mod.zig needsOpacityLayer)
+            .edge_fade = edge_fade,
+            .edge_fade_rect = ComputedRect.init(0, 0, local_rect_full.w, local_rect_full.h),
+            // (a content_warp or active edge_fade alone promotes: see mod.zig computeUseOpacityLayer)
             .requires_offscreen = true,
             .local_bounds = opacity_local_bounds,
         }) catch effect_id;
@@ -267,7 +275,7 @@ pub fn appendRetainedMetadata(
             std.math.approxEqAbs(f32, opacity_local_bounds.h, local_rect.h + 4, 0.5);
         if (debugPassCountEnabled() and !(opacity_effect_appended and bounds_match)) {
             std.debug.print("[nofold] node={d} comp={s} op_layer={} blur={} bounds_match={} ob=({d:.1},{d:.1},{d:.1},{d:.1}) lr=({d:.1},{d:.1},{d:.1},{d:.1})\n", .{
-                node.id,                        node.meta.ownership.meta.component_name orelse "?",
+                node.id,                        node.component_name orelse "?",
                 render_state.use_opacity_layer, render_state.use_blur,
                 bounds_match,                   opacity_local_bounds.x,
                 opacity_local_bounds.y,         opacity_local_bounds.w,
@@ -299,7 +307,9 @@ pub fn appendRetainedMetadata(
         .local_rect = world_rect,
         .world_bounds = render_state.world_rect,
         .content_transform = content_transform,
-        .content_motion = if (node.style.ext) |ext| ext.motion_offset else .{ 0, 0 },
+        .content_motion = contentMotion(node),
+        .content_rest_scale = anim_checks.restScale(node),
+        .transform_origin = transformOrigin(node, world_rect),
         .content_bounds = content_transform.transformRect(world_rect),
         .transform_id = transform_id,
         .clip_id = clip_id,
@@ -334,4 +344,21 @@ pub fn appendRetainedMetadata(
         .clip_id = clip_id,
         .effect_id = effect_id,
     };
+}
+
+/// Transient part of the node's translate (scene_runtime content_motion): an overlay's
+/// StyleExt.motion_offset plus how far a single-run translate transition or node animation has
+/// carried it from its rest value. A repeating translate leaves its part in (its rest is unknown;
+/// animation_checks.hasUnanchoredTransformAnimation keeps such content on the animated raster).
+fn contentMotion(node: *Node) [2]f32 {
+    const overlay: [2]f32 = if (node.style.ext) |ext| ext.motion_offset else .{ 0, 0 };
+    const transient = anim_checks.transientTranslate(node) orelse [2]f32{ 0, 0 };
+    return .{ overlay[0] + transient[0], overlay[1] + transient[1] };
+}
+
+/// scene_runtime transform_origin: the pivot of the node's own scale (retained_scene
+/// buildNodeLocalTransform resolves it the same way).
+fn transformOrigin(node: *Node, rect: ComputedRect) [2]f32 {
+    const origin = node.style.transform_origin().resolve(rect.w, rect.h);
+    return .{ origin.x, origin.y };
 }

@@ -4,6 +4,12 @@
 /// layout result in logical font-size space. TextRasterPolicy controls rasterization strategy
 /// (static sharp vs animation stable). BlobStore is frame-local storage, cleared + rebuilt each
 /// frame.
+///
+/// A blob is layout only: style key, content hash, lines, metrics. It holds no text bytes. The
+/// bytes of a run live with its display item (`DisplayList` copies them into its payload arena),
+/// so everything a displayed frame needs to be read again is owned by that frame: a node whose
+/// text was painted may be destroyed, take other text or release a buffer it borrowed without
+/// reaching the frame that was displayed.
 const std = @import("std");
 const types = @import("types.zig");
 const text_layout_mod = @import("text_layout.zig");
@@ -11,7 +17,6 @@ const text_layout_mod = @import("text_layout.zig");
 const Allocator = std.mem.Allocator;
 const TextWrap = types.TextWrap;
 pub const LineInfo = text_layout_mod.LineInfo;
-pub const MAX_LINES = text_layout_mod.MAX_LINES;
 const INVALID_BLOB_ID = std.math.maxInt(u32);
 
 /// Rasterization strategy
@@ -45,14 +50,12 @@ pub const TextLayoutBlob = struct {
     style_key: TextStyleKey,
     /// content hash (used for change detection)
     content_hash: u64,
-    /// Source text slice borrowed this frame; lifetime frame-bound
-    content: []const u8 = "",
     spans_hash: u64 = 0,
     /// Line-break result: `line_count` lines at `lines_start` in the owning
     /// BlobStore (BlobStore.lines). Stored out of line: an inline
-    /// MAX_LINES table made every blob 12 KiB.
+    /// line table made every blob 12 KiB.
     lines_start: u32 = 0,
-    line_count: u16 = 0,
+    line_count: u32 = 0,
     /// Total height in logical space (line_count * font_size * line_height)
     total_height: f32 = 0,
     /// Max line width in logical space
@@ -238,7 +241,6 @@ test "BlobStore: blobs 被子树回滚截断后，同指纹查询不越界" {
             .wrap = .none,
         },
         .content_hash = std.hash.Wyhash.hash(0, "prompt"),
-        .content = "prompt",
         .line_count = 1,
         .total_height = 17.55,
         .max_line_width = 46.8,
@@ -271,7 +273,6 @@ test "BlobStore reuses identical blobs without scanning every existing entry" {
             .wrap = .word,
         },
         .content_hash = std.hash.Wyhash.hash(0, "shared"),
-        .content = "shared",
         .line_count = 1,
         .total_height = 20,
         .max_line_width = 48,
@@ -300,7 +301,6 @@ test "BlobStore clear resets dedupe index" {
             .wrap = .none,
         },
         .content_hash = std.hash.Wyhash.hash(0, "clear-me"),
-        .content = "clear-me",
         .line_count = 1,
         .total_height = 16.8,
         .max_line_width = 40,

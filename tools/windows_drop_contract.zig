@@ -158,16 +158,16 @@ pub fn mount(app: *App, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
         try file.writeStreamingAll(cx.io, "Zenit external OLE drop fixture\n");
     }
     const path_label = try ui.text(cx, directory, .{ .font_size = 12, .color = ui.Color.WHITE });
-    path_label.meta.ownership.meta.test_id = "drop.directory";
+    path_label.setTestId("drop.directory");
     try root.appendChild(cx.allocator, path_label);
     const status = try ui.text(cx, "ready", .{ .font_size = 12, .color = ui.Color.WHITE });
-    status.meta.ownership.meta.test_id = "drop.status";
+    status.setTestId("drop.status");
     const hash = try ui.text(cx, "", .{ .font_size = 12, .color = ui.Color.WHITE });
-    hash.meta.ownership.meta.test_id = "drop.hash";
+    hash.setTestId("drop.hash");
     const target = try ui.box(cx, .{ .width = .{ .px = 360 }, .height = .{ .px = 100 }, .background = ui.Color{ .r = 60, .g = 100, .b = 140, .a = 255 } }, .{});
-    target.meta.ownership.meta.test_id = "drop.target";
+    target.setTestId("drop.target");
     const source_status = try ui.text(cx, "ready", .{ .font_size = 12, .color = ui.Color.WHITE });
-    source_status.meta.ownership.meta.test_id = "drop.source-status";
+    source_status.setTestId("drop.source-status");
     const state = try cx.bindState(State, .{ .app = app, .status = status, .hash = hash, .target = target, .source_status = source_status, .source_file = try std.fmt.allocPrint(cx.allocator, "{s}\\输入-🧪.txt", .{directory}) });
     root.behavior.events.event_context = state;
     root.addBeforeRender(State.sourceFrame);
@@ -180,39 +180,39 @@ pub fn mount(app: *App, scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
     const row = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 40 }, .direction = .row, .gap = 8 }, .{});
     inline for (.{ .{ "drop.copy", "Copy", State.copy }, .{ "drop.move", "Move", State.move }, .{ "drop.link", "Link", State.link }, .{ "drop.none", "Reject", State.none } }) |spec| {
         const button = try ui.widgets.Button(.{ .label = spec[1], .on_click = cx.on(State, state, spec[2]) }).mount(scope, cx);
-        button.meta.ownership.meta.test_id = spec[0];
+        button.setTestId(spec[0]);
         try row.appendChild(cx.allocator, button);
     }
     try root.appendChild(cx.allocator, row);
     const source = try ui.box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 40 }, .background = ui.Color{ .r = 140, .g = 90, .b = 60, .a = 255 } }, .{});
-    source.meta.ownership.meta.test_id = "drop.source";
+    source.setTestId("drop.source");
     source.behavior.events.event_context = state;
     source.behavior.events.on_event = State.sourceEvent;
     try source.appendChild(cx.allocator, try ui.text(cx, "Native OLE source", .{ .font_size = 16, .color = ui.Color.WHITE }));
     try root.appendChild(cx.allocator, source);
     const preview_button = try ui.widgets.Button(.{ .label = "Toggle source preview", .on_click = cx.on(State, state, State.previewToggle) }).mount(scope, cx);
-    preview_button.meta.ownership.meta.test_id = "drop.source-preview";
+    preview_button.setTestId("drop.source-preview");
     try root.appendChild(cx.allocator, preview_button);
     try root.appendChild(cx.allocator, source_status);
     const cancel_button = try ui.widgets.Button(.{ .label = "Cancel native source", .on_click = cx.on(State, state, State.cancelSource) }).mount(scope, cx);
-    cancel_button.meta.ownership.meta.test_id = "drop.source-cancel";
+    cancel_button.setTestId("drop.source-cancel");
     try root.appendChild(cx.allocator, cancel_button);
     try root.appendChild(cx.allocator, status);
     try root.appendChild(cx.allocator, hash);
     const capability = try ui.text(cx, if (app.sdk.capabilities.drag_drop_target) "OLE registered" else "OLE unavailable", .{ .font_size = 12, .color = ui.Color.WHITE });
-    capability.meta.ownership.meta.test_id = "drop.capability";
+    capability.setTestId("drop.capability");
     try root.appendChild(cx.allocator, capability);
     const modes = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 40 }, .direction = .row, .gap = 8 }, .{});
     inline for (.{ .{ "text", State.sourceText }, .{ "file", State.sourceFile }, .{ "url", State.sourceUrl }, .{ "internal", State.sourceInternal }, .{ "uri", State.sourceUri } }) |spec| {
         const button = try ui.widgets.Button(.{ .label = spec[0], .on_click = cx.on(State, state, spec[1]) }).mount(scope, cx);
-        button.meta.ownership.meta.test_id = "drop.source-" ++ spec[0];
+        button.setTestId("drop.source-" ++ spec[0]);
         try modes.appendChild(cx.allocator, button);
     }
     try root.appendChild(cx.allocator, modes);
     const operations = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 40 }, .direction = .row, .gap = 8 }, .{});
     inline for (.{ .{ "copy-only", State.sourceCopy }, .{ "all", State.sourceAll } }) |spec| {
         const button = try ui.widgets.Button(.{ .label = spec[0], .on_click = cx.on(State, state, spec[1]) }).mount(scope, cx);
-        button.meta.ownership.meta.test_id = "drop.source-" ++ spec[0];
+        button.setTestId("drop.source-" ++ spec[0]);
         try operations.appendChild(cx.allocator, button);
     }
     try root.appendChild(cx.allocator, operations);

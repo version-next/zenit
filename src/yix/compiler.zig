@@ -317,9 +317,12 @@ pub const box_attrs = [_]HostAttr{
     attr_visible,
     .{ .name = "focusable", .doc = "bool 或 bool 源：进出 Tab 序" },
     .{ .name = "focusRing", .doc = "获得键盘焦点时画焦点环" },
+    .{ .name = "inert", .doc = "bool 或 bool 源：子树不可经键盘到达（Tab / Shift+Tab 与焦点域自动聚焦跳过）、对辅助技术隐藏；不改命中（要点击穿透再写 hitTest={false}），显式 setFocus 仍可用" },
     attr_hit_test,
     .{ .name = "onFocus", .doc = "获得焦点" },
     .{ .name = "onBlur", .doc = "失去焦点" },
+    .{ .name = "onFocusWithin", .doc = "焦点从子树外进入本元素的子树（含自身；DOM focusin）：在获得焦点的节点自己的 onFocus 之后，内层先；子树内部移动不触发。可写在组件元素上（落在组件根）" },
+    .{ .name = "onBlurWithin", .doc = "焦点离开本元素的子树（移到子树外或清空；DOM focusout）：在失焦节点的 onBlur 之后，内层先；节点销毁导致的静默失焦不触发。可写在组件元素上（落在组件根）" },
     .{ .name = "onHover", .doc = "指针进入" },
     .{ .name = "onLeave", .doc = "指针离开" },
     .{ .name = "tag", .doc = "语义 tag（.button / .input …）：命中、a11y 与键盘激活按 tag 区分" },
@@ -332,6 +335,17 @@ pub const box_attrs = [_]HostAttr{
     .{ .name = "onPointerMove", .doc = "指针移动：|e| 是 ui.view.Pointer（带 dx / dy）；按下后继续发给按下的元素" },
     .{ .name = "onPointerUp", .doc = "指针抬起：|e| 是 ui.view.Pointer" },
     .{ .name = "onScroll", .doc = "滚轮 / 触控板滚动：|e| 是 ui.view.Scroll（dx / dy / phase / momentum）" },
+    .{ .name = "onKeyDownCapture", .doc = "捕获阶段的按键按下：|e| 是 ui.view.KeyPress；焦点在子树内（或无焦点而本元素在到内容根的路径上）时先于子控件收到，容器不需要可聚焦；e.stop() 让子控件收不到，e.consume() 只阻止默认行为；输入法组字中的键不经过这里" },
+    .{ .name = "onKeyUpCapture", .doc = "捕获阶段的按键抬起：|e| 是 ui.view.KeyPress" },
+    .{ .name = "focusId", .doc = "焦点标识（运行时语义，不是 testId）：字符串或源，挂载时取值；autoFocus / focusRequest / focusRestore 按它找目标；元素本身不可聚焦时取子树里第一个可聚焦的节点" },
+    .{ .name = "autoFocus", .doc = "挂载后目标就绪（在树上、显示、可聚焦、未禁用）时聚焦；之后先发生了别的焦点转移则作废" },
+    .{ .name = "focusRequest", .doc = "ui.view.FocusRequest 源：view-model 用 .to(\"id\") / .blur() 写入新请求，在本元素子树里按 focusId 聚焦；目标未就绪时挂起，被更新的焦点转移取代" },
+    .{ .name = "focusRestore", .doc = "子树重挂后把焦点放回同一 focusId（含文本选区）；写在不随内容重挂的容器上" },
+    .{ .name = "motionAnchor", .doc = "锚点名（收向锚点过渡的目标）：字符串或源，跟随源变化；anchorTo 按它找节点，每帧读取节点的窗口矩形（被滚出裁剪区时取最近的可见端）" },
+    .{ .name = "anchorCollapsed", .doc = "收向锚点 / 从锚点展开：bool 或源；true 时把本元素收进锚点（曲线路径 + 缩放 + 渐隐，快照绘制、期间不接收命中，结束后 display:none），false 时从锚点展开回原位；挂载时的值是初始状态、不播放；中途改值从当前状态反向；“减少动态效果”下退化为淡入淡出；不要同时写 visible" },
+    .{ .name = "anchorTo", .doc = "anchorCollapsed 的目标：motionAnchor 名（字符串或源）" },
+    .{ .name = "anchorRect", .doc = "anchorCollapsed 的目标：窗口坐标矩形 ?ui.view.AnchorRect 或源（不用 anchorTo 时）" },
+    .{ .name = "anchorMotion", .doc = "anchorCollapsed 的动效 token（ui.view.AnchorMotion：模式 .anchor 收向锚点 / .fade_scale 原地淡出并轻微缩小、时长、曲线、路径弯曲、渐隐起点、减少动态效果的退化方式），可为源（静止时立即生效，过程中从下一次过程生效）" },
 };
 pub const grid_attrs = box_attrs ++ [_]HostAttr{
     .{ .name = "columns", .doc = "grid：列轨道" },
@@ -578,6 +592,15 @@ const Parser = struct {
     fn absolute(p: *Parser, offset: usize) usize {
         return p.originAt(@intFromPtr(p.source.ptr) + @min(offset, p.source.len)) orelse offset;
     }
+    /// 1-based line & column in the original `.yix` source file for `offset` in this parser.
+    fn sourceLineCol(p: *Parser, offset: usize) @TypeOf(lineColumn("", 0)) {
+        if (p.origins.items.len > 0) {
+            const root = p.origins.items[0];
+            const file_src: []const u8 = @as([*]const u8, @ptrFromInt(root.ptr))[0..root.len];
+            return lineColumn(file_src, p.absolute(offset));
+        }
+        return lineColumn(p.source, offset);
+    }
     fn originAt(p: *Parser, addr: usize) ?usize {
         // Later-registered buffers more specific (nested sub-parsers), search backward.
         var k = p.origins.items.len;
@@ -648,7 +671,8 @@ const Parser = struct {
     }
     fn balanced(p: *Parser, open: Token.Tag, close: Token.Tag) Error![]const u8 {
         const first = try p.expect(open);
-        var count: usize = 1;
+        var stack: List(Token.Tag) = .empty;
+        try stack.append(p.a, close);
         var previous: Token.Tag = open;
         while (true) {
             const next = p.token();
@@ -661,9 +685,16 @@ const Parser = struct {
             }
             const t = p.take();
             if (t.tag == .eof or t.tag == .invalid) return p.fail(t.loc.start, "unterminated Zig expression");
-            if (t.tag == open) count += 1;
-            if (t.tag == close) count -= 1;
-            if (count == 0) return p.source[first.loc.end..t.loc.start];
+            switch (t.tag) {
+                .l_paren => try stack.append(p.a, .r_paren),
+                .l_brace => try stack.append(p.a, .r_brace),
+                .l_bracket => try stack.append(p.a, .r_bracket),
+                .r_paren, .r_brace, .r_bracket => {
+                    if (stack.pop().? != t.tag) return p.fail(t.loc.start, "unbalanced Zig expression");
+                    if (stack.items.len == 0) return p.source[first.loc.end..t.loc.start];
+                },
+                else => {},
+            }
             previous = t.tag;
         }
     }
@@ -689,7 +720,9 @@ const Parser = struct {
             if (p.eat(.angle_bracket_right)) break;
             _ = p.take();
         }
+        var text_start = p.pos;
         while (p.pos < p.source.len) {
+            if (p.skipBodyComment(text_start)) continue;
             if (std.mem.startsWith(u8, p.source[p.pos..], "</")) {
                 p.pos += 2;
                 while (p.pos < p.source.len and p.source[p.pos] != '>') p.pos += 1;
@@ -699,15 +732,29 @@ const Parser = struct {
             }
             if (p.source[p.pos] == '<') {
                 try p.skipElement();
+                text_start = p.pos;
                 continue;
             }
             if (p.source[p.pos] == '{') {
                 _ = try p.balanced(.l_brace, .r_brace);
+                text_start = p.pos;
                 continue;
             }
+            if (p.source[p.pos] == '}') return p.fail(p.pos, "unmatched '}' in template body; use {\"}\"} for literal text");
             p.pos += 1;
         }
         return p.fail(p.pos, "unclosed tag");
+    }
+    /// Body comments start a text segment or an indented line. A slash pair
+    /// following text (notably a URL scheme) remains literal text.
+    fn skipBodyComment(p: *Parser, start: usize) bool {
+        if (!std.mem.startsWith(u8, p.source[p.pos..], "//")) return false;
+        var at = p.pos;
+        while (at > start and p.source[at - 1] != '\n') : (at -= 1) {
+            if (!std.ascii.isWhitespace(p.source[at - 1])) return false;
+        }
+        while (p.pos < p.source.len and p.source[p.pos] != '\n') p.pos += 1;
+        return true;
     }
     fn spanTo(p: *Parser, end: Token.Tag) Error![]const u8 {
         const start = p.token().loc.start;
@@ -918,6 +965,176 @@ const Parser = struct {
         return p.mark(s);
     }
 
+    /// `style` / `box` values pass to the view as written (sources inside are read per item by the
+    /// view), except recipe dimension values: in `S.R.of(.{ .on = x.on, .off = locked(vm) })` a
+    /// field read through a row variable / parameter or a call is an ordinary attribute
+    /// expression, lifted like any other attribute (derive / memo / call probe). A dimension that
+    /// is a whole name or a plain value stays as written (the view reads a source itself), so
+    /// templates that only pass names generate exactly what they did before.
+    fn styleValue(p: *Parser, value: []const u8) Error![]const u8 {
+        return p.liftedValue(value, .style);
+    }
+
+    /// What `liftedValue` walks besides recipe dimensions.
+    const LiftScope = enum {
+        /// `style` / `box`: recipe dimensions only.
+        style,
+        /// `parts={.{ .p = spec, … }}`: a spec that is not an attribute struct or a style-part call
+        /// (a test id: `idOf(vm)`), and an attribute struct's `.test_id` / `.visible`; `.style` follows
+        /// the `style` rule (recipe dimensions), so does a style-part call given as the spec.
+        parts,
+        /// `state={.{ … }}` / `a11y={.{ … }}`: every field value (the view reads a source per field).
+        fields,
+        /// `a11y={…}`: as `fields`, and a whole value that is an expression (`a11yOf(row, on)`) is
+        /// lifted too (the view takes a source of `A11yProps` / `?A11yProps` and follows it).
+        a11y,
+    };
+
+    /// `style` / `parts` / `state` / `a11y` pass to the view as written (it reads the sources in
+    /// them itself), except the values above that are expressions: those are lifted like any other
+    /// attribute. Nothing lifted -> one marked span, exactly what these values always generated.
+    fn liftedValue(p: *Parser, value: []const u8, comptime what: LiftScope) Error![]const u8 {
+        try p.rejectEnv(value);
+        const saved = p.attr_target;
+        p.attr_target = null;
+        defer p.attr_target = saved;
+        var tokens: List(Token) = .empty;
+        var z = std.zig.Tokenizer.init(try p.dup(value));
+        while (true) {
+            const t = z.next();
+            if (t.tag == .eof) break;
+            try tokens.append(p.a, t);
+        }
+        const ts = tokens.items;
+        var lifts: List(Lift) = .empty;
+        if (what != .style and ts.len >= 2 and ts[0].tag == .period and ts[1].tag == .l_brace) {
+            var j: usize = 2;
+            while (fieldAt(ts, j)) {
+                const v = j + 3;
+                const k = fieldEnd(ts, v);
+                const nested = v + 1 < k and ts[v].tag == .period and ts[v + 1].tag == .l_brace;
+                if (what == .parts and nested) {
+                    // A part's attribute struct: its test id and visibility; its style below.
+                    var n = v + 2;
+                    while (n < k and fieldAt(ts, n)) {
+                        const e = fieldEnd(ts, n + 3);
+                        const field = value[ts[n + 1].loc.start..ts[n + 1].loc.end];
+                        if (eq(field, "test_id") or eq(field, "visible")) try p.liftSpan(&lifts, value, ts, n + 3, e);
+                        n = if (e < k and ts[e].tag == .comma) e + 1 else e;
+                    }
+                } else if (what == .fields or what == .a11y or !(try p.isPartCall(spanText(value, ts, v, k)))) try p.liftSpan(&lifts, value, ts, v, k);
+                j = if (k < ts.len and ts[k].tag == .comma) k + 1 else k;
+            }
+        }
+        // A whole `a11y` value that is not a struct literal: an expression over sources or a call.
+        if (what == .a11y and !(ts.len >= 2 and ts[0].tag == .period and ts[1].tag == .l_brace)) try p.liftSpan(&lifts, value, ts, 0, ts.len);
+        if (what != .fields and what != .a11y) {
+            var i: usize = 0;
+            while (i + 4 < ts.len) : (i += 1) {
+                if (!(ts[i].tag == .period and ts[i + 1].tag == .identifier and eq(value[ts[i + 1].loc.start..ts[i + 1].loc.end], "of") and
+                    ts[i + 2].tag == .l_paren and ts[i + 3].tag == .period and ts[i + 4].tag == .l_brace)) continue;
+                var j = i + 5;
+                // `.name = expr` fields up to the literal's closing brace.
+                while (fieldAt(ts, j)) {
+                    const k = fieldEnd(ts, j + 3);
+                    const start = ts[j + 3].loc.start;
+                    var inside = false;
+                    for (lifts.items) |l| inside = inside or (start >= l.start and start < l.end);
+                    if (!inside) try p.liftSpan(&lifts, value, ts, j + 3, k);
+                    j = if (k < ts.len and ts[k].tag == .comma) k + 1 else k;
+                }
+                i = j;
+            }
+        }
+        if (lifts.items.len == 0) return p.mark(value);
+        std.mem.sort(Lift, lifts.items, {}, struct {
+            fn lt(_: void, a: Lift, b: Lift) bool {
+                return a.start < b.start;
+            }
+        }.lt);
+        var out: List(u8) = .empty;
+        var at: usize = 0;
+        for (lifts.items) |l| {
+            try p.add(&out, try p.mark(value[at..l.start]));
+            try p.add(&out, l.code);
+            at = l.end;
+        }
+        try p.add(&out, try p.mark(value[at..]));
+        return out.items;
+    }
+
+    const Lift = struct { start: usize, end: usize, code: []const u8 };
+
+    /// `.name = ` starts at token `j`.
+    fn fieldAt(ts: []const Token, j: usize) bool {
+        return j + 3 < ts.len and ts[j].tag == .period and ts[j + 1].tag == .identifier and ts[j + 2].tag == .equal;
+    }
+
+    /// The token ending the field value that starts at token `v`: its `,` or the literal's closing
+    /// `}` (ts.len when unterminated).
+    fn fieldEnd(ts: []const Token, v: usize) usize {
+        var depth: usize = 0;
+        var k = v;
+        while (k < ts.len) : (k += 1) switch (ts[k].tag) {
+            .l_paren, .l_brace, .l_bracket => depth += 1,
+            .r_paren, .r_bracket => depth -|= 1,
+            .r_brace => if (depth == 0) break else {
+                depth -= 1;
+            },
+            .comma => if (depth == 0) break,
+            else => {},
+        };
+        return k;
+    }
+
+    fn spanText(value: []const u8, ts: []const Token, v: usize, k: usize) []const u8 {
+        return trim(value[ts[v].loc.start..if (k < ts.len) ts[k].loc.start else value.len]);
+    }
+
+    /// Field value tokens [v, k): lifted when it reads a component source or calls a function and is
+    /// not a whole name (the view reads a whole source itself).
+    fn liftSpan(p: *Parser, lifts: *List(Lift), value: []const u8, ts: []const Token, v: usize, k: usize) Error!void {
+        const expr = spanText(value, ts, v, k);
+        if (expr.len == 0 or p.lookup(expr) != null) return;
+        if (!(try p.reactive(expr) or try p.hasCall(expr))) return;
+        // `ui.view.atMount(source)` reads its source once at mount on purpose (ControlShell's
+        // forwarded pins): lifting would make it follow the source.
+        for (ts[v..k], 0..) |t, i| if (t.tag == .identifier and eq(value[t.loc.start..t.loc.end], "atMount") and v + i + 1 < k and ts[v + i + 1].tag == .l_paren) return;
+        const start = ts[v].loc.start;
+        try lifts.append(p.a, .{ .start = start, .end = start + expr.len, .code = try p.expression(expr) });
+    }
+
+    /// A component attribute that is exactly a style-part call `A.B.of(.{ … })` (a `look={…}`):
+    /// passed as written like a `style` value, with its dimension values lifted. Deriving the
+    /// whole call would type the derive by a part type declared in a different scope.
+    fn isPartCall(p: *Parser, value: []const u8) Error!bool {
+        var z = std.zig.Tokenizer.init(try p.dup(trim(value)));
+        var t = z.next();
+        if (t.tag != .identifier) return false;
+        var last: []const u8 = "";
+        while (true) {
+            t = z.next();
+            if (t.tag == .l_paren) break;
+            if (t.tag != .period) return false;
+            t = z.next();
+            if (t.tag != .identifier) return false;
+            last = trim(value)[t.loc.start..t.loc.end];
+        }
+        if (!eq(last, "of")) return false;
+        if (z.next().tag != .period or z.next().tag != .l_brace) return false;
+        var depth: usize = 2;
+        while (depth != 0) {
+            t = z.next();
+            switch (t.tag) {
+                .eof => return false,
+                .l_paren, .l_brace, .l_bracket => depth += 1,
+                .r_paren, .r_brace, .r_bracket => depth -= 1,
+                else => {},
+            }
+        }
+        return z.next().tag == .eof;
+    }
+
     fn hasCall(p: *Parser, expr: []const u8) Error!bool {
         var z = std.zig.Tokenizer.init(try p.dup(expr));
         var previous: Token.Tag = .eof;
@@ -962,9 +1179,14 @@ const Parser = struct {
         var at: usize = 0;
         var catalog_source: List(u8) = .empty;
         var catalog_prefixes: List([]const u8) = .empty;
+        // Components consume their own bodies; validate braces in copied Zig
+        // before namespace discovery can inspect them.
+        var braces: List(usize) = .empty;
         p.catalog_prefixes = &catalog_prefixes;
         while (p.token().tag != .eof) {
             const t = p.take();
+            if (t.tag == .l_brace) try braces.append(p.a, t.loc.start);
+            if (t.tag == .r_brace and braces.pop() == null) return p.fail(t.loc.start, "unbalanced Zig expression");
             if (t.tag != .keyword_fn) continue;
             const save = p.pos;
             const name_t = p.take();
@@ -986,6 +1208,7 @@ const Parser = struct {
             try p.add(&out, try p.component(p.word(name_t), params, is_pub));
             at = p.pos;
         }
+        if (braces.items.len != 0) return p.fail(braces.items[braces.items.len - 1], "unterminated Zig expression");
         try p.add(&catalog_source, p.source[at..]);
         try p.add(&out, try p.markZigSrc(p.source[at..]));
         if (p.mappings.items.len == 0) return out.items;
@@ -1170,6 +1393,10 @@ const Parser = struct {
             const name_token = try q.expect(.identifier);
             const n = q.word(name_token);
             try p.requireCamel(q.absolute(name_token.loc.start), n, "component parameter");
+            // On a component element these names never reach the parameters: `key` / `ref` are
+            // list / handle attributes, the rest apply to the component's root node.
+            if (eq(n, "key") or eq(n, "ref") or eq(n, "style") or eq(n, "parts") or eq(n, "testId") or eq(n, "visible") or eq(n, "a11y") or eq(n, "focusId") or eq(n, "autoFocus") or isAnchorAttr(n) or isRootFocusEvent(n) or isTypedHostEvent(n))
+                return p.failFmt(q.absolute(name_token.loc.start), "a component parameter cannot be named `{s}`: on a component element `{s}` is {s}, so the parameter could never be set from a template; rename it (W.Button calls its style override `baseStyle`; an id parameter reads well as `rowId`)", .{ n, n, if (eq(n, "key")) "the {for} row key" else if (eq(n, "ref")) "the mount handle" else "applied to the component's root node" });
             _ = try q.expect(.colon);
             const start = q.pos;
             var nesting: usize = 0;
@@ -1340,7 +1567,7 @@ const Parser = struct {
                     try p.add(&view_code, try p.fmt("    var __yix_slot_{s}: ?ui.view.SlotPoint = null;\n", .{sn}));
                     if (eq(sn, "children")) default = "__yix_slot_children" else try p.add(&named, try p.fmt(" .{s} = __yix_slot_{s},", .{ sn, sn }));
                 };
-                try p.add(&view_code, try p.fmt("    try ui.view.previewCheckSetup(scope, {});\n    try ui.view.emit(scope, cx, __yix_sink, {s});\n    const __yix_root = __yix_sink.root.?.* orelse return error.ViewEmptyRoot;\n    __yix_root.meta.ownership.meta.component_name = \"{s}\";\n{s}", .{ try p.previewExpressionSafe(p.source[template_start..template_end]), tag, name, try p.fmt("{s}{s}", .{ p.view_detach_code.items, p.view_attach_code.items }) }));
+                try p.add(&view_code, try p.fmt("    try ui.view.previewCheckSetup(scope, {});\n    try ui.view.emit(scope, cx, __yix_sink, {s});\n    const __yix_root = __yix_sink.root.?.* orelse return error.ViewEmptyRoot;\n    __yix_root.component_name = \"{s}\";\n{s}", .{ try p.previewExpressionSafe(p.source[template_start..template_end]), tag, name, try p.fmt("{s}{s}", .{ p.view_detach_code.items, p.view_attach_code.items }) }));
                 try p.add(&view_code, if (p.slotted)
                     try p.fmt("    return ui.view.slottedParts(__yix_root, {s}, .{{{s} }});\n", .{ default, named.items })
                 else
@@ -1563,6 +1790,9 @@ const Parser = struct {
             // event
             // callback (GenericEventCallback), not an event stmt. Host typed events
             // (onKeyDown/onPointer*/onScroll) carry a value and instantiate by the receiver's type.
+            // Capture-phase key handlers are host-element attributes. On a component element
+            // onKeyDown already sits in the root's capture slot, ahead of the component.
+            if (is_component and isCaptureHostEvent(key)) return p.failFmt(key_at, "`{s}` works on host elements (box / row / col / grid / canvas); on a component element `{s}` already runs on the component's root before the component handles the key", .{ key, key[0 .. key.len - "Capture".len] });
             if (isEventKey(key) and !eq(key, "onEvent")) p.event_name = key;
             if (is_component and isEventKey(key) and !eq(key, "onEvent") and !isTypedHostEvent(key)) {
                 // Component param starting `on` not necessarily event (`onTop: bool`): dispatch by
@@ -1590,13 +1820,22 @@ const Parser = struct {
                         break :either try p.fmt("if (comptime ui.view.isEventProp({s}, \"{s}\")) {s} else {s}", .{ name, mapped, as_event, as_value });
                     },
                 };
-            } else if (isEventKey(key) and !eq(key, "onEvent")) value = try p.handler(value, !is_component and !isTypedHostEvent(key)) else if (!eq(key, "style") and !eq(key, "box") and !eq(key, "parts") and !eq(key, "a11y") and !eq(key, "state") and !eq(key, "tint")) value = if (is_component) try p.attrExpression(value, name, mapped) else try p.expression(value) else {
+            } else if (isEventKey(key) and !eq(key, "onEvent")) value = try p.handler(value, !is_component and !isTypedHostEvent(key) and !isCaptureHostEvent(key)) else if (!eq(key, "style") and !eq(key, "box") and !eq(key, "parts") and !eq(key, "a11y") and !eq(key, "state") and !eq(key, "tint")) value = if (is_component and try p.isPartCall(value)) try p.styleValue(value) else if (is_component) try p.attrExpression(value, name, mapped) else try p.expression(value) else if (eq(key, "style") or eq(key, "box")) {
+                try p.rejectEnv(value);
+                value = try p.styleValue(value);
+            } else if (eq(key, "parts")) {
+                value = try p.liftedValue(value, .parts);
+            } else if (eq(key, "state")) {
+                value = try p.liftedValue(value, .fields);
+            } else if (eq(key, "a11y")) {
+                value = try p.liftedValue(value, .a11y);
+            } else {
                 try p.rejectEnv(value);
                 value = try p.mark(value);
             }
             // style/parts/testId/visible/a11y on component element and typed events
             // (onKeyDown/onPointer*/onScroll) apply to component root.
-            const external = is_component and (eq(key, "style") or eq(key, "parts") or eq(key, "testId") or eq(key, "visible") or eq(key, "a11y") or isTypedHostEvent(key));
+            const external = is_component and (eq(key, "style") or eq(key, "parts") or eq(key, "testId") or eq(key, "visible") or eq(key, "a11y") or eq(key, "focusId") or eq(key, "autoFocus") or isAnchorAttr(key) or isRootFocusEvent(key) or isTypedHostEvent(key));
             try p.add(if (external) &attrs else &props, try p.fmt(" .{s} = {s},", .{ try p.markPoint(key, mapped), value }));
         }
         const self_close = p.eat(.slash);
@@ -1666,7 +1905,8 @@ const Parser = struct {
             if (container) try c.ops.append(p.a, .{ .kind = .close });
         }
         const root_source = if (p.depth == 1 and !p.in_branch and !eq(p.module_path, "<memory>")) ", .source = __yix_preview_source, .catalog = __YixStyleCatalog" else "";
-        return p.fmt("ui.view.templateSite(.{{ .module = {s}, .path = {s}, .receiver = {s}, .tokens = {s}, .literal_text = {s}, .attributes = &.{{{s} }}{s} }}, {s}, {s})", .{ try p.quote(p.module_path), try p.quote(p.template_path), try p.quote(name), try p.quote(tokens), literal, template_attributes.items, root_source, ctx, result });
+        const lc = p.sourceLineCol(site_start);
+        return p.fmt("ui.view.templateSite(.{{ .module = {s}, .line = {d}, .col = {d}, .path = {s}, .receiver = {s}, .tokens = {s}, .literal_text = {s}, .attributes = &.{{{s} }}{s} }}, {s}, {s})", .{ try p.quote(p.module_path), lc.line, lc.column, try p.quote(p.template_path), try p.quote(name), try p.quote(tokens), literal, template_attributes.items, root_source, ctx, result });
     }
     /// Template attrs and component params camelCase only (generated Zig fields snake_case).
     /// Abbreviations
@@ -1729,7 +1969,7 @@ const Parser = struct {
         if (!used) return p.failFmt(p.absolute(p.pos), "{{if ({s}) …}} must contain {{{s}}}", .{ name, name });
         return try p.fmt("if (__yix_present.has(\"{s}\")) {s} else null", .{ name, guarded });
     }
-    const TextRun = struct { format: List(u8) = .empty, args: List(u8) = .empty, literal: List(u8) = .empty, fragments: List([]const u8) = .empty, interpolation_count: usize = 0, identity: List(u8) = .empty };
+    const TextRun = struct { format: List(u8) = .empty, args: List(u8) = .empty, literal: List(u8) = .empty, fragments: List([]const u8) = .empty, interpolation_count: usize = 0, identity: List(u8) = .empty, start_offset: ?usize = null };
     fn appendText(p: *Parser, run: *TextRun, raw: []const u8) Error!void {
         var normalized: List(u8) = .empty;
         if (std.mem.indexOfScalar(u8, raw, '\n') != null) {
@@ -1756,6 +1996,14 @@ const Parser = struct {
             }
         } else try p.add(&normalized, raw);
         if (normalized.items.len == 0) return;
+        if (run.start_offset == null) {
+            if (p.originOf(raw)) |orig| {
+                // Skip leading whitespace in the raw slice so the column points at the text start.
+                var lead: usize = 0;
+                while (lead < raw.len and std.ascii.isWhitespace(raw[lead])) lead += 1;
+                run.start_offset = orig + lead;
+            }
+        }
         try p.add(&run.literal, normalized.items);
         if (run.format.items.len != 0) try p.add(&run.format, " ++ ");
         // Literal braces are escaped for std.fmt, while the displayed text stays intact.
@@ -1818,7 +2066,15 @@ const Parser = struct {
             for (dependencies, names) |symbol, *capture| capture.* = symbol.name;
             try c.ops.append(p.a, .{ .kind = .text, .path = p.template_path, .receiver = "text", .tokens = tokens, .literal = if (r.args.items.len == 0) literal else null, .captures = names, .fragments = if (r.args.items.len == 0) &.{} else try p.a.dupe([]const u8, r.fragments.items) });
         }
-        try p.add(nodes, try p.fmt("{s}ui.view.templateSite(.{{ .module = {s}, .path = {s}, .receiver = \"text\", .tokens = {s}, .literal_text = {s} }}, {s}, ui.view.text(.{{}}, {s})),", .{ try p.childBreak(0), try p.quote(p.module_path), try p.quote(p.template_path), try p.quote(tokens), literal, ctx, value }));
+        const lc = if (r.start_offset) |abs_off| blk: {
+            if (p.origins.items.len > 0) {
+                const root = p.origins.items[0];
+                const file_src: []const u8 = @as([*]const u8, @ptrFromInt(root.ptr))[0..root.len];
+                break :blk lineColumn(file_src, abs_off);
+            }
+            break :blk lineColumn(p.source, abs_off);
+        } else p.sourceLineCol(p.pos);
+        try p.add(nodes, try p.fmt("{s}ui.view.templateSite(.{{ .module = {s}, .line = {d}, .col = {d}, .path = {s}, .receiver = \"text\", .tokens = {s}, .literal_text = {s} }}, {s}, ui.view.text(.{{}}, {s})),", .{ try p.childBreak(0), try p.quote(p.module_path), lc.line, lc.column, try p.quote(p.template_path), try p.quote(tokens), literal, ctx, value }));
         r.* = .{};
     }
     fn children(p: *Parser, name: []const u8) Error!Children {
@@ -1886,9 +2142,22 @@ const Parser = struct {
                     if (q.token().tag != .eof) return p.fail(offset, "unexpected tokens after control flow");
                 } else try p.interpolate(&run, expr);
             } else {
-                const start = p.pos;
-                while (p.pos < p.source.len and p.source[p.pos] != '<' and p.source[p.pos] != '{') p.pos += 1;
-                try p.appendText(&run, p.source[start..p.pos]);
+                var start = p.pos;
+                var text: List(u8) = .empty;
+                var commented = false;
+                while (p.pos < p.source.len and p.source[p.pos] != '<' and p.source[p.pos] != '{') {
+                    const at = p.pos;
+                    if (p.source[p.pos] == '}') return p.fail(p.pos, "unmatched '}' in template body; use {\"}\"} for literal text");
+                    if (p.skipBodyComment(start)) {
+                        try p.add(&text, p.source[start..at]);
+                        start = p.pos;
+                        commented = true;
+                    } else p.pos += 1;
+                }
+                if (commented) {
+                    try p.add(&text, p.source[start..p.pos]);
+                    try p.appendText(&run, text.items);
+                } else try p.appendText(&run, p.source[start..p.pos]);
             }
         }
         const tv = if (run.format.items.len != 0) try p.textValue(run) else null;
@@ -2008,7 +2277,8 @@ const Parser = struct {
             const identity = try p.previewIdentity(start, p.pos);
             try c.ops.append(p.a, .{ .kind = .hole, .path = p.template_path, .receiver = "control", .tokens = try p.normalizedTokens(raw), .identity_tokens = identity, .captures = names });
         }
-        return p.fmt("ui.view.templateSite(.{{ .module = {s}, .path = {s}, .receiver = \"control\", .tokens = {s} }}, {s}, {s})", .{ try p.quote(p.module_path), try p.quote(p.template_path), try p.quote(try p.normalizedTokens(raw)), ctx, result });
+        const lc = p.sourceLineCol(start);
+        return p.fmt("ui.view.templateSite(.{{ .module = {s}, .line = {d}, .col = {d}, .path = {s}, .receiver = \"control\", .tokens = {s} }}, {s}, {s})", .{ try p.quote(p.module_path), lc.line, lc.column, try p.quote(p.template_path), try p.quote(try p.normalizedTokens(raw)), ctx, result });
     }
     fn previewIdentity(p: *Parser, start: usize, end: usize) Error![]const u8 {
         const c = p.preview orelse return p.normalizedTokens(p.source[start..end]);
@@ -2071,21 +2341,34 @@ const Parser = struct {
             var cases: List(u8) = .empty;
             var k: usize = 1;
             while (p.token().tag != .r_brace) : (k += 1) {
+                var keys: List([]const u8) = .empty;
                 const key = if (p.eat(.keyword_else)) "else" else blk: {
-                    _ = try p.expect(.period);
-                    break :blk try p.fmt(".{s}", .{p.word(try p.expect(.identifier))});
+                    var values: List(u8) = .empty;
+                    while (true) {
+                        _ = try p.expect(.period);
+                        const tag = try p.fmt(".{s}", .{p.word(try p.expect(.identifier))});
+                        if (keys.items.len != 0) try p.add(&values, ", ");
+                        try p.add(&values, tag);
+                        try keys.append(p.a, tag);
+                        if (!p.eat(.comma) or p.token().tag == .equal_angle_bracket_right) break;
+                    }
+                    break :blk values.items;
                 };
                 _ = try p.expect(.equal_angle_bracket_right);
                 const payload = try p.captureName();
                 if (payload != null and eq(key, "else")) return p.fail(p.pos, "the else branch of a switch has no payload to capture");
-                // Branch with payload: payload is capture value following source (same tag payload
-                // change doesn't rebuild branch).
-                const pre = if (payload) |pn| try p.fmt("const {s} = try ui.view.branchValue(scope, {s}, ui.view.payloadOf(@TypeOf({s}.peek()), {s})); ", .{ pn, names.src, names.src, key }) else "";
                 const case_path = p.template_path;
                 p.template_path = try p.fmt("{s}/case:{s}", .{ case_path, key });
                 const case_body = try p.branchBody(if (payload) |pn| &.{pn} else &.{});
                 p.template_path = case_path;
-                try p.add(&cases, try p.fmt(" {s} => {{ {s}return ui.view.emit(scope, cx, {s}, .{{ {s} }}); }},", .{ key, pre, names.sink, case_body }));
+                if (payload) |pn| {
+                    // A payload source extracts one tag. Lower grouped captures per tag so
+                    // each source keeps following the selected union field.
+                    for (keys.items) |tag| {
+                        const pre = try p.fmt("const {s} = try ui.view.branchValue(scope, {s}, ui.view.payloadOf(@TypeOf({s}.peek()), {s})); ", .{ pn, names.src, names.src, tag });
+                        try p.add(&cases, try p.fmt(" {s} => {{ {s}return ui.view.emit(scope, cx, {s}, .{{ {s} }}); }},", .{ tag, pre, names.sink, case_body }));
+                    }
+                } else try p.add(&cases, try p.fmt(" {s} => {{ return ui.view.emit(scope, cx, {s}, .{{ {s} }}); }},", .{ key, names.sink, case_body }));
                 if (!p.eat(.comma) and p.token().tag != .r_brace) return p.fail(p.pos, "expected comma after switch branch");
             }
             _ = p.take();
@@ -2380,7 +2663,7 @@ const Parser = struct {
             var z = std.zig.Tokenizer.init(try p.a.dupeSentinel(u8, expr, 0));
             const t0 = z.next();
             if (t0.tag == .pipe) {
-                if (host) return p.fail(p.pos, "this host event carries no value; |e| works on onKeyDown / onKeyUp / onPointerDown / onPointerMove / onPointerUp / onScroll and component events");
+                if (host) return p.fail(p.pos, "this host event carries no value; |e| works on onKeyDown / onKeyUp / onKeyDownCapture / onKeyUpCapture / onPointerDown / onPointerMove / onPointerUp / onScroll and component events");
                 if (mode != .host_event and mode != .event) return p.fail(p.pos, "effect / onMount / onUnmount take no |value| capture");
                 const name_t = z.next();
                 const close = z.next();
@@ -2671,6 +2954,25 @@ fn rangeCount(a: Allocator, value: []const u8) Error!?[]const u8 {
 
 /// `onClick` / `onClose` / `onChange` ...: on + capital = event. Typed host events (view
 /// KeyPress/Pointer/Scroll) have value.
+/// Host-only capture-phase key events (view `on_key_down_capture` / `on_key_up_capture`), valued
+/// like onKeyDown.
+fn isCaptureHostEvent(key: []const u8) bool {
+    return eq(key, "onKeyDownCapture") or eq(key, "onKeyUpCapture");
+}
+
+/// Focus-within events: on a component element they go to the component's root node.
+/// Anchor transition attributes: on a component element they apply to its root node.
+fn isAnchorAttr(key: []const u8) bool {
+    for ([_][]const u8{ "motionAnchor", "anchorCollapsed", "anchorTo", "anchorRect", "anchorMotion" }) |k| {
+        if (eq(k, key)) return true;
+    }
+    return false;
+}
+
+fn isRootFocusEvent(key: []const u8) bool {
+    return eq(key, "onFocusWithin") or eq(key, "onBlurWithin");
+}
+
 fn isTypedHostEvent(key: []const u8) bool {
     for ([_][]const u8{ "onKeyDown", "onKeyUp", "onPointerDown", "onPointerMove", "onPointerUp", "onScroll" }) |k| {
         if (eq(k, key)) return true;
@@ -2755,12 +3057,29 @@ fn containsName(a: Allocator, raw: []const u8, name: []const u8) Error!bool {
 fn containsAssignment(a: Allocator, raw: []const u8) Error!bool {
     const s = try plain(a, raw);
     var z = std.zig.Tokenizer.init(try a.dupeSentinel(u8, s, 0));
+    var initializers: List(bool) = .empty;
+    var previous: Token.Tag = .eof;
+    var before_previous: Token.Tag = .eof;
+    var third_previous: Token.Tag = .eof;
     while (true) {
         const t = z.next();
         switch (t.tag) {
             .eof => return false,
-            .equal, .plus_equal, .minus_equal, .asterisk_equal, .slash_equal => return true,
+            .l_brace => try initializers.append(a, previous == .period or previous == .identifier or previous == .r_paren or previous == .r_bracket),
+            .l_paren, .l_bracket => try initializers.append(a, false),
+            .r_brace, .r_paren, .r_bracket => _ = initializers.pop(),
+            .equal => {
+                // Only the direct `.field = value` prefix belongs to an initializer.
+                // Assignments in its value (including nested blocks) still count.
+                const field = initializers.items.len != 0 and initializers.items[initializers.items.len - 1] and
+                    previous == .identifier and before_previous == .period and (third_previous == .l_brace or third_previous == .comma);
+                if (!field) return true;
+            },
+            .plus_equal, .minus_equal, .asterisk_equal, .slash_equal => return true,
             else => {},
         }
+        third_previous = before_previous;
+        before_previous = previous;
+        previous = t.tag;
     }
 }

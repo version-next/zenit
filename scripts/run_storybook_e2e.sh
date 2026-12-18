@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # run_storybook_e2e.sh — build → launch(test-mode) → run TS → teardown
 #
-# The app and runner are supervised as one unit. If the app exits before the
-# runner, the suite stops immediately with exit 86 instead of spending minutes
-# turning one process failure into dozens of RPC timeouts.
+# The app and runner are supervised as one unit, and the gate judges the app's whole lifetime:
+# - The app exits before the runner: the suite stops at once with 86 instead of spending minutes
+#   turning one process failure into dozens of RPC timeouts.
+# - The suite ends: the app must still be running (86 otherwise), and once ready (it claimed its
+#   RPC dir) it must exit 0 within ZENIT_E2E_QUIT_TIMEOUT_S (default 30) of SIGTERM. A teardown
+#   crash or hang is 86 even when every test passed; a GPA leak report at exit is 87.
+# Exit codes: 0 pass, 1 test failure, 86 app process failure, 87 leak at exit.
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
@@ -53,6 +57,62 @@ process_is_running() {
     if [[ "$running_pid" == "$pid" ]]; then return 0; fi
   done < <(jobs -pr)
   return 1
+}
+
+app_fails() { # rc kind message
+  GATE_STATUS="FAIL"
+  GATE_RC="$1"
+  FAILURE_KIND="$2"
+  echo "$3" >&2
+  echo "app log tail:" >&2
+  tail -20 "$APP_LOG" >&2 || true
+}
+
+# Ready = the app claimed its file-RPC dir: owner.json names its pid. The runtime installs the
+# graceful SIGTERM handler (zenit_app.quit_signal) before that claim, so from here on SIGTERM must
+# end the app with status 0. Before it (dyld, early main) the signal still kills the process.
+app_is_ready() {
+  grep -q "\"pid\":\"${LAUNCHED_APP_PID}\"" "$RPCDIR/owner.json" 2>/dev/null
+}
+
+# The suite has ended: judge how the app ends. An app that already exited did so on its own,
+# after the last poll — the same death the loop reports as 86. A ready app must quit cleanly on
+# SIGTERM within ZENIT_E2E_QUIT_TIMEOUT_S: a crash or hang in teardown (use-after-free, double
+# free, a stuck deinit) fails the gate even when every test passed. A suite cannot pass against an
+# app that never became ready.
+finish_app() {
+  local suite_rc=$GATE_RC ready=0 app_rc waited=0
+  local limit=$(( ${ZENIT_E2E_QUIT_TIMEOUT_S:-30} * 10 ))
+  if ! process_is_running "$APP_PID"; then
+    wait "$APP_PID" 2>/dev/null
+    app_rc=$?
+    APP_PID=""
+    app_fails 86 "app_process_exited_${app_rc}" "storybook app exited on its own as the suite ended (app rc=$app_rc, suite rc=$suite_rc)"
+    return
+  fi
+  app_is_ready && ready=1
+  kill -TERM "$APP_PID" 2>/dev/null || true
+  while process_is_running "$APP_PID" && (( waited < limit )); do
+    sleep 0.1
+    waited=$(( waited + 1 ))
+  done
+  if process_is_running "$APP_PID"; then
+    kill -KILL "$APP_PID" 2>/dev/null || true
+    wait "$APP_PID" 2>/dev/null || true
+    APP_PID=""
+    app_fails 86 "app_quit_timeout" "storybook app did not exit within ${ZENIT_E2E_QUIT_TIMEOUT_S:-30}s of SIGTERM (suite rc=$suite_rc)"
+    return
+  fi
+  wait "$APP_PID" 2>/dev/null
+  app_rc=$?
+  APP_PID=""
+  if (( ready )); then
+    if (( app_rc != 0 )); then
+      app_fails 86 "app_quit_exited_${app_rc}" "storybook app exited with status $app_rc on SIGTERM instead of 0 (suite rc=$suite_rc)"
+    fi
+  elif (( suite_rc == 0 )); then
+    app_fails 1 "app_never_ready" "the suite passed but the app never claimed its RPC dir $RPCDIR"
+  fi
 }
 
 cleanup() {
@@ -171,8 +231,20 @@ mkdir -p "$(dirname "$APP_LOG")"
 # parallel instances cannot read each other's copies and the run leaves the developer's
 # clipboard alone. ZENIT_E2E_PASTEBOARD= (empty) uses the system pasteboard.
 PASTEBOARD="${ZENIT_E2E_PASTEBOARD-zenit.e2e.$(basename "$RPCDIR")}"
+# macOS 27 makes Liquid Glass transparency a user setting (System Settings > Appearance, the
+# global default NSGlassTintAmount) and the glass follows it like AppKit does, so a run would
+# render whatever the developer last chose. Pin it through the process argument domain, the way
+# AppKit itself is pinned for native captures: before macOS 27 the key is ignored and the fixed
+# 26.4 coating stays. 1 = the setting the macOS 27.2.1 baselines and glass assertions are
+# measured at (scripts/glass_native_model/baselines/macos-27.2.1-appkit, tint_amount/t1).
+# ZENIT_E2E_GLASS_TINT_AMOUNT= (empty) follows the developer's own setting.
+APP_ARGS=()
+GLASS_TINT_AMOUNT="${ZENIT_E2E_GLASS_TINT_AMOUNT-1}"
+if [[ -n "$GLASS_TINT_AMOUNT" && "$(uname -s)" == Darwin ]]; then
+  APP_ARGS+=(-NSGlassTintAmount "$GLASS_TINT_AMOUNT")
+fi
 ZENIT_E2E_PASTEBOARD="$PASTEBOARD" \
-ZENIT_E2E_ISOLATE_POINTER="${ZENIT_E2E_ISOLATE_POINTER:-1}" ZENIT_E2E_FILE_RPC_DIR="$RPCDIR" "$APP" >"$APP_LOG" 2>&1 &
+ZENIT_E2E_ISOLATE_POINTER="${ZENIT_E2E_ISOLATE_POINTER:-1}" ZENIT_E2E_FILE_RPC_DIR="$RPCDIR" "$APP" ${APP_ARGS[@]+"${APP_ARGS[@]}"} >"$APP_LOG" 2>&1 &
 APP_PID=$!
 LAUNCHED_APP_PID=$APP_PID
 echo "    app pid=$APP_PID  log=$APP_LOG"
@@ -215,6 +287,7 @@ while true; do
   sleep 0.1
 done
 
+finish_app
 echo "==> done (rc=$GATE_RC). app log tail:"
 tail -20 "$APP_LOG" || true
 exit "$GATE_RC"

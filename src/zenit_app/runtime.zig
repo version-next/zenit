@@ -126,12 +126,14 @@ extern fn zenit_a11y_push_element_destroyed(window_id: u32, element_raw: u64) ca
 extern fn zenit_a11y_push_flush_end(window_id: u32) callconv(.c) c_int;
 extern fn zenit_a11y_display_options() callconv(.c) u32;
 extern fn zenit_a11y_observe_display_options() callconv(.c) void;
+extern fn zenit_glass_tint_amount() callconv(.c) f32;
 
 const renderer_mod = @import("renderer.zig");
 const window_lifecycle = @import("window_lifecycle.zig");
 const text_hook_owners = @import("text_hook_owners.zig");
 const selector_scale = @import("selector_scale.zig");
 const render_pacing = @import("render_pacing.zig");
+const quit_signal = @import("quit_signal.zig");
 /// Quiet time after the last CPU patch before stale glass is recomposited
 /// (ZENIT_GLASS_REFRESH_MS overrides, for tests comparing patched frames).
 fn glassRefreshDelayNs() i128 {
@@ -139,7 +141,7 @@ fn glassRefreshDelayNs() i128 {
         var cached: ?i128 = null;
     };
     if (S.cached == null) {
-        const ms: i128 = if (std.c.getenv("ZENIT_GLASS_REFRESH_MS")) |v| std.fmt.parseInt(i64, std.mem.span(v), 10) catch 250 else 250;
+        const ms: i128 = if (@import("zenit_environment").getRaw("ZENIT_GLASS_REFRESH_MS")) |v| std.fmt.parseInt(i64, std.mem.span(v), 10) catch 250 else 250;
         S.cached = ms * std.time.ns_per_ms;
     }
     return S.cached.?;
@@ -230,6 +232,14 @@ fn getTestCx() ?*ui.Cx {
 // request; actual pixel read happens in renderer.frame() before present.
 var g_screenshot_app: ?*App = null;
 var g_recording_app: ?*App = null;
+
+/// The window harness input lands in (g_screenshot_app follows g_test_cx), traced like platform
+/// input so a background run can measure input latency (W4).
+fn traceHarnessInput(kind: []const u8) void {
+    const app = g_screenshot_app orelse return;
+    if (app.cx != g_test_cx) return;
+    app.renderer.traceInput(kind, app.cx.window_id);
+}
 var g_last_recording: test_harness.RecordingState = .{};
 fn getFrameStats() test_harness.FrameStatsSnapshot {
     const app = g_screenshot_app orelse return .{};
@@ -240,6 +250,10 @@ fn getFrameStats() test_harness.FrameStatsSnapshot {
         .retained_hits = @intCast(app.renderer.total_retained_hits),
         .retained_misses = @intCast(app.renderer.total_retained_misses),
         .retained_partial_repaints = @intCast(app.renderer.total_retained_partial_repaints),
+        .transition_texture_hits = render.opacity_layer.transition_surface_stats.hits,
+        .transition_texture_rasters = render.opacity_layer.transition_surface_stats.rasters,
+        .transition_texture_uncached = render.opacity_layer.transition_surface_stats.uncached,
+        .genie_mesh_cells = render.genieMeshCells(),
         .offscreen_pool_exhausted = app.renderer.offscreen_pool.exhausted_count,
         .text_uniform_overflow = render.textUniformOverflowTotal(),
         .path_draw_calls = app.renderer.last_frame_stats.path_draw_calls,
@@ -281,6 +295,7 @@ fn getFrameStats() test_harness.FrameStatsSnapshot {
         .pass_native_us = app.renderer.last_frame_stats.pass_native_us,
         .total_frame_us = app.renderer.last_frame_stats.total_frame_us,
         .stage_totals = harnessStageTotals(app.renderer.stage_totals),
+        .work = app.cx.work_counters.report(),
 
         // Cross-frame P95 (for gate assertions).
         .gpu_p95_us = app.renderer.timing_ring.gpuPercentile(95),
@@ -307,12 +322,29 @@ fn resetTiming() void {
     app.renderer.timing_ring.reset();
     app.renderer.stage_totals = .{};
     app.renderer.gpu_timing_ring.reset();
+    app.cx.work_counters.reset();
 }
 
 fn wakeTestHarness() void {
     // The file-RPC producer runs off the main thread. Publishing a native
     // application event wakes AppKit without touching App/UI state there.
     if (builtin.target.os.tag == .macos) platform.Window.postEmptyEvent();
+}
+
+fn resolveFontFamilyForHarness(family_id: u16) ?[]const u8 {
+    const app = g_screenshot_app orelse return null;
+    const reg = app.font_registry orelse return null;
+    return reg.nameOf(@fromBackingInt(@intCast(family_id)));
+}
+
+fn getUiJsonMetaForHarness() test_harness.UiJsonMeta {
+    const app = g_screenshot_app orelse return .{};
+    return .{
+        .title = app.config.window.title,
+        .default_font_family = app.resolved_font_family,
+        .scale = app.scale,
+        .resolve_font_family = resolveFontFamilyForHarness,
+    };
 }
 
 fn quitForHarness() bool {
@@ -476,7 +508,6 @@ const FontManager = render.FontManager;
 const FontSelector = render.FontSelector;
 const Font = render.Font;
 
-pub const TitlebarStyle = @import("window_config.zig").TitlebarStyle;
 pub const WindowConfig = @import("window_config.zig").WindowConfig;
 
 pub const FontConfig = @import("font_config.zig").FontConfig;
@@ -491,7 +522,10 @@ pub const Config = struct {
     require_gpu_validation: bool = false,
     visual_quality: ?@import("render").visual_quality.Quality = null,
     window: WindowConfig = .{},
-    /// Return false to cancel. Called for native and application close requests.
+    /// Return false to cancel. Called for native and application close requests,
+    /// including an application quit (Cmd+Q / menu Quit) of a single-window
+    /// `App`. To confirm asynchronously, cancel and later call `quit()`.
+    /// `MultiWindowApp` asks `MultiWindowConfig.on_quit_request` for quit instead.
     on_close_request: ?*const fn (*App) bool = null,
     /// The user reopened the running application (macOS: Dock icon click, launching it again)
     /// while none of its windows is visible, e.g. after `on_close_request` hid the only one.
@@ -514,7 +548,11 @@ pub const Config = struct {
     font: FontConfig = .{},
     /// Per-window diagnostic console sinks and bounded capture capacity.
     console: ui.console.Config = ui.console.defaultConfig(),
-    /// Background color (cleared each frame). Default white.
+    /// Background color: the per-frame clear, the CAMetalLayer background shown
+    /// before the first presented frame (applied at window creation, before the
+    /// runloop turns), and the fill for resize-exposed strips not yet covered by a
+    /// frame. Set it to the app's theme window ground so the window never flashes
+    /// a foreign color when it opens or resizes. Default white.
     clear_color: ClearColor = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 },
     /// sdk.pump timeout milliseconds. 16 ~= 60Hz idle wake. Only effective with .poll frame pacing.
     pump_timeout_ms: u32 = 16,
@@ -525,10 +563,12 @@ pub const Config = struct {
     /// - .poll: legacy, periodic pump(pump_timeout_ms). Rollback switch.
     /// Env ZENIT_FRAME_PACING=poll|display_link overrides (App.init reads).
     frame_pacing: FramePacing = .display_link,
-    /// display-link mode pump fallback timeout ms (prevent deadline tasks starving on pure event
-    /// block);
-    /// actual timeout = min(this, remaining until next wake deadline).
-    idle_wait_ms: u32 = 500,
+    /// Longest a settled display-link window waits for events when no deadline is due
+    /// Default: no limit (`maxInt` = wait for an event).
+    /// Every producer must wake the loop itself: an NSEvent (`postEmptyEvent`), an Inbox, or a
+    /// Cx deadline. A finite value restores a polling safety net; so does
+    /// ZENIT_IDLE_WAIT_MS=<ms> (App.init reads), for chasing a producer that forgot to wake.
+    idle_wait_ms: u32 = std.math.maxInt(u32),
     /// Idle skip entire GPU submit (tree clean + no animations + no deferred work).
     /// Escape: suspect missing redraw, set false for regression test.
     idle_skip_frames: bool = true,
@@ -549,6 +589,79 @@ pub const Config = struct {
 ///     try app.maybeReconfigureSurface(); // resize detect
 ///     try app.frame();                   // render one frame
 ///   }
+/// Why the pump's wait ended where it did (the smallest deadline computeIdleTimeoutMs found).
+pub const WakeReason = enum { fallback, cx_deadline, maintenance, retry, caret, glass, harness, preview };
+
+/// ZENIT_DEBUG_WAKES=1: one cumulative WakeStats line per second that had a wake (read by
+/// tools/measure_wakes.ts). Shared by App.run and MultiWindowApp.tick.
+fn printWakeLine(w: WakeStats, now: i128, last_printed_ns: *i128) void {
+    if (now - last_printed_ns.* < std.time.ns_per_s) return;
+    last_printed_ns.* = now;
+    std.debug.print("[wakes] pumps={d} events={d} timeouts={d} attempts={d} frames={d} fallback={d} deadline={d} maintenance={d} fallback_work={d}\n", .{
+        w.pumps, w.event_wakes, w.timeout_wakes, w.frame_attempts, w.frames, w.fallback_timeouts, w.deadline_timeouts, w.maintenance_timeouts, w.fallback_work,
+    });
+}
+
+/// Whether a pump that delivered no native event still ended before its timeout: a producer
+/// woke it (`postEmptyEvent`, an Inbox, a signal source). Counted as an event wake, not as a
+/// timeout of whatever set the deadline. 1 ms of slack absorbs clock rounding.
+fn pumpWokeEarly(started_ns: i128, ended_ns: i128, timeout_ms: u32) bool {
+    if (timeout_ms == 0) return false;
+    if (timeout_ms == std.math.maxInt(u32)) return true;
+    const elapsed_ns = ended_ns - started_ns;
+    return elapsed_ns + std.time.ns_per_ms < @as(i128, timeout_ms) * std.time.ns_per_ms;
+}
+
+/// Lower a pump timeout and remember why, only when the candidate actually wins.
+const WakeClamp = struct {
+    fn apply(t: *u64, r: *WakeReason, candidate_ms: u64, why: WakeReason) void {
+        if (candidate_ms < t.*) {
+            t.* = candidate_ms;
+            r.* = why;
+        }
+    }
+};
+
+/// Host wake accounting: what woke the pump and what the
+/// wake led to. A settled window should add nothing here while nobody touches it; the
+/// `fallback_timeouts` bucket counts wakes caused only by the idle_wait_ms safety net.
+/// Read with App.wakeStats(); ZENIT_DEBUG_WAKES=1 prints a line per second with activity.
+pub const WakeStats = struct {
+    pumps: u64 = 0,
+    /// Returned with native events or a redraw request.
+    event_wakes: u64 = 0,
+    /// Returned at the timeout with nothing delivered.
+    timeout_wakes: u64 = 0,
+    /// Wakes that went on to render a frame, and frames actually submitted (a render attempt
+    /// can still end without a submit: drawable timeout, size change).
+    frame_attempts: u64 = 0,
+    frames: u64 = 0,
+    /// Timeout wakes that rendered nothing, by what set the timeout.
+    fallback_timeouts: u64 = 0,
+    deadline_timeouts: u64 = 0,
+    maintenance_timeouts: u64 = 0,
+    /// Timeout wakes set by the idle_wait_ms safety net that did find work (rendered): some
+    /// producer changed state without waking the loop and was only noticed by this poll. Must
+    /// stay 0 for the safety net to be removable.
+    fallback_work: u64 = 0,
+
+    /// Account one pump iteration: whether it delivered events, whether it tried to render,
+    /// how many frames it submitted, and what set its timeout.
+    pub fn note(self: *WakeStats, had_events: bool, attempted: bool, submitted: u64, reason: WakeReason) void {
+        self.pumps += 1;
+        if (had_events) self.event_wakes += 1 else self.timeout_wakes += 1;
+        if (attempted) self.frame_attempts += 1;
+        self.frames += submitted;
+        if (!had_events and attempted and reason == .fallback) self.fallback_work += 1;
+        if (had_events or attempted) return;
+        switch (reason) {
+            .fallback => self.fallback_timeouts += 1,
+            .maintenance, .glass => self.maintenance_timeouts += 1,
+            .cx_deadline, .retry, .caret, .harness, .preview => self.deadline_timeouts += 1,
+        }
+    }
+};
+
 pub const App = struct {
     allocator: Allocator,
     config: Config,
@@ -598,6 +711,10 @@ pub const App = struct {
     /// Consecutive idle (want=false) count; stop link when threshold hit (dampen clean/dirty
     /// jitter).
     idle_streak: u8 = 0,
+    wake_stats: WakeStats = .{},
+    wake_debug_printed_ns: i128 = 0,
+    /// What set the last pump timeout (computeIdleTimeoutMs).
+    last_wake_reason: WakeReason = .fallback,
     /// Deadline for shrinking frame-loop resources after the last frame
     /// (null once every stage ran). See `maybeTrimIdle`.
     idle_trim_due_ns: ?i128 = null,
@@ -652,11 +769,6 @@ pub const App = struct {
     live_resize_tick_gate: render_pacing.LiveResizeTickGate = .{},
     /// ZENIT_DEBUG_JANK: time of last consecutive render frame (multi-window loop, see jankProbe).
     debug_jank_prev: ?@import("zenit_time").Instant = null,
-
-    fn titlebarHitTestCb(ctx: ?*anyopaque, x: f32, y: f32) callconv(.c) c_int {
-        const app: *App = @ptrCast(@alignCast(ctx orelse return 0));
-        return if (app.cx.legacyWindowControlAt(x, y)) 1 else 0;
-    }
 
     pub const chromeState = chrome_controller.chromeState;
     pub const windowCapabilities = chrome_controller.windowCapabilities;
@@ -755,6 +867,17 @@ pub const App = struct {
         app.in_live_resize_render = false;
         app.debug_jank_prev = null;
 
+        // Diagnosis: ZENIT_IDLE_WAIT_MS=500 brings back a polling safety net. If a missing
+        // update shows up only without it, ZENIT_DEBUG_WAKES=1 counts the wakes it rescued
+        // (fallback_work).
+        const idle_wait_env = @import("zenit_environment").getOwned(allocator, "ZENIT_IDLE_WAIT_MS") catch null;
+        defer if (idle_wait_env) |value| allocator.free(value);
+        if (idle_wait_env) |val| {
+            if (std.fmt.parseInt(u32, std.mem.trim(u8, val, " \t"), 10)) |ms| {
+                app.config.idle_wait_ms = @max(ms, 1);
+            } else |_| std.log.scoped(.zenit_runtime).warn("ZENIT_IDLE_WAIT_MS={s} is not a number of milliseconds; ignored", .{val});
+        }
+
         // Rollback: ZENIT_FRAME_PACING=poll forces legacy polling pacing, one-line env rollback.
         const pacing_env = @import("zenit_environment").getOwned(allocator, "ZENIT_FRAME_PACING") catch null;
         defer if (pacing_env) |value| allocator.free(value);
@@ -788,32 +911,40 @@ pub const App = struct {
         // System accessibility preference: inject reader fn, read once, listen for changes.
         if (comptime builtin.os.tag == .macos) {
             ui.a11y.preferences.system_reader = zenit_a11y_display_options;
+            ui.a11y.preferences.glass_tint_reader = zenit_glass_tint_amount;
             _ = ui.a11y.preferences.refresh();
             zenit_a11y_observe_display_options();
         }
 
         // Platform init.
         Window.initAppWithDelegate();
-        app.win = try Window.init(config.window.width, config.window.height, config.window.title);
+        app.win = if (config.window.panel and comptime @hasDecl(Window, "initPanel"))
+            try Window.initPanel(config.window.width, config.window.height, config.window.title)
+        else
+            try Window.init(config.window.width, config.window.height, config.window.title);
         errdefer app.win.deinit();
+        // Window.init already ordered the window front; the compositor would show
+        // the MetalView's neutral white layer until the first frame is presented.
+        // Give the window the configured ground immediately: no runloop turn passes
+        // between orderFront and here, so CoreAnimation commits the configured
+        // color before anything reaches the screen, and the pre-first-frame surface
+        // matches the app theme (apps set `Config.clear_color` to their theme ground).
+        // syncResizePresentation keeps the layer following clear_color afterwards;
+        // priming surface_background skips its redundant first re-set.
+        if (comptime @hasDecl(Window, "setSurfaceBackground")) {
+            app.win.setSurfaceBackground(config.clear_color.r, config.clear_color.g, config.clear_color.b, config.clear_color.a);
+            app.surface_background = config.clear_color;
+        }
         if (test_harness.enabled and @hasDecl(Window, "setKeyboardIsolated"))
             app.win.setKeyboardIsolated(pointer_isolation.keyboardEnabled());
         if (config.on_focus_lost != null) app.win.armFocusLossReporting();
 
-        app.chrome = .{ .initial = try chrome_backend.configure(&app.win, @import("window_config.zig").requestedChrome(config.window), config.window.titlebar_height) };
-        if (config.window.chrome) |requested| if (requested == .native) try chrome_backend.useSystemTitlebar(&app.win);
-        try chrome_backend.configureHeader(&app.win, app.chrome.initial, config.window.fullscreen_header, config.window.titlebar_height);
+        app.chrome = .{ .initial = try chrome_backend.configure(&app.win, config.window.chrome) };
+        if (app.chrome.initial.effective_mode == .native) try chrome_backend.useSystemTitlebar(&app.win);
+        try chrome_backend.configureHeader(&app.win, app.chrome.initial, config.window.fullscreen_header, config.window.chrome);
         try chrome_backend.setMinimumSize(&app.win, config.window.min_width, config.window.min_height);
         try chrome_backend.setMaximizable(&app.win, config.window.maximizable);
         try chrome_backend.setRestorable(&app.win, config.window.restorable);
-        if (config.window.chrome == null and app.chrome.initial.effective_mode == .custom and config.window.titlebar == .custom_inset) {
-            // Traffic light centered vertically on custom title bar; x default system origin 7.
-            app.win.setTrafficLightsInset(7, config.window.titlebar_height / 2.0);
-            app.win.setTitlebarDragHeight(config.window.titlebar_height);
-            if (config.window.titlebar_drag_right_inset > 0) {
-                app.win.setTitlebarDragRightInset(config.window.titlebar_drag_right_inset);
-            }
-        }
 
         if (if (@import("shared_gpu_policy.zig").enabled(builtin.os.tag, true)) shared_slot else null) |slot| {
             if (slot.* == null) slot.* = try SharedGpu.init(allocator, &app.win, config.allow_software_gpu, config.require_gpu_validation);
@@ -930,6 +1061,8 @@ pub const App = struct {
         // UI Cx
         app.cx = try ui.Cx.init(allocator, config.io);
         app.cx.caret_flip_host = app.caret_flip_enabled;
+        // Inbox.notify from any thread wakes this loop (only this window then wants a frame).
+        app.cx.setWakeHandler(&platform.Window.postEmptyEvent);
         // Compositor sprites replace a node's GPU paint with a native layer, which
         // drawable readback (test screenshots) cannot see: off under the test
         // harness unless ZENIT_SPRITES=1; ZENIT_SPRITES=0 disables them anywhere.
@@ -964,15 +1097,12 @@ pub const App = struct {
         const chrome_signal = try app.cx.windowChrome();
         chrome_signal.set(app.chromeState());
         app.cx.window_service = .{ .context = app, .perform = chromeAction };
-        if (config.window.chrome != null and app.chrome.initial.effective_mode != .native) {
+        if (app.chrome.initial.effective_mode != .native) {
             chrome_backend.setHitCallback(&app.win, chromeHit, app);
-        } else if ((builtin.os.tag == .macos or builtin.os.tag == .windows) and config.window.titlebar == .custom_inset) {
-            app.win.setTitlebarHitCallback(titlebarHitTestCb, app);
         }
 
         errdefer {
             chrome_backend.setHitCallback(&app.win, null, null);
-            if (comptime builtin.os.tag == .macos or builtin.os.tag == .windows) app.win.setTitlebarHitCallback(null, null);
         }
 
         // Connect to measure_fn. Prefer version with context: it passes this App's own FontSelector
@@ -1144,7 +1274,6 @@ pub const App = struct {
         self.win.setRenderCallback(null, null);
         if (comptime @hasDecl(Window, "setLiveResizeTickCallback")) self.win.setLiveResizeTickCallback(null, null);
         self.renderer.present_size_probe = null;
-        if (builtin.os.tag == .macos or builtin.os.tag == .windows) self.win.setTitlebarHitCallback(null, null);
         if (self.display_link_running) {
             self.win.stopDisplayLink();
             self.display_link_running = false;
@@ -1283,7 +1412,7 @@ pub const App = struct {
         }, .{});
         var portal_orphan = true;
         errdefer if (portal_orphan) self.cx.freeDetachedNodeAfterScopeDispose(portal);
-        portal.meta.ownership.meta.component_name = "WindowOverlayPortal";
+        portal.component_name = "WindowOverlayPortal";
         const portal_ext = try portal.style.ensureExtFallible(allocator);
         portal_ext.z_index = ui.Cx.window_portal_z_index;
         portal_ext.hit_behavior = .children_only;
@@ -1303,6 +1432,7 @@ pub const App = struct {
         errdefer if (root_scope_owned) {
             @import("mount_rollback.zig").rollback(self.cx, portal, null);
             app_root_orphan = false;
+            portal_orphan = false;
         };
 
         self.cx.root_scope = root_scope;
@@ -1325,12 +1455,14 @@ pub const App = struct {
             @import("mount_rollback.zig").rollback(self.cx, portal, user_root);
             root_scope_owned = false;
             app_root_orphan = false;
+            portal_orphan = false;
             return err;
         };
         app_root.appendChild(allocator, portal) catch |err| {
             @import("mount_rollback.zig").rollback(self.cx, portal, null);
             root_scope_owned = false;
             app_root_orphan = false;
+            portal_orphan = false;
             return err;
         };
         portal_orphan = false; // Ownership transferred to app_root.
@@ -1350,6 +1482,7 @@ pub const App = struct {
             g_screenshot_app = self;
             test_harness.registerScreenshotWindow(self.config.io, self, self.windowId(), captureWindowScreenshot, screenshotWindowClosing);
             test_harness.bindScreenshotWindow(self);
+            test_harness.setInputObserver(traceHarnessInput);
             // ZENIT_E2E_MEASURE: memory/CPU/pacing runs drive input through the
             // harness but never screenshot or gate on invariants; they skip the
             // harness' per-frame work to see the production frame loop.
@@ -1370,8 +1503,19 @@ pub const App = struct {
             test_harness.setResizeWindowCallback(resizeWindowForHarness);
             test_harness.setQuitCallback(quitForHarness);
             test_harness.setVisualQualityCallback(visualQualityForHarness);
+            test_harness.setUiJsonMetaCallback(getUiJsonMetaForHarness);
+            // A harness app is supervised: the E2E runner stops it with SIGTERM and requires a
+            // clean exit. Installed before the file-RPC server claims its directory, so a claimed
+            // directory (owner.json) tells the runner the app now quits gracefully on SIGTERM.
+            quit_signal.install();
             test_harness.init(self.config.io, getTestCx, wakeTestHarness);
         }
+    }
+
+    /// Wake the run loop from any thread (device SDK callbacks, GPU layer
+    /// streams) so pending work is handled without waiting for a pump timeout.
+    pub fn wakeFromAnyThread() void {
+        platform.Window.postEmptyEvent();
     }
 
     /// one-stop: mount + run main loop. recommended entry.
@@ -1391,6 +1535,30 @@ pub const App = struct {
         self.cx.bindCommandAction(command_id, action);
     }
 
+    /// Test builds, macOS: a left-button press / release / drag as a native event through the
+    /// real pump, so the window's title-bar policy (drag regions, double-click action) sees it
+    /// like a physical click. The harness pointer commands inject below that layer.
+    pub fn postNativeMouseForTesting(self: *App, kind: enum { down, up, dragged }, x: f32, y: f32, click_count: u8) !void {
+        if (!@import("build_options").test_mode) return error.TestModeRequired;
+        if (comptime builtin.os.tag != .macos) return error.UnsupportedNativePointer;
+        if (!self.win.postMouseForTesting(switch (kind) {
+            .down => .down,
+            .up => .up,
+            .dragged => .dragged,
+        }, x, y, click_count)) return error.NativePointerUnavailable;
+    }
+    /// Test builds, macOS: presses claimed by the title-bar policy so far (drag or double-click action).
+    pub fn titlebarPressesForTesting(self: *App) u64 {
+        if (!@import("build_options").test_mode) return 0;
+        if (comptime builtin.os.tag != .macos) return 0;
+        return self.win.titlebarPressesForTesting();
+    }
+    /// Test builds, macOS: window frame in screen coordinates (origin bottom-left): x, y, w, h.
+    pub fn windowFrameForTesting(self: *App) [4]f32 {
+        if (!@import("build_options").test_mode) return @splat(0);
+        if (comptime builtin.os.tag != .macos) return @splat(0);
+        return self.win.frameForTesting();
+    }
     pub fn postHeaderPointerForTesting(self: *App, x: f32, y: f32, right: bool) !void {
         if (!@import("build_options").test_mode) return error.TestModeRequired;
         try chrome_backend.postHeaderPointer(&self.win, x, y, right);
@@ -1429,11 +1597,18 @@ pub const App = struct {
         // ZENIT_DEBUG_JANK=1: per-frame probe, logs line when consecutive render dt > 20ms
         // (skip >100ms as idle gap). Pinpoint animation stutter.
         const jank_debug = @import("zenit_environment").flag("ZENIT_DEBUG_JANK");
+        // ZENIT_DEBUG_WAKES=1: host wake accounting, one line per second with any wake.
+        const wake_debug = @import("zenit_environment").flag("ZENIT_DEBUG_WAKES");
         var jank_prev: ?@import("zenit_time").Instant = null;
         var pace_prev: ?@import("zenit_time").Instant = null;
         var pace_dts: [120]f64 = undefined;
         var pace_n: usize = 0;
         while (!self.should_quit) {
+            // SIGTERM/SIGINT after quit_signal.install(): leave through the normal shutdown.
+            if (quit_signal.requested()) {
+                self.should_quit = true;
+                break;
+            }
             const pool = AutoreleasePool.push();
             defer pool.pop();
             if (comptime builtin.os.tag == .macos) zenit_memory_loop_begin();
@@ -1444,16 +1619,36 @@ pub const App = struct {
             //   nearest
             //   wake deadline (cursor blink scheduleRedrawAfterNs / deferred tasks), fallback
             //   idle_wait_ms.
-            const pump_timeout: u32 = if (display_link_mode)
-                if (test_harness.streamNextDelayNs()) |delay| @min(self.computeIdleTimeoutMs(), streamWakeMs(delay)) else if (dev_control.active()) @min(self.computeIdleTimeoutMs(), 16) else self.computeIdleTimeoutMs()
-            else if (dev_control.active())
-                @min(self.config.pump_timeout_ms, 16)
-            else
-                self.config.pump_timeout_ms;
+            const base_timeout: u32 = if (display_link_mode) self.computeIdleTimeoutMs() else blk: {
+                self.last_wake_reason = .fallback;
+                break :blk self.config.pump_timeout_ms;
+            };
+            var pump_timeout = base_timeout;
+            if (display_link_mode) if (test_harness.streamNextDelayNs()) |delay| {
+                const stream_ms = streamWakeMs(delay);
+                if (stream_ms < pump_timeout) {
+                    pump_timeout = stream_ms;
+                    self.last_wake_reason = .harness;
+                }
+            };
+            if (dev_control.active() and 16 < pump_timeout) {
+                pump_timeout = 16;
+                self.last_wake_reason = .preview;
+            }
+            const pump_started = @import("zenit_time").monotonicTimestamp(self.config.io);
             const pump_result = self.sdk.pump(pump_timeout) catch |err| {
                 std.log.scoped(.zenit_runtime).err("sdk.pump failed: {s}", .{@errorName(err)});
                 return err;
             };
+            const had_events = self.sdk.events().len > 0 or pump_result.requested_redraw;
+            const woken = had_events or pumpWokeEarly(pump_started, @import("zenit_time").monotonicTimestamp(self.config.io), pump_timeout);
+            // Accounted on every path out of this iteration (quit, surface reconfigure failure).
+            var rendered_this_wake = false;
+            const submitted_before = self.renderer.frame_count;
+            defer {
+                self.wake_stats.note(woken, rendered_this_wake, self.renderer.frame_count -| submitted_before, self.last_wake_reason);
+                if (wake_debug) self.printWakeStats();
+            }
             // Render at least one frame after any input event: hover/cursor paths don't guarantee
             // needs_redraw flip.
             if (pointer_isolation.requestsFrame(test_harness.enabled and isolateOsPointer(), test_harness.enabled and pointer_isolation.keyboardEnabled(), self.sdk.events()) or pump_result.requested_redraw) force_frame = true;
@@ -1478,6 +1673,7 @@ pub const App = struct {
             if (!self.shouldRenderAutomaticFrame(force_frame)) {
                 self.maybeTrimIdle();
             } else {
+                rendered_this_wake = true;
                 force_frame = false;
                 const jank_t0 = if (jank_debug) @import("zenit_time").Instant.now(self.config.io) catch null else null;
                 try self.frameAfterChromeSync();
@@ -1546,25 +1742,45 @@ pub const App = struct {
         return test_harness.enabled and self.config.builtin_test_harness;
     }
 
+    /// Host wake accounting since the window opened (see WakeStats).
+    pub fn wakeStats(self: *const App) WakeStats {
+        return self.wake_stats;
+    }
+
+    fn printWakeStats(self: *App) void {
+        printWakeLine(self.wake_stats, @import("zenit_time").monotonicTimestamp(self.config.io), &self.wake_debug_printed_ns);
+    }
+
     fn computeIdleTimeoutMs(self: *App) u32 {
+        var reason: WakeReason = .fallback;
+        defer self.last_wake_reason = reason;
         var timeout_ms: u64 = self.config.idle_wait_ms;
-        if (self.builtinHarnessPolls()) timeout_ms = @min(timeout_ms, 16);
+        if (self.builtinHarnessPolls() and timeout_ms > 16) {
+            timeout_ms = 16;
+            reason = .harness;
+        }
         const now = @import("zenit_time").monotonicTimestamp(self.cx.io);
         // Occluded: no frame will render, so animation/caret/redraw deadlines
         // must not keep waking the loop. Input and the occlusion notification
         // still wake the native pump; resource maintenance, application timers
         // and ready deferred work are scheduled.
         if (self.occluded) {
-            if (self.cx.hasReadyWork()) timeout_ms = 1;
+            if (self.cx.hasReadyWork() and 1 < timeout_ms) {
+                timeout_ms = 1;
+                reason = .cx_deadline;
+            }
+            if (self.cx.inboxDelayWhileUnrenderedNs()) |delay_ns| {
+                WakeClamp.apply(&timeout_ms, &reason, @max(1, (delay_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms), .cx_deadline);
+            }
             if (self.cx.nextTimerDelayNs()) |delay_ns| {
-                timeout_ms = @min(timeout_ms, @max(1, (delay_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms));
+                WakeClamp.apply(&timeout_ms, &reason, @max(1, (delay_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms), .cx_deadline);
             }
             if (self.idle_trim_due_ns) |due| {
                 const left: u64 = if (due > now) @intCast(due - now) else 0;
-                timeout_ms = @min(timeout_ms, @max(1, (left + std.time.ns_per_ms - 1) / std.time.ns_per_ms));
+                WakeClamp.apply(&timeout_ms, &reason, @max(1, (left + std.time.ns_per_ms - 1) / std.time.ns_per_ms), .maintenance);
             }
             if (self.renderer.nextOffscreenMaintenanceDelayNs()) |delay_ns| {
-                timeout_ms = @min(timeout_ms, @max(1, (delay_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms));
+                WakeClamp.apply(&timeout_ms, &reason, @max(1, (delay_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms), .maintenance);
             }
             return @intCast(timeout_ms);
         }
@@ -1573,38 +1789,43 @@ pub const App = struct {
         // attempt. Input still wakes the native pump and interrupts this wait.
         if (retry_at > now) {
             const left: u64 = @intCast(retry_at - now);
-            return @intCast(@min(timeout_ms, @max(1, (left + std.time.ns_per_ms - 1) / std.time.ns_per_ms)));
+            WakeClamp.apply(&timeout_ms, &reason, @max(1, (left + std.time.ns_per_ms - 1) / std.time.ns_per_ms), .retry);
+            return @intCast(timeout_ms);
         }
         if (self.caret_quiet_since_ns) |start| {
             if (!self.caret_flipping) {
-                timeout_ms = @min(timeout_ms, self.caret_admission.wakeMs(
+                const caret_ms = self.caret_admission.wakeMs(
                     now,
                     start,
                     @max(self.caret_idle_delay_ns, self.cx.caret_half_ns),
                     if (self.cx.caret_phase_valid) self.cx.caret_next_ns else null,
-                ));
+                );
+                if (caret_ms < timeout_ms) {
+                    timeout_ms = caret_ms;
+                    reason = .caret;
+                }
             }
         }
         // A just-submitted backdrop measurement may finish after the last UI
         // frame. Poll it promptly without keeping GPU rendering awake.
-        if (self.renderer.hasPendingBackdropLuminance()) timeout_ms = @min(timeout_ms, 16);
+        if (self.renderer.hasPendingBackdropLuminance()) WakeClamp.apply(&timeout_ms, &reason, 16, .glass);
         if (self.glass_refresh_due_ns) |due| {
             const left: u64 = if (due > now) @intCast(due - now) else 0;
-            timeout_ms = @min(timeout_ms, @max(1, (left + std.time.ns_per_ms - 1) / std.time.ns_per_ms));
+            WakeClamp.apply(&timeout_ms, &reason, @max(1, (left + std.time.ns_per_ms - 1) / std.time.ns_per_ms), .glass);
         }
         if (self.idle_trim_due_ns) |due| {
             const left: u64 = if (due > now) @intCast(due - now) else 0;
-            timeout_ms = @min(timeout_ms, @max(1, (left + std.time.ns_per_ms - 1) / std.time.ns_per_ms));
+            WakeClamp.apply(&timeout_ms, &reason, @max(1, (left + std.time.ns_per_ms - 1) / std.time.ns_per_ms), .maintenance);
         }
         if (self.renderer.nextOffscreenMaintenanceDelayNs()) |delay_ns| {
-            timeout_ms = @min(timeout_ms, @max(1, (delay_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms));
+            WakeClamp.apply(&timeout_ms, &reason, @max(1, (delay_ns +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms), .maintenance);
         }
         if (self.cx.nextWakeDelayNs()) |delay_ns| {
             // Ceil + at least 1ms: premature wake idles one cycle then sleeps; late wake
             // perceptible
             // latency.
             const delay_ms = (delay_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
-            timeout_ms = @min(timeout_ms, @max(delay_ms, 1));
+            WakeClamp.apply(&timeout_ms, &reason, @max(delay_ms, 1), .cx_deadline);
         }
         return @intCast(timeout_ms);
     }
@@ -1678,6 +1899,7 @@ pub const App = struct {
         const occluded = self.windowOccluded();
         if (occluded == self.occluded) return occluded;
         self.occluded = occluded;
+        self.renderer.invalidatePresentedPaint();
         if (occluded) {
             if (self.display_link_running) {
                 self.win.stopDisplayLink();
@@ -1702,6 +1924,7 @@ pub const App = struct {
             // deferred work drains as when visible. What they mark dirty shows on the first
             // visible frame.
             self.cx.fireDueTimers();
+            if (self.cx.inboxDelayWhileUnrenderedNs() == 0) _ = self.cx.deliverInboxes();
             if (self.cx.hasReadyWork()) _ = self.drainDeferredTimed();
             return false;
         }
@@ -1730,15 +1953,31 @@ pub const App = struct {
         // Read before wantsFrame consumes an expired scheduled-redraw deadline.
         const deadline_due = if (self.cx.nextWakeDelayNs()) |delay| delay == 0 else false;
         const force_frame = urgent or forced or self.resize_frame_pending or !self.config.idle_skip_frames;
-        var want = force_frame or self.caret_exit.pending or self.cx.wantsFrame() or self.renderer.recording_active;
+        // External frame sources (custom GPU layers) are polled unconditionally: a
+        // forced/input frame short-circuits wantsFrame, and a continuous drag must
+        // not starve a device stream of its latch.
+        const sources = self.cx.pollFrameSources();
+        var want = sources or force_frame or self.caret_exit.pending or self.cx.wantsFrame() or self.renderer.recording_active;
         if (self.caret_flip_enabled and !self.renderer.caret_flip_disabled) {
             var native_changed = false;
             const host = self.caretHostState();
             if (self.caret_host) |previous| native_changed = !std.meta.eql(previous, host);
             self.caret_host = host;
             // Reset the quiet interval on *every* transition tick, not only its
-            // beginning/end generation. A long AppKit animation cannot admit.
-            if (native_changed) want = true;
+            // beginning/end generation. A long AppKit animation cannot admit,
+            // and an active caret-flip still schedules its replacement frame,
+            // but an ordinary idle window must not force a full GPU frame just
+            // because native host state changed (e.g. window movement).
+            if (native_changed) {
+                if (self.caret_debug and self.caret_flipping) {
+                    std.log.info("[caret-flip] exit forced={} needs={} ready={} scene={} native={} luma={}", .{
+                        force_frame, self.cx.needs_redraw, self.cx.hasReadyWork(), self.cx.hasPendingSceneWork(), native_changed, self.renderer.hasPendingBackdropLuminance(),
+                    });
+                    if (self.cx.root) |root| std.log.info("[caret-flip] root dirty={any}", .{root.frame_state.state_bits.dirty});
+                }
+                self.exitCaretFlip();
+                want = want or self.caret_exit.pending;
+            }
             if (host.blocked) {
                 self.caret_gate_blocked +%= 1;
                 self.exitCaretFlip();
@@ -1753,7 +1992,7 @@ pub const App = struct {
                     if (self.cx.root) |root| std.log.info("[caret-flip] root dirty={any}", .{root.frame_state.state_bits.dirty});
                 }
                 self.exitCaretFlip();
-            } else if (!host.blocked and self.cx.caret_phase_valid and self.cx.caret_rect_count > 0 and !self.cx.caret_rect_overflow and self.renderer.config.clear_color.a == 1 and !self.renderer.has_external_encoder) {
+            } else if (!host.blocked and self.cx.caret_phase_valid and self.cx.caret_rect_count > 0 and !self.cx.caret_rect_overflow and !self.renderer.has_external_encoder) {
                 const phase_changed = self.updateCaretPhase(now);
                 if (self.caret_flipping) {
                     if (comptime gpu.backend_kind == .metal) {
@@ -2132,19 +2371,29 @@ pub const App = struct {
         if (test_harness.enabled and isolateOsPointer() and pointer_isolation.isOsPointerEvent(evt)) return false;
         // Optional keyboard isolation for machines shared between an e2e run and a live user.
         if (test_harness.enabled and pointer_isolation.keyboardEnabled() and pointer_isolation.isOsKeyboardEvent(evt)) return false;
+        // Input-to-present trace (W4), after the window/IME/isolation filters and on the entry
+        // single- and multi-window loops share. Discrete input only: pointer moves would bury it.
+        switch (evt) {
+            .key, .text_input, .ime_commit, .mouse_button, .mouse_wheel, .magnify => self.renderer.traceInput(@tagName(evt), self.cx.window_id),
+            else => {},
+        }
         if (evt != .frame_requested) self.cx.input_epoch +%= 1;
         switch (evt) {
-            .quit => self.should_quit = true,
+            .quit => self.requestApplicationQuit(),
             .app_reopen => if (self.config.on_reopen) |callback| callback(self),
             .window_close_requested => self.requestClose() catch {},
-            .frame_requested, .window_resized, .system_theme_changed => self.cx.needs_redraw = true,
-            .window_focused => |e| {
+            .frame_requested, .window_resized, .system_theme_changed => {
+                self.renderer.invalidatePresentedPaint();
                 self.cx.needs_redraw = true;
-                // Test-mode app resides in background: unless explicit real activation request (for
-                // inactive appearance baseline), always treat as active, else all e2e baselines
-                // land on
-                // inactive material.
-                const appears_active = if (test_harness.enabled and @import("zenit_environment").getBorrowed("ZENIT_E2E_REAL_ACTIVATION") == null) true else e.appears_active;
+            },
+            .window_focused => |e| {
+                self.renderer.invalidatePresentedPaint();
+                self.cx.needs_redraw = true;
+                // Background E2E apps reside unfocused: unless explicit real activation request
+                // (for inactive appearance baseline), treat background E2E as active so baselines
+                // do not land on inactive material. Attended test-mode sessions follow real focus.
+                const background_e2e = @import("zenit_environment").flag("ZENIT_E2E_BACKGROUND");
+                const appears_active = if (test_harness.enabled and background_e2e and @import("zenit_environment").getBorrowed("ZENIT_E2E_REAL_ACTIVATION") == null) true else e.appears_active;
                 if (self.cx.window_active != appears_active) {
                     self.cx.window_active = appears_active;
                     // Inactive window glass material differs (Glass.tint desaturates): re-parse all
@@ -2426,7 +2675,7 @@ pub const App = struct {
         self.maybeRefreshGlass();
         const debug_trim = @import("zenit_environment").flag("ZENIT_DEBUG_IDLE_TRIM");
         const due = self.idle_trim_due_ns orelse return;
-        if (self.display_link_running) {
+        if (self.display_link_running and !self.renderer.last_frame_unchanged) {
             if (debug_trim) std.debug.print("[idle-trim] window={d} blocked by display link\n", .{self.windowId()});
             return;
         }
@@ -2441,7 +2690,7 @@ pub const App = struct {
         }
         if (comptime builtin.os.tag == .macos) zenit_memory_idle_relief();
         // Last stage: the driver keeps command buffer/encoder pools per queue.
-        if (comptime gpu.backend_kind == .metal) if (self.idle_trim_stage == 2 and std.c.getenv("ZENIT_IDLE_KEEP_QUEUE") == null) {
+        if (comptime gpu.backend_kind == .metal) if (self.idle_trim_stage == 2 and @import("zenit_environment").getRaw("ZENIT_IDLE_KEEP_QUEUE") == null) {
             _ = self.queuePtr().recreate(self.devicePtr().raw_device);
         };
         if (self.cx.allocation_probe_enabled) {
@@ -2462,18 +2711,17 @@ pub const App = struct {
         if (self.idle_trim_delay_ns == 0) return;
         // Trimming releases GPU-side residency (drawables, scratch storage);
         // its clock follows GPU frames. CPU patches use none of it.
-        const patcher = &self.renderer.cpu_patch;
-        if (patcher.enabled) {
-            if (patcher.gpu_frames == self.idle_trim_gpu_frames) return;
-            self.idle_trim_gpu_frames = patcher.gpu_frames;
-        }
+        if (self.renderer.gpu_submissions == self.idle_trim_gpu_frames) return;
+        self.idle_trim_gpu_frames = self.renderer.gpu_submissions;
         self.idle_trim_stage = 0;
         self.idle_trim_due_ns = @import("zenit_time").monotonicTimestamp(self.cx.io) + self.idle_trim_delay_ns;
         if (@import("zenit_environment").flag("ZENIT_DEBUG_IDLE_TRIM")) std.debug.print("[idle-trim] window={d} scheduled\n", .{self.windowId()});
     }
 
     fn frameAfterChromeSync(self: *App) !void {
-        self.noteFrameForIdleTrim();
+        defer self.noteFrameForIdleTrim();
+        if (self.resize_frame_pending or self.in_live_resize_render or !self.config.idle_skip_frames)
+            self.renderer.invalidatePresentedPaint();
         self.caret_admission.observe(self.cx.input_epoch, self.cx.world.mutation_epoch);
         if (!self.caret_preparing and !self.caret_tick_only) self.exitCaretFlip();
         defer self.caret_tick_only = false;
@@ -2525,6 +2773,9 @@ pub const App = struct {
         // outside run()/tick() is already one, nesting another harmless.
         const pool = AutoreleasePool.push();
         defer pool.pop();
+        // Frame-first delivery (Inbox callbacks): before the clock, layout and render, so this
+        // frame lays out what they write. Not in caret preparation captures (renderer.frame).
+        _ = self.cx.deliverInboxes();
         // Run the Cx's deferred tasks (ui.Task work, deferred node frees)
         // before layout/render, as the Windows runtime does. Without it, work
         // an app schedules on the Cx never advances under App.
@@ -2534,6 +2785,7 @@ pub const App = struct {
         const frame_count_before = self.renderer.frame_count;
         var frame_finished = false;
         defer if (frame_finished) {
+            if (self.renderer.last_frame_unchanged) self.display_tick_gate.didRender(render_tick);
             if (self.renderer.last_frame_presented and self.renderer.frame_count != frame_count_before) {
                 self.consecutive_surface_timeouts = 0;
                 self.surface_retry_at_ns = 0;
@@ -2636,6 +2888,17 @@ pub const App = struct {
         self.cx.close_requested = true;
         self.should_quit = true;
     }
+
+    /// Application quit of a single-window App closes its only window, so it
+    /// gets the same veto as the close button. The native request is consumed
+    /// once, so a cancelled quit is not re-published by later pumps.
+    fn requestApplicationQuit(self: *App) void {
+        if (self.destroying or self.should_quit or self.chrome.checking_close) return;
+        self.chrome.checking_close = true;
+        defer self.chrome.checking_close = false;
+        if (self.config.on_close_request) |allow| if (!allow(self)) return;
+        self.should_quit = true;
+    }
 };
 
 /// Application-level configuration for the public multi-window runtime.
@@ -2702,6 +2965,16 @@ pub const MultiWindowApp = struct {
 
     allocator: Allocator,
     loop_iterations: u64 = 0,
+    /// Host wake accounting across all windows (see WakeStats).
+    wake_stats: WakeStats = .{},
+    wake_debug: ?bool = null,
+    wake_debug_printed_ns: i128 = 0,
+    /// This tick's render attempts and submitted frames, summed per window as each renders (a
+    /// window closing in the tick cannot cancel another's frames out).
+    tick_attempted: bool = false,
+    tick_submitted: u64 = 0,
+    /// What set the last pump timeout (platformPumpTimeoutMs / automaticPumpTimeoutMs).
+    last_wake_reason: WakeReason = .fallback,
     header_poll_opportunities: u64 = 0,
     /// Block the shared pump until the nearest window deadline instead of
     /// polling every `pump_timeout_ms` while all windows are idle (macOS;
@@ -2778,7 +3051,7 @@ pub const MultiWindowApp = struct {
         const owner = try self.ownerFor(config);
         const app = try App.initWithSharedGpu(self.allocator, config, self.sharedGpuSlot());
         errdefer app.deinit();
-        attachOwner(app, owner, config.window.placement);
+        attachOwner(app, owner, config.window.placement, config.window.owner_modal);
         errdefer self.detachOwner(app);
         try self.adopt(app);
         return app;
@@ -2791,7 +3064,7 @@ pub const MultiWindowApp = struct {
         const owner = try self.ownerFor(config);
         const app = try App.initWithSharedGpu(self.allocator, config, self.sharedGpuSlot());
         errdefer app.deinit();
-        attachOwner(app, owner, config.window.placement);
+        attachOwner(app, owner, config.window.placement, config.window.owner_modal);
         errdefer self.detachOwner(app);
         try app.mount(mount_fn);
         try self.adopt(app);
@@ -2840,6 +3113,8 @@ pub const MultiWindowApp = struct {
         defer pool.pop();
         self.loop_iterations +%= 1;
         if (comptime builtin.os.tag == .macos) zenit_memory_loop_begin();
+        // SIGTERM/SIGINT after quit_signal.install(): an explicit quit, no veto.
+        if (quit_signal.requested() and !self.lifecycle.quit_requested) self.lifecycle.requestQuit();
         if (!self.shouldContinue()) return false;
         // Retire already accepted closes before any potentially blocking native wait.
         for (self.windows.items) |managed| {
@@ -2911,6 +3186,9 @@ pub const MultiWindowApp = struct {
                 if (app.shouldRenderAutomaticFrame(managed.force_frame)) {
                     managed.force_frame = false;
                     const t0 = if (jank_debug) @import("zenit_time").Instant.now(app.config.io) catch null else null;
+                    self.tick_attempted = true;
+                    const submitted_before = app.renderer.frame_count;
+                    defer self.tick_submitted += app.renderer.frame_count -| submitted_before;
                     try app.frameAfterChromeSync();
                     if (jank_debug) jankProbe(app.config.io, &app.debug_jank_prev, t0);
                 }
@@ -2937,12 +3215,20 @@ pub const MultiWindowApp = struct {
         // event would. Without it the events waited for the next vsync wake
         // (a frame late whenever one fell just after it) or, once the display
         // link stopped, for the 16 ms harness poll.
-        return pumpTimeoutWithStream(self.platformPumpTimeoutMs(), test_harness.streamNextDelayNs());
+        const platform_ms = self.platformPumpTimeoutMs();
+        const timeout = pumpTimeoutWithStream(platform_ms, test_harness.streamNextDelayNs());
+        if (timeout < platform_ms) self.last_wake_reason = .harness;
+        return timeout;
     }
 
     fn platformPumpTimeoutMs(self: *MultiWindowApp) u32 {
-        if (!self.deadline_idle_wait)
-            return if (dev_control.active()) @min(self.config.pump_timeout_ms, 16) else self.config.pump_timeout_ms;
+        if (!self.deadline_idle_wait) {
+            const preview = dev_control.active() and 16 < self.config.pump_timeout_ms;
+            self.last_wake_reason = if (preview) .preview else .fallback;
+            return if (preview) 16 else self.config.pump_timeout_ms;
+        }
+        var best_ms: u32 = std.math.maxInt(u32);
+        var best_reason: WakeReason = .fallback;
         var wait: render_pacing.MultiWindowIdleWait = .{ .poll_ms = self.config.pump_timeout_ms };
         // Poll for harness files only while some window runs the built-in harness.
         var harness_polls = false;
@@ -2955,22 +3241,56 @@ pub const MultiWindowApp = struct {
             const app = managed.app;
             const now = @import("zenit_time").monotonicTimestamp(app.cx.io);
             const retry_at = @max(app.surface_retry_at_ns, if (app.caret_exit.pending) app.caret_exit.retry_at_ns else 0);
+            const deadline_ms = app.computeIdleTimeoutMs();
+            if (deadline_ms < best_ms) {
+                best_ms = deadline_ms;
+                best_reason = app.last_wake_reason;
+            }
             wait.include(.{
-                .deadline_ms = app.computeIdleTimeoutMs(),
+                .deadline_ms = deadline_ms,
                 .display_link = app.config.frame_pacing == .display_link,
                 .link_running = app.display_link_running,
                 .retry_pending = retry_at > now,
-                .ready_work = !app.occluded and (managed.force_frame or app.cx.needs_redraw or app.cx.hasReadyWork() or app.cx.hasPendingSceneWork()),
+                .ready_work = !app.occluded and (managed.force_frame or app.cx.needs_redraw or app.cx.inboxPending() or app.cx.hasReadyWork() or app.cx.hasPendingSceneWork()),
             });
         }
-        return wait.timeout(harness_polls or dev_control.active());
+        const timeout = wait.timeout(harness_polls or dev_control.active());
+        self.last_wake_reason = if (timeout == best_ms) best_reason else if (timeout >= self.config.pump_timeout_ms) .fallback else if (dev_control.active()) .preview else if (harness_polls) .harness else .cx_deadline;
+        return timeout;
+    }
+
+    /// Host wake accounting since the loop started (see WakeStats).
+    pub fn wakeStats(self: *const MultiWindowApp) WakeStats {
+        return self.wake_stats;
     }
 
     pub fn tick(self: *MultiWindowApp) !bool {
         if (self.execution_depth != 0 or self.tearing_down or self.hasActiveCalls()) return error.ReentrantWindowLoop;
         const pool = AutoreleasePool.push();
         defer pool.pop();
-        if (!try self.pump(self.automaticPumpTimeoutMs())) return false;
+        const timeout = self.automaticPumpTimeoutMs();
+        // Accounted on every path out of this tick: a quit from the pump, a frame error.
+        var had_events = false;
+        self.tick_attempted = false;
+        self.tick_submitted = 0;
+        defer {
+            self.wake_stats.note(had_events, self.tick_attempted, self.tick_submitted, self.last_wake_reason);
+            const debug = self.wake_debug orelse blk: {
+                const on = @import("zenit_environment").flag("ZENIT_DEBUG_WAKES");
+                self.wake_debug = on;
+                break :blk on;
+            };
+            if (debug and self.windows.items.len > 0) {
+                printWakeLine(self.wake_stats, @import("zenit_time").monotonicTimestamp(self.windows.items[0].app.config.io), &self.wake_debug_printed_ns);
+            }
+        }
+        const pump_started: ?i128 = if (self.windows.items.len > 0) @import("zenit_time").monotonicTimestamp(self.windows.items[0].app.config.io) else null;
+        const keep_going = try self.pump(timeout);
+        for (self.windows.items) |managed| had_events = had_events or managed.app.sdk.events().len > 0;
+        if (pump_started) |started| if (self.windows.items.len > 0) {
+            had_events = had_events or pumpWokeEarly(started, @import("zenit_time").monotonicTimestamp(self.windows.items[0].app.config.io), timeout);
+        };
+        if (!keep_going) return false;
         // MultiWindowApp owns the event loop just like App.run(). Drain the
         // process-global Harness queue exactly once after platform events so
         // DevTools and other auxiliary-window apps remain automatable.
@@ -3062,11 +3382,13 @@ pub const MultiWindowApp = struct {
         return owner;
     }
 
-    fn attachOwner(app: *App, owner: ?*App, placement: @import("window_config.zig").Placement) void {
+    fn attachOwner(app: *App, owner: ?*App, placement: @import("window_config.zig").Placement, owner_modal: bool) void {
         const target = owner orelse return;
         app.owner_window = target.windowId();
         if (!app.win.setOwner(&target.win)) {
             std.log.scoped(.zenit_runtime).warn("owned windows are not supported by this window backend", .{});
+        } else if (owner_modal) {
+            if (comptime @hasDecl(Window, "setOwnerModal")) app.win.setOwnerModal(&target.win, true);
         }
         if (placement == .center_on_owner) _ = app.win.centerOnOwner(&target.win);
     }
@@ -3603,4 +3925,73 @@ pub fn harnessStageTotals(totals: anytype) test_harness.StageTotals {
     var out: test_harness.StageTotals = .{};
     inline for (@typeInfo(test_harness.StageTotals).@"struct".field_names) |name| @field(out, name) = @field(totals, name);
     return out;
+}
+
+test "single-window application quit asks on_close_request" {
+    const Gate = struct {
+        var allow = false;
+        var calls: usize = 0;
+        fn ask(app: *App) bool {
+            calls += 1;
+            // A reentrant quit from the callback is ignored, not recursed.
+            app.requestApplicationQuit();
+            return allow;
+        }
+    };
+    var app: App = undefined;
+    app.config = .{ .io = std.testing.io, .on_close_request = Gate.ask };
+    app.should_quit = false;
+    app.destroying = false;
+    app.chrome = .{ .initial = undefined };
+    app.requestApplicationQuit();
+    try std.testing.expectEqual(@as(usize, 1), Gate.calls);
+    try std.testing.expect(!app.should_quit and !app.chrome.checking_close);
+    Gate.allow = true;
+    app.requestApplicationQuit();
+    try std.testing.expectEqual(@as(usize, 2), Gate.calls);
+    try std.testing.expect(app.should_quit);
+    // Already quitting or tearing down: no further confirmation.
+    app.requestApplicationQuit();
+    app.should_quit = false;
+    app.destroying = true;
+    app.requestApplicationQuit();
+    try std.testing.expectEqual(@as(usize, 2), Gate.calls);
+    try std.testing.expect(!app.should_quit);
+    // Without a handler the quit stays unconditional.
+    app.destroying = false;
+    app.config.on_close_request = null;
+    app.requestApplicationQuit();
+    try std.testing.expect(app.should_quit);
+}
+
+test "WakeStats: a pump that delivered nothing and rendered nothing is counted by what set its timeout" {
+    var w: WakeStats = .{};
+    w.note(true, true, 1, .fallback); // input that rendered
+    w.note(false, true, 1, .cx_deadline); // a deadline that rendered (caret flip, timer)
+    w.note(false, true, 0, .cx_deadline); // tried to render, the drawable timed out
+    w.note(false, false, 0, .fallback); // the idle_wait_ms safety net
+    w.note(false, false, 0, .maintenance); // resource trim
+    w.note(false, false, 0, .cx_deadline); // a deadline that turned out to have nothing to draw
+    try std.testing.expectEqual(@as(u64, 6), w.pumps);
+    try std.testing.expectEqual(@as(u64, 1), w.event_wakes);
+    try std.testing.expectEqual(@as(u64, 5), w.timeout_wakes);
+    try std.testing.expectEqual(@as(u64, 3), w.frame_attempts);
+    try std.testing.expectEqual(@as(u64, 2), w.frames);
+    try std.testing.expectEqual(@as(u64, 1), w.fallback_timeouts);
+    try std.testing.expectEqual(@as(u64, 1), w.maintenance_timeouts);
+    try std.testing.expectEqual(@as(u64, 1), w.deadline_timeouts);
+    try std.testing.expectEqual(@as(u64, 0), w.fallback_work);
+    // The safety net woke with work to do: a producer that did not wake the loop.
+    w.note(false, true, 1, .fallback);
+    try std.testing.expectEqual(@as(u64, 1), w.fallback_work);
+    try std.testing.expectEqual(@as(u64, 1), w.fallback_timeouts);
+}
+
+test "a pump that ends before its timeout without a native event was woken, not timed out" {
+    const ms = std.time.ns_per_ms;
+    try std.testing.expect(pumpWokeEarly(0, 3 * ms, std.math.maxInt(u32)));
+    try std.testing.expect(pumpWokeEarly(0, 100 * ms, 500));
+    try std.testing.expect(!pumpWokeEarly(0, 500 * ms, 500));
+    try std.testing.expect(!pumpWokeEarly(0, 499 * ms + ms / 2, 500));
+    try std.testing.expect(!pumpWokeEarly(0, 0, 0));
 }

@@ -1,4 +1,3 @@
-const std = @import("std");
 const corner_radii = @import("zenit_corner_radii");
 const node_mod = @import("node.zig");
 const types = @import("types.zig");
@@ -26,6 +25,15 @@ pub fn nodeHitRoles(node: *const Node) HitRoles {
     var roles = node.style.hit_roles().apply(defaultRoles(node));
     if (node.frame_state.state_bits.flags.inspect_pick_disabled) roles.inspect = false;
     return roles;
+}
+
+/// The node or an ancestor is `wheel_transparent` (wheel routing looks through it).
+pub fn nodeWheelTransparent(node: *const Node) bool {
+    var cur: ?*const Node = node;
+    while (cur) |n| : (cur = n.parent) {
+        if (n.behavior.interaction.wheel_transparent) return true;
+    }
+    return false;
 }
 
 pub fn nodeHitBehavior(node: *const Node) HitBehavior {
@@ -61,9 +69,7 @@ fn defaultRoles(node: *const Node) HitRoles {
     // Plain nodes with on_scroll handler (canvas-like) count as scroll owner, else
     // hit-test never hits it, on_scroll is inert.
     const is_scroll_owner = node.tag == .scroll or
-        node.behavior.events.on_scroll != null or
-        componentNameEquals(node, "ScrollArea") or
-        componentNameEquals(node, "VirtualList");
+        node.behavior.events.on_scroll != null;
     // Likewise: nodes with drop target handler must participate in pointer hit, else
     // handleDrag's hitTestQuery never hits it, on_drop is inert.
     const is_drop_target = node.behavior.events.on_drop != null or
@@ -101,9 +107,8 @@ fn defaultBehavior(node: *const Node) HitBehavior {
 }
 
 fn defaultHitShape(node: *const Node) HitShapeSpec {
-    if (componentNameEquals(node, "Spinner")) {
-        return .ellipse;
-    }
+    // A path-shaped box (Node.setShapePath) hits where it paints.
+    if (node.shapePath()) |shape| return .{ .path = .{ .fill_rule = shape.fill_rule } };
     const r = node.rectFromWorldOrFallback();
     const radii = corner_radii.normalize(node.style.effectiveRadii(), r.w, r.h);
     if (!uniformRadii(radii)) return .{ .rounded_corners = radii };
@@ -119,7 +124,7 @@ fn defaultHitShape(node: *const Node) HitShapeSpec {
     return .rect;
 }
 
-/// Same classification as `defaultHitShape` (minus the Spinner/circle special cases, which only
+/// Same classification as `defaultHitShape` (minus the circle special case, which only
 /// concern hit targets): non-uniform radii clip per corner (attached group items keep their square
 /// inner corners), uniform radii clip with one radius.
 fn defaultClipShape(node: *const Node) ClipShapeSpec {
@@ -131,11 +136,4 @@ fn defaultClipShape(node: *const Node) ClipShapeSpec {
 
 fn uniformRadii(r: [4]f32) bool {
     return @abs(r[0] - r[1]) < 0.01 and @abs(r[1] - r[2]) < 0.01 and @abs(r[2] - r[3]) < 0.01;
-}
-
-fn componentNameEquals(node: *const Node, expected: []const u8) bool {
-    return if (node.meta.ownership.meta.component_name) |name|
-        std.mem.eql(u8, name, expected)
-    else
-        false;
 }

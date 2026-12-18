@@ -62,6 +62,11 @@ fn cursorDecisionAt(self: *Cx, x: f32, y: f32, spatial: bool) cursor.Decision {
         decision.token = lease.token;
         return decision;
     }
+    if (self.inspector.enabled and self.inspector.pick_mode) {
+        decision.shape = .crosshair;
+        decision.source = .override;
+        return decision;
+    }
     if (self.cursor_override) |shape| {
         decision.shape = shape;
         decision.source = .override;
@@ -202,8 +207,8 @@ pub fn updateCursorShape(self: *Cx) void {
                     @tagName(shape),
                     custom_suffix,
                     hn.id,
-                    hn.meta.ownership.meta.component_name orelse "(nil)",
-                    hn.meta.ownership.meta.test_id orelse "(nil)",
+                    hn.component_name orelse "(nil)",
+                    hn.testId() orelse "(nil)",
                     @tagName(hn.style.cursor),
                 });
             } else {

@@ -158,15 +158,15 @@ fn hasText(layer: Layer) bool {
 /// A schema-difference gate must keep this capability list aligned with the UI field reflection.
 pub fn needsExt(layer: Layer) bool {
     const fields = [_][]const u8{
-        "typography",                      "margin_spec",           "border_top_color",    "border_right_color", "border_bottom_color", "border_left_color",
-        "corner_radius",                   "shadow",                "shadows",             "scale_x",            "scale_y",             "rotate",
-        "transform_origin",                "flex_wrap",             "blend_mode",          "z_index",            "inset",               "gradient",
-        "clip_shape",                      "glass",                 "multi_gradient",      "composited_group",   "content_warp",        "grid_placement",
-        "corner_radii",                    "inset_shadows",         "text_color",          "color",              "font_size",           "font_weight",
-        "outline",                         "flex_basis",            "align_self",          "no_cross_stretch",   "sticky_insets",       "tab_index",
-        "aspect_ratio",                    "min_width",             "max_width",           "min_height",         "max_height",          "hit_shape",
-        "shape",                           "hit_behavior",          "hit_roles",           "noise",              "inset_shadow",        "overflow_fade",
-        "keep_rendering_when_transparent", "will_change_transform", "will_change_opacity",
+        "typography",       "margin_spec",                     "border_top_color",      "border_right_color",  "border_bottom_color", "border_left_color",
+        "corner_radius",    "shadow",                          "shadows",               "scale_x",             "scale_y",             "rotate",
+        "transform_origin", "flex_wrap",                       "blend_mode",            "z_index",             "inset",               "gradient",
+        "clip_shape",       "glass",                           "multi_gradient",        "composited_group",    "content_warp",        "edge_fade",
+        "grid_placement",   "corner_radii",                    "inset_shadows",         "text_color",          "color",               "font_size",
+        "font_weight",      "outline",                         "flex_basis",            "align_self",          "no_cross_stretch",    "sticky_insets",
+        "tab_index",        "aspect_ratio",                    "min_width",             "max_width",           "min_height",          "max_height",
+        "hit_shape",        "shape",                           "hit_behavior",          "hit_roles",           "noise",               "inset_shadow",
+        "overflow_fade",    "keep_rendering_when_transparent", "will_change_transform", "will_change_opacity",
     };
     for (layer.properties) |p| for (fields) |field| {
         if (eq(p.name, field)) return true;

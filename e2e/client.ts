@@ -228,8 +228,201 @@ export async function health(): Promise<{ status: "ok" }> {
   return result;
 }
 
-export async function tree(): Promise<QueryNode> {
-  return request("GET", "/tree");
+export interface TreeOptions {
+  /** Start at the first node with this test id (a visible one when `visibleOnly`). */
+  root?: string;
+  /** Leave out subtrees that cannot show: display none, opacity 0, suspended overlay layers,
+   *  collapsed clips, empty leaves and boxes wholly outside their clip (scrolled-away rows). */
+  visibleOnly?: boolean;
+}
+
+/** The window's node tree. With options, a subtree and / or only what can show (POST /tree), for
+ *  windows whose whole tree outgrows the 256 KB result buffer ("tree too large"). */
+export async function tree(options?: TreeOptions): Promise<QueryNode> {
+  if (!options || (options.root === undefined && !options.visibleOnly)) return request("GET", "/tree");
+  const body: Record<string, unknown> = { visible_only: options.visibleOnly === true };
+  if (options.root !== undefined) body.root = options.root;
+  return request("POST", "/tree", body);
+}
+
+// ── UI Tree JSON (`ui-tree/v1`) ──
+
+export interface UIValue<T = string | number> {
+  value: T;
+  token?: string;
+  confidence?: "matched" | "cluster";
+}
+
+export interface UIBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface UINode {
+  id: string;
+  kind: "frame" | "text" | "image" | "vector" | "input";
+  name: string;
+  source?: { tag?: string; testid?: string; component?: string; role?: string; srcId?: number; htmlId?: string };
+  box: UIBox;
+  layout?: {
+    mode: "row" | "column" | "none";
+    gap?: number;
+    crossGap?: number;
+    padding?: number[];
+    justify?: "start" | "center" | "end" | "space-between" | "space-around" | "space-evenly";
+    align?: "start" | "center" | "end" | "stretch" | "baseline";
+    wrap?: boolean;
+    reverse?: boolean;
+    clip?: { x: boolean; y: boolean };
+    scroll?: { x: number; y: number; contentW: number; contentH: number };
+    hugOk?: { w: boolean; h: boolean };
+    tokens?: {
+      gap?: { token: string; confidence: string };
+      padding?: ({ token: string; confidence: string } | null)[];
+    };
+  };
+  sizing?: {
+    w: "fixed" | "fill" | "hug";
+    h: "fixed" | "fill" | "hug";
+    min?: { w?: number; h?: number };
+    max?: { w?: number; h?: number };
+  };
+  position?: "flow" | "absolute" | "fixed" | "sticky";
+  grow?: number;
+  margin?: number[];
+  tail?: number;
+  z?: number;
+  transform?: { a: number; b: number; c: number; d: number; e: number; f: number; ox: number; oy: number; w: number; h: number };
+  style?: {
+    fills?: Array<
+      | { type: "solid"; color: UIValue<string> }
+      | {
+          type: "gradient";
+          gradient: {
+            type?: "linear" | "radial" | "conic";
+            angle: number;
+            center?: [number, number];
+            radius?: [number, number];
+            stops: { position: number; color: UIValue<string> }[];
+          };
+        }
+      | { type: "image"; assetId: string; fit: string }
+    >;
+    stroke?: {
+      color?: UIValue<string>;
+      widths: number[];
+      dash: number[] | null;
+      sideColors?: UIValue<string>[];
+    };
+    radius?: UIValue<number>[];
+    shadows?: { x: number; y: number; blur: number; spread: number; color: UIValue<string>; inset: boolean }[];
+    opacity?: number;
+    blur?: number;
+    backdropBlur?: number;
+    blend?: string;
+  };
+  text?: {
+    content: string;
+    style: {
+      font: { family: string; weight: number; italic: boolean; token?: string; confidence?: string };
+      size: UIValue<number>;
+      lineHeight: number;
+      letterSpacing: number;
+      color: UIValue<string>;
+      decoration: string;
+      transform: string;
+    };
+    runs: { start: number; end: number; style: Record<string, unknown> }[];
+    align: string;
+    truncate: { lines: number; text?: string } | null;
+    lines: number;
+    ink?: { x: number; w: number };
+  };
+  image?: { assetId: string; fit: string };
+  vector?: { svg: string };
+  input?: { type: string; value?: string; placeholder?: boolean };
+  children?: UINode[];
+}
+
+export interface UIJsonStats {
+  nodes: number;
+  frames: number;
+  texts: number;
+  images: number;
+  vectors: number;
+  inputs: number;
+  autoLayout: number;
+  pruned: number;
+  flattened: number;
+  fallback: Record<string, number>;
+}
+
+export interface UITree {
+  schema: "ui-tree/v1";
+  version: number;
+  source: {
+    url?: string;
+    title?: string;
+    viewport?: { w: number; h: number };
+    scroll?: { x: number; y: number };
+    mode?: "light" | "dark";
+    theme?: string;
+    scale?: number;
+  };
+  root: UINode;
+  assets: Record<string, { url: string }>;
+  fonts?: Array<{ family: string; weights: number[]; source: string }>;
+  stats?: UIJsonStats;
+}
+
+export interface GetUIJsonOptions {
+  /** Start at the first node with this test id (preferring visible when `visibleOnly` is true). */
+  root?: string;
+  /** Exclude invisible, transparent, suspended-overlay, collapsed-clip and off-clip subtrees. Default true. */
+  visibleOnly?: boolean;
+  /** Prune empty non-painting frames and flatten single-child pass-through wrappers. Default true. */
+  flatten?: boolean;
+  /** Write the serialized `ui-tree/v1` JSON directly to this file path and return write metadata. */
+  path?: string;
+}
+
+export interface GetUIJsonFileResult {
+  ok: true;
+  path: string;
+  bytes: number;
+  stats: UIJsonStats;
+}
+
+/**
+ * Capture the live window (or a scoped subtree) as a normalized, flex-solver-verified
+ * `ui-tree/v1` JSON document suitable for `.pen` reconstruction or `libs/ui-tree` pipelines.
+ */
+export async function getUIJson(options?: Omit<GetUIJsonOptions, "path">): Promise<UITree>;
+export async function getUIJson(options: GetUIJsonOptions & { path: string }): Promise<GetUIJsonFileResult>;
+export async function getUIJson(options?: GetUIJsonOptions): Promise<UITree | GetUIJsonFileResult> {
+  let result: any;
+  if (
+    !options ||
+    (options.root === undefined &&
+      options.visibleOnly === undefined &&
+      options.flatten === undefined &&
+      options.path === undefined)
+  ) {
+    result = await request("GET", "/ui_json");
+  } else {
+    const body: Record<string, unknown> = {};
+    if (options.root !== undefined) body.root = options.root;
+    if (options.visibleOnly !== undefined) body.visible_only = options.visibleOnly;
+    if (options.flatten !== undefined) body.flatten = options.flatten;
+    if (options.path !== undefined) body.path = options.path;
+    result = await request("POST", "/ui_json", body);
+  }
+  if (result && typeof result === "object" && "error" in result && !("schema" in result) && result.ok !== true) {
+    throw new Error(`getUIJson failed: ${result.error}`);
+  }
+  return result;
 }
 
 export async function focused(): Promise<FocusedResult> {
@@ -240,9 +433,40 @@ export async function query(testId: string): Promise<QueryNode[]> {
   return request("POST", "/query", { test_id: testId });
 }
 
+/** One value per work counter (src/trace/work_counters.zig). */
+export interface WorkCounts {
+  text_layouts: number;
+  text_layout_bytes: number;
+  text_shape_bytes: number;
+  nodes_created: number;
+  nodes_destroyed: number;
+  layout_passes: number;
+  after_layout_rounds: number;
+  md_scanned_bytes: number;
+  /** Reserved for the scroll settle phase; always 0 until it exists. */
+  scroll_settle_rounds: number;
+}
+
+/** `/stats` `work`: per-frame work counters of the bound window since the last /stats/reset. */
+export interface WorkStats {
+  frames: number;
+  /** Frames in the percentile window (most recent <= 120). */
+  window: number;
+  totals: WorkCounts;
+  last: WorkCounts;
+  p50: WorkCounts;
+  p95: WorkCounts;
+  max: WorkCounts;
+}
+
 export interface FrameStats {
+  /** null when the host does not publish work counters. */
+  work?: WorkStats | null;
   renderer_backend?: "d3d12" | "d3d11" | "metal" | "null_backend" | "opengl" | "vulkan" | "legacy" | null;
   window_scale?: number | null;
+  /** macOS 27 system glass tint amount the glass resolves with (pinned by the e2e runner); null =
+   *  no such setting on this OS (the fixed macOS 26.4 coating). */
+  glass_tint_amount?: number | null;
   retained_hits: number;
   retained_misses: number;
   retained_partial_repaints: number;
@@ -360,10 +584,16 @@ export async function waitForConsole(
   throw new Error(`console event timeout: ${JSON.stringify(predicate)}; recent=${JSON.stringify(recent.slice(-10))}`);
 }
 
+/** Matches ui.events.MouseButton. Omit = left. */
+export type MouseButton = "left" | "middle" | "right";
+
 /** count > 1 injects consecutive clicks inside the app in one request, so a
  *  double-click never depends on the driver's round-trip time. */
-export async function clickAt(x: number, y: number, count = 1): Promise<ClickResult> {
-  return request("POST", "/click", count === 1 ? { x, y } : { x, y, count });
+export async function clickAt(x: number, y: number, count = 1, button?: MouseButton): Promise<ClickResult> {
+  const body: Record<string, unknown> = { x, y };
+  if (count !== 1) body.count = count;
+  if (button) body.button = button;
+  return request("POST", "/click", body);
 }
 
 /** Matches ui.events.ScrollPhase. Omit = mouse wheel. */
@@ -434,16 +664,16 @@ export async function clickTestId(testId: string): Promise<ClickResult> {
   return request("POST", "/click", { test_id: testId });
 }
 
-export async function mouseDown(x: number, y: number): Promise<{ ok: boolean }> {
-  return request("POST", "/mouse_down", { x, y });
+export async function mouseDown(x: number, y: number, button?: MouseButton): Promise<{ ok: boolean }> {
+  return request("POST", "/mouse_down", button ? { x, y, button } : { x, y });
 }
 
 export async function mouseMove(x: number, y: number): Promise<{ ok: boolean }> {
   return request("POST", "/mouse_move", { x, y });
 }
 
-export async function mouseUp(x: number, y: number): Promise<{ ok: boolean }> {
-  return request("POST", "/mouse_up", { x, y });
+export async function mouseUp(x: number, y: number, button?: MouseButton): Promise<{ ok: boolean }> {
+  return request("POST", "/mouse_up", button ? { x, y, button } : { x, y });
 }
 
 /** The platform's `pointer_left` (the pointer left the window or another window covers it). */

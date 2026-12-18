@@ -16,3 +16,10 @@ style lc3_lines { align-content: space-around; align-self: first-baseline; }
 // LC3C: static compiler and live reload preserve CSS text break controls.
 style lc3c_anywhere { wrap: word; overflow-wrap: anywhere; }
 style lc3c_break_all { wrap: word; word-break: break-all; }
+
+// G17: token gradient endpoints, per interaction state.
+style token_gradient {
+  gradient: accent bg-primary diagonal;
+  :hover { gradient: bg-hover accent; }
+  :active { gradient: mix(accent, bg-primary, 0.5) #102030 horizontal; }
+}

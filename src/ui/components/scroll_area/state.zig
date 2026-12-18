@@ -2,19 +2,92 @@
 ///
 /// ScrollState struct + ScrollTuning params + all state methods
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const Color = core.Color;
-const physics = @import("../../physics.zig");
+const physics = @import("core").internal.physics;
 const debug = @import("debug.zig");
 const logScroll = debug.logScroll;
+
+/// Refresh the stored viewport / content extents from the finished layout: the viewport is the
+/// parent content box, which excludes any scroller gutter. The content node spans its full extent
+/// in each direction. An unlaid-out or hidden container leaves stored extents alone. A laid-out
+/// container may have a zero-sized viewport when its gutter and padding consume all the space.
+/// Host-managed extents (`external_content_*`) are never overwritten.
+pub fn refreshExtents(state: *ScrollState, container: *const Node, content: *const Node) void {
+    const viewport = content.parent orelse return;
+    const cr_container = container.rectFromWorldOrFallback();
+    const pr = viewport.rectFromWorldOrFallback();
+    const insets = viewport.style.contentInsets();
+    if (cr_container.h > 0) state.viewport_height = @max(0, pr.h - insets.vertical());
+    if (cr_container.w > 0) state.viewport_width = @max(0, pr.w - insets.horizontal());
+    const cr = content.rectFromWorldOrFallback();
+    if (!state.external_content_height and cr.h > 0) state.content_height = cr.h;
+    if (!state.external_content_width and cr.w > 0) state.content_width = cr.w;
+}
+
+/// How far `content` extends past `viewport`, or 0. A difference within f32 layout rounding is no
+/// overflow: a content box laid out to fill the viewport can come back an ulp wider, and that ulp
+/// must not become a scroll range or a scrollbar.
+pub fn overflowPast(content: f32, viewport: f32) f32 {
+    const d = content - viewport;
+    return if (d > core.layout_engine.layoutRoundingSlack(@max(@abs(content), @abs(viewport)))) d else 0;
+}
 
 /// Scroll direction
 pub const ScrollDirection = enum(u8) {
     vertical,
     horizontal,
     both,
+};
+
+/// What a nested ScrollArea does with input that would carry it past an edge on one axis
+/// (`ScrollAreaProps.overscroll_y` / `overscroll_x`). Named after CSS `overscroll-behavior`; note
+/// that elsewhere in zenit "overscroll" also names the rubber-band displacement itself. Mapping:
+///   CSS auto    -> .auto
+///   CSS contain -> .contain
+///   CSS none    -> .contain with `rubber_band_y` / `rubber_band_x` = false
+/// Unlike CSS, `.contain` only applies while the area has a range on that axis (SwiftUI
+/// `.basedOnSize`): a contained box with nothing to scroll never traps the enclosing page.
+/// Chaining reaches enclosing ScrollAreas (and components built on one: VirtualList, Grid) only;
+/// a custom scroll handler higher up is not a chaining target. Cross-axis passthrough is unchanged:
+/// a vertical area lets horizontal-dominant input through whole, including its small vertical part.
+/// Read at mount. Not mapped to the web DOM host yet (the browser scrolls natively there).
+pub const OverscrollBehavior = enum(u8) {
+    /// Scroll chaining: at the edge the input goes on to the nearest enclosing ScrollArea that
+    /// scrolls on that axis (a wheel at once; a trackpad gesture only if it started there — once
+    /// this area handles a gesture it keeps it to the end and rubber-bands).
+    auto,
+    /// The input stays here at either edge (a wheel stops at the edge, a gesture and its momentum
+    /// rubber-band here) and never moves an enclosing area. Only while this area actually has a
+    /// range on that axis: with nothing to scroll the input still reaches the enclosing area, so a
+    /// short contained box never traps the page's scrolling. A gesture an enclosing area already
+    /// holds (finger down there first) stays with it.
+    contain,
+};
+
+/// Whether the content keeps out of the overlay scroller's interaction band
+/// (`ScrollAreaProps.scrollbar_gutter`; CSS `scrollbar-gutter`).
+pub const ScrollbarGutter = enum(u8) {
+    /// Content runs under the overlay scroller (the default: the scroller is drawn over it).
+    none,
+    /// Reserve the scroller's interaction band (right for vertical, bottom for horizontal), even
+    /// with no overflow. Content in the scrollport remains clear of the overlay thumbs.
+    /// Read at mount. The browser scrollport is unchanged on the Web DOM host.
+    stable,
+};
+
+/// When the scrollbar thumbs show (`ScrollAreaProps.scrollbars`). Read at mount. Not mapped to the
+/// web DOM host yet.
+pub const ScrollbarVisibility = enum(u8) {
+    /// The platform's overlay scrollers: shown while scrolling, dragging or hovering the bar, then
+    /// faded out.
+    auto,
+    /// Also at rest: an axis whose content overflows keeps its thumb at the idle look (fades back
+    /// to it after hover / drag instead of out). No thumb when nothing overflows, no space
+    /// reserved (macOS "Show scroll bars: Always", still overlaid).
+    always,
 };
 
 pub const ScrollbarVisual = struct {
@@ -26,6 +99,11 @@ pub const ScrollbarVisual = struct {
     // Thumb inset from the outer edge (design zenit.scrollbar.inset).
     pub const edge_inset: f32 = 2;
     pub const hover_slop: f32 = 6;
+    /// Width of the band along the scrolling edge where the overlay scroller takes the pointer once
+    /// it is approached (hover widens the thumb, the slop grows its hit area): inset + active
+    /// thickness + slop. Content that must stay clickable next to the scroller keeps out of it
+    /// (`ScrollAreaProps.scrollbar_gutter = .stable` reserves it).
+    pub const interaction_band: f32 = edge_inset + active_thickness + hover_slop;
     pub const cross_axis_clearance: f32 = 12;
     pub const idle_alpha: f32 = @as(f32, 0xA0) / 255.0;
     pub const hover_alpha: f32 = @as(f32, 0xA0) / 255.0;
@@ -46,6 +124,10 @@ pub const ScrollState = struct {
     content_width: f32 = 0,
     viewport_height: f32 = 0,
     viewport_width: f32 = 0,
+    /// Vertical scrollbar track insets (macOS `scrollerInsets`): content keeps scrolling
+    /// under a floating header/footer, while the track starts below / ends above it.
+    scrollbar_inset_top: f32 = 0,
+    scrollbar_inset_bottom: f32 = 0,
 
     /// External content_height management (e.g., VirtualList), scrollbarBeforeRender no longer
     /// overrides with rect.h
@@ -82,6 +164,11 @@ pub const ScrollState = struct {
     /// drag).
     /// Host can compare values between frames to detect if this frame has scroll input.
     input_serial: u64 = 0,
+    /// Sum of the offset changes that moved together with the content (content inserted or
+    /// removed above the reader, compensated so the view stays put; see VirtualList
+    /// `updateItemCount`). `scroll_y - content_shift_y` changes only when the view really scrolls.
+    /// f64 so the difference is exact.
+    content_shift_y: f64 = 0,
     /// Associated PropertyTree.scrolls id (maxInt = not registered to World)
     world_scroll_id: u32 = std.math.maxInt(u32),
     /// World reference (write scroll offset); doesn't own
@@ -109,7 +196,8 @@ pub const ScrollState = struct {
 
     // Vertical scrollbar drag
     scrollbar_dragging: bool = false,
-    scrollbar_last_mouse_y: f32 = 0, // previous frame mouse Y, used for delta calculation
+    scrollbar_last_mouse_y: f32 = 0, // mouse Y where the thumb drag began (grab point)
+    scrollbar_grab_scroll_y: f32 = 0, // scroll_y when the thumb drag began
 
     // Horizontal scrollbar animation
     scrollbar_fade_h: physics.FadeIndicator = .{},
@@ -117,11 +205,13 @@ pub const ScrollState = struct {
 
     // Horizontal scrollbar drag
     scrollbar_dragging_h: bool = false,
-    scrollbar_last_mouse_x: f32 = 0, // previous frame mouse X, used for delta calculation
+    scrollbar_last_mouse_x: f32 = 0, // mouse X where the thumb drag began (grab point)
+    scrollbar_grab_scroll_x: f32 = 0, // scroll_x when the thumb drag began
 
-    /// Screen physical pixel ratio (Retina=2, standard=1).
-    /// translate_y/x quantized to physical pixel grid, eliminates text scroll jitter.
-    pixel_scale: f32 = 2.0,
+    /// Borrowed from the owning Cx at mount so display changes take effect immediately.
+    window_scale: ?*const f32 = null,
+    /// Physical pixels per logical pixel for a bare ScrollState with no mounted area.
+    pixel_scale: f32 = 1.0,
     /// Optional horizontal translate rebasing for very large scroll_x values.
     /// Default 0 keeps the regular `translate_x = -effectiveScrollX()` behavior.
     horizontal_translate_rebase_quantum: f32 = 0,
@@ -146,13 +236,32 @@ pub const ScrollState = struct {
     pub var scroll_tuning = ScrollTuningT{};
 
     pub fn maxScrollY(self: *const ScrollState) f32 {
-        const max = self.content_height - self.viewport_height;
-        return if (max > 0) max else 0;
+        return overflowPast(self.content_height, self.viewport_height);
     }
 
     pub fn maxScrollX(self: *const ScrollState) f32 {
-        const max = self.content_width - self.viewport_width;
-        return if (max > 0) max else 0;
+        return overflowPast(self.content_width, self.viewport_width);
+    }
+
+    /// Pull the offsets back into [0, max] after the extents shrank (a resize, content removed),
+    /// moving the content with them. Returns whether anything moved.
+    pub fn clampOffsets(self: *ScrollState, content: *Node) bool {
+        var moved = false;
+        const max_y = self.maxScrollY();
+        if (self.scroll_y > max_y) {
+            self.scroll_y = max_y;
+            content.style.translate_y = self.contentTranslateY();
+            content.markHitLayerMotionPropDirty();
+            moved = true;
+        }
+        const max_x = self.maxScrollX();
+        if (self.scroll_x > max_x) {
+            self.scroll_x = max_x;
+            content.style.translate_x = self.contentTranslateX();
+            content.markHitLayerMotionPropDirty();
+            moved = true;
+        }
+        return moved;
     }
 
     /// Is user scrolling: finger on trackpad, momentum in progress, or dragging scrollbar.
@@ -191,11 +300,18 @@ pub const ScrollState = struct {
         return self.scroll_x + self.bonus_x;
     }
 
-    /// Snap logical pixel value to physical pixel grid (eliminates text scroll jitter).
-    /// Example: pixel_scale=2, 12.3 -> 12.5 (= 25 physical pixels / 2).
+    pub fn pixelScale(self: *const ScrollState) f32 {
+        return if (self.window_scale) |scale| scale.* else self.pixel_scale;
+    }
+
+    /// Snap a logical distance to the nearest physical pixel. For example, a distance
+    /// of 12.3 physical pixels snaps to 12 at any window scale.
     pub fn snapToPixel(self: *const ScrollState, v: f32) f32 {
-        const s = self.pixel_scale;
-        return @round(v * s) / s;
+        return snapToPixelAt(v, self.pixelScale());
+    }
+
+    fn snapToPixelAt(v: f32, scale: f32) f32 {
+        return @round(v * scale) / scale;
     }
 
     pub fn horizontalTranslateBase(self: *const ScrollState, scroll_x_value: f32) f32 {
@@ -205,18 +321,26 @@ pub const ScrollState = struct {
     }
 
     pub fn contentTranslateX(self: *const ScrollState) f32 {
+        return self.contentTranslateXAt(self.pixelScale());
+    }
+
+    pub fn contentTranslateXAt(self: *const ScrollState, scale: f32) f32 {
         const scroll = self.effectiveScrollX();
         const base = self.horizontalTranslateBase(scroll);
-        return -self.snapToPixel(scroll - base);
+        return -snapToPixelAt(scroll - base, scale);
     }
 
     pub fn contentTranslateY(self: *const ScrollState) f32 {
+        return self.contentTranslateYAt(self.pixelScale());
+    }
+
+    pub fn contentTranslateYAt(self: *const ScrollState, scale: f32) f32 {
         const scroll = self.effectiveScrollY();
         const base = if (std.math.isFinite(self.vertical_translate_rebase_base))
             self.vertical_translate_rebase_base
         else
             0;
-        return -self.snapToPixel(scroll - base);
+        return -snapToPixelAt(scroll - base, scale);
     }
 
     /// Incoming velocity cap (px/s), prevent extreme fling from pushing spring too deep
@@ -321,28 +445,40 @@ pub const ScrollState = struct {
 
     /// Content overflows viewport
     pub fn needsScrollbar(self: *const ScrollState) bool {
-        return self.content_height > self.viewport_height and self.viewport_height > 0;
+        return self.viewport_height > 0 and overflowPast(self.content_height, self.viewport_height) > 0;
+    }
+
+    /// Sanitized top track inset (non-finite or negative values count as 0).
+    pub fn scrollbarInsetTop(self: *const ScrollState) f32 {
+        return sanitizeInset(self.scrollbar_inset_top);
+    }
+
+    /// Length of the vertical track region: the viewport minus the track insets.
+    pub fn scrollbarTrackSpan(self: *const ScrollState) f32 {
+        const span = self.viewport_height - self.scrollbarInsetTop() - sanitizeInset(self.scrollbar_inset_bottom);
+        return @max(span, 0);
     }
 
     /// Scrollbar height (min 24px)
     pub fn scrollbarHeight(self: *const ScrollState) f32 {
         if (self.content_height <= 0) return ScrollbarVisual.min_length;
         const ratio = self.viewport_height / self.content_height;
-        return @max(ScrollbarVisual.min_length, ratio * self.viewport_height);
+        return @max(ScrollbarVisual.min_length, ratio * self.scrollbarTrackSpan());
     }
 
     /// Scrollbar Y position
     pub fn scrollbarY(self: *const ScrollState) f32 {
+        const track_top = self.scrollbarInsetTop() + 2;
         const max_scroll = self.maxScrollY();
-        if (max_scroll <= 0) return 2;
+        if (max_scroll <= 0) return track_top;
         const bar_h = self.scrollbarHeight();
-        const track_h = self.viewport_height - bar_h - 4;
-        return (self.scroll_y / max_scroll) * track_h + 2;
+        const track_h = self.scrollbarTrackSpan() - bar_h - 4;
+        return (self.scroll_y / max_scroll) * track_h + track_top;
     }
 
     /// Horizontal content overflows viewport
     pub fn needsHScrollbar(self: *const ScrollState) bool {
-        return self.content_width > self.viewport_width and self.viewport_width > 0;
+        return self.viewport_width > 0 and overflowPast(self.content_width, self.viewport_width) > 0;
     }
 
     /// Horizontal scrollbar width (min 24px)
@@ -366,15 +502,37 @@ pub const ScrollState = struct {
         self.rubber_band.coefficient = self.tuning().rubber_band_coeff;
     }
 
-    pub fn tickScrollbar(self: *ScrollState) bool {
+    /// Advance both scrollbar fades to `now_ms` (a clock that runs while no frame is drawn:
+    /// the hold and the fade take the same time at any refresh rate). True when an opacity
+    /// changed. During the hold nothing changes and no frame is needed: `scrollbarWake` says
+    /// when the next one is.
+    pub fn tickScrollbar(self: *ScrollState, now_ms: f64) bool {
         const old_opacity = self.scrollbar_fade.opacity;
         const old_opacity_h = self.scrollbar_fade_h.opacity;
         self.scrollbar_fade.hovered = self.scrollbar_hovered;
-        self.scrollbar_fade.tick();
+        self.scrollbar_fade.tickAt(now_ms);
         self.scrollbar_fade_h.hovered = self.scrollbar_hovered_h;
-        self.scrollbar_fade_h.tick();
+        self.scrollbar_fade_h.tickAt(now_ms);
         return self.scrollbar_fade.opacity != old_opacity or
             self.scrollbar_fade_h.opacity != old_opacity_h;
+    }
+
+    pub const ScrollbarWake = union(enum) {
+        /// At rest, hovered or not yet ticked: no frame needed for the fade.
+        none,
+        /// Fading: every frame changes an opacity.
+        next_frame,
+        /// Holding: one frame when the earlier hold ends (ms from `now_ms`).
+        after_ms: f64,
+    };
+
+    /// When the scrollbar fades next need a frame (after `tickScrollbar(now_ms)`).
+    pub fn scrollbarWake(self: *const ScrollState, now_ms: f64) ScrollbarWake {
+        if (self.scrollbar_fade.isFading(now_ms) or self.scrollbar_fade_h.isFading(now_ms)) return .next_frame;
+        const v = self.scrollbar_fade.holdRemainingMs(now_ms);
+        const h = self.scrollbar_fade_h.holdRemainingMs(now_ms);
+        if (v == null and h == null) return .none;
+        return .{ .after_ms = @min(v orelse h.?, h orelse v.?) };
     }
 };
 
@@ -430,6 +588,8 @@ pub const ScrollCtxCell = struct {
 pub const ScrollEventCtx = struct {
     persist_key: ?[]const u8 = null,
     state: *ScrollState = undefined,
+    /// Window scale the resting content translate was last aligned to.
+    snapped_scale: f32 = 1.0,
     /// Node pointer cleared by Node.ownership.hooks.on_cleanup when associated ScrollArea node
     /// freeNode.
     /// So scope.dispose() cleanup callbacks after node **already** released still safely skip
@@ -445,5 +605,17 @@ pub const ScrollEventCtx = struct {
     cx: *Cx = undefined,
     scroll_speed: f32 = 1,
     direction: ScrollDirection = .vertical,
+    /// `ScrollAreaProps.overscroll_y` / `overscroll_x`.
+    overscroll_y: OverscrollBehavior = .auto,
+    overscroll_x: OverscrollBehavior = .auto,
     scrollbar_thumb: Color = Color.hex(0xffffff),
+    /// `scroll_y` / `scroll_x` binding (null: uncontrolled with no initial offset or handler).
+    offset_binding: ?*@import("offset_binding.zig").OffsetBinding = null,
+    /// `cx.frame_count` of the last frame whose render tick ran the before-render hook (the area was
+    /// visited, not culled). The offset binding's after-layout pass settles only unvisited areas.
+    hook_frame: u64 = std.math.maxInt(u64),
 };
+
+fn sanitizeInset(v: f32) f32 {
+    return if (std.math.isFinite(v) and v > 0) v else 0;
+}

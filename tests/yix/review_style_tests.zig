@@ -114,3 +114,24 @@ test "YSS negative flex basis diagnoses literals and fallbacks in compiler and I
     for ([_][]const u8{ ".flex_basis = -1", ".flex_basis = -2", ".flex_basis = 12.5" }) |fragment|
         try std.testing.expect(std.mem.indexOf(u8, text, fragment) != null);
 }
+
+test "YSS gradient: two colors and an optional direction, in conditions too; {zig} stays the escape hatch" {
+    const result = try output("style g { gradient: accent bg-primary diagonal; :hover { gradient: bg-hover #102030; } } style z { gradient: {ui.Gradient{ .from = ui.Color.TRANSPARENT, .to = ui.Color.TRANSPARENT }}; } style p($a: ui.Color) { gradient: $a accent; }");
+    defer std.testing.allocator.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, ".gradient = .{ .from = ui.tokenRef(.color, \"accent\"), .to = ui.tokenRef(.color, \"bg-primary\"), .direction = .diagonal }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "._hover = .{ .gradient = .{ .from = ui.tokenRef(.color, \"bg-hover\"), .to = ui.Color.hex(0x102030) }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, ".gradient = ui.Gradient{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, ".gradient = .{ .from = args.a, .to = ui.tokenRef(.color, \"accent\") }") != null);
+    const rejected = .{
+        .{ "style g { gradient: accent; }", "`gradient` is `from to [direction]`" },
+        .{ "style g { gradient: accent bg-primary diagonal vertical; }", "`gradient` is `from to [direction]`" },
+        .{ "style g { gradient: 1 2; }", "`gradient` is `from to [direction]`" },
+        .{ "style g { gradient: accent bg-primary sideways; }", "`sideways` is not a gradient direction" },
+    };
+    inline for (rejected) |c| {
+        const r = try compiler.style.compile(std.testing.allocator, c[0]);
+        try std.testing.expect(r == .diagnostic);
+        defer std.testing.allocator.free(r.diagnostic.message);
+        try std.testing.expect(std.mem.indexOf(u8, r.diagnostic.message, c[1]) != null);
+    }
+}

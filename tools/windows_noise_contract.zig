@@ -52,13 +52,13 @@ pub fn mount(cx: *ui.Cx, scope: *ui.Scope) !*ui.Node {
         if (specs[i].multiply) (try node.style.ensureExtFallible(cx.allocator)).blend_mode = .multiply;
         if (i == 1 or i == 4) (try node.style.ensureExtFallible(cx.allocator)).composited_group = true;
         if (i == 10) multiply_node = node;
-        node.meta.ownership.meta.test_id = id;
+        node.setTestId(id);
         node.setCustomDraw(draw, &specs[i]);
         try row.appendChild(cx.allocator, node);
     }
     const actions = try cx.bindState(Actions, .{});
     const button = try ui.widgets.Button(.{ .label = "Check retained noise", .on_click = cx.on(Actions, actions, Actions.cache) }).mount(scope, cx);
-    button.meta.ownership.meta.test_id = "noise.cache";
+    button.setTestId("noise.cache");
     try root.appendChild(cx.allocator, button);
     return root;
 }

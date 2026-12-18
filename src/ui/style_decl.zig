@@ -130,6 +130,97 @@ pub fn StyleDecl(comptime S: type) type {
             return v;
         }
 
+        /// Bit of one field in `mask`.
+        pub fn fieldBit(comptime f: Field) Mask {
+            return bit(@backingInt(f));
+        }
+
+        /// Which fields a write-form value declares (the mask `encode` would give it).
+        pub fn maskOf(s: *const S) Mask {
+            var mask: Mask = 0;
+            inline for (fields, 0..) |f, i| {
+                if (@field(s.*, f.name) != null) mask |= bit(i);
+            }
+            return mask;
+        }
+
+        /// Each field in `subset` (all declared here) has `s`'s value (`valueEql`), in one pass
+        /// over the byte region; no decode of the other fields.
+        pub fn eqlFields(self: *const Self, s: *const S, subset: Mask) bool {
+            std.debug.assert(subset & ~self.mask == 0);
+            if (subset == 0) return true;
+            if (self.store == .dense) {
+                inline for (fields, 0..) |f, i| {
+                    if (subset & bit(i) != 0 and !valueEql(@field(self.store.dense.*, f.name), @field(s.*, f.name))) return false;
+                }
+                return true;
+            }
+            const bytes = self.packedBytes();
+            // Visit the declared fields only (in index order, accumulating their offsets), up to
+            // the last one in `subset`; each compared field's value is read through a jump table
+            // on its index rather than testing every field of S.
+            var off: usize = 0;
+            var m = self.mask;
+            while (m != 0) : (m &= m - 1) {
+                const i = @ctz(m);
+                const b = @as(Mask, 1) << @intCast(i);
+                if (subset & b != 0) {
+                    switch (i) {
+                        inline 0...fields.len - 1 => |ci| {
+                            const f = fields[ci];
+                            const want = @field(s.*, f.name) orelse return false;
+                            var v: @typeInfo(f.type).optional.child = undefined;
+                            @memcpy(std.mem.asBytes(&v), bytes[off..][0..sizes[ci]]);
+                            if (!valueEql(v, want)) return false;
+                        },
+                        else => unreachable,
+                    }
+                    if (subset & ~((b << 1) -% 1) == 0) return true;
+                }
+                off += sizes[i];
+            }
+            return true;
+        }
+
+        /// The storage of a declared field's value (unaligned), or null when `canPatch` is
+        /// false (not declared, or a shared write-form constant). Reading it is `get`, writing
+        /// it is `patchInPlace` (same requirements), without recomputing the field's offset per
+        /// access. Valid while the mask and storage stay: patching any field keeps them; a copy
+        /// of an inline declaration has its own bytes.
+        pub fn fieldPtr(self: *Self, comptime f: Field) ?*align(1) ValueOf(f) {
+            if (!self.canPatch(f)) return null;
+            const i = @backingInt(f);
+            const off = offsetOf(self.mask, i);
+            const dst: []u8 = switch (self.store) {
+                .inline_bytes => |*small| small.bytes[0..small.len],
+                .packed_bytes => |heap_bytes| @constCast(heap_bytes),
+                .dense => unreachable,
+            };
+            return @ptrCast(dst[off..][0..sizes[i]]);
+        }
+
+        /// `patchInPlace` would succeed: the field is declared and the bytes are runtime
+        /// storage (not a shared write-form constant).
+        pub fn canPatch(self: *const Self, comptime f: Field) bool {
+            return self.has(f) and self.store != .dense;
+        }
+
+        /// Overwrite one declared field's value in its storage: the mask, the length and every
+        /// other field stay; nothing is allocated. Requires `canPatch` and that the caller owns
+        /// the bytes exclusively (copies of a heap-backed declaration share its region, and
+        /// regions handed out by a cache must never be patched).
+        pub fn patchInPlace(self: *Self, comptime f: Field, value: ValueOf(f)) void {
+            std.debug.assert(self.canPatch(f));
+            const i = @backingInt(f);
+            const off = offsetOf(self.mask, i);
+            const dst: []u8 = switch (self.store) {
+                .inline_bytes => |*small| small.bytes[0..small.len],
+                .packed_bytes => |heap_bytes| @constCast(heap_bytes),
+                .dense => unreachable,
+            };
+            @memcpy(dst[off..][0..sizes[i]], std.mem.asBytes(&value));
+        }
+
         /// Runtime encoding: small declarations stay inline; larger byte regions
         /// are allocated and must be freed with deinit. Dense/empty values do not allocate.
         pub fn encode(allocator: std.mem.Allocator, s: S) std.mem.Allocator.Error!Self {
@@ -209,6 +300,29 @@ pub fn StyleDecl(comptime S: type) type {
             }
             std.debug.assert(off == bytes.len);
             return out;
+        }
+
+        /// Overlay declared values on an existing style. A cascade does not
+        /// need a dense temporary (and its undeclared null fields) per layer.
+        /// Values are copied before the declaration's storage can be retired.
+        pub fn mergeInto(self: *const Self, out: *S) void {
+            if (self.store == .dense) {
+                inline for (fields) |f| {
+                    if (@field(self.store.dense.*, f.name)) |v| @field(out.*, f.name) = v;
+                }
+                return;
+            }
+            const bytes = self.packedBytes();
+            var off: usize = 0;
+            inline for (fields, 0..) |f, i| {
+                if (self.mask & bit(i) != 0) {
+                    var v: @typeInfo(f.type).optional.child = undefined;
+                    @memcpy(std.mem.asBytes(&v), bytes[off..][0..sizes[i]]);
+                    @field(out.*, f.name) = v;
+                    off += sizes[i];
+                }
+            }
+            std.debug.assert(off == bytes.len);
         }
 
         /// Compare with a write-form style without allocating or repeatedly
@@ -342,6 +456,32 @@ const testing = std.testing;
 const types = @import("core/types.zig");
 const BoxStyle = types.BoxStyle;
 const BoxDecl = StyleDecl(BoxStyle);
+
+test "StyleDecl: cascade overlays preserve lower fields and own declared values" {
+    const styles = [_]BoxStyle{
+        .{},
+        .{ .translate_x = 0, .translate_y = -12, .opacity = 0 },
+        .{ .width = .{ .px = 96 }, .background = types.Color.rgb(4, 5, 6), .shadow = .{ .blur = 16, .offset_y = 4 } },
+        .{ .translate_x = std.math.nan(f32), .border_width = 0, .border_color = types.Color.TRANSPARENT },
+        .{ .height = .{ .percent = 50 }, .corner_radius = 12, .text_color = types.Color.rgb(0, 0, 0) },
+    };
+    inline for (styles) |lower| {
+        inline for (styles) |upper| {
+            const expected = lower.merge(upper);
+            const declaration = try BoxDecl.encode(testing.allocator, upper);
+            var actual = lower;
+            declaration.mergeInto(&actual);
+            declaration.deinit(testing.allocator);
+            // The result remains valid after the packed layer is retired.
+            try testing.expect(valueEql(expected, actual));
+
+            const borrowed = BoxDecl.fromBorrowed(&upper);
+            actual = lower;
+            borrowed.mergeInto(&actual);
+            try testing.expect(valueEql(expected, actual));
+        }
+    }
+}
 
 test "StyleDecl: packed cursor preserves omitted defaults and mixed-size values" {
     const S = struct {
@@ -509,4 +649,116 @@ test "StyleDecl: small values survive owner copies without allocation; larger va
     try testing.expect(valueEql(large, heap.decode()));
     try testing.expect(heap.eqlStyle(large));
     try testing.expect(!heap.eql(copy));
+}
+
+test "StyleDecl: patchInPlace rewrites one declared value in inline and heap storage; eqlFields compares a subset" {
+    const small: BoxStyle = .{ .translate_x = 1, .translate_y = 2 };
+    const large: BoxStyle = .{ .border_width = 0, .border_color = types.Color.TRANSPARENT, .shadow = .{ .blur = 16, .offset_y = 4 }, .translate_x = 1, .translate_y = 2 };
+    inline for (.{ small, large }) |s| {
+        var d = try BoxDecl.encode(testing.allocator, s);
+        defer d.deinit(testing.allocator);
+        const mask = d.mask;
+        try testing.expectEqual(mask, BoxDecl.maskOf(&s));
+        try testing.expect(d.canPatch(.translate_y) and !d.canPatch(.opacity));
+        d.patchInPlace(.translate_y, -7.5);
+        var want = s;
+        want.translate_y = -7.5;
+        try testing.expectEqual(mask, d.mask);
+        try testing.expect(valueEql(d.decode(), want));
+        try testing.expect(d.eqlStyle(want));
+        // subset: everything but the translates still equals the original
+        const rest = mask & ~(BoxDecl.fieldBit(.translate_x) | BoxDecl.fieldBit(.translate_y));
+        try testing.expect(d.eqlFields(&s, rest));
+        try testing.expect(!d.eqlFields(&s, mask));
+        try testing.expect(d.eqlFields(&want, mask));
+        const dense = BoxDecl.fromBorrowed(&want);
+        try testing.expect(!dense.canPatch(.translate_y));
+        try testing.expect(dense.eqlFields(&want, mask) and !dense.eqlFields(&s, mask));
+    }
+}
+
+/// The former eqlFields: every field of S in index order (reference for the test below).
+fn eqlFieldsReference(d: *const BoxDecl, s: *const BoxStyle, subset: BoxDecl.Mask) bool {
+    inline for (@import("zenit_reflection").fields(BoxStyle), 0..) |f, i| {
+        if (subset & (@as(BoxDecl.Mask, 1) << i) != 0) {
+            const want = @field(s.*, f.name) orelse return false;
+            if (!valueEql(d.get(@as(BoxDecl.Field, @fromBackingInt(i))).?, want)) return false;
+        }
+    }
+    return true;
+}
+
+test "StyleDecl: eqlFields 只走声明过的字段，任意子集与逐字段参考实现结论一致；fieldPtr 读写同 get / patchInPlace" {
+    const full: BoxStyle = .{
+        .width = .{ .px = 10 },
+        .padding = .{ .left = 3 },
+        .flex_shrink = 0,
+        .z_index = 2,
+        .corner_radius = 12,
+        .background = types.Color.hex(0x123456),
+        .opacity = 0.5,
+        .translate_x = 1,
+        .translate_y = 2,
+        .border_width = 0,
+        .border_color = types.Color.TRANSPARENT,
+        .shadow = .{ .blur = 16, .offset_y = 4 },
+        .text_color = types.Color.hex(0x654321),
+        .icon_color = types.Color.hex(0x111111),
+    };
+    var d = try BoxDecl.encode(testing.allocator, full);
+    defer d.deinit(testing.allocator);
+    const mask = d.mask;
+    try testing.expectEqual(@as(usize, 14), @popCount(mask));
+    // probes: equal, one declared field changed (a few positions), one declared field missing
+    // (every position)
+    var probes: std.ArrayList(BoxStyle) = .empty;
+    defer probes.deinit(testing.allocator);
+    try probes.append(testing.allocator, full);
+    inline for (@import("zenit_reflection").fields(BoxStyle)) |f| {
+        if (@field(full, f.name) != null) {
+            var missing = full;
+            @field(missing, f.name) = null;
+            try probes.append(testing.allocator, missing);
+        }
+    }
+    inline for (.{
+        BoxStyle{ .width = .{ .px = 11 } },
+        BoxStyle{ .padding = .{ .left = 4 } },
+        BoxStyle{ .flex_shrink = 1 },
+        BoxStyle{ .z_index = 3 },
+        BoxStyle{ .background = types.Color.hex(0x123457) },
+        BoxStyle{ .translate_x = 1.5 },
+        BoxStyle{ .translate_y = 2.5 },
+        BoxStyle{ .border_color = types.Color.hex(0x000001) },
+        BoxStyle{ .shadow = .{ .blur = 15, .offset_y = 4 } },
+        BoxStyle{ .icon_color = types.Color.hex(0x111112) },
+    }) |delta| try probes.append(testing.allocator, full.merge(delta));
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    for (0..2000) |step| {
+        var subset: BoxDecl.Mask = 0;
+        var m = mask;
+        while (m != 0) : (m &= m - 1) {
+            if (r.boolean()) subset |= @as(BoxDecl.Mask, 1) << @intCast(@ctz(m));
+        }
+        if (step == 0) subset = mask;
+        if (step == 1) subset = 0;
+        for (probes.items) |*p| try testing.expectEqual(eqlFieldsReference(&d, p, subset), d.eqlFields(p, subset));
+    }
+    // fieldPtr
+    try testing.expect(d.fieldPtr(.margin) == null);
+    const px = d.fieldPtr(.translate_x).?;
+    try testing.expectEqual(d.get(.translate_x).?, px.*);
+    px.* = -4.5;
+    try testing.expectEqual(@as(f32, -4.5), d.get(.translate_x).?);
+    try testing.expectEqual(mask, d.mask);
+    var want = full;
+    want.translate_x = -4.5;
+    try testing.expect(d.eqlStyle(want));
+    var inl = try BoxDecl.encode(testing.allocator, .{ .translate_x = 1, .translate_y = 2 });
+    defer inl.deinit(testing.allocator);
+    inl.fieldPtr(.translate_y).?.* = 9;
+    try testing.expect(inl.eqlStyle(.{ .translate_x = 1, .translate_y = 9 }));
+    var dense = BoxDecl.fromBorrowed(&full);
+    try testing.expect(dense.fieldPtr(.translate_x) == null);
 }

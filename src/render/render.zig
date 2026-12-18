@@ -6,6 +6,14 @@ pub const tab_lens_field = @import("tab_lens_field.zig");
 /// Glass shader uniform ABI (backdrop_blur.zig), for backend contract direct use not hand-copied
 /// layout.
 pub const GlassUniforms = @import("backdrop_blur.zig").GlassUniforms;
+/// Production uniform layouts the renderers upload, for backend contracts that bind them
+/// directly (tools/windows_gpu_contract_abi.zig compares each contract's structs against these).
+pub const BlendUniforms = @import("blend_composite.zig").BlendUniforms;
+pub const ImageUniforms = @import("image_renderer.zig").Uniforms;
+pub const SdfUniforms = @import("sdf_renderer.zig").Uniforms;
+pub const PathUniforms = @import("path_renderer.zig").PathUniforms;
+pub const TextUniforms = @import("text_renderer.zig").Uniforms;
+pub const IconUniforms = @import("icon_renderer.zig").Uniforms;
 /// Per-frame glass cost counters (read and reset by the app renderer).
 pub const backdrop_blur = @import("backdrop_blur.zig");
 pub const corner_radii = @import("zenit_corner_radii");
@@ -28,6 +36,10 @@ pub const ShapedGlyph = text.ShapedGlyph;
 pub const GlyphAtlas = @import("glyph_atlas.zig").GlyphAtlas;
 const text_renderer = @import("text_renderer.zig");
 pub const TextRenderer = text_renderer.TextRenderer;
+/// Application-wide platform font smoothing default (see text_renderer.platform_font_smoothing).
+pub fn setPlatformFontSmoothing(on: bool) void {
+    text_renderer.platform_font_smoothing = on;
+}
 pub const Color = text_renderer.Color;
 
 // SDF renderer (primary, real SDF shadow/hollow stroke).
@@ -72,6 +84,10 @@ pub fn imageTextureBindsTotal() u64 {
     return image_renderer.image_texture_binds;
 }
 pub const TextureMemoryStats = image_renderer.TextureMemoryStats;
+/// Genie mesh cells drawn (cumulative, process-wide).
+pub fn genieMeshCells() u64 {
+    return image_renderer.image_mesh_cells;
+}
 pub const IconInstance = icon_renderer.IconInstance;
 
 // DisplayItem encoder (UI -> GPU unified encoder).

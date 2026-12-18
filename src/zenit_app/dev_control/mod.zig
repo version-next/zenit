@@ -4,13 +4,25 @@ const ui = @import("ui");
 const env = @import("zenit_environment");
 const transport = @import("session.zig");
 pub const snapshot = @import("snapshot.zig");
+pub const value_codec = @import("value_codec.zig");
 pub const enabled = @import("build_options").dev_preview;
 const A = std.mem.Allocator;
 const allocator = std.heap.page_allocator;
-/// A restored scroll offset that the first layout could not reach yet (content
-/// extent still growing). Retried on later layouts until met, superseded by a
-/// different offset (the user or app scrolled), or `scroll_retry_limit` layouts.
-const PendingScroll = struct { key: []const u8, x: f32, y: f32, last_x: f32, last_y: f32 };
+/// A restored scroll position the first layout could not reach yet: the container is not
+/// mounted yet (late content), its extent is still growing, or its list has not got the
+/// anchored row yet. Retried on the layouts that run anyway (it never asks for frames itself)
+/// until met, superseded (someone else scrolled it after our last attempt), or
+/// `scroll_retry_limit` layouts. Keys borrow the restored snapshot, which outlives the host.
+const PendingScroll = struct {
+    key: []const u8,
+    x: f32,
+    y: f32,
+    item_key: ?ui.widgets.virtual_list.ItemKey = null,
+    item_offset: f32 = 0,
+    /// Offset left by our last attempt (null: the container was not found yet).
+    last_x: ?f32 = null,
+    last_y: ?f32 = null,
+};
 const max_pending_scrolls = 8;
 const scroll_retry_limit = 120;
 const Host = struct {
@@ -51,8 +63,37 @@ const State = struct {
     callback_depth: u32 = 0,
     last_write: i96 = 0,
     ready: bool = false,
+    /// Distinguishes sessions: a kept signal outliving its session (a scope disposed after the
+    /// state was destroyed, or one created again at the same address) touches nothing of it.
+    serial: u64 = 0,
+    /// Live keepSignal bindings, and restored values waiting for the UI safe point (drain).
+    kept: std.ArrayList(*KeptSignal) = .empty,
+    kept_restores: std.ArrayList(KeptRestore) = .empty,
+    /// Keys whose restored value a keepSignal took this session (owned): taken once.
+    kept_claimed: std.StringHashMapUnmanaged(void) = .empty,
+    next_ticket: u64 = 0,
 };
 var state: ?*State = null;
+var session_serial: u64 = 0;
+/// Allocator of everything keepSignal owns (bindings, restored copies, claims). A variable so a
+/// test can run the registration against a failing allocator; one allocator for all of it, so
+/// whoever frees uses the one that allocated.
+var kept_allocator: A = allocator;
+
+/// One `keepSignal` binding. Owned by the scope that registered it (Scope.onCleanup): the
+/// cleanup unregisters and frees it in the scope's cleanup phase, before the scope destroys its
+/// signals, so no snapshot can encode a freed signal. Never touched by a session other than the
+/// one in `serial`.
+const KeptSignal = struct {
+    serial: u64,
+    ticket: u64,
+    key: []u8,
+    signal: *anyopaque,
+    encode: *const fn (*anyopaque, A) anyerror![]u8,
+    /// Decode `bytes` and, when the value fits, write it to the signal (UI safe point only).
+    apply: *const fn (*anyopaque, []const u8, A) void,
+};
+const KeptRestore = struct { ticket: u64, data: []u8 };
 /// Public for custom-loop hosts. No rendering/readback/surface API is imported here.
 pub fn active() bool {
     return enabled and state != null;
@@ -79,10 +120,134 @@ pub fn persist(key: []const u8, version: u32, ctx: *anyopaque, encode: snapshot.
 pub fn unpersist(key: []const u8) !void {
     if (!enabled) return;
     if (state) |s| {
+        // A keepSignal binding belongs to its scope: only that scope's cleanup removes it.
+        if (!s.registry.removableByKey(key)) return error.KeptSignalBinding;
         try s.registry.remove(key);
         markDirty();
     }
 }
+/// Bring `signal` back as it was across a dev-preview restart.
+/// Call in the setup of the scope that owns the signal, with a key that names this
+/// state for the whole app (window, page and field as the caller needs): a live duplicate is
+/// an error. The value restores once per session (a later registration of the same key starts
+/// from its default), at the next UI safe point (`drain`), never inside this call: the write
+/// runs effects, which may dispose this very scope. Values that no longer fit the type (see
+/// value_codec) leave the signal alone. Not settable by the `set_persist` file command.
+///
+/// v1 types: bool, integers, enums. Compiled away unless built with -Ddev-preview, and a no-op
+/// without a preview session.
+pub fn keepSignal(scope: *ui.Scope, key: []const u8, comptime T: type, signal: *ui.Signal(T)) !void {
+    if (comptime enabled) try keepSignalIn(scope, key, T, signal);
+}
+
+fn keepSignalIn(scope: *ui.Scope, key: []const u8, comptime T: type, signal: *ui.Signal(T)) !void {
+    comptime value_codec.assertSupported(T);
+    const s = state orelse return;
+    const a = kept_allocator;
+    const Fns = struct {
+        fn encode(raw: *anyopaque, arena: A) anyerror![]u8 {
+            const sig: *ui.Signal(T) = @ptrCast(@alignCast(raw));
+            return value_codec.encode(T, sig.peek(), arena);
+        }
+        fn apply(raw: *anyopaque, bytes: []const u8, scratch: A) void {
+            const sig: *ui.Signal(T) = @ptrCast(@alignCast(raw));
+            if (value_codec.decode(T, bytes, scratch)) |value| sig.set(value);
+        }
+        fn registryEncode(raw: *anyopaque, arena: A) anyerror![]u8 {
+            const kept: *KeptSignal = @ptrCast(@alignCast(raw));
+            return kept.encode(kept.signal, arena);
+        }
+        fn registryDecode(_: *anyopaque, _: ?u32, _: ?[]const u8) anyerror!void {}
+    };
+
+    // Prepare everything that can fail before anything is published. Once committed, ownership
+    // is the scope's cleanup's (or the failed-registration path below frees it): no errdefer may run then.
+    var committed = false;
+    const kept = try a.create(KeptSignal);
+    errdefer if (!committed) a.destroy(kept);
+    const owned_key = try a.dupe(u8, key);
+    errdefer if (!committed) a.free(owned_key);
+    const restored: ?[]const u8 = if (s.kept_claimed.contains(key)) null else blk: {
+        const r = s.restored orelse break :blk null;
+        for (r.value.application) |entry| if (std.mem.eql(u8, entry.key, key)) break :blk entry.data;
+        break :blk null;
+    };
+    const restore_copy: ?[]u8 = if (restored) |bytes| try a.dupe(u8, bytes) else null;
+    errdefer if (!committed) if (restore_copy) |bytes| a.free(bytes);
+    const claim_key: ?[]u8 = if (restore_copy != null) try a.dupe(u8, key) else null;
+    errdefer if (!committed) if (claim_key) |k| a.free(k);
+    try s.kept.ensureUnusedCapacity(a, 1);
+    try s.kept_restores.ensureUnusedCapacity(a, 1);
+    if (claim_key != null) try s.kept_claimed.ensureUnusedCapacity(a, 1);
+    kept.* = .{
+        .serial = s.serial,
+        .ticket = s.next_ticket + 1,
+        .key = owned_key,
+        .signal = signal,
+        .encode = Fns.encode,
+        .apply = Fns.apply,
+    };
+    // Duplicate live keys and registry memory fail here, with nothing published yet.
+    try s.registry.register(key, 0, kept, Fns.registryEncode, Fns.registryDecode, false);
+
+    // Commit: no failure from here to adoptResource.
+    s.next_ticket += 1;
+    s.kept.appendAssumeCapacity(kept);
+    if (restore_copy) |bytes| {
+        s.kept_restores.appendAssumeCapacity(.{ .ticket = kept.ticket, .data = bytes });
+        s.kept_claimed.putAssumeCapacity(claim_key.?, {});
+    }
+    markDirty();
+    committed = true;
+    // Last. A cleanup registered here runs before the scope destroys its signals; if it cannot
+    // be registered, nothing will ever run it, so undo the commit and free here.
+    scope.onCleanup(KeptSignal, kept, cleanupKept) catch |err| {
+        cleanupKept(kept);
+        return err;
+    };
+}
+
+/// Unregister (when its session is still the one alive) and free one binding.
+fn cleanupKept(kept: *KeptSignal) void {
+    defer {
+        kept_allocator.free(kept.key);
+        kept_allocator.destroy(kept);
+    }
+    const s = state orelse return;
+    if (s.serial != kept.serial) return;
+    s.registry.removeOwned(kept.key, kept);
+    for (s.kept.items, 0..) |k, i| if (k == kept) {
+        _ = s.kept.swapRemove(i);
+        break;
+    };
+    // A restore it never received goes, and so does its claim: a later binding may take it.
+    for (s.kept_restores.items, 0..) |r, i| if (r.ticket == kept.ticket) {
+        kept_allocator.free(r.data);
+        _ = s.kept_restores.swapRemove(i);
+        if (s.kept_claimed.fetchRemove(kept.key)) |entry| kept_allocator.free(entry.key);
+        break;
+    };
+    markDirty();
+}
+
+/// Write the restored values kept signals are waiting for (UI safe point). Each write may run
+/// effects that dispose scopes and with them other kept signals: the queue is re-read after
+/// every write, and a binding is found again by ticket, never held across one.
+fn applyKeptRestores(s: *State) void {
+    while (s.kept_restores.pop()) |restore| {
+        defer kept_allocator.free(restore.data);
+        const kept = for (s.kept.items) |k| {
+            if (k.ticket == restore.ticket) break k;
+        } else continue;
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        s.callback_depth += 1;
+        defer s.callback_depth -= 1;
+        kept.apply(kept.signal, restore.data, scratch.allocator());
+        if (state != s) return;
+    }
+}
+
 /// Optional application-model phase, before creating native windows. The runtime
 /// also calls this lazily. A launcher supplies the same environment in both cases.
 pub fn prepare(io: std.Io) !void {
@@ -130,6 +295,8 @@ fn ensure(io: std.Io) !?*State {
     }
     errdefer if (s.restored) |r| r.deinit();
     try s.session.start();
+    session_serial += 1;
+    s.serial = session_serial;
     state = s;
     ui.style_reload.observer = observeStyleGeneration;
     return s;
@@ -163,7 +330,7 @@ pub fn attach(app: anytype) !void {
             var scroll: std.ArrayList(snapshot.Scroll) = .empty;
             if (p.cx.root) |root| try captureScroll(root, a, &scroll);
             w.scroll = scroll.items;
-            if (p.cx.focused_node) |node| if (node.meta.ownership.meta.test_id) |id| {
+            if (p.cx.focused_node) |node| if (node.testId()) |id| {
                 w.focus = try a.dupe(u8, id);
             };
             if (@hasDecl(@TypeOf(p.win), "isFocused")) w.active = p.win.isFocused();
@@ -243,64 +410,128 @@ fn destroyState(s: *State) void {
     s.registry.deinit();
     if (s.restored) |r| r.deinit();
     s.hosts.deinit(allocator);
+    // Kept signals belong to their scopes; their cleanup sees the serial gone and only frees.
+    s.kept.deinit(kept_allocator);
+    for (s.kept_restores.items) |r| kept_allocator.free(r.data);
+    s.kept_restores.deinit(kept_allocator);
+    var claimed = s.kept_claimed.keyIterator();
+    while (claimed.next()) |k| kept_allocator.free(k.*);
+    s.kept_claimed.deinit(kept_allocator);
     allocator.destroy(s);
 }
 fn captureScroll(node: *ui.Node, a: A, list: *std.ArrayList(snapshot.Scroll)) !void {
     if (ui.widgets.scroll_area.persistView(node)) |view| if (view.key) |key| {
-        if (!view.anchor_required) try list.append(a, .{ .key = try a.dupe(u8, key), .x = view.x, .y = view.y });
+        if (!view.anchor_required) {
+            try list.append(a, .{ .key = try a.dupe(u8, key), .x = view.x, .y = view.y });
+        } else if (ui.widgets.virtual_list.persistAnchor(node)) |anchor| {
+            // A virtual list scrolls by rows: keep the first visible row's key and the offset
+            // into it, never a raw offset (heights are estimates until measured).
+            try list.append(a, .{
+                .key = try a.dupe(u8, key),
+                .x = view.x,
+                .y = view.y,
+                .item_key = try std.fmt.allocPrint(a, "{d}", .{anchor.item_key}),
+                .item_offset = anchor.item_offset,
+            });
+        }
     };
     for (node.children.items) |child| try captureScroll(child, a, list);
 }
 fn scrollMet(a: f32, b: f32) bool {
     return @abs(a - b) < 0.5;
 }
-fn restoreScroll(host: *Host, node: *ui.Node, saved: []const snapshot.Scroll) void {
-    if (ui.widgets.scroll_area.persistView(node)) |view| if (view.key) |key| {
-        for (saved) |v| if (std.mem.eql(u8, key, v.key)) {
-            // Virtual-list item anchors are reserved; never treat them as raw offsets.
-            if (v.item_key == null and !view.anchor_required) {
-                ui.widgets.scroll_area.restorePersistOffset(node, v.x, v.y);
-                // The first layout may not have the final content extent yet, so the
-                // offset can be clamped short. Keep the target and retry later.
-                if (ui.widgets.scroll_area.persistView(node)) |after| {
-                    if ((!scrollMet(after.x, v.x) or !scrollMet(after.y, v.y)) and host.pending_scroll_len < max_pending_scrolls) {
-                        host.pending_scroll[host.pending_scroll_len] = .{ .key = v.key, .x = v.x, .y = v.y, .last_x = after.x, .last_y = after.y };
-                        host.pending_scroll_len += 1;
-                        host.scroll_retry_layouts = 0;
-                    }
-                }
-            }
-            break;
-        };
-    };
-    for (node.children.items) |child| restoreScroll(host, child, saved);
-}
-fn retryPendingScroll(host: *Host, node: *ui.Node) void {
-    if (host.pending_scroll_len == 0) return;
-    if (ui.widgets.scroll_area.persistView(node)) |view| if (view.key) |key| {
-        var i: usize = 0;
-        while (i < host.pending_scroll_len) : (i += 1) {
-            const p = &host.pending_scroll[i];
-            if (!std.mem.eql(u8, key, p.key)) continue;
-            var done = false;
-            if (!scrollMet(view.x, p.last_x) or !scrollMet(view.y, p.last_y)) {
-                // Someone else moved it since our last attempt; their offset wins.
-                done = true;
-            } else {
-                ui.widgets.scroll_area.restorePersistOffset(node, p.x, p.y);
-                const after = ui.widgets.scroll_area.persistView(node) orelse view;
-                p.last_x = after.x;
-                p.last_y = after.y;
-                done = scrollMet(after.x, p.x) and scrollMet(after.y, p.y);
-            }
-            if (done) {
-                host.pending_scroll[i] = host.pending_scroll[host.pending_scroll_len - 1];
-                host.pending_scroll_len -= 1;
-            }
-            break;
+/// The one container a key names. Duplicate keys resolve to nothing (error), so two containers
+/// never consume the same saved position.
+fn resolveScroll(node: *ui.Node, key: []const u8, found: *?*ui.Node) error{AmbiguousScrollKey}!void {
+    if (ui.widgets.scroll_area.persistView(node)) |view| if (view.key) |id| {
+        if (std.mem.eql(u8, key, id)) {
+            if (found.* != null) return error.AmbiguousScrollKey;
+            found.* = node;
         }
     };
-    for (node.children.items) |child| retryPendingScroll(host, child);
+    for (node.children.items) |child| try resolveScroll(child, key, found);
+}
+const ApplyResult = enum { met, retry, drop };
+/// Apply one saved position to its resolved container. `retry`: not reached yet.
+fn applyScroll(node: *ui.Node, p: *PendingScroll) ApplyResult {
+    const view = ui.widgets.scroll_area.persistView(node) orelse return .drop;
+    if (p.item_key) |item_key| {
+        if (!view.anchor_required) return .drop;
+        const result = ui.widgets.virtual_list.restorePersistAnchor(node, .{ .item_key = item_key, .item_offset = p.item_offset });
+        // Where this attempt left it: a later difference means someone else scrolled it.
+        const after = ui.widgets.scroll_area.persistView(node) orelse return .drop;
+        p.last_x = after.x;
+        p.last_y = after.y;
+        return switch (result) {
+            .met => .met,
+            // Rows still loading, or the extent still growing: retry on later layouts.
+            .missing, .clamped => .retry,
+            .no_list => .drop,
+        };
+    }
+    if (view.anchor_required) return .drop;
+    // Already as far as the content allows: writing again would only repaint the same offset
+    // (and a retry that repaints drives frames by itself). Wait for the extent to grow.
+    const reach = ui.widgets.scroll_area.persistReachable(node, p.x, p.y) orelse return .drop;
+    if (p.last_x != null and scrollMet(reach[0], view.x) and scrollMet(reach[1], view.y)) {
+        p.last_x = view.x;
+        p.last_y = view.y;
+        return if (scrollMet(view.x, p.x) and scrollMet(view.y, p.y)) .met else .retry;
+    }
+    ui.widgets.scroll_area.restorePersistOffset(node, p.x, p.y);
+    const after = ui.widgets.scroll_area.persistView(node) orelse return .drop;
+    p.last_x = after.x;
+    p.last_y = after.y;
+    return if (scrollMet(after.x, p.x) and scrollMet(after.y, p.y)) .met else .retry;
+}
+fn queuePending(host: *Host, p: PendingScroll) void {
+    if (host.pending_scroll_len >= max_pending_scrolls) {
+        std.log.warn("dev_control: more than {d} scroll positions waiting; '{s}' not restored", .{ max_pending_scrolls, p.key });
+        return;
+    }
+    host.pending_scroll[host.pending_scroll_len] = p;
+    host.pending_scroll_len += 1;
+    host.scroll_retry_layouts = 0;
+}
+fn restoreScroll(host: *Host, root: *ui.Node, saved: []const snapshot.Scroll) void {
+    for (saved) |v| {
+        var p: PendingScroll = .{ .key = v.key, .x = v.x, .y = v.y };
+        if (v.item_key) |text| {
+            p.item_key = std.fmt.parseInt(ui.widgets.virtual_list.ItemKey, text, 10) catch continue;
+            p.item_offset = v.item_offset orelse 0;
+        }
+        var found: ?*ui.Node = null;
+        resolveScroll(root, v.key, &found) catch {
+            std.log.warn("dev_control: scroll key '{s}' names several containers; not restored", .{v.key});
+            continue;
+        };
+        const node = found orelse {
+            queuePending(host, p); // mounted later
+            continue;
+        };
+        if (applyScroll(node, &p) == .retry) queuePending(host, p);
+    }
+}
+fn retryPendingScroll(host: *Host, root: *ui.Node) void {
+    var i: usize = 0;
+    while (i < host.pending_scroll_len) {
+        const p = &host.pending_scroll[i];
+        var found: ?*ui.Node = null;
+        const done = blk: {
+            resolveScroll(root, p.key, &found) catch break :blk true;
+            const node = found orelse break :blk false;
+            if (p.last_x) |lx| if (ui.widgets.scroll_area.persistView(node)) |view| {
+                // Someone else moved it since our last attempt (offsets and list anchors alike);
+                // their position wins.
+                if (!scrollMet(view.x, lx) or !scrollMet(view.y, p.last_y.?)) break :blk true;
+            };
+            break :blk applyScroll(node, p) != .retry;
+        };
+        if (done) {
+            host.pending_scroll[i] = host.pending_scroll[host.pending_scroll_len - 1];
+            host.pending_scroll_len -= 1;
+        } else i += 1;
+    }
 }
 // Resolve first, mutate once: duplicate keys and anchor-managed containers fail.
 fn findScroll(node: *ui.Node, key: []const u8, found: *?*ui.Node) !void {
@@ -357,7 +588,7 @@ fn focusVisible(cx: *ui.Cx, node: *ui.Node, width: f32, height: f32) bool {
     var bottom = @min(height, bounds.y + bounds.h);
     var ancestor: ?*ui.Node = node;
     while (ancestor) |current| : (ancestor = current.parent) {
-        if (current != node and current.style.overflow_hidden) {
+        if (current != node and current.style.clipsOverflow()) {
             const r = current.rectFromWorldOrFallback();
             const clip = current.worldTransform().transformRect(.{ .x = 0, .y = 0, .w = r.w, .h = r.h });
             left = @max(left, clip.x);
@@ -376,7 +607,7 @@ fn focusVisible(cx: *ui.Cx, node: *ui.Node, width: f32, height: f32) bool {
 }
 fn findFocus(cx: *ui.Cx, node: *ui.Node, id: []const u8, width: f32, height: f32) ?*ui.Node {
     if (node.isPaintSkipped() or !node.isDisplayedInTree()) return null;
-    if (node.meta.ownership.meta.test_id) |key| if (std.mem.eql(u8, id, key) and node.behavior.interaction.focusable and focusVisible(cx, node, width, height)) return node;
+    if (node.testId()) |key| if (std.mem.eql(u8, id, key) and node.behavior.interaction.focusable and focusVisible(cx, node, width, height)) return node;
     for (node.children.items) |child| if (findFocus(cx, child, id, width, height)) |found| return found;
     return null;
 }
@@ -420,8 +651,9 @@ pub fn afterLayout(app: anytype) void {
         if (h.scroll_retry_layouts > scroll_retry_limit) {
             h.pending_scroll_len = 0;
         } else if (cx.root) |root| {
+            // Rides on layouts that run anyway: a restore that moves something requests its own
+            // frame, so waiting for late content costs the idle Cx nothing.
             retryPendingScroll(h, root);
-            cx.needs_redraw = true;
         }
         break;
     };
@@ -716,7 +948,7 @@ fn queryTemplate(s: *State, a: A, text: []const u8) ![]const u8 {
 }
 
 fn findTemplateOccurrence(node: *ui.Node, id: []const u8, which: usize, count: *usize, found: *?*ui.Node) void {
-    if (node.meta.ownership.meta.test_id) |value| if (std.mem.eql(u8, value, id)) {
+    if (node.testId()) |value| if (std.mem.eql(u8, value, id)) {
         if (count.* == which) found.* = node;
         count.* += 1;
     };
@@ -724,7 +956,7 @@ fn findTemplateOccurrence(node: *ui.Node, id: []const u8, which: usize, count: *
 }
 
 fn findStyleNode(node: *ui.Node, test_id: []const u8, found: *?*ui.Node) !void {
-    if (node.meta.ownership.meta.test_id) |id| if (std.mem.eql(u8, id, test_id)) {
+    if (node.testId()) |id| if (std.mem.eql(u8, id, test_id)) {
         if (found.* != null) return error.AmbiguousTestId;
         found.* = node;
     };
@@ -781,15 +1013,28 @@ fn writeSnapshot(s: *State, a: A) ![]const u8 {
     const windows = try a.alloc(snapshot.Window, s.hosts.items.len);
     for (s.hosts.items, windows) |h, *w| {
         w.* = try h.capture(h.ptr, a, h.key);
-        // A restore still waiting for its content extent must not be persisted as
-        // the clamped interim offset, or the next handoff would lose the target.
+        // A restore still waiting (content extent, rows, or the container itself not mounted
+        // yet) is persisted as its target, not as the clamped interim offset or not at all:
+        // otherwise the next handoff loses it.
         if (h.pending_scroll_len > 0) {
-            const scroll = try a.dupe(snapshot.Scroll, w.scroll);
-            for (h.pending_scroll[0..h.pending_scroll_len]) |p| for (scroll) |*sc| if (std.mem.eql(u8, sc.key, p.key)) {
-                sc.x = p.x;
-                sc.y = p.y;
-            };
-            w.scroll = scroll;
+            var scroll: std.ArrayList(snapshot.Scroll) = .empty;
+            try scroll.appendSlice(a, w.scroll);
+            for (h.pending_scroll[0..h.pending_scroll_len]) |p| {
+                const target: snapshot.Scroll = .{
+                    .key = p.key,
+                    .x = p.x,
+                    .y = p.y,
+                    .item_key = if (p.item_key) |k| try std.fmt.allocPrint(a, "{d}", .{k}) else null,
+                    .item_offset = if (p.item_key != null) p.item_offset else null,
+                };
+                var replaced = false;
+                for (scroll.items) |*sc| if (std.mem.eql(u8, sc.key, p.key)) {
+                    sc.* = target;
+                    replaced = true;
+                };
+                if (!replaced) try scroll.append(a, target);
+            }
+            w.scroll = scroll.items;
         }
     }
     const application = try s.registry.capture(a);
@@ -833,6 +1078,7 @@ pub fn drain() void {
         s.draining = false;
         if (s.ever_attached and s.hosts.items.len == 0 and s.callback_depth == 0) destroyState(s);
     }
+    applyKeptRestores(s);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -944,7 +1190,7 @@ test "preview multi-window restore barrier, overlay focus isolation, snapshot ha
     const input = try ui.box(cx1, .{}, .{});
     try cx1.root.?.appendChild(cx1.allocator, input);
     input.setFocusable(true);
-    input.meta.ownership.meta.test_id = "input";
+    input.setTestId("input");
     input.setLayoutRect(.{ .x = 0, .y = 0, .w = 20, .h = 20 });
     cx1.setFocus(input);
     cx1.root.?.setLayoutRect(.{ .x = 0, .y = 0, .w = 100, .h = 100 });
@@ -958,7 +1204,7 @@ test "preview multi-window restore barrier, overlay focus isolation, snapshot ha
     cx1.root.?.style.translate_x = 200;
     try std.testing.expect(findFocus(cx1, cx1.root.?, "input", 100, 100) == null);
     cx1.root.?.style.translate_x = 0;
-    cx1.root.?.style.overflow_hidden = true;
+    cx1.root.?.style.overflow = .hidden;
     cx1.root.?.setLayoutRect(.{ .x = 0, .y = 0, .w = 50, .h = 50 });
     input.setLayoutRect(.{ .x = 60, .y = 0, .w = 20, .h = 20 });
     try std.testing.expect(findFocus(cx1, cx1.root.?, "input", 100, 100) == null);
@@ -1151,7 +1397,7 @@ test "first layout restores scroll and focus; dev commands mutate only at UI saf
     try scroll.content.appendChild(cx.allocator, content);
     const input = try ui.box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 } }, .{});
     input.setFocusable(true);
-    input.meta.ownership.meta.test_id = "focus-target";
+    input.setTestId("focus-target");
     try cx.root.?.appendChild(cx.allocator, input);
     var host: TestHost = .{ .config = .{ .io = std.testing.io, .window = .{ .persist_key = "main" } }, .cx = cx };
     const bytes = try snapshot.encode(std.testing.allocator, .{ .revision = "old", .generation = "0", .windows = &.{.{ .key = "main", .scroll = &.{.{ .key = "list", .y = 120 }}, .focus = "focus-target" }} });
@@ -1211,6 +1457,7 @@ test "first layout restores scroll and focus; dev commands mutate only at UI saf
 test "scroll restore waits for late content extent, persists the target, and yields to user scrolling" {
     // SKIP-REASON: dev-control runs only in -Ddev-preview=true builds (test-dev-control step).
     if (!enabled) return error.SkipZigTest;
+    markDevPreviewCase("C7");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -1259,6 +1506,12 @@ test "scroll restore waits for late content extent, persists the target, and yie
         };
         try std.testing.expect(seen);
     }
+    // Content unchanged: the waiting restores cost no frames (nothing reachable changed).
+    _ = cx.render();
+    cx.needs_redraw = false;
+    afterLayout(&host);
+    try std.testing.expect(!cx.needs_redraw);
+    try std.testing.expectEqual(@as(u8, 2), s.hosts.items[0].pending_scroll_len);
     // The user scrolls "user" themselves before its content grows.
     ui.widgets.scroll_area.restorePersistOffset(user.container, 5, 5);
     // Content arrives; the next layouts reach the "late" target, and "user" keeps the user's offset.
@@ -1275,6 +1528,390 @@ test "scroll restore waits for late content extent, persists the target, and yie
     try std.testing.expect(ui.widgets.scroll_area.persistView(user.container).?.y < 120);
     try std.testing.expectEqual(@as(u8, 0), s.hosts.items[0].pending_scroll_len);
     detach(&host);
+}
+
+test "scroll restore resolves one container per key: duplicates are skipped, late mounts and list anchors come back" {
+    // SKIP-REASON: dev-control runs only in -Ddev-preview=true builds (test-dev-control step).
+    if (!enabled) return error.SkipZigTest;
+    markDevPreviewCase("C5");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const s = try testState(path);
+    defer if (state != null) destroyState(s);
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 600);
+    const scope = try ui.Scope.init(std.testing.allocator, null, cx.owner);
+    cx.root_scope = scope;
+    cx.root = try ui.box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 600 }, .direction = .column }, .{});
+    const tall = struct {
+        fn mount(sc: *ui.Scope, c: *ui.Cx, key: []const u8) !*ui.Node {
+            const area = try ui.widgets.ScrollArea(.{ .width = 100, .height = 80, .persist_key = key }).mount(sc, c);
+            try area.content.appendChild(c.allocator, try ui.box(c, .{ .width = .{ .px = 100 }, .height = .{ .px = 500 }, .flex_shrink = 0 }, .{}));
+            return area.container;
+        }
+    };
+    // Two containers claim "dup": neither may take the saved position.
+    const dup_a = try tall.mount(scope, cx, "dup");
+    const dup_b = try tall.mount(scope, cx, "dup");
+    try cx.root.?.appendChild(cx.allocator, dup_a);
+    try cx.root.?.appendChild(cx.allocator, dup_b);
+    // A virtual list keyed by data.
+    const Keys = struct {
+        fn key(index: usize, _: ?*anyopaque) ui.widgets.virtual_list.ItemKey {
+            return 500 + index;
+        }
+    };
+    const list = try ui.widgets.VirtualList(.{ .item_count = 100, .item_height = 20, .width = 200, .height = 100, .item_key_fn = Keys.key }).mount(scope, cx, struct {
+        fn render(_: *ui.Node, _: usize, _: *ui.Cx) void {}
+    }.render);
+    list.container.setTestId("rows");
+    try cx.root.?.appendChild(cx.allocator, list.container);
+
+    var host: TestHost = .{ .config = .{ .io = std.testing.io, .window = .{ .persist_key = "main" } }, .cx = cx };
+    const bytes = try snapshot.encode(std.testing.allocator, .{ .revision = "old", .generation = "0", .windows = &.{.{ .key = "main", .scroll = &.{
+        .{ .key = "dup", .y = 120 },
+        .{ .key = "late", .y = 90 },
+        .{ .key = "rows", .item_key = "530", .item_offset = 4 },
+    } }} });
+    defer std.testing.allocator.free(bytes);
+    s.restored = try snapshot.decode(allocator, bytes);
+    try attach(&host);
+    _ = cx.render();
+    afterLayout(&host);
+    try std.testing.expectEqual(@as(f32, 0), ui.widgets.scroll_area.persistView(dup_a).?.y);
+    try std.testing.expectEqual(@as(f32, 0), ui.widgets.scroll_area.persistView(dup_b).?.y);
+    // Row 530 is index 30: 30 * 20 + 4.
+    try std.testing.expectApproxEqAbs(@as(f32, 604), list.state.scroll_state.scroll_y, 0.5);
+    // "late" is not mounted yet: it waits, without asking for frames of its own.
+    try std.testing.expectEqual(@as(u8, 1), s.hosts.items[0].pending_scroll_len);
+    _ = cx.render();
+    cx.needs_redraw = false;
+    afterLayout(&host);
+    try std.testing.expect(!cx.needs_redraw);
+    try std.testing.expectEqual(@as(u8, 1), s.hosts.items[0].pending_scroll_len);
+    // It mounts; the next layout restores it.
+    const late = try tall.mount(scope, cx, "late");
+    try cx.root.?.appendChild(cx.allocator, late);
+    _ = cx.render();
+    afterLayout(&host);
+    try std.testing.expectEqual(@as(f32, 90), ui.widgets.scroll_area.persistView(late).?.y);
+    try std.testing.expectEqual(@as(u8, 0), s.hosts.items[0].pending_scroll_len);
+    detach(&host);
+}
+
+test "a list anchor waiting for its row yields to the user who scrolled meanwhile" {
+    // SKIP-REASON: dev-control runs only in -Ddev-preview=true builds (test-dev-control step).
+    if (!enabled) return error.SkipZigTest;
+    markDevPreviewCase("C8");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const s = try testState(path);
+    defer if (state != null) destroyState(s);
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 300);
+    const scope = try ui.Scope.init(std.testing.allocator, null, cx.owner);
+    cx.root_scope = scope;
+    cx.root = try ui.box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    const Keys = struct {
+        fn key(index: usize, _: ?*anyopaque) ui.widgets.virtual_list.ItemKey {
+            return 500 + index;
+        }
+    };
+    // Rows still loading: 100 now, the anchored row (index 150) arrives later.
+    const count = try scope.createSignal(usize, 100);
+    const list = try ui.widgets.VirtualList(.{ .item_count = count, .item_height = 20, .width = 200, .height = 100, .item_key_fn = Keys.key }).mount(scope, cx, struct {
+        fn render(_: *ui.Node, _: usize, _: *ui.Cx) void {}
+    }.render);
+    list.container.setTestId("rows");
+    try cx.root.?.appendChild(cx.allocator, list.container);
+    var host: TestHost = .{ .config = .{ .io = std.testing.io, .window = .{ .persist_key = "main" } }, .cx = cx };
+    const bytes = try snapshot.encode(std.testing.allocator, .{ .revision = "old", .generation = "0", .windows = &.{.{ .key = "main", .scroll = &.{
+        .{ .key = "rows", .item_key = "650", .item_offset = 0 },
+    } }} });
+    defer std.testing.allocator.free(bytes);
+    s.restored = try snapshot.decode(allocator, bytes);
+    try attach(&host);
+    _ = cx.render();
+    afterLayout(&host);
+    try std.testing.expectEqual(@as(u8, 1), s.hosts.items[0].pending_scroll_len);
+    // The user scrolls the list before the row arrives.
+    ui.widgets.scroll_area.setScrollY(list.state.scroll_state, list.state.content_node, 300);
+    const user_y = list.state.scroll_state.scroll_y;
+    count.set(200);
+    _ = cx.render();
+    afterLayout(&host);
+    _ = cx.render();
+    afterLayout(&host);
+    // Their position stands; the stale anchor is dropped.
+    try std.testing.expectApproxEqAbs(user_y, list.state.scroll_state.scroll_y, 0.5);
+    try std.testing.expectEqual(@as(u8, 0), s.hosts.items[0].pending_scroll_len);
+    detach(&host);
+}
+
+test "a snapshot taken while a container is not mounted yet keeps its target" {
+    // SKIP-REASON: dev-control runs only in -Ddev-preview=true builds (test-dev-control step).
+    if (!enabled) return error.SkipZigTest;
+    markDevPreviewCase("C6");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const s = try testState(path);
+    defer if (state != null) destroyState(s);
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 200);
+    const scope = try ui.Scope.init(std.testing.allocator, null, cx.owner);
+    cx.root_scope = scope;
+    cx.root = try ui.box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 200 } }, .{});
+    var host: TestHost = .{ .config = .{ .io = std.testing.io, .window = .{ .persist_key = "main" } }, .cx = cx };
+    const bytes = try snapshot.encode(std.testing.allocator, .{ .revision = "old", .generation = "0", .windows = &.{.{ .key = "main", .scroll = &.{
+        .{ .key = "later", .y = 77 },
+        .{ .key = "rows", .item_key = "12", .item_offset = 3 },
+    } }} });
+    defer std.testing.allocator.free(bytes);
+    s.restored = try snapshot.decode(allocator, bytes);
+    try attach(&host);
+    _ = cx.render();
+    afterLayout(&host);
+    try std.testing.expectEqual(@as(u8, 2), s.hosts.items[0].pending_scroll_len);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const latest = try writeSnapshot(s, arena.allocator());
+    const pointer = try std.json.parseFromSliceLeaky(struct { path: []const u8, hash: []const u8 }, arena.allocator(), latest, .{});
+    const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, pointer.path, arena.allocator(), .limited(1 << 20));
+    const parsed = try snapshot.decode(arena.allocator(), written);
+    var later = false;
+    var rows = false;
+    for (parsed.value.windows[0].scroll) |sc| {
+        if (std.mem.eql(u8, sc.key, "later")) {
+            later = true;
+            try std.testing.expectEqual(@as(f32, 77), sc.y);
+        }
+        if (std.mem.eql(u8, sc.key, "rows")) {
+            rows = true;
+            try std.testing.expectEqualStrings("12", sc.item_key.?);
+            try std.testing.expectEqual(@as(f32, 3), sc.item_offset.?);
+        }
+    }
+    try std.testing.expect(later and rows);
+    detach(&host);
+}
+
+test "keepSignal is a no-op without a preview session (and compiled away without dev-preview)" {
+    // Runs in both builds: with -Ddev-preview=false the call compiles to nothing; with it on
+    // but no session (no ZENIT_DEV_SESSION_DIR), it registers nothing and writes nothing.
+    if (enabled and state != null) return error.SkipZigTest; // SKIP-REASON: a live preview session makes keepSignal register state
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const scope = try ui.Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+    const flag = try scope.createSignal(bool, false);
+    try keepSignal(scope, "flag", bool, flag);
+    drain();
+    try std.testing.expect(!flag.peek());
+}
+
+/// Marker scripts/check_dev_preview_cases.sh looks for: proof a required case actually ran
+/// (a test filter that matches nothing still reports the always-on unnamed tests as passing).
+fn markDevPreviewCase(comptime id: []const u8) void {
+    std.debug.print("[dev-preview-case] " ++ id ++ " ran\n", .{});
+}
+
+fn keepTestState(path: []const u8, entries: []const snapshot.Entry) !*State {
+    const s = try testState(path);
+    errdefer destroyState(s);
+    const bytes = try snapshot.encode(std.testing.allocator, .{ .revision = "old", .generation = "0", .application = entries });
+    defer std.testing.allocator.free(bytes);
+    s.restored = try snapshot.decode(allocator, bytes);
+    return s;
+}
+
+test "keepSignal restores at the UI safe point, once per session, and leaves values that no longer fit alone" {
+    // SKIP-REASON: dev-control runs only in -Ddev-preview=true builds (test-dev-control step).
+    if (!enabled) return error.SkipZigTest;
+    markDevPreviewCase("C1");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const s = try keepTestState(path, &.{
+        .{ .key = "settings.tab", .schema_version = 0, .data = "\"advanced\"" },
+        .{ .key = "counter", .schema_version = 0, .data = "300" },
+        .{ .key = "dark", .schema_version = 0, .data = "true" },
+    });
+    defer if (state != null) destroyState(s);
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const Tab = enum { general, appearance, advanced };
+    const scope = try ui.Scope.init(std.testing.allocator, null, cx.owner);
+    var scope_alive = true;
+    defer if (scope_alive) scope.dispose();
+    const tab = try scope.createSignal(Tab, .general);
+    const counter = try scope.createSignal(u8, 5);
+    const dark = try scope.createSignal(bool, false);
+    try keepSignal(scope, "settings.tab", Tab, tab);
+    try keepSignal(scope, "counter", u8, counter);
+    try keepSignal(scope, "dark", bool, dark);
+    // Nothing is written inside the registering calls.
+    try std.testing.expectEqual(Tab.general, tab.peek());
+    try std.testing.expect(!dark.peek());
+    drain();
+    try std.testing.expectEqual(Tab.advanced, tab.peek());
+    try std.testing.expect(dark.peek());
+    // 300 does not fit a u8 any more: the program's value stays.
+    try std.testing.expectEqual(@as(u8, 5), counter.peek());
+    // A live duplicate is an error; the file command cannot write a kept signal.
+    try std.testing.expectError(error.DuplicatePersistKey, keepSignal(scope, "dark", bool, dark));
+    try std.testing.expectError(error.PersistNotSettable, s.registry.apply(.{ .key = "settings.tab", .schema_version = 0, .data = "\"general\"" }));
+    // The next snapshot carries the current values.
+    tab.set(.appearance);
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const entries = try s.registry.capture(arena.allocator());
+        var seen = false;
+        for (entries) |e| if (std.mem.eql(u8, e.key, "settings.tab")) {
+            seen = true;
+            try std.testing.expectEqualStrings("\"appearance\"", e.data);
+        };
+        try std.testing.expect(seen);
+    }
+    // unpersist cannot remove a kept binding out from under its scope.
+    try std.testing.expectError(error.KeptSignalBinding, unpersist("dark"));
+    // Disposing the scope unregisters; the same key registered again starts from its default
+    // (its restore was taken this session).
+    scope.dispose();
+    scope_alive = false;
+    try std.testing.expectEqual(@as(usize, 0), s.kept.items.len);
+    const again = try ui.Scope.init(std.testing.allocator, null, cx.owner);
+    defer again.dispose();
+    const tab2 = try again.createSignal(Tab, .general);
+    try keepSignal(again, "settings.tab", Tab, tab2);
+    drain();
+    try std.testing.expectEqual(Tab.general, tab2.peek());
+}
+
+test "keepSignal: a restore whose effects dispose another kept signal's scope skips that one safely" {
+    // SKIP-REASON: dev-control runs only in -Ddev-preview=true builds (test-dev-control step).
+    if (!enabled) return error.SkipZigTest;
+    markDevPreviewCase("C2");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const s = try keepTestState(path, &.{
+        .{ .key = "a", .schema_version = 0, .data = "true" },
+        .{ .key = "b", .schema_version = 0, .data = "true" },
+    });
+    defer if (state != null) destroyState(s);
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const outer = try ui.Scope.init(std.testing.allocator, null, cx.owner);
+    defer outer.dispose();
+    const Closer = struct {
+        a: *ui.Signal(bool),
+        inner: ?*ui.Scope,
+        fn run(self: *@This()) void {
+            if (!self.a.get()) return;
+            if (self.inner) |inner| {
+                self.inner = null;
+                inner.dispose();
+            }
+        }
+    };
+    const inner = try ui.Scope.init(std.testing.allocator, null, cx.owner);
+    var closer: Closer = .{ .a = try outer.createSignal(bool, false), .inner = inner };
+    defer if (closer.inner) |still| still.dispose();
+    const b = try inner.createSignal(bool, false);
+    // b first in the queue order is irrelevant: whichever order, the survivor is found by ticket.
+    try keepSignal(inner, "b", bool, b);
+    try keepSignal(outer, "a", bool, closer.a);
+    try outer.createEffect(&closer, Closer.run);
+    drain();
+    try std.testing.expect(closer.a.peek());
+    try std.testing.expect(closer.inner == null);
+    try std.testing.expectEqual(@as(usize, 1), s.kept.items.len);
+    try std.testing.expectEqual(@as(usize, 0), s.kept_restores.items.len);
+}
+
+test "keepSignal: a scope disposed after its session ended only frees" {
+    // SKIP-REASON: dev-control runs only in -Ddev-preview=true builds (test-dev-control step).
+    if (!enabled) return error.SkipZigTest;
+    markDevPreviewCase("C3");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const s = try keepTestState(path, &.{});
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const scope = try ui.Scope.init(std.testing.allocator, null, cx.owner);
+    const flag = try scope.createSignal(bool, false);
+    try keepSignal(scope, "flag", bool, flag);
+    destroyState(s);
+    scope.dispose();
+}
+
+fn resetKeptForTest(s: *State, a: A) void {
+    var claimed = s.kept_claimed.keyIterator();
+    while (claimed.next()) |k| a.free(k.*);
+    s.kept_claimed.deinit(a);
+    s.kept_claimed = .empty;
+    s.kept.deinit(a);
+    s.kept = .empty;
+    for (s.kept_restores.items) |r| a.free(r.data);
+    s.kept_restores.deinit(a);
+    s.kept_restores = .empty;
+}
+
+fn keepSignalUnderAllocator(a: A, s: *State) !void {
+    const saved = kept_allocator;
+    kept_allocator = a;
+    defer kept_allocator = saved;
+    // Registry.register allocates too (its key copy and binding slot): fail those as well.
+    const saved_registry = s.registry;
+    s.registry = .{ .allocator = a };
+    defer {
+        s.registry.deinit();
+        s.registry = saved_registry;
+    }
+    // Runs last: the claim a successful attempt keeps for the session would hide the restore
+    // path from the next attempt, and would read as a leak.
+    defer resetKeptForTest(s, a);
+    const cx = try ui.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const scope = try ui.Scope.init(a, null, cx.owner);
+    defer scope.dispose();
+    const flag = try scope.createSignal(bool, false);
+    keepSignal(scope, "flag", bool, flag) catch |err| {
+        // Rolled back: nothing published.
+        try std.testing.expectEqual(@as(usize, 0), s.kept.items.len);
+        try std.testing.expectEqual(@as(usize, 0), s.kept_restores.items.len);
+        try std.testing.expectEqual(@as(u32, 0), s.kept_claimed.count());
+        return err;
+    };
+    drain();
+    try std.testing.expect(flag.peek());
+}
+
+test "keepSignal registration rolls back at every allocation failure" {
+    // SKIP-REASON: dev-control runs only in -Ddev-preview=true builds (test-dev-control step).
+    if (!enabled) return error.SkipZigTest;
+    markDevPreviewCase("C4");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const s = try keepTestState(path, &.{.{ .key = "flag", .schema_version = 0, .data = "true" }});
+    defer if (state != null) destroyState(s);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, keepSignalUnderAllocator, .{s});
 }
 
 test "dev navigation file command can close the last host during decode" {
@@ -1315,6 +1952,13 @@ test "non-preview safe point is erased and cannot initialize control state" {
     try std.testing.expect(std.meta.stringToEnum(@import("channel.zig").Command, "set_scroll") == null);
 }
 
+/// Edits a token-file fixture in place; fails when `needle` is not there exactly once, so a
+/// token value change cannot turn the edit into a silent no-op.
+fn replaceTokenOnce(a: A, source: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {
+    if (std.mem.count(u8, source, needle) != 1) return error.TokenFixtureDrift;
+    return std.mem.replaceOwned(u8, a, source, needle, replacement);
+}
+
 test "preview LP2 file transaction publishes both modes and new windows inherit it" {
     // SKIP-REASON: dev-control runs only in -Ddev-preview=true builds (test-dev-control step).
     if (!enabled) return error.SkipZigTest;
@@ -1331,7 +1975,7 @@ test "preview LP2 file transaction publishes both modes and new windows inherit 
     defer a.free(relative);
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/tokens/default.json", a, .limited(8 * 1024 * 1024));
     defer a.free(source);
-    const edited = try std.mem.replaceOwned(u8, a, source, "\"panel\": 8", "\"panel\": 11");
+    const edited = try replaceTokenOnce(a, source, "\"panel\": 10", "\"panel\": 11");
     defer a.free(edited);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "theme.json", .data = edited });
     const s = try testState(root_path);
@@ -1410,7 +2054,7 @@ test "preview LP2 file transaction publishes both modes and new windows inherit 
     drain();
     const defaults = (try s.session.channel.poll(&response)).?;
     try std.testing.expect(std.mem.indexOf(u8, defaults, "\"result\":\"applied\"") != null);
-    try std.testing.expectEqual(@as(f32, 8), cx1.tokens.tokens.radius.panel);
+    try std.testing.expectEqual(ui.theme.light.tokens.radius.panel, cx1.tokens.tokens.radius.panel);
     try std.testing.expectEqual(retained + 1, ui.theme_reload.retainedVersionCount());
     const status = try health(s, a);
     defer a.free(status);
@@ -1465,7 +2109,7 @@ test "preview LP2 borrowed token versions survive collect until session teardown
     original.commit();
     const borrowed = ui.theme_reload.latestMode("dark").?;
     const old_radius = borrowed.tokens.radius.panel;
-    const edited = try std.mem.replaceOwned(u8, a, source, "\"panel\": 8", "\"panel\": 11");
+    const edited = try replaceTokenOnce(a, source, "\"panel\": 10", "\"panel\": 11");
     defer a.free(edited);
     const next = try ui.theme_reload.prepare(a, edited);
     defer if (!next.committed) next.deinit();

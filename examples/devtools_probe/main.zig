@@ -35,7 +35,7 @@ fn mountDevtools(cx: *ui.Cx, scope: *ui.Scope) anyerror!*ui.Node {
 }
 
 fn findByTestId(node: *ui.Node, test_id: []const u8) ?*ui.Node {
-    if (node.meta.ownership.meta.test_id) |tid| {
+    if (node.testId()) |tid| {
         if (std.mem.eql(u8, tid, test_id)) return node;
     }
     for (node.children.items) |child| {

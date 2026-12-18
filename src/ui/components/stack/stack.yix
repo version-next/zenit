@@ -1,6 +1,6 @@
 //! VStack / HStack / Spacer views. Children passed via ui.view.with(W.VStack(...), .{ ... }) or Yix
 //! tag children.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const S = @import("styles.yss");
 
 /// Vertical stack: <W.VStack gap={8}>…</W.VStack>

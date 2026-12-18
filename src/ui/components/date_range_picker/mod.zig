@@ -7,7 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.date_range_picker);
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const control_shell = @import("../control_shell/mod.zig");
 const Cx = core.Cx;
 const Node = core.Node;
@@ -18,22 +18,22 @@ const Padding = core.Padding;
 const theme = core.theme;
 const Event = core.Event;
 const EventResult = core.EventResult;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Model = reactive.Model;
 const Source = reactive.Source;
 const Handler = core.Handler;
-const hooks = @import("../../hooks.zig");
+const hooks = @import("core").internal.hooks;
 const popover_mod = @import("../popover/mod.zig");
 const Popover = popover_mod.Popover;
 const Button = @import("../button/mod.zig").Button;
 const calendar_mod = @import("../calendar/mod.zig");
 const SimpleDate = calendar_mod.SimpleDate;
-const svg_assets = @import("../../svg_assets.zig");
+const svg_assets = @import("icons").assets;
 const styles = @import("styles.zig");
 /// Trigger look is shared with DatePicker (one definition).
 const trigger_styles = @import("../date_picker/styles.zig");
-const view = @import("../../view.zig");
+const view = @import("core").internal.view;
 
 /// closed interval [start, end], start <= end
 pub const DateRange = struct {
@@ -287,6 +287,10 @@ pub const DateRangePickerResult = struct {
     value: ?*Signal(?DateRange),
     /// toggle signal (null when `ui.split`)
     open: ?*Signal(bool),
+    pub const public_parts = .{
+        .wrapper = core.PartAccess{ .test_id = true, .style = true },
+    };
+
     /// `ui.view` integration (see src/ui/view_parts.zig).
     pub fn viewParts(self: DateRangePickerResult) core.ViewParts {
         return .{ .root = self.wrapper };
@@ -338,11 +342,11 @@ pub const DateRangePickerBuilder = struct {
         const my_scope = pop_result.scope;
         const value = try reactive.resolveModel(?DateRange, my_scope, p.value);
         const initial_value = value.readAs(false);
-        pop_result.wrapper.meta.ownership.meta.component_name = "DateRangePicker";
+        pop_result.wrapper.component_name = "DateRangePicker";
         // wrapper is layout-only: semantics on trigger (combobox). old value role=.textbox
         // added phantom 'textbox' containing combobox in AX tree.
         pop_result.wrapper.behavior.interaction.a11y = .{ .disabled = disabled0 };
-        if (p.test_id) |tid| pop_result.wrapper.meta.ownership.meta.test_id = tid;
+        if (p.test_id) |tid| pop_result.wrapper.setTestId(tid);
 
         pop_result.content.setBackgroundRaw(Color.TRANSPARENT);
         pop_result.content.style.border = .{};
@@ -365,7 +369,7 @@ pub const DateRangePickerBuilder = struct {
         var shell: core.ViewParts = undefined;
         // The trigger is a ControlShell (structure, slots, cursor, disabled); the shared picker
         // look stacks on it as an overlay following trigger_look.
-        try view.mount(my_scope, cx, pop_result.trigger, view.attrs(.{ .style = view.styleBy(trigger_look, trigger_styles.triggerFrame) }, view.with(control_shell.ControlShell(.{
+        try view.mountScoped(my_scope, cx, pop_result.trigger, view.attrs(.{ .style = view.styleBy(trigger_look, trigger_styles.triggerFrame) }, view.with(control_shell.ControlShell(.{
             .variant = .field,
             .size = p.size,
             .disabled = p.disabled,
@@ -375,7 +379,7 @@ pub const DateRangePickerBuilder = struct {
             .content_style = core.BoxStyle{
                 .width = .{ .grow = .{ .min = 0 } },
                 .flex_shrink = 1,
-                .overflow_hidden = true,
+                .overflow = .hidden,
                 .gap = cm.gap,
                 .min_width = 0,
             },
@@ -423,7 +427,7 @@ pub const DateRangePickerBuilder = struct {
         var left_month: MonthSectionRefs = .{};
         var right_month: MonthSectionRefs = .{};
         var panel: *Node = undefined;
-        try view.mount(my_scope, cx, pop_result.content, view.capture(&panel, view.box(.{ .style = .{ styles.panelStyle(t), core.BoxStyle{
+        try view.mountScoped(my_scope, cx, pop_result.content, view.capture(&panel, view.box(.{ .style = .{ styles.panelStyle(t), core.BoxStyle{
             .hit_shape = .{ .rounded_rect = styles.panel_radius },
             .clip_shape = .{ .rounded_rect = styles.panel_radius },
         } } }, .{
@@ -432,7 +436,7 @@ pub const DateRangePickerBuilder = struct {
                 view.capture(&right_month.container, view.component(monthSection, MonthSectionProps{ .refs = &right_month, .show_prev = false, .show_next = true, .prev_icon = prev_icon, .next_icon = next_icon })),
             }),
         })));
-        panel.meta.ownership.meta.component_name = "DateRangePickerPanel";
+        panel.component_name = "DateRangePickerPanel";
         try assignTestId(allocator, panel, p.test_id, ".panel");
 
         const today = calendar_mod.currentLocalDate();
@@ -482,7 +486,7 @@ pub const DateRangePickerBuilder = struct {
         }.cleanup);
         if (p.confirm_selection) {
             state.apply_disabled = try my_scope.createSignal(bool, initial_value == null);
-            try view.mount(my_scope, cx, panel, view.row(.{ .style = styles.footerStyle }, .{
+            try view.mountScoped(my_scope, cx, panel, view.row(.{ .style = styles.footerStyle }, .{
                 view.attrs(.{ .style = styles.footerSummaryStyle }, view.capture(&state.footer_summary, view.text(.{ .style = styles.footerTextStyle }, @as([]const u8, "")))),
                 Button(.{ .label = "Cancel", .variant = .secondary, .base_style = styles.footerButtonStyle(t), .on_click = Cx.simpleHandler(DateRangePickerState.cancel, state) }),
                 Button(.{ .label = "Apply", .disabled = state.apply_disabled.?, .base_style = styles.footerButtonStyle(t), .on_click = Cx.simpleHandler(DateRangePickerState.apply, state) }),
@@ -605,7 +609,7 @@ var preview_trace_enabled_cache: ?bool = null;
 
 fn previewTraceEnabled() bool {
     if (preview_trace_enabled_cache) |enabled| return enabled;
-    const raw = @import("zenit_environment").getNative("ZENIT_DRP_PREVIEW_TRACE");
+    const raw = @import("zenit_environment").getRaw("ZENIT_DRP_PREVIEW_TRACE");
     if (raw == null) {
         preview_trace_enabled_cache = false;
         return false;
@@ -677,10 +681,12 @@ fn optionalDateEql(a: ?SimpleDate, b: ?SimpleDate) bool {
 }
 
 fn applyDayCellVisual(state: *DateRangePickerState, cell_node: *Node, text_node: *Node, visual: styles.DayCellVisual) void {
-    cell_node.setStyle(null, .background, visual.bg_color);
-    cell_node.setBorderWidth(visual.border_width);
-    cell_node.setBorderColor(visual.border_color);
-    cell_node.style.ensureExtPanic(state.cx.allocator).corner_radius = visual.corner_radius;
+    cell_node.setStyleInline(state.cx.allocator, .{
+        .background = visual.bg_color,
+        .border_width = visual.border_width,
+        .border_color = visual.border_color,
+        .corner_radii = visual.corner_radius,
+    });
     cell_node.markRenderDirty();
 
     if (text_node.getText()) |old| {
@@ -729,7 +735,7 @@ fn dayHoverHandler(ctx_ptr: *anyopaque) void {
 
     const visual = styles.computeDayCellVisual(ctx.state, ctx.date, true);
     if (!visual.hover_enabled) return;
-    ctx.node.setStyle(null, .background, ctx.state.cx.tokens.tokens.color.bg_hover);
+    ctx.node.setBackground(ctx.state.cx.tokens.tokens.color.bg_hover);
 }
 
 fn dayLeaveHandler(ctx_ptr: *anyopaque) void {
@@ -737,7 +743,7 @@ fn dayLeaveHandler(ctx_ptr: *anyopaque) void {
 
     const visual = styles.computeDayCellVisual(ctx.state, ctx.date, true);
     if (!visual.hover_enabled) return;
-    ctx.node.setStyle(null, .background, visual.bg_color);
+    ctx.node.setBackground(visual.bg_color);
 }
 
 fn panelLeaveHandler(ctx_ptr: *anyopaque) void {
@@ -944,7 +950,7 @@ fn buildMonthGrid(state: *DateRangePickerState, grid: *Node, year: u16, month: u
         // a11y: each week row is a grid row (weekday titles occupy row_index 0).
         // sweep: row mount failure rolls back whole row; row scope bound to row node, freed on
         // rebuild.
-        _ = try view.append(state.scope, state.cx, grid, view.box(.{
+        _ = try view.mountOwned(state.scope, state.cx, grid, view.box(.{
             .style = styles.weekRowStyle(t),
             .a11y = core.A11yProps{ .role = .row, .row_index = @intCast(row + 1) },
         }, row_cells));
@@ -1042,10 +1048,7 @@ fn syncTriggerVisual(state: *DateRangePickerState, open: bool) void {
 
 fn assignTestId(allocator: Allocator, node: *Node, base: ?[]const u8, suffix: []const u8) !void {
     if (base) |tid| {
-        var buf: [128]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "{s}{s}", .{ tid, suffix }) catch return;
-        node.meta.ownership.meta.test_id = try allocator.dupe(u8, s);
-        node.frame_state.state_bits.flags.test_id_owned = true;
+        try node.setTestIdFmt(allocator, "{s}{s}", .{ tid, suffix });
     }
 }
 
@@ -1299,7 +1302,7 @@ test "DateRangePicker: the range preview ends when the pointer leaves the window
     state.preview_end_date = .{ .year = 2026, .month = 3, .day = 14 };
     // A live pointer still over the panel when it gets on_leave (moved onto a child): keep it.
     const rect = state.panel_node.rectFromWorldOrFallback();
-    ctx.handleMouseMove(rect.x, rect.y);
+    ctx.handleMouseMoveEx(rect.x, rect.y, .{});
     panelLeaveHandler(@ptrCast(state));
     try std.testing.expect(state.preview_end_date != null);
     // Platform pointer_left (left the window or covered) at the same last position: preview ends.
@@ -1504,7 +1507,7 @@ test "DateRangePicker: open render emits day texts in panel after prewarm settle
 
     result.open.?.set(true);
 
-    var commands: []const @import("../../core.zig").paint_table.DisplayItem = &.{};
+    var commands: []const @import("core").ui_core.paint_table.DisplayItem = &.{};
     var first_day_idx: ?usize = null;
     var second_day_idx: ?usize = null;
     var iter: usize = 0;

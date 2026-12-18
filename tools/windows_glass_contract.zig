@@ -2,7 +2,7 @@
 const ui = @import("ui");
 fn panel(cx: *ui.Cx, row: *ui.Node, id: []const u8, glass: ui.GlassParams, background: ui.Color, radius: f32) !void {
     const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .position = .relative, .background = background }, .{});
-    node.meta.ownership.meta.test_id = id;
+    node.setTestId(id);
     try row.appendChild(cx.allocator, node);
     const slab = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .position = .absolute, .corner_radius = radius }, .{});
     const ext = try slab.style.ensureExtFallible(cx.allocator);

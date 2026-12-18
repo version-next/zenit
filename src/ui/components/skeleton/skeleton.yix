@@ -1,5 +1,5 @@
 //! Skeleton view. Styles in styles.yss, shared types and tests in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const mod = @import("mod.zig");
 const S = @import("styles.yss");
 const SkeletonVariant = mod.SkeletonVariant;

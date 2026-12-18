@@ -1,7 +1,7 @@
 /// ScrollArea scroll event handling - scrollEventHandler + nested scroll chain delegation +
 /// momentum ownership + helper functions
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Node = core.Node;
 const Event = core.Event;
 const EventResult = core.EventResult;
@@ -47,17 +47,12 @@ pub fn scrollEventHandler(event: Event, context: ?*anyopaque) EventResult {
                     state.bonus_x,
                 },
             );
-            if (content.parent) |parent| {
-                const pr = parent.rectFromWorldOrFallback();
-                state.viewport_height = @max(0, pr.h - parent.style.contentInsets().vertical());
-                state.viewport_width = @max(0, pr.w - parent.style.contentInsets().horizontal());
-            }
-            const cr = content.rectFromWorldOrFallback();
-            if (!state.external_content_height and cr.h > 0) state.content_height = cr.h;
-            if (!state.external_content_width and cr.w > 0) state.content_width = cr.w;
+            const parent = content.parent orelse return .ignored;
+            state_mod.refreshExtents(state, container, content);
 
-            // viewport not initialized (no layout yet), defer handling
-            if (state.viewport_height <= 0 and state.viewport_width <= 0) {
+            // No laid-out viewport (not laid out yet, or collapsed to its padding): defer handling.
+            const pr = parent.rectFromWorldOrFallback();
+            if (pr.h - parent.style.contentInsets().vertical() <= 0 and pr.w - parent.style.contentInsets().horizontal() <= 0) {
                 return .ignored;
             }
 
@@ -512,6 +507,9 @@ fn shouldDelegateVerticalToAncestor(state: *ScrollState, ctx: *const ScrollEvent
     // handling, stay rubber-band even at boundary, don't bubble.
     if (state.touching) return false;
 
+    // overscroll contain: while this area has a range on the axis (or is still rubber-banding),
+    // the edge is its own (a wheel clamps, a gesture rubber-bands here); nothing chains on.
+    if (ctx.overscroll_y == .contain and canScrollVerticalAxis(state)) return false;
     const max = state.maxScrollY();
     if (max <= epsilon) return true;
 
@@ -548,6 +546,7 @@ fn shouldDelegateHorizontalToAncestor(state: *ScrollState, ctx: *const ScrollEve
     // no hand-off mid-gesture (latch), rubber-band when at boundary
     if (state.touching) return false;
 
+    if (ctx.overscroll_x == .contain and canScrollHorizontalAxis(state)) return false;
     const max = state.maxScrollX();
     if (max <= epsilon) return true;
 

@@ -14,7 +14,7 @@ const memo_mod = @import("memo.zig");
 /// Retained mode: each component creates one Scope on mount; dispose recursively cleans it.
 /// Design points:
 /// - no Arena; resources allocated individually (must support independent destruction)
-/// - SignalOwner stays the shared tracking context (current_effect, is_tracking, batch_ctx)
+/// - SignalOwner stays the shared tracking & scheduling context (graph + current_effect)
 /// - dispose() order: child Scopes -> cleanups -> Effects unsubscribed -> free memory
 const context_mod = @import("context.zig");
 
@@ -37,6 +37,9 @@ pub const Scope = struct {
     cleanups: std.ArrayList(CleanupEntry),
     resources: std.ArrayList(ResourceEntry),
     owner: *SignalOwner,
+    /// Nesting depth (root = 0). Effects created here carry it into the graph so drains run
+    /// owners before the rows / branches they own (graph.drainPendingEffects).
+    depth: u32 = 0,
     disposed: bool = false,
     dispose_pending: bool = false,
     /// alive sentinel, semantics match Node.alive_sentinel:
@@ -83,6 +86,7 @@ pub const Scope = struct {
             .cleanups = .empty,
             .resources = .empty,
             .owner = owner,
+            .depth = if (parent) |p| p.depth +| 1 else 0,
         };
 
         // register to parent Scope
@@ -120,6 +124,27 @@ pub const Scope = struct {
         }
         self.dispose_pending = true;
         self.owner.deferDisposal(&self.deferred_disposal, @ptrCast(self), &finishDeferredDispose);
+        // A drain may still be running under the callback that deferred this (a list reconcile
+        // inside an event handler's batch): the subtree's effects must not run with the state
+        // that removed them.
+        self.retireEffects();
+    }
+
+    fn retireEffects(self: *Scope) void {
+        for (self.effects.items) |effect| {
+            if (effect.graph_node_raw != 0xFFFFFFFF) self.owner.graph.retire(@bitCast(effect.graph_node_raw));
+        }
+        for (self.children.items) |child| child.retireEffects();
+    }
+
+    /// Recompute `depth` after the scope moved to another parent (preview relocation), for this
+    /// subtree and its effects' drain order. No allocation or callbacks.
+    pub fn refreshDepth(self: *Scope) void {
+        self.depth = if (self.parent) |p| p.depth +| 1 else 0;
+        for (self.effects.items) |effect| {
+            if (effect.graph_node_raw != 0xFFFFFFFF) self.owner.graph.setOwnerDepth(@bitCast(effect.graph_node_raw), self.depth);
+        }
+        for (self.children.items) |child| child.refreshDepth();
     }
 
     fn finishDeferredDispose(ptr: *anyopaque) void {
@@ -300,7 +325,7 @@ pub const Scope = struct {
         const Store = @import("signal.zig").SliceStore(E);
         const ts = try self.allocator.create(Store);
         errdefer self.allocator.destroy(ts);
-        ts.* = .{ .allocator = self.allocator };
+        ts.* = .{ .allocator = self.allocator, .epoch = @import("signal.zig").nextEpoch() };
         const cap = @max(initial.len, capacity);
         if (cap > 0) ts.bufs[0] = try self.allocator.alloc(E, cap);
         errdefer ts.deinit();
@@ -1147,7 +1172,7 @@ test "allocation campaign: Scope/Memo/Effect 构造路径 OOM 不泄漏不半注
 
         // pushTracking panics on OOM per policy (tracking stack skew unrecoverable),
         // not part of invariants this test locks, preheat capacity to prevent allocation here
-        owner.graph.tracking_stack.ensureTotalCapacity(alloc, 8) catch continue;
+        owner.graph.reserveTrackingCapacity(8) catch continue;
 
         const scope = Scope.init(alloc, null, owner) catch continue;
         defer scope.dispose();
@@ -1266,4 +1291,94 @@ test "Scope: child cleanup disposing sibling during parent teardown runs once" {
     try parent.onCleanup(Probe, &probe, Probe.parentCleanup);
     parent.dispose();
     try std.testing.expectEqual(@as([4]u32, @splat(1)), probe.calls);
+}
+
+// an effect that disposes a child scope (a list reconcile, a branch switch) and an
+// effect inside that child read the same signal at the same topological depth. The child's
+// effect was created first, so by topological order alone it runs first, with the state that is
+// about to remove it. Owners run before what they own.
+const DoomedChild = struct {
+    n: *Signal(u8),
+    child: ?*Scope = null,
+    stale: u32 = 0,
+    child_runs: u32 = 0,
+
+    fn build(self: *DoomedChild, parent: *Scope) !void {
+        const child = try parent.childScope();
+        self.child = child;
+        try child.createEffect(self, struct {
+            fn run(s: *DoomedChild) void {
+                // Valid only while n == 3: the owner removes this scope below that.
+                if (s.n.get() < 3) s.stale += 1;
+                s.child_runs += 1;
+            }
+        }.run);
+        try parent.createEffect(self, struct {
+            fn run(s: *DoomedChild) void {
+                if (s.n.get() < 3) if (s.child) |c| {
+                    s.child = null;
+                    c.dispose();
+                };
+            }
+        }.run);
+    }
+};
+
+test "Scope: an owner's effect runs before effects in the child scope it disposes" {
+    const allocator = std.testing.allocator;
+    var owner = try SignalOwner.init(allocator);
+    defer owner.deinit();
+    const root = try Scope.init(allocator, null, owner);
+    defer root.dispose();
+    var d: DoomedChild = .{ .n = try root.createSignal(u8, 3) };
+    try d.build(root);
+    try std.testing.expectEqual(@as(u32, 1), d.child_runs);
+    d.n.set(1);
+    try std.testing.expect(d.child == null);
+    try std.testing.expectEqual(@as(u32, 0), d.stale);
+    try std.testing.expectEqual(@as(u32, 1), d.child_runs);
+}
+
+test "Scope: effects of a scope queued for disposal do not run in the ongoing drain" {
+    const allocator = std.testing.allocator;
+    var owner = try SignalOwner.init(allocator);
+    defer owner.deinit();
+    const root = try Scope.init(allocator, null, owner);
+    defer root.dispose();
+    var d: DoomedChild = .{ .n = try root.createSignal(u8, 3) };
+    try d.build(root);
+    // An event handler: disposal is deferred until the callback unwinds, the drain is not.
+    owner.beginReactiveCallback();
+    d.n.set(1);
+    try std.testing.expect(d.child == null);
+    try std.testing.expectEqual(@as(u32, 0), d.stale);
+    d.n.set(0);
+    try std.testing.expectEqual(@as(u32, 0), d.stale);
+    owner.endReactiveCallback();
+    try std.testing.expectEqual(@as(u32, 1), d.child_runs);
+}
+
+test "Scope: depth follows nesting and a moved subtree's effects" {
+    const allocator = std.testing.allocator;
+    var owner = try SignalOwner.init(allocator);
+    defer owner.deinit();
+    const root = try Scope.init(allocator, null, owner);
+    defer root.dispose();
+    const a = try root.childScope();
+    const b = try a.childScope();
+    const c = try b.childScope();
+    try std.testing.expectEqual(@as(u32, 0), root.depth);
+    try std.testing.expectEqual(@as(u32, 3), c.depth);
+    var d: DoomedChild = .{ .n = try root.createSignal(u8, 3) };
+    try d.build(c);
+    const effect_id: @import("graph.zig").NodeId = @bitCast(c.effects.items[0].graph_node_raw);
+    try std.testing.expectEqual(@as(u32, 3), owner.graph.nodeOwnerDepth(effect_id).?);
+    // Relocate c under root (the preview transfer path does this without callbacks).
+    _ = b.children.orderedRemove(0);
+    try root.children.append(allocator, c);
+    c.parent = root;
+    c.refreshDepth();
+    try std.testing.expectEqual(@as(u32, 1), c.depth);
+    try std.testing.expectEqual(@as(u32, 2), d.child.?.depth);
+    try std.testing.expectEqual(@as(u32, 1), owner.graph.nodeOwnerDepth(effect_id).?);
 }

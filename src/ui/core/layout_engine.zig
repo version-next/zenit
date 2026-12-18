@@ -34,10 +34,22 @@ var g_min_content_recursion_depth: usize = 0;
 /// **degraded layout** (clamped bases without flex redistribution; grid not laid out), so this counter
 /// makes OOM distinguishable from a layout bug.
 pub var layout_alloc_failure_hits: u64 = 0;
+/// Nodes whose hidden layout state was actually settled (excludes clean cuts).
+pub var hidden_settle_visits: u64 = 0;
+/// settleHiddenSubtree calls, early returns included (a visited node checks every child).
+pub var hidden_settle_probes: u64 = 0;
 var g_layout_recursion_depth: usize = 0;
 // Deterministic work counters for incremental/baseline regressions only.
-var test_layout_calls: usize = 0;
-var test_flex_item_probes: usize = 0;
+pub var test_layout_calls: usize = 0;
+/// Nodes restoreHiddenLayout visited (test builds).
+pub var test_hidden_restore_visits: usize = 0;
+pub var test_flex_item_probes: usize = 0;
+/// Single-line flex children whose parent only moved them (same size, clean otherwise).
+pub var test_position_only_moves: usize = 0;
+/// Fixed-size children a fit parent laid out alone instead of relaying out all of its children.
+pub var test_sealed_child_descents: usize = 0;
+/// Fixed-size, non-shrinking flex items whose automatic minimum was not measured.
+pub var test_skipped_min_content_probes: usize = 0;
 
 /// display: none—node and subtree don't participate in layout (no space, gap excluded, no parent
 /// expansion).
@@ -56,24 +68,88 @@ pub inline fn isOutOfFlow(n: *const Node) bool {
 /// computeChildrenBBox / hit-test pruning exclude it since w/h = 0) and the layout dirty bits of
 /// the whole subtree are cleared. Otherwise the hidden subtree stays dirty every frame and idle
 /// frame-gating always sees pending layout work. onMount still fires: the node is still in the
-/// tree (unlike unmount), just not displayed.
+/// tree (unlike unmount), just not displayed. What was cleared is recorded per node
+/// (`NodeRuntime.hidden`) and restored when the subtree is shown again (restoreHiddenLayout).
 fn collapseDisplayNone(node: *Node) void {
     const r = node.rectFromWorldOrFallback();
     if (r.w != 0 or r.h != 0) node.setLayoutRect(types.ComputedRect.init(r.x, r.y, 0, 0));
-    settleHiddenSubtree(node, 0);
+    if (settleHiddenSubtree(node, 0, false)) node.frame_state.frame_local.runtime.hidden.lost_below = true;
+}
+
+/// Lost records (`NodeRuntime.hidden`) of a node that is displayed again are restored the first
+/// time the layout pass touches it -- measuring it (calcIntrinsicSize / flexMinContent, which a
+/// parent does before laying it out) or laying it out (layoutNodeImpl) -- not when its display is
+/// written: display has several writers (setDisplay, setStyleInline, a component writing the
+/// field and marking the node), and every one of them marks the node, so the pass reaches it.
+inline fn restoreIfShown(n: *Node) void {
+    if (n.frame_state.frame_local.runtime.hidden.hasLostRecord() and !isDisplayNone(n)) restoreHiddenLayout(n, 0);
+}
+
+/// Put back exactly what a hidden settlement dropped, along the recorded paths only: every node on
+/// a path gets `subtree_layout` (so the pass coming down from here reaches the restored node, even
+/// below a layout-isolation boundary, and bypasses the intrinsic-size cache of every ancestor of a
+/// change); a node whose own `layout` was dropped gets it back. The subtree is then in the state it
+/// would be in had the marks never been cleared, and the ordinary incremental rules (fit
+/// ancestors, flex siblings, grid tracks) decide what is laid out -- not the size of the subtree.
+/// A descendant that is still display: none keeps its records for its own showing (restoring them
+/// now would only have them dropped again by its settlement).
+fn restoreHiddenLayout(n: *Node, depth: usize) void {
+    const hidden = &n.frame_state.frame_local.runtime.hidden;
+    const dirty = &n.frame_state.state_bits.dirty.core;
+    const below = hidden.lost_below;
+    if (hidden.lost_layout) dirty.layout = true;
+    if (below) dirty.subtree_layout = true;
+    hidden.lost_layout = false;
+    hidden.lost_below = false;
+    if (comptime @import("builtin").is_test) test_hidden_restore_visits += 1;
+    if (!below or depth >= max_layout_recursion_depth) return;
+    for (n.children.items) |c| {
+        if (!c.frame_state.frame_local.runtime.hidden.hasLostRecord() or isDisplayNone(c)) continue;
+        restoreHiddenLayout(c, depth + 1);
+    }
 }
 
 /// Recursion (depth limit, not width; wide subtrees won't miss dirty-bit clearing).
-fn settleHiddenSubtree(n: *Node, depth: usize) void {
-    n.frame_state.state_bits.dirty.core.layout = false;
-    n.frame_state.state_bits.dirty.core.subtree_layout = false;
-    n.frame_state.frame_local.runtime.layout_mount_pending = !n.frame_state.state_bits.flags.is_mounted;
+/// Returns whether this node holds a lost record after the visit (a layout-dirty mark dropped now
+/// or by an earlier visit and not restored yet, here or below). Lost records are only ever added
+/// here, never cleared (restoration clears them). The hidden root's own marks are not recorded
+/// (`count_self` false): hiding and showing mark the root themselves, and the root is laid out when
+/// shown anyway -- only marks below it would be lost.
+fn settleHiddenSubtree(n: *Node, depth: usize, count_self: bool) bool {
+    // A visible sibling's relayout can visit this hidden branch every frame. A branch is walked
+    // again only if something in it changed: a layout mark (bubbles up to here unless a layout
+    // isolation boundary stops it -- marks below one wait, as in a shown tree, for a pass that
+    // reaches the island), a tree mutation (`hidden.settle_pending`, which crosses isolation
+    // boundaries, so a node attached below one still gets its mount callback), or a pending first
+    // mount (or a cleanup that awaits remount). Changes elsewhere in the tree do not make it walk.
+    // A visited node still checks each child (an early return each); geometry is collapsed by
+    // the caller.
+    const rt = &n.frame_state.frame_local.runtime;
+    const dirty = &n.frame_state.state_bits.dirty.core;
+    hidden_settle_probes +|= 1;
+    if (!dirty.layout and
+        !dirty.subtree_layout and
+        n.frame_state.state_bits.flags.is_mounted and
+        !rt.layout_mount_pending and
+        !rt.hidden.settle_pending) return rt.hidden.hasLostRecord();
+    hidden_settle_visits +|= 1;
+    if (count_self and dirty.layout) rt.hidden.lost_layout = true;
+    dirty.layout = false;
+    dirty.subtree_layout = false;
     if (!suppress_layout_mounts) node_mod.fireMountIfNeeded(n);
-    if (depth >= max_layout_recursion_depth) return;
-    for (n.children.items) |c| {
-        settleHiddenSubtree(c, depth + 1);
-        n.frame_state.frame_local.runtime.layout_mount_pending = n.frame_state.frame_local.runtime.layout_mount_pending or c.frame_state.frame_local.runtime.layout_mount_pending;
+    if (depth >= max_layout_recursion_depth) {
+        // Children are not visited: keep this node's walk pending and its mount summary
+        // conservative, so the chain from the hidden root down to what lies beyond stays intact.
+        rt.layout_mount_pending = true;
+        return rt.hidden.hasLostRecord();
     }
+    rt.hidden.settle_pending = false;
+    rt.layout_mount_pending = !n.frame_state.state_bits.flags.is_mounted;
+    for (n.children.items) |c| {
+        if (settleHiddenSubtree(c, depth + 1, true)) rt.hidden.lost_below = true;
+        rt.layout_mount_pending = rt.layout_mount_pending or c.frame_state.frame_local.runtime.layout_mount_pending;
+    }
+    return rt.hidden.hasLostRecord();
 }
 
 fn enterLayoutRecursion() bool {
@@ -333,6 +409,7 @@ var g_context_line_metrics_ctx: ?*anyopaque = null;
 
 /// Load once app startup; pass null unload (revert to findFont old path).
 pub fn setShapeFontResolver(f: ?ShapeFontResolveFn, ctx: ?*anyopaque) void {
+    if (g_shape_font_resolver != f or g_shape_font_resolver_ctx != ctx) text_layout.invalidateMeasureCache();
     g_context_font_owner = null;
     g_context_line_metrics = null;
     g_context_line_metrics_ctx = null;
@@ -351,9 +428,16 @@ pub fn resolveTextFont(text: []const u8, size: f32, weight: u16, italic: bool, m
 }
 
 pub fn setContextFontHooks(owner: *anyopaque, resolve: ?ShapeFontResolveFn, measure: ?DrawnTextMeasureFn, ctx: ?*anyopaque) void {
-    setShapeFontResolver(resolve, ctx);
-    setDrawnTextMeasure(measure, ctx);
+    // Routine per-window binding leaves other windows' cached widths valid.
+    // Each window has its own contextual measure identity. Explicit changes
+    // to a window's font configuration invalidate via resetShapingCache.
+    g_shape_font_resolver = resolve;
+    g_shape_font_resolver_ctx = ctx;
+    g_drawn_text_measure = measure;
+    g_drawn_text_measure_ctx = ctx;
     g_context_font_owner = owner;
+    g_context_line_metrics = null;
+    g_context_line_metrics_ctx = null;
 }
 
 /// The active window may supply metrics for its selected font ranges. Layout
@@ -373,6 +457,7 @@ pub fn clearContextFontHooks(owner: *anyopaque) void {
 /// Install the application's authoritative "width as drawn" callback.
 /// Passing null removes it and restores the internal shaping fallback.
 pub fn setDrawnTextMeasure(f: ?DrawnTextMeasureFn, ctx: ?*anyopaque) void {
+    if (g_drawn_text_measure != f or g_drawn_text_measure_ctx != ctx) text_layout.invalidateMeasureCache();
     g_context_font_owner = null;
     g_context_line_metrics = null;
     g_context_line_metrics_ctx = null;
@@ -431,6 +516,53 @@ fn shapeMeasureBridge(text: []const u8, font_size: f32, font_weight: u16, use_it
 /// cx-aware variant, spans empty -> GlyphRun pipeline (cache hit direct return
 /// total_advance), else downgrade to measureTextWidthWithSpans old span path.
 /// Full switch needs GlyphRun sub-range shape, phase D+ work.
+/// How a laid-out text node falls short of showing all of its content (`Cx.textTruncation`).
+pub const TextTruncation = enum {
+    /// Everything shows.
+    none,
+    /// Single line wider than its content box, drawn with an ellipsis (`text_overflow` ellipsis).
+    ellipsized,
+    /// Single line wider than its content box with `text_overflow = .clip`: cut by the box.
+    clipped,
+    /// Multi-line text stopped at `max_lines` before its end (`TextLayout.lines_truncated`); its
+    /// last line ends in an ellipsis unless `text_overflow = .clip`.
+    line_clamped,
+    /// Multi-line text with a line wider than its box (a word that cannot break, a `newline_only`
+    /// row); that line ends in an ellipsis unless `text_overflow = .clip`.
+    overflowing,
+};
+
+/// Overflow below this (px) is float noise between layout and shaping widths, not truncation
+/// (shared with the ellipsis decision at render, text_item_render).
+pub const text_overflow_epsilon: f32 = 0.01;
+
+/// How a laid-out text node falls short of showing all of its content, measured as the layout
+/// measures (the node's resolved text props — style and inherited font included —, the context's
+/// shaping pipeline and fonts) against the content box of its last layout. null when it cannot be
+/// told: not a text node with content, never laid out, or its layout is pending (it or an ancestor
+/// is marked for layout). Read-only; same source as layout, same threshold as the render's ellipsis.
+pub fn textTruncation(text_ctx: anytype, node: *const Node) ?TextTruncation {
+    const t = node.resolveTextProps() orelse return null;
+    if (t.content.len == 0) return .none;
+    if (node.layoutOutput() == null) return null;
+    var cur: ?*const Node = node;
+    while (cur) |n| : (cur = n.parent) {
+        if (n.frame_state.state_bits.dirty.core.layout) return null;
+    }
+    const rect = node.rectFromWorldOrFallback();
+    const avail = @max(0, rect.w - node.style.contentInsets().horizontal());
+    if (node.layoutTextLayout()) |tl| {
+        // The layout's own fact, the one the render ends the last line's ellipsis on: the caller's
+        // max_lines stopped the text before its end (not the internal row cap, not a blank tail).
+        if (tl.lines_truncated) return .line_clamped;
+        if (tl.max_line_width - avail > text_overflow_epsilon) return .overflowing;
+        return .none;
+    }
+    const full = measureIntrinsicTextWidthCtx(&text_ctx.shaping_cache, text_ctx.font_system, t);
+    if (full - avail <= text_overflow_epsilon) return .none;
+    return if (t.text_overflow == .clip) .clipped else .ellipsized;
+}
+
 fn measureIntrinsicTextWidthCtx(
     cache: ?*shaping_cache_mod.ShapingCache,
     fs: ?*text_module.FontSystem,
@@ -438,7 +570,8 @@ fn measureIntrinsicTextWidthCtx(
 ) f32 {
     const layout_spans = if (t.spans_affect_layout) t.spans else &.{};
     if (t.layoutWrap() != .none) {
-        const layout = text_layout.computeTextLayout(
+        // Widest line over all lines; nothing to store, so no line table.
+        return text_layout.measureTextExtent(
             t.content,
             std.math.inf(f32),
             t.layoutWrap(),
@@ -449,8 +582,7 @@ fn measureIntrinsicTextWidthCtx(
             t.use_italic_font,
             t.use_monospace_font,
             layout_spans,
-        );
-        return layout.max_line_width;
+        ).max_line_width;
     }
     // Single-line measure no spans -> GlyphRun pipeline fast path
     if (layout_spans.len == 0) {
@@ -495,13 +627,31 @@ pub fn shapeViaPipeline(
     // for bare Cx/tests and hosts that have not installed the new callback.
     if (g_drawn_text_measure) |measure| {
         if (g_drawn_text_measure_ctx) |ctx| {
+            const memo = text_layout.AuthoritativeWidthMemo.init(
+                if (cache_opt) |cache| @intFromPtr(cache) else 0,
+                @intFromPtr(measure),
+                @intFromPtr(ctx),
+                text,
+                font_size,
+                font_weight,
+                use_italic,
+                use_monospace,
+                font_family,
+                use_symbols,
+                monospace_char_width,
+            );
+            if (memo.lookup()) |width| return width;
             if (measure(ctx, text, font_size, font_weight, use_italic, use_monospace, font_family, use_symbols, monospace_char_width)) |width| {
+                if (g_drawn_text_measure == measure and g_drawn_text_measure_ctx == ctx) memo.store(width);
                 if (!drawn_text_measure_debug_logged and @import("zenit_environment").flag("ZENIT_TEXT_MEASURE_IDENTITY_CHECK")) {
                     drawn_text_measure_debug_logged = true;
                     std.log.info("[text-measure-source] drawn-active", .{});
                 }
                 return width;
             }
+            // A declining provider can also close/reset its owner. Never
+            // dereference the suspended owner's shaping cache in that case.
+            if (!memo.isCurrent() or g_drawn_text_measure != measure or g_drawn_text_measure_ctx != ctx) return null;
         }
     }
     // Only the compatibility shaper needs these objects. The authoritative
@@ -551,6 +701,7 @@ pub fn shapeViaPipeline(
     };
     var shaper = text_module.TextShaper.init(cache.allocator) catch return null;
     defer shaper.deinit();
+    @import("trace").work_counters.add(.text_shape_bytes, text.len);
     const shaped = shaper.shapeWithOptions(text, font, use_italic) catch return null;
     defer cache.allocator.free(shaped);
     defer releaseShapedFallbackFontRefs(shaped);
@@ -615,9 +766,169 @@ test "shapeViaPipeline prefers the authoritative drawn-width callback" {
     try std.testing.expectEqual(@as(usize, 1), Bridge.calls);
 }
 
+test "managed width memo reuses measurements across frames and separates font providers" {
+    const Probe = struct {
+        width: f32,
+        calls: usize = 0,
+        fn measure(ptr: *anyopaque, _: []const u8, _: f32, _: u16, _: bool, _: bool, _: u16, _: bool, _: f32) ?f32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return self.width;
+        }
+    };
+    var a: Probe = .{ .width = 11 };
+    var b: Probe = .{ .width = 22 };
+    var owner: u8 = 0;
+    var cache = shaping_cache_mod.ShapingCache.init(std.testing.allocator, 16);
+    defer cache.deinit();
+    defer clearContextFontHooks(&owner);
+    text_layout.invalidateMeasureCache();
+    setContextFontHooks(&owner, null, Probe.measure, &a);
+    for (0..3) |_| {
+        cache.beginFrame();
+        const guard = beginExternalShapeMeasure(&cache, null);
+        defer guard.end();
+        try std.testing.expectEqual(@as(f32, 11), text_layout.measureTextWidthByFontKind("memo text", 13, 400, false, false));
+    }
+    setContextFontHooks(&owner, null, Probe.measure, &b);
+    {
+        const guard = beginExternalShapeMeasure(&cache, null);
+        defer guard.end();
+        try std.testing.expectEqual(@as(f32, 22), text_layout.measureTextWidthByFontKind("memo text", 13, 400, false, false));
+    }
+    setContextFontHooks(&owner, null, Probe.measure, &a);
+    {
+        const guard = beginExternalShapeMeasure(&cache, null);
+        defer guard.end();
+        try std.testing.expectEqual(@as(f32, 11), text_layout.measureTextWidthByFontKind("memo text", 13, 400, false, false));
+    }
+    try std.testing.expectEqual(@as(usize, 1), a.calls);
+    try std.testing.expectEqual(@as(usize, 1), b.calls);
+}
+
+test "managed width memo survives provider destruction and owner address reuse" {
+    const TextContext = @import("text_context.zig").TextContext;
+    const Probe = struct {
+        owner: *TextContext,
+        calls: usize = 0,
+        close_next: bool = true,
+        destroyed: bool = false,
+        fn measure(ptr: *anyopaque, _: []const u8, _: f32, _: u16, _: bool, _: bool, _: u16, _: bool, _: f32) ?f32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.close_next) {
+                self.close_next = false;
+                self.owner.deinit();
+                self.destroyed = true;
+                return 17;
+            }
+            return 23;
+        }
+    };
+    var owner = TextContext.init(std.testing.allocator, 16);
+    var probe: Probe = .{ .owner = &owner };
+    defer if (!probe.destroyed) owner.deinit();
+    setDrawnTextMeasure(Probe.measure, &probe);
+    defer setDrawnTextMeasure(null, null);
+    {
+        const guard = beginExternalShapeMeasure(&owner.shaping_cache, null);
+        defer guard.end();
+        try std.testing.expectEqual(@as(f32, 17), text_layout.measureTextWidthByFontKind("closed owner", 13, 400, false, false));
+    }
+    try std.testing.expect(probe.destroyed);
+    owner = TextContext.init(std.testing.allocator, 16);
+    probe.destroyed = false;
+    for (0..2) |_| {
+        const guard = beginExternalShapeMeasure(&owner.shaping_cache, null);
+        defer guard.end();
+        try std.testing.expectEqual(@as(f32, 23), text_layout.measureTextWidthByFontKind("closed owner", 13, 400, false, false));
+    }
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+}
+
+test "managed width memo keys every drawing input and preserves owner namespaces" {
+    const Probe = struct {
+        bias: f32 = 0,
+        calls: usize = 0,
+        fn measure(ptr: *anyopaque, content: []const u8, size: f32, weight: u16, italic: bool, mono: bool, family: u16, symbols: bool, cell: f32) ?f32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return self.bias + @as(f32, @floatFromInt(content.len)) + size + @as(f32, @floatFromInt(weight)) +
+                @as(f32, @floatFromInt(@intFromBool(italic))) * 10 + @as(f32, @floatFromInt(@intFromBool(mono))) * 20 +
+                @as(f32, @floatFromInt(family)) * 30 + @as(f32, @floatFromInt(@intFromBool(symbols))) * 40 + cell;
+        }
+    };
+    const Case = struct { text: []const u8 = "memo inputs", size: f32 = 13, weight: u16 = 400, italic: bool = false, mono: bool = false, family: u16 = 0, symbols: bool = false, cell: f32 = 0 };
+    const cases = [_]Case{ .{}, .{ .text = "different text" }, .{ .size = 14 }, .{ .weight = 500 }, .{ .italic = true }, .{ .mono = true }, .{ .family = 7 }, .{ .symbols = true }, .{ .cell = 7.5 } };
+    var probe: Probe = .{};
+    var a = shaping_cache_mod.ShapingCache.init(std.testing.allocator, 16);
+    defer a.deinit();
+    var b = shaping_cache_mod.ShapingCache.init(std.testing.allocator, 16);
+    defer b.deinit();
+    setDrawnTextMeasure(Probe.measure, &probe);
+    defer setDrawnTextMeasure(null, null);
+    for (cases) |c| {
+        const expected = Probe.measure(&probe, c.text, c.size, c.weight, c.italic, c.mono, c.family, c.symbols, c.cell).?;
+        probe.calls -= 1;
+        for (0..2) |_| try std.testing.expectEqual(@as(?f32, expected), shapeViaPipeline(&a, null, c.text, c.size, c.weight, c.italic, c.mono, c.family, c.symbols, c.cell));
+    }
+    try std.testing.expectEqual(cases.len, probe.calls);
+    text_layout.invalidateMeasureCache();
+    probe.bias = 1000;
+    const first = shapeViaPipeline(&a, null, "owner namespace", 13, 400, false, false, 0, false, 0).?;
+    probe.bias = 2000;
+    const second = shapeViaPipeline(&b, null, "owner namespace", 13, 400, false, false, 0, false, 0).?;
+    try std.testing.expectEqual(first + 1000, second);
+    probe.bias = 1000;
+    try std.testing.expectEqual(@as(?f32, first), shapeViaPipeline(&a, null, "owner namespace", 13, 400, false, false, 0, false, 0));
+}
+
+test "managed width memo does not read source storage after the provider frees it" {
+    const Probe = struct {
+        source: ?[]u8,
+        calls: usize = 0,
+        fn measure(ptr: *anyopaque, _: []const u8, _: f32, _: u16, _: bool, _: bool, _: u16, _: bool, _: f32) ?f32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.source) |source| std.testing.allocator.free(source);
+            self.source = null;
+            return 37;
+        }
+    };
+    const source = try std.testing.allocator.dupe(u8, "freed source");
+    var probe: Probe = .{ .source = source };
+    defer if (probe.source) |remaining| std.testing.allocator.free(remaining);
+    var cache = shaping_cache_mod.ShapingCache.init(std.testing.allocator, 16);
+    defer cache.deinit();
+    setDrawnTextMeasure(Probe.measure, &probe);
+    defer setDrawnTextMeasure(null, null);
+    try std.testing.expectEqual(@as(?f32, 37), shapeViaPipeline(&cache, null, source, 13, 400, false, false, 0, false, 0));
+    try std.testing.expectEqual(@as(?f32, 37), shapeViaPipeline(&cache, null, "freed source", 13, 400, false, false, 0, false, 0));
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+}
+
+test "managed width memo stops fallback after a declining provider destroys its owner" {
+    const TextContext = @import("text_context.zig").TextContext;
+    const Probe = struct {
+        owner: *TextContext,
+        fn measure(ptr: *anyopaque, _: []const u8, _: f32, _: u16, _: bool, _: bool, _: u16, _: bool, _: f32) ?f32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.owner.deinit();
+            return null;
+        }
+    };
+    var owner = TextContext.init(std.testing.allocator, 16);
+    var probe: Probe = .{ .owner = &owner };
+    var never_used: text_module.FontSystem = undefined;
+    setDrawnTextMeasure(Probe.measure, &probe);
+    defer setDrawnTextMeasure(null, null);
+    try std.testing.expectEqual(@as(?f32, null), shapeViaPipeline(&owner.shaping_cache, &never_used, "declined after closing", 13, 400, false, false, 0, false, 0));
+}
+
 /// Calculate node intrinsic size (fit mode). Text nodes return text estimate,
 /// container nodes recursively sum children.
 fn calcIntrinsicSize(node: *Node, comptime is_main_row: bool) f32 {
+    restoreIfShown(node);
     // Subtree layout dirty -> offspring size may changed, but node
     // content_version doesn't track offspring change; cache entry can't see;
     // must bypass cache to recalc (fix stale intrinsic layout bug).
@@ -643,6 +954,13 @@ fn calcIntrinsicSizeUncached(node: *Node, comptime is_main_row: bool) f32 {
         const pad = if (is_main_row) node.style.contentInsets().horizontal() else node.style.contentInsets().vertical();
         // Multi-line text: use computed text_layout
         if (t.layoutWrap() != .none) {
+            // The stored layout comes from the previous pass. A content or font change since
+            // then makes it stale; an ancestor's fit size measured from it (and kept by the
+            // intrinsic cache) never shrinks or grows back. Rewrap at the previous width first.
+            if (node.layoutTextLayout()) |previous| {
+                const width = previous.cached_available_width;
+                if (width > 0) _ = wrapTextHeight(node, t, width, if (t.spans_affect_layout) t.spans else &.{});
+            }
             if (node.layoutTextLayout()) |tl| {
                 if (is_main_row) {
                     return tl.max_line_width + pad;
@@ -790,6 +1108,7 @@ const flex_stack_capacity: usize = 32;
 /// Min-content is distinct from the cached, possibly already wrapped max-content
 /// measurement. Share the text line-break and span measurement primitives.
 fn flexMinContent(node: *Node, comptime width: bool) f32 {
+    restoreIfShown(node);
     const subtree_dirty = node.frame_state.state_bits.dirty.core.layout or
         node.frame_state.state_bits.dirty.core.subtree_layout;
     if (!subtree_dirty) {
@@ -820,7 +1139,7 @@ fn flexMinContentUncached(node: *Node, comptime width: bool) f32 {
         var pos: usize = 0;
         var longest: f32 = 0;
         const layout_spans = if (text.spans_affect_layout) text.spans else &.{};
-        var graphemes = @import("text_core").grapheme.BoundaryCursor.init(text.content);
+        var graphemes = @import("text_primitives").grapheme.BoundaryCursor.init(text.content);
         while (pos < text.content.len) {
             const len = if (text.layoutWrap() == .char or text.layoutWrap() == .break_all)
                 graphemes.next(pos) - pos
@@ -871,7 +1190,7 @@ fn flexMinContentUncached(node: *Node, comptime width: bool) f32 {
                 .grow, .fit => |v| v.min,
                 else => @as(f32, -1),
             };
-            if (explicit_min < 0 and own_min < 0 and !child.style.overflow_hidden and child.style.overflow == .visible) {
+            if (explicit_min < 0 and own_min < 0 and child.style.overflow == .visible) {
                 minimum = @min(flexMinContent(child, width), switch (sizing) {
                     .px => |v| v,
                     else => std.math.inf(f32),
@@ -967,13 +1286,248 @@ fn aspectCrossSize(child: *Node, row: bool, main: f32, natural: f32) f32 {
 
 fn flexContentSize(child: *Node, comptime row: bool, available: Size) f32 {
     if (child.resolveTextProps()) |text| {
-        if (row) return measureIntrinsicTextWidth(text) + child.style.contentInsets().horizontal();
+        if (row) {
+            const measured = measureIntrinsicTextWidth(text);
+            const width = measured + child.style.contentInsets().horizontal();
+            // A measured single line is also its max-content width (calcIntrinsicSizeUncached):
+            // memoize it, so a later content write knows the box its parent laid out (L3).
+            if (text.layoutWrap() == .none and measured > 0) intrinsicCacheStore(child, true, .max_content, width);
+            return width;
+        }
         const cross_align = if (child.parent) |parent| resolveCrossAlign(child, parent.style.align_items) else types.AlignItems.stretch;
         const mm = effectiveMinMax(child.style.width, child, true);
         const width = std.math.clamp(resolveCrossAxisSize(child, false, available, cross_align), mm.min, mm.max);
         return measureNode(child, .{ .definite_width = width }).height;
     }
     return calcIntrinsicSize(child, row);
+}
+
+/// A flex item whose main size is fixed by style alone: px main size used as its base (auto
+/// basis, no aspect-ratio suggestion), and no flex factor that could move it off that base
+/// (grow needs `.grow` sizing; shrink is zero).
+fn fixedRigidItem(child: *const Node, sizing: Sizing, basis: f32, suggestion: ?f32) bool {
+    return sizing == .px and basis == types.FlexBasis.auto and suggestion == null and !(child.style.flex_shrink > 0);
+}
+
+/// A flow child whose whole contribution to its parent is fixed by its own style, so nothing that
+/// changes inside it can change its size, its position or the parent's size:
+/// - px on both axes, an auto basis and no shrink: its main size is its px size whatever its
+///   content (fixedRigidItem), and a px cross size is never stretched;
+/// - no aspect ratio (a ratio can turn one axis into a function of the other);
+/// - not baseline-aligned: its first baseline comes from its content.
+/// Its own first baseline can still move the parent's exported baseline; an ancestor that aligns
+/// the parent by baseline relays the parent out anyway (crossDependentDirty).
+fn sealedFlexChild(parent: *const Node, child: *Node) bool {
+    if (isOutOfFlow(child)) return false;
+    if (child.style.width != .px or child.style.height != .px) return false;
+    if (child.style.flex_basis() != types.FlexBasis.auto or child.style.flex_shrink > 0) return false;
+    const ratio = child.style.aspect_ratio();
+    if (ratio != 0) return false;
+    return !baselineAlign(resolveCrossAlign(child, parent.style.align_items));
+}
+
+/// The only changes below a flex parent are inside sealed children (none of them layout-dirty
+/// itself) or texts whose new content measured to their old box (L3); an out-of-flow or any other
+/// dirty child takes the ordinary path. So does a dirty child whose position a component wrote
+/// (NodeRuntime.placed_outside_layout): kept in its current box it would keep that position.
+fn onlySealedChildrenDirty(parent: *Node) bool {
+    if (parent.style.grid() != null) return false;
+    var any = false;
+    for (parent.children.items) |child| {
+        const bits = child.frame_state.state_bits.dirty.core;
+        if (!bits.layout and !bits.subtree_layout) continue;
+        if (child.frame_state.frame_local.runtime.placed_outside_layout) return false;
+        if (child.frame_state.frame_local.runtime.text_resize.verified) {
+            any = true;
+            continue;
+        }
+        if (bits.layout or !sealedFlexChild(parent, child)) return false;
+        any = true;
+    }
+    return any;
+}
+
+/// L2 implicit layout boundary: a fit parent whose only changes are inside sealed children keeps
+/// its size and every child's placement, so only those children are laid out again (in their
+/// current boxes, as the non-fit path does; relayoutFlexChild drops their memos).
+fn descendIntoSealedChildren(parent: *Node, ctx: LayoutContext) void {
+    for (parent.children.items) |child| {
+        if (!child.frame_state.state_bits.dirty.core.subtree_layout) continue;
+        if (comptime @import("builtin").is_test) {
+            if (!child.frame_state.frame_local.runtime.text_resize.verified) test_sealed_child_descents += 1;
+        }
+        relayoutFlexChild(parent, child, ctx);
+    }
+}
+
+/// A child laid out again in its current box, without its parent measuring it: its min/max-content
+/// memo was measured from content below it that may have changed since, and only a measurement
+/// made while it is dirty would refresh it, so it is dropped and measured again on demand (the
+/// parent's next full layout reads it). Applied at every in-place step, so it follows the whole
+/// dirty path down. A verified text (L3) already holds memos measured from its new content.
+fn forgetMemoOfInPlaceChild(child: *Node) void {
+    if (child.frame_state.frame_local.runtime.text_resize.verified) return;
+    forgetIntrinsicCache(child.world_id, child.id);
+}
+
+/// A subtree-dirty fit child may come out of its relayout with another size, which its siblings'
+/// placement depends on. A verified text (L3) is the exception: its subtree mark is its own (it has
+/// no children) and its box was just checked to be the one it had.
+fn childContentMayResize(child: *const Node, main_sizing: Sizing) bool {
+    return child.frame_state.state_bits.dirty.core.subtree_layout and main_sizing == .fit and
+        !child.frame_state.frame_local.runtime.text_resize.verified;
+}
+
+/// A child whose own layout mark asks its parent to lay all children out again: not a text whose
+/// new content was verified to keep its box (L3; laid out alone like a subtree-only change).
+fn childNeedsParentRelayout(child: *const Node) bool {
+    return child.frame_state.state_bits.dirty.core.layout and !child.frame_state.frame_local.runtime.text_resize.verified;
+}
+
+// -- L3: text re-measure debouncing --
+//
+// New content in a single-line text normally gives its parent a full relayout (markSizingDirty),
+// although the new content often measures exactly as the old did (a counter, a clock, a value with
+// tabular figures). Measuring has to be done the way layout measures (the shaping cache and font
+// resolver are only bound during the pass), so publishing cannot decide. It records instead the
+// box the parent last measured (the intrinsic memo, still valid for the old content) and holds the
+// parent's mark back (deferTextResize). Before a node lays its children out the pass measures
+// every held-back text of its children and grandchildren (resolveTextResizes; grandchildren so
+// that a parent that does get its mark has it before its own parent decides how to lay it out, as
+// markSizingDirty's mark would). Equal box: the text is laid out alone in place and repainted
+// (verified). Different: the parent gets its mark.
+//
+// What a single-line text shows its parent and ancestors: its max-content width (which is also its
+// min-content width, and what flex bases measure), and its height (font size times line height,
+// plus padding; content does not enter it). Both are compared. Its first baseline also follows the
+// content (font fallback); a parent aligning the text by baseline is never skipped, and an
+// ancestor aligning by baseline anything containing it relays it out anyway (crossDependentDirty).
+
+pub fn deferredTextParentsForTest(world: *const @import("world.zig").World) usize {
+    return world.deferred_text_parents;
+}
+
+/// `parent` no longer holds a deferred text of a child (settled, or destroyed first): give back its
+/// count in its window (World.deferred_text_parents).
+fn releaseDeferredTextParent(parent: *Node) void {
+    const rt = &parent.frame_state.frame_local.runtime.text_resize;
+    std.debug.assert(rt.child_deferred);
+    rt.child_deferred = false;
+    const world = parent.world_ref.?;
+    std.debug.assert(world.deferred_text_parents > 0);
+    world.deferred_text_parents -= 1;
+}
+
+/// Node teardown (Cx.freeNodeNow, Node.destroy): a parent destroyed before the layout that would
+/// have settled its deferred text gives its count back.
+pub fn forgetDeferredTextParent(node: *Node) void {
+    if (node.frame_state.frame_local.runtime.text_resize.child_deferred) releaseDeferredTextParent(node);
+}
+/// Texts whose new content kept their box, laid out alone (test builds).
+pub var test_text_resizes_absorbed: usize = 0;
+/// Deferred texts whose new box differed: their parent got its full relayout (test builds).
+pub var test_text_resizes_escalated: usize = 0;
+
+pub const TextBoxBefore = union(enum) {
+    /// Not a settled single-line text with a measured box: the ordinary mark applies.
+    none,
+    /// Already deferred since the last layout: the box recorded then still describes what the
+    /// parent last laid out.
+    deferred,
+    box: struct { width: f32, height: f32 },
+};
+
+/// The text's box as its parent last measured it, read before a content write replaces what it
+/// was measured from. Only a settled text (not layout-dirty) qualifies: its max-content memo is
+/// then for the content the parent laid out.
+pub fn textBoxBeforeWrite(node: *Node) TextBoxBefore {
+    if (node.frame_state.frame_local.runtime.text_resize.deferred) return .deferred;
+    if (node.parent == null or node.children.items.len != 0) return .none;
+    if (node.frame_state.state_bits.dirty.core.layout) return .none;
+    const t = node.resolveTextProps() orelse return .none;
+    if (t.layoutWrap() != .none or t.content.len == 0) return .none;
+    const width = intrinsicCacheLookup(node, true, .max_content) orelse return .none;
+    return .{ .box = .{ .width = width, .height = t.font_size * t.line_height + node.style.contentInsets().vertical() } };
+}
+
+/// After a content write that changed the layout signature: defer the parent's mark when the old
+/// box is known and the new content is a single line too. Returns false when the caller must mark
+/// as usual (markSizingDirty, which also drops an earlier deferral).
+pub fn deferTextResize(node: *Node, before: TextBoxBefore) bool {
+    const parent = node.parent orelse return false;
+    // The count lives in the window; a node outside one (standalone) marks as usual.
+    const world = parent.world_ref orelse return false;
+    const rt = &node.frame_state.frame_local.runtime.text_resize;
+    var box_before: @FieldType(TextBoxBefore, "box") = .{ .width = rt.width, .height = rt.height };
+    switch (before) {
+        .none => return false,
+        .deferred => {},
+        .box => |b| box_before = .{ .width = b.width, .height = b.height },
+    }
+    const t = node.resolveTextProps() orelse return false;
+    if (t.layoutWrap() != .none or t.content.len == 0) return false;
+    @import("node_dirty.zig").markDeferredTextResize(node);
+    rt.width = box_before.width;
+    rt.height = box_before.height;
+    rt.deferred = true;
+    rt.verified = false;
+    const parent_rt = &parent.frame_state.frame_local.runtime.text_resize;
+    if (!parent_rt.child_deferred) {
+        parent_rt.child_deferred = true;
+        world.deferred_text_parents += 1;
+    }
+    return true;
+}
+
+/// Before `node` lays its children out: settle the deferred texts of its children's children and
+/// of its own children.
+fn resolveTextResizesAround(node: *Node) void {
+    for (node.children.items) |child| {
+        if (child.frame_state.frame_local.runtime.text_resize.child_deferred) resolveTextResizes(child);
+    }
+    if (node.frame_state.frame_local.runtime.text_resize.child_deferred) resolveTextResizes(node);
+}
+
+fn resolveTextResizes(parent: *Node) void {
+    releaseDeferredTextParent(parent);
+    for (parent.children.items) |child| {
+        const rt = &child.frame_state.frame_local.runtime.text_resize;
+        if (!rt.deferred) continue;
+        rt.deferred = false;
+        // A parent relaid out anyway lays the text out with everything else. A hidden parent lays
+        // nothing out: the text stays layout-dirty (its own marks) and is not verified, since the
+        // verification only holds for the layout that follows it (showing the parent relays it out).
+        if (parent.frame_state.state_bits.dirty.core.layout or isDisplayNone(parent)) continue;
+        if (textKeepsBox(parent, child, rt.width, rt.height)) {
+            rt.verified = true;
+            if (comptime @import("builtin").is_test) test_text_resizes_absorbed += 1;
+        } else {
+            if (comptime @import("builtin").is_test) test_text_resizes_escalated += 1;
+            @import("node_dirty.zig").markParentForChildSizing(parent);
+        }
+    }
+}
+
+/// Measures the deferred text's new content as layout does and compares its box with the old one.
+/// Equal results are memoized for the new content (they are what the parent's probes would compute).
+fn textKeepsBox(parent: *const Node, child: *Node, old_width: f32, old_height: f32) bool {
+    if (parent.style.grid() != null or isOutOfFlow(child) or child.children.items.len != 0) return false;
+    if (baselineAlign(resolveCrossAlign(child, parent.style.align_items))) return false;
+    const t = child.resolveTextProps() orelse return false;
+    if (t.layoutWrap() != .none or t.content.len == 0) return false;
+    // calcIntrinsicSizeUncached estimates an unmeasurable line; flex bases use the measurement
+    // itself. Only a measured line has one width for both.
+    const measured = measureIntrinsicTextWidth(t);
+    if (!(measured > 0)) return false;
+    const insets = child.style.contentInsets();
+    const width = measured + insets.horizontal();
+    const height = t.font_size * t.line_height + insets.vertical();
+    if (width != old_width or height != old_height) return false;
+    intrinsicCacheStore(child, true, .max_content, width);
+    intrinsicCacheStore(child, true, .min_content, width);
+    intrinsicCacheStore(child, false, .max_content, height);
+    intrinsicCacheStore(child, false, .min_content, height);
+    return true;
 }
 
 fn makeFlexItem(child: *Node, comptime row: bool, available: Size) FlexItem {
@@ -999,7 +1553,18 @@ fn makeFlexItem(child: *Node, comptime row: bool, available: Size) FlexItem {
         else => @as(f32, -1),
     };
     var minimum = mm.min;
-    if (ext_min < 0 and own_min < 0 and !child.style.overflow_hidden and child.style.overflow == .visible) {
+    if (ext_min < 0 and own_min < 0 and child.style.overflow == .visible and fixedRigidItem(child, sizing, basis, suggestion)) {
+        // Its base is its px size and it neither grows nor shrinks, so it is frozen at
+        // clamp(base). The content minimum would be capped by that same px size, so it can never
+        // push the item past its base: measuring it cannot change the result. What the probe did
+        // besides measuring is kept: a shown subtree's dropped marks come back, and the memo of a
+        // dirty item is dropped instead of being refreshed (nothing else re-measures it in this
+        // pass, so it would outlive the content it was measured from).
+        if (comptime @import("builtin").is_test) test_skipped_min_content_probes += 1;
+        restoreIfShown(child);
+        if (child.frame_state.state_bits.dirty.core.layout or child.frame_state.state_bits.dirty.core.subtree_layout)
+            forgetIntrinsicCache(child.world_id, child.id);
+    } else if (ext_min < 0 and own_min < 0 and child.style.overflow == .visible) {
         minimum = if (!row and child.resolveTextProps() != null) flexContentSize(child, row, available) else flexMinContent(child, row);
         // Flexbox §4.5: non-replaced content minimum is the larger of
         // content and transferred suggestions, capped by the specified size.
@@ -1025,27 +1590,44 @@ fn makeFlexItem(child: *Node, comptime row: bool, available: Size) FlexItem {
     return item;
 }
 
+/// f32 rounding budget for comparing two layout sums of magnitude `m`: 2^-20 of it, i.e. 8 to 16
+/// ulps (an f32 ulp is m·2^-23 to m·2^-24), never below 2^-20 pt.
+pub fn layoutRoundingSlack(m: f32) f32 {
+    return @max(@abs(m), 1.0) * (1.0 / 1048576.0);
+}
+
 /// CSS Flexbox §9.7. Each pass freezes at least one item, so bounded by n+1
 /// passes; the usual unconstrained case takes a single linear pass.
+///
+/// f32 arithmetic: a container sized from its own
+/// children (fit) hands back `available` = Σ sizes, recomputed in another order, so it can come
+/// out a few ulps under the items' hypothetical sum. Three rules keep that noise out of the result:
+/// free space is `available − Σ` (one subtraction, summed in the order of `hypothetical`), never
+/// item by item; its sign follows the mode (a positive remainder while shrinking, or a negative
+/// one while growing, can only be rounding); and a shortfall within `layoutRoundingSlack` is an
+/// exact fit, so nothing shrinks. Growing keeps the exact comparison: swallowing a little
+/// positive space would leave grow items short of the edge.
 fn resolveFlexibleLengths(items: []FlexItem, available: f32) void {
     var hypothetical: f32 = 0;
     for (items) |item| hypothetical += item.target;
     const growing = hypothetical < available;
-    var initial_free = available;
+    if (!growing and hypothetical - available <= layoutRoundingSlack(@max(@abs(available), @abs(hypothetical)))) return;
+    var initial_used: f32 = 0;
     for (items) |*item| {
         const factor = if (growing) item.grow else item.shrink;
         item.frozen = factor == 0 or (if (growing) item.base > item.target else item.base < item.target);
         // §9.7 step 4 explicitly uses frozen target sizes, and unfrozen flex
         // bases, for initial free space. This is intentional and matches CSS.
-        if (item.frozen) initial_free -= item.target else initial_free -= item.base;
+        initial_used += if (item.frozen) item.target else item.base;
     }
+    const initial_free = modeFreeSpace(available - initial_used, growing);
     for (0..items.len + 1) |_| {
-        var free = available;
+        var used: f32 = 0;
         var factors: f32 = 0;
         var scaled: f32 = 0;
         var active: usize = 0;
         for (items) |item| {
-            free -= if (item.frozen) item.target else item.base;
+            used += if (item.frozen) item.target else item.base;
             if (!item.frozen) {
                 active += 1;
                 factors += if (growing) item.grow else item.shrink;
@@ -1053,6 +1635,7 @@ fn resolveFlexibleLengths(items: []FlexItem, available: f32) void {
             }
         }
         if (active == 0) return;
+        var free = modeFreeSpace(available - used, growing);
         if (factors < 1 and @abs(initial_free * factors) < @abs(free)) free = initial_free * factors;
         var total_violation: f32 = 0;
         for (items) |*item| {
@@ -1060,7 +1643,7 @@ fn resolveFlexibleLengths(items: []FlexItem, available: f32) void {
             const proposed = if (growing)
                 item.base + (if (factors > 0) free * item.grow / factors else 0)
             else
-                item.base - (if (scaled > 0) @abs(free) * item.scaled_shrink / scaled else 0);
+                item.base - (if (scaled > 0) -free * item.scaled_shrink / scaled else 0);
             item.target = item.clamp(proposed);
             item.violation = item.target - proposed;
             total_violation += item.violation;
@@ -1075,6 +1658,25 @@ fn resolveFlexibleLengths(items: []FlexItem, available: f32) void {
                 (total_violation < 0 and item.violation < 0)) item.frozen = true;
         }
     }
+}
+
+/// Free space as the mode allows it: never negative while growing, never positive while
+/// shrinking (§9.7: the other sign can only be f32 rounding).
+fn modeFreeSpace(free: f32, growing: bool) f32 {
+    return if (growing) @max(0, free) else @min(0, free);
+}
+
+/// A clipping fill child contributes its intrinsic size to a fit parent, within
+/// the parent's content-box limit. Content wrap can increase that contribution,
+/// but overflow past the limit belongs to the child, not to the viewport size.
+fn fitBackfilledGrowSize(child: *const Node, comptime width: bool, assigned: f32, intrinsic: f32) f32 {
+    if (!child.style.clipsOverflow()) return @max(assigned, intrinsic);
+    const parent = child.parent orelse return @max(assigned, intrinsic);
+    const sizing = if (width) parent.style.width else parent.style.height;
+    const insets = parent.style.contentInsets();
+    const non_content = if (width) insets.horizontal() + child.style.marginHorizontal() else insets.vertical() + child.style.marginVertical();
+    const cap = effectiveMinMax(sizing, parent, width).max - non_content;
+    return @max(assigned, @min(intrinsic, cap));
 }
 
 /// Cross size: px/grow/fit/percent, plus align-stretch override.
@@ -1243,29 +1845,7 @@ pub fn measureNode(node: *Node, constraints: types.LayoutConstraints) Size {
                 else
                     0;
 
-                if (avail_w > 0) {
-                    // execute wrapping calculation
-                    const tl = text_layout.computeTextLayout(
-                        t.content,
-                        avail_w,
-                        t.layoutWrap(),
-                        t.max_lines,
-                        t.font_size,
-                        t.line_height,
-                        t.font_weight,
-                        t.use_italic_font,
-                        t.use_monospace_font,
-                        t.spans,
-                    );
-                    // cache to node, avoiding redundant computation in subsequent layout phase
-                    node.storeTextLayout(&tl) catch {
-                        layout_alloc_failure_hits += 1;
-                        // Never publish a partial cache or render stale wraps.
-                        node.clearTextLayout();
-                        node.frame_state.state_bits.dirty.core.layout = true;
-                    };
-                    break :blk tl.total_height + pad_h;
-                }
+                if (avail_w > 0) break :blk wrapTextHeight(node, t, avail_w, t.spans) + pad_h;
             }
             // single-line or no width constraint
             break :blk t.font_size * t.line_height + pad_h;
@@ -1358,10 +1938,16 @@ pub fn layoutNode(node: *Node, available: Size, ctx: LayoutContext) void {
         layoutNodeImpl(node, available, frame_ctx);
         return;
     }
+    @import("trace").work_counters.bump(.layout_passes);
     const previous = suppress_layout_mounts;
     suppress_layout_mounts = true;
+    @import("node_lifecycle.zig").engine_layout_depth += 1;
     layoutNodeImpl(node, available, frame_ctx);
+    @import("node_lifecycle.zig").engine_layout_depth -= 1;
     suppress_layout_mounts = previous;
+    // Before mount publication: observers read the finished layout while nothing can have been
+    // released yet.
+    drainLayoutObservers(node);
     if (!previous and !ctx.defer_mount and node.frame_state.frame_local.runtime.layout_mount_pending) {
         // A callback may destroy the outer root itself. A stack watch guards
         // the retry write without reading released memory or allocating scratch.
@@ -1370,6 +1956,50 @@ pub fn layoutNode(node: *Node, available: Size, ctx: LayoutContext) void {
         defer watch.end();
         if (publishLayoutMounts(node, 0) and watch.alive) node.markLayoutDirty();
     }
+}
+
+// -- Layout-phase observers (Node.LayoutObserver) --
+//
+// A node with an observer that is laid out (it or its subtree was dirty) is queued once per pass;
+// the top-level `layoutNode` calls the queue after the whole pass, so every observer reads final
+// rects, every layout of a frame (initial, post-tick, after-layout rounds) is covered, and the
+// cost follows what was actually laid out. No allocation: past the fixed queue the drain walks the
+// laid-out tree for queued observers instead.
+const layout_observer_capacity = 64;
+var g_layout_observer_queue: [layout_observer_capacity]*Node = undefined;
+var g_layout_observer_count: usize = 0;
+var g_layout_observer_overflow = false;
+
+fn queueLayoutObserver(node: *Node) void {
+    const observer = &(node.meta.per_frame.hooks.layout_observer orelse return);
+    if (observer.queued) return;
+    observer.queued = true;
+    if (g_layout_observer_count < layout_observer_capacity) {
+        g_layout_observer_queue[g_layout_observer_count] = node;
+        g_layout_observer_count += 1;
+    } else g_layout_observer_overflow = true;
+}
+
+fn drainLayoutObservers(root: *Node) void {
+    const count = g_layout_observer_count;
+    const overflow = g_layout_observer_overflow;
+    g_layout_observer_count = 0;
+    g_layout_observer_overflow = false;
+    for (g_layout_observer_queue[0..count]) |node| runLayoutObserver(node);
+    if (overflow) runQueuedObserversBelow(root, 0);
+}
+
+fn runLayoutObserver(node: *Node) void {
+    const observer = &(node.meta.per_frame.hooks.layout_observer orelse return);
+    if (!observer.queued) return;
+    observer.queued = false;
+    observer.run(node, observer.ctx);
+}
+
+fn runQueuedObserversBelow(node: *Node, depth: usize) void {
+    if (depth >= max_layout_recursion_depth) return;
+    runLayoutObserver(node);
+    for (node.children.items) |child| runQueuedObserversBelow(child, depth + 1);
 }
 
 // A structure change invalidates every borrowed ancestor/sibling slice. Unwind
@@ -1398,6 +2028,7 @@ fn layoutNodeImpl(node: *Node, available: Size, initial_ctx: LayoutContext) void
     if (!enterLayoutRecursion()) return;
     defer leaveLayoutRecursion();
     if (comptime @import("builtin").is_test) test_layout_calls += 1;
+    restoreIfShown(node);
     const alloc_failures_before = layout_alloc_failure_hits;
 
     // GlyphRun pipeline globals: measureIntrinsicTextWidth's call chain has no ctx parameter, so
@@ -1464,6 +2095,20 @@ fn layoutNodeImpl(node: *Node, available: Size, initial_ctx: LayoutContext) void
         node.frame_state.state_bits.dirty.core.layout = true;
     }
 
+    // L3: laid out now, so nothing is deferred any more; a verified text is laid out in place
+    // (a single line keeps no line table: drop what an older layout may have left).
+    {
+        const rt = &node.frame_state.frame_local.runtime.text_resize;
+        rt.deferred = false;
+        if (rt.verified) {
+            rt.verified = false;
+            node.clearTextLayout();
+        }
+    }
+    if (node.children.items.len > 0) if (node.world_ref) |world| {
+        if (world.deferred_text_parents != 0) resolveTextResizesAround(node);
+    };
+
     if (node.children.items.len > 0) {
         if (node.frame_state.state_bits.dirty.core.layout) {
             // current node dirty -> full layout children (flex depends on sibling relations)
@@ -1488,7 +2133,10 @@ fn layoutNodeImpl(node: *Node, available: Size, initial_ctx: LayoutContext) void
             // layout results of descendants.
             // Typical scenario: wrapped text deepens, direct child only has subtree_dirty;
             // skip full layout here -> parent keeps old rect, overflow_hidden clips content.
-            if (own_main_fit or own_cross_fit or crossDependentDirty(node)) {
+            const fit_dependent = own_main_fit or own_cross_fit or crossDependentDirty(node);
+            if (fit_dependent and onlySealedChildrenDirty(node)) {
+                descendIntoSealedChildren(node, ctx);
+            } else if (fit_dependent) {
                 const content_w = @max(0, w - node.style.contentInsets().horizontal());
                 const content_h = @max(0, h - node.style.contentInsets().vertical());
                 if (node.style.grid() != null) {
@@ -1516,7 +2164,11 @@ fn layoutNodeImpl(node: *Node, available: Size, initial_ctx: LayoutContext) void
                 } else {
                     for (node.children.items) |child| {
                         if (child.frame_state.state_bits.dirty.core.layout or child.frame_state.state_bits.dirty.core.subtree_layout) {
-                            layoutNode(child, Size.init(child.rectFromWorldOrFallback().w, child.rectFromWorldOrFallback().h), ctx);
+                            // A display: none grid item is settled, never laid out as if shown.
+                            if (isDisplayNone(child)) collapseDisplayNone(child) else {
+                                forgetMemoOfInPlaceChild(child);
+                                layoutNode(child, Size.init(child.rectFromWorldOrFallback().w, child.rectFromWorldOrFallback().h), ctx);
+                            }
                         }
                     }
                 }
@@ -1545,11 +2197,11 @@ fn layoutNodeImpl(node: *Node, available: Size, initial_ctx: LayoutContext) void
                     for (node.children.items) |child| {
                         if (isOutOfFlow(child)) continue;
                         const main_sizing = if (is_row) child.style.width else child.style.height;
-                        if (child.frame_state.state_bits.dirty.core.layout) {
+                        if (childNeedsParentRelayout(child)) {
                             must_full_layout = true;
                             break;
                         }
-                        if (child.frame_state.state_bits.dirty.core.subtree_layout and main_sizing == .fit) {
+                        if (childContentMayResize(child, main_sizing)) {
                             must_full_layout = true;
                             break;
                         }
@@ -1589,11 +2241,11 @@ fn layoutNodeImpl(node: *Node, available: Size, initial_ctx: LayoutContext) void
                     for (node.children.items) |child| {
                         if (isOutOfFlow(child)) continue;
                         const main_sizing = if (is_row) child.style.width else child.style.height;
-                        if (child.frame_state.state_bits.dirty.core.layout) {
+                        if (childNeedsParentRelayout(child)) {
                             must_full_layout = true;
                             break;
                         }
-                        if (child.frame_state.state_bits.dirty.core.subtree_layout and main_sizing == .fit) {
+                        if (childContentMayResize(child, main_sizing)) {
                             must_full_layout = true;
                             break;
                         }
@@ -1638,7 +2290,7 @@ fn layoutNodeImpl(node: *Node, available: Size, initial_ctx: LayoutContext) void
     //    cached -> later subtree_render_dirty is cleared -> incomplete cache reused, content lost
     // markRenderDirty bubbles subtree_render_dirty up, so ancestor overflow_hidden containers
     // (e.g. scroll_area) caches are invalidated too.
-    if (node.frame_state.state_bits.dirty.core.layout and node.style.overflow_hidden) {
+    if (node.frame_state.state_bits.dirty.core.layout and node.style.clipsOverflow()) {
         node.invalidateRenderCache();
         node.markRenderDirty();
     }
@@ -1647,6 +2299,7 @@ fn layoutNodeImpl(node: *Node, available: Size, initial_ctx: LayoutContext) void
     // only recalculate on layout_dirty or subtree_dirty, avoid redundant per-frame computation
     if (node.frame_state.state_bits.dirty.core.layout or node.frame_state.state_bits.dirty.core.subtree_layout) {
         computeChildrenBBox(node);
+        queueLayoutObserver(node);
     }
 
     // Allocation-free degradation is usable on the first frame, but must be
@@ -1692,7 +2345,7 @@ fn computeChildrenBBox(node: *Node) void {
         // A minimum margin for ink that styles do not describe (glyph overhang, AA).
         var ink = types.ComputedRect.init(cx - children_ink_margin, cy - children_ink_margin, r.w + children_ink_margin * 2, r.h + children_ink_margin * 2);
         ink = unionComputed(ink, paintedRect(&child.style, rect));
-        if (!child.style.overflow_hidden) {
+        if (!child.style.clipsOverflow()) {
             if (child.layoutOutputPtr()) |child_lo| if (child_lo.artifacts.children_bbox) |nested| {
                 ink = unionComputed(ink, types.ComputedRect.init(cx + nested.x, cy + nested.y, nested.w, nested.h));
             };
@@ -1736,7 +2389,9 @@ fn batchReverseChildren(
     for (children) |child| {
         if (isOutOfFlow(child)) continue;
         const child_size = if (is_row) child.rectFromWorldOrFallback().w else child.rectFromWorldOrFallback().h;
-        const new_pos = main_start + (main_end - ((if (is_row) child.rectFromWorldOrFallback().x else child.rectFromWorldOrFallback().y) - main_start + child_size));
+        // Mirror [pos, pos + size] inside the content box [main_start, main_end] (positions are
+        // padding-box relative, the start inset already included).
+        const new_pos = main_start + main_end - ((if (is_row) child.rectFromWorldOrFallback().x else child.rectFromWorldOrFallback().y) + child_size);
 
         // position change must mark dirty: descendants' world coords accumulate from ancestor
         // chain,
@@ -2040,12 +2695,44 @@ fn crossDependentDirty(parent: *Node) bool {
 // full flex layout. Otherwise a stretched fit child shrinks on the next dirty
 // descendant update, although the parent's constraints did not change.
 fn relayoutFlexChild(parent: *Node, child: *Node, ctx: LayoutContext) void {
+    forgetMemoOfInPlaceChild(child);
     var child_ctx = ctx;
     child_ctx.frozen_node = child;
     child_ctx.frozen_axis_is_width = parent.style.direction.isRow();
     child_ctx.frozen_both_axes = stretches(child, parent.style.direction.isRow(), parent.style.align_items);
     const r = child.rectFromWorldOrFallback();
     layoutNode(child, Size.init(r.w, r.h), child_ctx);
+}
+
+/// The parent placed `child` at a new position with an unchanged size. Rects are parent-local, so
+/// nothing inside the child's subtree depends on where the child sits: its children keep their
+/// layout and are not laid out again. The one exception, absolute descendants resolved against a
+/// containing block above a static box, is covered by layoutNodeImpl re-laying out the children
+/// of every static box it visits.
+///
+/// What follows the child's own placement is still told about it, as a layout-dirty child would be
+/// at the end of its layoutNodeImpl:
+/// - the hit index: setLayoutRect already recorded the move (markLayoutPlacementDirty);
+/// - its layout observer, which reads final rects once the pass ends.
+/// Its children bounding box is relative to the child and stays valid. So does a clipping child's
+/// retained render cache: the retained build keeps each node's local transform, so its cached
+/// commands (clip included) do not depend on where the node sits, and the cache is replayed at the
+/// new place (the layout-dirty path's invalidation, which the position-only path used to repeat,
+/// is for a box whose size changed). Proven by incremental paint verification in
+/// layout_nsh_correctness_tests ("moved clip boxes replay ...", with its sensitivity control).
+///
+/// All of this assumes the subtree's stored rects are the engine's own. A box whose position a
+/// component wrote outside layout (`placed_by_component`, see NodeRuntime.placed_outside_layout)
+/// may carry a subtree the component moved along with it, which only a layout puts back: it is
+/// laid out again, as every moved child was before this shortcut.
+fn notePositionOnlyMove(child: *Node, placed_by_component: bool) void {
+    if (child.frame_state.state_bits.dirty.core.layout) return; // laid out and notified anyway
+    if (placed_by_component) {
+        child.frame_state.state_bits.dirty.core.layout = true;
+        return;
+    }
+    if (comptime @import("builtin").is_test) test_position_only_moves += 1;
+    queueLayoutObserver(child);
 }
 
 fn setFlexSize(child: *Node, row: bool, main: f32, cross: f32) void {
@@ -2102,37 +2789,44 @@ fn computeWrapTextLayoutForWidth(child: *Node, child_width: f32) ?f32 {
     const text_avail_w = child_width - child.style.contentInsets().horizontal();
     if (text_avail_w <= 0) return null;
     const layout_spans = if (t.spans_affect_layout) t.spans else &.{};
-    // cache hit check (layoutOutputPtr gives stable address, isCacheValid takes *const)
-    if (child.layoutOutputPtr()) |c_lo| {
-        const need_recompute = if (c_lo.artifacts.text_layout) |tl|
-            !text_layout.isCacheValid(tl, t.content, text_avail_w, t.font_weight, t.font_size, t.use_italic_font, t.use_monospace_font, t.layoutWrap(), t.max_lines, layout_spans)
-        else
-            true;
-        if (need_recompute) {
-            const computed = text_layout.computeTextLayout(
-                t.content,
-                text_avail_w,
-                t.layoutWrap(),
-                t.max_lines,
-                t.font_size,
-                t.line_height,
-                t.font_weight,
-                t.use_italic_font,
-                t.use_monospace_font,
-                layout_spans,
-            );
-            child.storeTextLayout(&computed) catch {
-                layout_alloc_failure_hits += 1;
-                child.clearTextLayout();
-                child.frame_state.state_bits.dirty.core.layout = true;
-                return computed.total_height + child.style.contentInsets().vertical();
-            };
-        }
+    if (child.layoutOutputPtr() == null) return null;
+    return wrapTextHeight(child, t, text_avail_w, layout_spans) + child.style.contentInsets().vertical();
+}
+
+fn wrapTextHeight(node: *Node, t: types.TextProps, width: f32, spans: []const types.TextSpan) f32 {
+    if (node.layoutTextLayout()) |cached| {
+        if (cached.cached_line_height == t.line_height and text_layout.isCacheValid(cached, t.content, width, t.font_weight, t.font_size, t.use_italic_font, t.use_monospace_font, t.layoutWrap(), t.max_lines, spans))
+            return cached.total_height;
     }
-    if (child.layoutTextLayout()) |tl| {
-        return tl.total_height + child.style.contentInsets().vertical();
-    }
-    return null;
+    // Lines past the inline capacity are computed into the layout output table's scratch table
+    // and copied into the node's slot by storeTextLayout. Either allocation failing abandons
+    // the frame (layout_oom): the stale layout is dropped, the node stays dirty for the retry,
+    // and the height returned here belongs to a frame that is not shown.
+    const computed = text_layout.computeTextLayout(
+        node.layoutLineScratch(),
+        t.content,
+        width,
+        t.layoutWrap(),
+        t.max_lines,
+        t.font_size,
+        t.line_height,
+        t.font_weight,
+        t.use_italic_font,
+        t.use_monospace_font,
+        spans,
+    ) catch {
+        layout_alloc_failure_hits += 1;
+        node.noteLayoutAllocationFailure();
+        node.clearTextLayout();
+        node.frame_state.state_bits.dirty.core.layout = true;
+        return t.font_size * t.line_height;
+    };
+    node.storeTextLayout(&computed) catch {
+        layout_alloc_failure_hits += 1;
+        node.clearTextLayout();
+        node.frame_state.state_bits.dirty.core.layout = true;
+    };
+    return computed.total_height;
 }
 
 fn establishesAbsoluteContainingBlock(node: *const Node) bool {
@@ -2172,6 +2866,14 @@ fn layoutAbsoluteChild(parent: *Node, child: *Node, ctx: LayoutContext) void {
     // container treats it as the sole item of an area spanning its padding edges
     // (CSS Grid 1 §9.1), so no padding is added there.
     const static_pad = !initial and parent.style.grid() == null;
+    // Static position (CSS 2 §10.3.7 / Flexbox §4.1): where the box would sit in its own
+    // parent's flow (content edge; a grid parent: its padding edge), expressed in the
+    // containing block's padding-box coordinates. The parent may be a static box nested
+    // inside the containing block (offset_x/y = its position there), so the origin is the
+    // parent's, not the containing block's. With parent == cb this is cb's content edge.
+    const parent_border = if (parent.style.border.overlay) [4]f32{ 0, 0, 0, 0 } else parent.style.border.resolvedWidths();
+    const static_x: f32 = if (initial) 0 else offset_x - border[3] + parent_border[3] + (if (static_pad) parent.style.padding.left else 0);
+    const static_y: f32 = if (initial) 0 else offset_y - border[0] + parent_border[0] + (if (static_pad) parent.style.padding.top else 0);
 
     // --- horizontal axis ---
     const left_val = inset.left.resolve(cb_w);
@@ -2221,15 +2923,15 @@ fn layoutAbsoluteChild(parent: *Node, child: *Node, ctx: LayoutContext) void {
         };
         new_x = cb_w - rv - (if (child.style.marginRightIsAuto()) 0 else margin.right) - child_width;
     } else {
-        // Static position starts at the containing block content edge; explicit
-        // insets above continue to resolve against its padding box.
+        // Static position: the parent's content edge (static_x); explicit insets above
+        // continue to resolve against the containing block's padding box.
         child_width = switch (child.style.width) {
             .px => |v| v,
             .grow => @max(0, @max(0, cb_w - margin.horizontal())),
             .fit => calcIntrinsicSize(child, true),
             .percent => |p| cb_w * p / 100.0,
         };
-        new_x = (if (static_pad) cb.style.padding.left else @as(f32, 0)) + (if (child.style.marginLeftIsAuto()) @as(f32, 0) else margin.left);
+        new_x = static_x + (if (child.style.marginLeftIsAuto()) @as(f32, 0) else margin.left);
     }
 
     // --- vertical axis ---
@@ -2278,15 +2980,15 @@ fn layoutAbsoluteChild(parent: *Node, child: *Node, ctx: LayoutContext) void {
         };
         new_y = cb_h - bv - (if (child.style.marginBottomIsAuto()) 0 else margin.bottom) - child_height;
     } else {
-        // Static position starts at the containing block content edge; explicit
-        // insets above continue to resolve against its padding box.
+        // Static position: the parent's content edge (static_y); explicit insets above
+        // continue to resolve against the containing block's padding box.
         child_height = switch (child.style.height) {
             .px => |v| v,
             .grow => @max(0, @max(0, cb_h - margin.vertical())),
             .fit => calcIntrinsicSize(child, false),
             .percent => |p| cb_h * p / 100.0,
         };
-        new_y = (if (static_pad) cb.style.padding.top else @as(f32, 0)) + (if (child.style.marginTopIsAuto()) @as(f32, 0) else margin.top);
+        new_y = static_y + (if (child.style.marginTopIsAuto()) @as(f32, 0) else margin.top);
     }
 
     // independent min/max constraint clamp
@@ -2474,6 +3176,9 @@ fn layoutChildrenSingle(parent: *Node, available: Size, initial_ctx: LayoutConte
 
     var cursor: f32 = pad_start + justify_offset;
     var flex_idx: usize = 0;
+    // A child grew or shrank along the main axis inside its own layout (text wrap backfill):
+    // the justify offset above was computed from its intrinsic estimate.
+    var main_backfilled = false;
 
     for (parent.children.items) |child| {
         if (isDisplayNone(child)) {
@@ -2526,6 +3231,10 @@ fn layoutChildrenSingle(parent: *Node, available: Size, initial_ctx: LayoutConte
         // position (record old value first, for later marking dirty if changed)
         const old_child_x = child.rectFromWorldOrFallback().x;
         const old_child_y = child.rectFromWorldOrFallback().y;
+        // The engine places the child from here on; whether a component had placed it decides
+        // below what a move alone means.
+        const placed_by_component = child.frame_state.frame_local.runtime.placed_outside_layout;
+        child.frame_state.frame_local.runtime.placed_outside_layout = false;
         if (is_row) {
             const resolved_cross = resolveAxisMargins(
                 available.height,
@@ -2560,11 +3269,12 @@ fn layoutChildrenSingle(parent: *Node, available: Size, initial_ctx: LayoutConte
             cursor += child_height + resolved_main_margins.start + resolved_main_margins.end + justify_gap;
         }
 
-        // mark dirty on size or position change, ensure children recurse relayout
-        if (child.rectFromWorldOrFallback().w != child_width or child.rectFromWorldOrFallback().h != child_height or
-            child.rectFromWorldOrFallback().x != old_child_x or child.rectFromWorldOrFallback().y != old_child_y)
-        {
+        // A size change relays the child's subtree out; a move alone does not (see notePositionOnlyMove).
+        const placed = child.rectFromWorldOrFallback();
+        if (placed.w != child_width or placed.h != child_height) {
             child.frame_state.state_bits.dirty.core.layout = true;
+        } else if (placed.x != old_child_x or placed.y != old_child_y) {
+            notePositionOnlyMove(child, placed_by_component);
         }
         child.setLayoutW(child_width);
         child.setLayoutH(child_height);
@@ -2586,11 +3296,13 @@ fn layoutChildrenSingle(parent: *Node, available: Size, initial_ctx: LayoutConte
             const actual_w = child.rectFromWorldOrFallback().w;
             if (actual_w != child_width) {
                 cursor += actual_w - child_width;
+                main_backfilled = true;
             }
         } else {
             const actual_h = child.rectFromWorldOrFallback().h;
             if (actual_h != child_height) {
                 cursor += actual_h - child_height;
+                main_backfilled = true;
             }
         }
     }
@@ -2664,11 +3376,11 @@ fn layoutChildrenSingle(parent: *Node, available: Size, initial_ctx: LayoutConte
             if (is_row) {
                 const mm = effectiveMinMax(pstyle_fit.width, parent, true);
                 const v = std.math.clamp(new_main, mm.min, mm.max);
-                if (!skip_w) parent.setLayoutW(if (w_grow_only) @max(cur_w, v) else v);
+                if (!skip_w) parent.setLayoutW(if (w_grow_only) fitBackfilledGrowSize(parent, true, cur_w, v) else v);
             } else {
                 const mm = effectiveMinMax(pstyle_fit.height, parent, false);
                 const v = std.math.clamp(new_main, mm.min, mm.max);
-                if (!skip_h) parent.setLayoutH(if (h_grow_only) @max(cur_h, v) else v);
+                if (!skip_h) parent.setLayoutH(if (h_grow_only) fitBackfilledGrowSize(parent, false, cur_h, v) else v);
             }
         }
         if (cross_fit) {
@@ -2676,11 +3388,11 @@ fn layoutChildrenSingle(parent: *Node, available: Size, initial_ctx: LayoutConte
             if (is_row) {
                 const mm = effectiveMinMax(pstyle_fit.height, parent, false);
                 const v = std.math.clamp(new_cross, mm.min, mm.max);
-                if (!skip_h) parent.setLayoutH(if (h_grow_only) @max(cur_h, v) else v);
+                if (!skip_h) parent.setLayoutH(if (h_grow_only) fitBackfilledGrowSize(parent, false, cur_h, v) else v);
             } else {
                 const mm = effectiveMinMax(pstyle_fit.width, parent, true);
                 const v = std.math.clamp(new_cross, mm.min, mm.max);
-                if (!skip_w) parent.setLayoutW(if (w_grow_only) @max(cur_w, v) else v);
+                if (!skip_w) parent.setLayoutW(if (w_grow_only) fitBackfilledGrowSize(parent, true, cur_w, v) else v);
             }
 
             // backfill correction: after parent cross size growth, grow children cross axis need
@@ -2727,6 +3439,11 @@ fn layoutChildrenSingle(parent: *Node, available: Size, initial_ctx: LayoutConte
         if (final_main_available != main_available) {
             repositionMainAxis(parent, is_row, final_main_available, main_auto_margin_count);
         }
+    } else if (main_backfilled and flex_total == 0 and (style.justify != .start or main_auto_margin_count > 0)) {
+        // Definite main size: a wrapped child changed size after the justify offset was
+        // computed (column h=220 justify center around a row whose card text wraps: centred
+        // by the single-line estimate, 9 pt low). Re-justify by the actual sizes, as CSS does.
+        repositionMainAxis(parent, is_row, main_available, main_auto_margin_count);
     }
 
     // Wrapping can change a child's cross size during recursion, and fit
@@ -2910,7 +3627,7 @@ fn gridContribution(child: *Node, comptime width: bool, kind: GridContribution, 
         .px => |v| v,
         .percent => @as(f32, 0), // indefinite intrinsic percentage
         .fit => content, // explicit max-content on the inline/main mapped axis
-        .grow => if (kind != .minimum or (automatic and raw_min < 0 and own_min < 0 and !child.style.overflow_hidden and child.style.overflow == .visible)) content else mm.min,
+        .grow => if (kind != .minimum or (automatic and raw_min < 0 and own_min < 0 and child.style.overflow == .visible)) content else mm.min,
     };
     value = std.math.clamp(value, mm.min, mm.max);
     return value + childMarginForAxis(child, width);
@@ -3164,7 +3881,14 @@ fn layoutChildrenGrid(parent: *Node, available: Size, ctx: LayoutContext) void {
 /// (keep intrinsic cross size), parent explicit .start/.center/.end/.baseline pass through as-is.
 pub fn resolveCrossAlign(child: *const Node, parent_align_items: AlignItems) AlignItems {
     if (child.style.align_self()) |explicit| return explicit;
-    if (parent_align_items == .stretch and child.style.no_cross_stretch()) return .start;
+    if (parent_align_items == .stretch and child.style.no_cross_stretch()) {
+        // no_cross_stretch blocks only the *inherited* stretch: an explicit `fill`
+        // on the cross axis is the author asking to fill it (CSS width: 100%).
+        const parent_row = if (child.parent) |parent| parent.style.direction.isRow() else true;
+        const cross = if (parent_row) child.style.height else child.style.width;
+        if (cross == .grow) return .stretch;
+        return .start;
+    }
     return parent_align_items;
 }
 
@@ -3280,7 +4004,10 @@ test "measureIntrinsicTextWidth respects newline_only max line width" {
     };
 
     const measured = measureIntrinsicTextWidth(text_props);
-    const expected_layout = text_layout.computeTextLayout(
+    var scratch = text_layout.LineScratch.init(testing.allocator);
+    defer scratch.deinit();
+    const expected_layout = try text_layout.computeTextLayout(
+        &scratch,
         text_props.content,
         std.math.inf(f32),
         text_props.wrap,
@@ -3463,9 +4190,13 @@ test "intrinsic fit gaps exclude hidden anchors and display-none captions" {
 // Wide containers exercise both the frame scratch allocation and the OOM fallback.
 // Keep this in test-ui-core (and therefore zig build test), independent of a window.
 test "LC3 flex wide scratch OOM degrades safely and recovers" {
+    const rects_before = @import("node_lifecycle.zig").standaloneRectCount();
     try expectFlexScratchRecovery(flex_stack_capacity + 1);
     // Keep the original >512-child regression as well as the new stack boundary.
     try expectFlexScratchRecovery(513);
+    // Its raw Nodes are freed without Node.destroy; leaving pointer-keyed
+    // fallback rects behind poisoned later tests that reuse those addresses.
+    try testing.expectEqual(rects_before, @import("node_lifecycle.zig").standaloneRectCount());
 }
 
 fn expectFlexScratchRecovery(comptime count: usize) !void {
@@ -3474,10 +4205,17 @@ fn expectFlexScratchRecovery(comptime count: usize) !void {
     defer a.free(children);
     var parent = Node{ .id = 9000, .tag = .box, .style = .{ .width = .{ .px = @as(f32, @floatFromInt(count * 2)) }, .height = .{ .px = 20 }, .direction = .row }, .children = .empty };
     defer parent.children.deinit(a);
+    // Raw Nodes bypass Node.destroy, so they must drop their pointer-keyed
+    // standalone rects themselves; otherwise a later Node.create that reuses
+    // one of these addresses reads this test's geometry before its own layout.
+    @import("node_lifecycle.zig").releaseStandaloneState(&parent);
+    defer @import("node_lifecycle.zig").releaseStandaloneState(&parent);
     for (children, 0..) |*child, i| {
         child.* = .{ .id = @intCast(9001 + i), .tag = .box, .style = .{ .width = .{ .grow = .{} }, .height = .{ .px = 20 } }, .children = .empty };
+        @import("node_lifecycle.zig").releaseStandaloneState(child);
         try parent.appendChild(a, child);
     }
+    defer for (children) |*child| @import("node_lifecycle.zig").releaseStandaloneState(child);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     layoutNode(&parent, .{ .width = @as(f32, @floatFromInt(count * 2)), .height = 20 }, .{ .frame_allocator = arena.allocator() });
@@ -3559,11 +4297,15 @@ test "LC3 flex scratch OOM reuses measured targets" {
     defer a.free(children);
     var parent = Node{ .id = 9940, .tag = .box, .style = .{ .direction = .row, .width = .{ .px = @floatFromInt(count * 2) }, .height = .{ .px = 20 } }, .children = .empty };
     defer parent.children.deinit(a);
+    @import("node_lifecycle.zig").releaseStandaloneState(&parent);
+    defer @import("node_lifecycle.zig").releaseStandaloneState(&parent);
     for (children, 0..) |*child, i| {
         child.* = .{ .id = @intCast(9941 + i), .tag = .text, .style = .{ .width = .{ .px = 2 }, .height = .{ .px = 20 } }, .children = .empty };
+        @import("node_lifecycle.zig").releaseStandaloneState(child);
         child.setText(.{ .content = "word", .wrap = .none });
         try parent.appendChild(a, child);
     }
+    defer for (children) |*child| @import("node_lifecycle.zig").releaseStandaloneState(child);
     var marker: u8 = 0;
     setDrawnTextMeasure(Bridge.measure, &marker);
     defer setDrawnTextMeasure(null, null);
@@ -3651,11 +4393,15 @@ test "LC3B wrap scratch OOM publishes clamped bases and recovers" {
     var ext = types.StyleExt{ .flex_wrap = .wrap };
     var parent = Node{ .id = 12000, .tag = .box, .style = .{ .width = .{ .px = 20 }, .height = .{ .px = 330 }, .direction = .row, .align_content = .start, .ext = &ext }, .children = .empty };
     defer parent.children.deinit(a);
+    @import("node_lifecycle.zig").releaseStandaloneState(&parent);
+    defer @import("node_lifecycle.zig").releaseStandaloneState(&parent);
     var children: [count]Node = undefined;
     for (&children, 0..) |*child, i| {
         child.* = .{ .id = @intCast(12001 + i), .tag = .box, .style = .{ .width = .{ .px = 20 }, .height = .{ .px = 10 } }, .children = .empty };
+        @import("node_lifecycle.zig").releaseStandaloneState(child);
         try parent.appendChild(a, child);
     }
+    defer for (&children) |*child| @import("node_lifecycle.zig").releaseStandaloneState(child);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const size = Size.init(20, 330);
@@ -3913,6 +4659,9 @@ test "LC3C grid scratch OOM is atomic and implicit rows exceed old limits" {
         gc.columns[0] = .{ .px = 100 };
         ext.grid = gc;
         for (0..513) |i| try root.appendChild(a, try Node.create(a, @intCast(i + 2), .box, .{ .width = .{ .grow = .{} }, .height = .{ .px = 1 } }));
+        // Fresh nodes start without geometry. A non-zero rect here means some
+        // earlier owner of the address leaked a pointer-keyed fallback rect.
+        for (root.children.items) |child| try testing.expectEqual(@as(f32, 0), child.rectFromWorldOrFallback().h);
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
         const before = layout_alloc_failure_hits;
         layoutNode(root, .{ .width = 100, .height = 513 }, .{ .frame_allocator = failing.allocator() });
@@ -4099,4 +4848,40 @@ test "LC3C aspect percentage suggestions require a definite containing axis" {
     try testing.expectEqual(@as(?f32, null), definiteSize(child.style.height, 200, false));
     root.style.height = .{ .px = 200 };
     try testing.expectEqual(@as(?f32, 200), aspectMainSuggestion(child, true, Size.init(300, 200)));
+}
+
+test "flex resolve: an exact fit summed in another order shrinks nothing, and rounding never flips the mode" {
+    var t: f32 = 240.8226;
+    var residues: usize = 0;
+    for (0..64) |_| {
+        t = std.math.nextAfter(f32, t, 1000);
+        // A fit row: available comes back as (16 + t + 8) − 8, the items sum to 16 + t.
+        const available = ((16 + t) + 8) - 8;
+        if (available - 16 - t != 0) residues += 1;
+        var items = [_]FlexItem{
+            .{ .base = 16, .target = 16, .min = 16, .max = std.math.inf(f32), .grow = 0, .shrink = 0, .scaled_shrink = 0 },
+            .{ .base = t, .target = t, .min = 0, .max = std.math.inf(f32), .grow = 0, .shrink = 1, .scaled_shrink = t },
+        };
+        resolveFlexibleLengths(&items, available);
+        try testing.expectEqual(t, items[1].target);
+        // A shortfall of a few ulps is still an exact fit.
+        var short = items;
+        short[1].target = t;
+        resolveFlexibleLengths(&short, std.math.nextAfter(f32, std.math.nextAfter(f32, 16 + t, 0), 0));
+        try testing.expectEqual(t, short[1].target);
+        // A real shortfall shrinks.
+        var real = items;
+        real[1].target = t;
+        resolveFlexibleLengths(&real, 16 + t - 10);
+        try testing.expectApproxEqAbs(t - 10, real[1].target, 0.001);
+    }
+    try testing.expect(residues > 0);
+    // Growing with a rounding deficit never shrinks a grow item below its base.
+    var grow = [_]FlexItem{
+        .{ .base = 100, .target = 100, .min = 0, .max = std.math.inf(f32), .grow = 1, .shrink = 1, .scaled_shrink = 100 },
+        .{ .base = 50, .target = 50, .min = 0, .max = std.math.inf(f32), .grow = 1, .shrink = 1, .scaled_shrink = 50 },
+    };
+    resolveFlexibleLengths(&grow, 200);
+    try testing.expectApproxEqAbs(@as(f32, 125), grow[0].target, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 75), grow[1].target, 0.001);
 }

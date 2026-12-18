@@ -49,10 +49,10 @@ const Story = struct {
 
     fn tagIn(n: *Notifier, id: Id, test_id: []const u8) void {
         const card = n.cardForId(id) orelse return;
-        card.positioner.meta.ownership.meta.test_id = test_id;
-        card.close.meta.ownership.meta.test_id = closeTestId(test_id);
+        card.positioner.setTestId(test_id);
+        card.close.setTestId(closeTestId(test_id));
         for (card.content.buttons, 0..) |maybe, i| {
-            if (maybe) |btn| btn.meta.ownership.meta.test_id = buttonTestId(test_id, i);
+            if (maybe) |btn| btn.setTestId(buttonTestId(test_id, i));
         }
     }
 
@@ -510,8 +510,5 @@ pub fn build(scope: *ui.Scope, cx: *ui.Cx) anyerror!*ui.Node {
             button(state, "左中", "story.notify.pos.lc", Story.posLC, .secondary),
         })),
         v.col(.{ .style = NotifyS.backdrop, .test_id = "story.notify.backdrop" }, v.list(&backdrop_rows, backdropLine)),
-        // Notifier without portal (no overlay host) container attached to story root.
-        if (!n.portaled) n.container else null,
-        if (!hints_n.portaled) hints_n.container else null,
     }), state, installHook));
 }

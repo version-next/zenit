@@ -11,8 +11,8 @@
 /// - on_change callback (after user action lands)
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
-const view = @import("../../view.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -21,19 +21,19 @@ const theme = core.theme;
 const Padding = core.Padding;
 const Border = core.Border;
 const ConditionalStyle = core.ConditionalStyle;
-const hooks = @import("../../hooks.zig");
-const events = @import("../../events.zig");
+const hooks = @import("core").internal.hooks;
+const events = @import("core").internal.events;
 const Event = events.Event;
 const EventResult = events.EventResult;
-const svg_assets = @import("../../svg_assets.zig");
-const reactive = @import("../../reactive.zig");
+const svg_assets = @import("icons").assets;
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const Source = reactive.Source;
 const Model = reactive.Model;
 const Handler = core.Handler;
-const bind_mod = @import("../../bind.zig");
-const node_animator = @import("../../animation/node_animator.zig");
-const recipe_mod = @import("../../recipe.zig");
+const bind_mod = @import("core").internal.bind;
+const node_animator = @import("core").internal.node_animator;
+const recipe_mod = @import("core").internal.recipe;
 const styles = @import("styles.zig");
 
 // AccordionItemRecipe, recipe(variant) unifies AccordionItem styling.
@@ -159,7 +159,7 @@ fn accordionItemBeforeRender(node: *Node) void {
 
             if (target_h > 0) {
                 content.style.height = .{ .px = 0 };
-                content.style.overflow_hidden = true;
+                content.style.overflow = .hidden;
                 content.markLayoutDirty();
 
                 node_animator.animateNode(content, alloc, .{
@@ -176,7 +176,7 @@ fn accordionItemBeforeRender(node: *Node) void {
                 // fallback: first set height=.fit + overflow_hidden to let layout engine compute
                 // true height, then read and initiate animation next frame (measure_expand).
                 content.style.height = .{ .fit = .{} };
-                content.style.overflow_hidden = true;
+                content.style.overflow = .hidden;
                 content.markLayoutDirty();
                 state.anim_phase = .measure_expand;
                 node.markRenderDirty();
@@ -185,7 +185,7 @@ fn accordionItemBeforeRender(node: *Node) void {
             // collapse: animate directly from current height to 0.
             const current_h = content.rectFromWorldOrFallback().h;
             content.style.height = .{ .px = current_h };
-            content.style.overflow_hidden = true;
+            content.style.overflow = .hidden;
             content.markLayoutDirty();
 
             node_animator.animateNode(content, alloc, .{
@@ -247,7 +247,7 @@ fn expandComplete(ctx: *anyopaque) void {
     const state: *AccordionItemState = @ptrCast(@alignCast(ctx));
     if (state.content_node) |content| {
         content.style.height = .{ .fit = .{} };
-        content.style.overflow_hidden = false;
+        content.style.overflow = .visible;
         content.markSizingDirty();
     }
     state.anim_phase = .idle;
@@ -258,7 +258,7 @@ fn collapseComplete(ctx: *anyopaque) void {
     const state: *AccordionItemState = @ptrCast(@alignCast(ctx));
     if (state.content_node) |content| {
         content.style.height = .{ .px = 0 };
-        content.style.overflow_hidden = true;
+        content.style.overflow = .hidden;
         content.markSizingDirty();
     }
     state.anim_phase = .idle;
@@ -297,6 +297,12 @@ pub const AccordionItemProps = struct {
     on_change: ?Handler(bool) = null,
     /// Chevron icon (optional, default chevron_right).
     chevron_asset: ?svg_assets.Asset = null,
+    /// Run the item's own disclosure motion (content height animation and chevron rotation on
+    /// expand / collapse). false: the item never writes the content height or the chevron
+    /// rotation after mount, so the app drives them (e.g. its own motion, reading
+    /// `stateOf(result).expanded`); expand state, keyboard, accessibility, header hover and the
+    /// focus ring keep working.
+    builtin_motion: bool = true,
 };
 
 /// Create AccordionItem: `W.AccordionItem(.{ .title = "Details", .expanded = open })`.
@@ -309,11 +315,23 @@ pub const AccordionItemResult = struct {
     item: *Node,
     body: *Node,
 
+    pub const public_parts = .{
+        .item = core.PartAccess{ .test_id = true, .style = true },
+        .body = core.PartAccess{ .test_id = true, .style = true },
+    };
+
     /// `ui.view` integration (see src/ui/view_parts.zig).
     pub fn viewParts(self: AccordionItemResult) core.ViewParts {
         return .{ .root = self.item, .slot = self.body };
     }
 };
+
+/// The item's runtime state: its parts (`header_node`, `title_node`, `chevron_node`,
+/// `content_node`) for caller styling / arrangement, and `expanded` (last applied value). Fields
+/// are owned by the item (read them, style the nodes; don't reassign the fields).
+pub fn stateOf(r: AccordionItemResult) *AccordionItemState {
+    return @ptrCast(@alignCast(r.item.behavior.events.event_context.?));
+}
 
 /// AT ExpandCollapse: explicit target state, uses same write-back pipeline as click
 /// (mutual expand guaranteed by `acc.item(i)` data source, no manual sibling collapse
@@ -386,7 +404,7 @@ pub const AccordionItemBuilder = struct {
             .background = item_bg,
             .corner_radius = if (item_radius > 0) item_radius else null,
             .border = item_border,
-            .overflow_hidden = true,
+            .overflow = .hidden,
         };
         // Chevron indicator (rotate around icon's own center).
         const chevron_size: core.Sizing = .{ .px = styles.accordion_chevron_size };
@@ -426,7 +444,7 @@ pub const AccordionItemBuilder = struct {
                 .style = .{
                     .width = .{ .grow = .{} },
                     .height = if (initially_expanded) core.Sizing{ .fit = .{} } else core.Sizing{ .px = 0 },
-                    .overflow_hidden = !initially_expanded,
+                    .overflow = if (!initially_expanded) core.Overflow.hidden else core.Overflow.visible,
                 },
                 .test_id = "accordion.content",
             }, .{
@@ -437,7 +455,7 @@ pub const AccordionItemBuilder = struct {
         // sweep: item guard armed until return.
         errdefer cx.freeNode(item);
 
-        item.meta.ownership.meta.component_name = "AccordionItem";
+        item.component_name = "AccordionItem";
         try core.bindScopeToNode(my_scope, item);
         scope_bound = true;
         state.container_node = item;
@@ -467,7 +485,7 @@ pub const AccordionItemBuilder = struct {
 
         // Set on_before_render animation (must come after useFocusRing, which chains saves).
         item.behavior.events.event_context = state;
-        item.meta.per_frame.hooks.before_render.main = accordionItemBeforeRender;
+        item.meta.per_frame.hooks.before_render.main = if (p.builtin_motion) accordionItemBeforeRender else null;
 
         // expanded is Model: local is also signal, click changes it, must have effect.
         try my_scope.createEffect(rt, ItemRuntime.viewEffect);
@@ -568,6 +586,10 @@ pub const AccordionResult = struct {
     pub fn item(self: AccordionResult, index: usize) !Model(bool) {
         return self.runtime.item(index);
     }
+    pub const public_parts = .{
+        .container = core.PartAccess{ .test_id = true, .style = true },
+    };
+
     /// `ui.view` integration (see src/ui/view_parts.zig).
     pub fn viewParts(self: AccordionResult) core.ViewParts {
         return .{ .root = self.container, .slot = self.container };
@@ -599,7 +621,7 @@ pub const AccordionBuilder = struct {
             .height = .{ .fit = .{} },
             .gap = p.gap,
         } }, {}));
-        container.meta.ownership.meta.component_name = "Accordion";
+        container.component_name = "Accordion";
         return .{ .container = container, .open = open.asSignal(), .runtime = rt };
     }
 };
@@ -625,7 +647,7 @@ test "AccordionItem: basic collapsed" {
     // Collapsed: content height=0, overflow_hidden=true.
     const content = result.item.children.items[1];
     try std.testing.expectEqual(core.Sizing{ .px = 0 }, content.style.height);
-    try std.testing.expect(content.style.overflow_hidden);
+    try std.testing.expect(content.style.clipsOverflow());
 }
 
 test "AccordionItem: expanded" {
@@ -645,7 +667,7 @@ test "AccordionItem: expanded" {
     // Expanded: content height=.fit, overflow_hidden=false.
     const content = result.item.children.items[1];
     try std.testing.expectEqual(core.Sizing{ .fit = .{} }, content.style.height);
-    try std.testing.expect(!content.style.overflow_hidden);
+    try std.testing.expect(!content.style.clipsOverflow());
 
     const header = result.item.children.items[0];
     const chevron = header.children.items[0];
@@ -862,7 +884,7 @@ test "Accordion: hit-test follows layout after a sibling expands (regression)" {
     // Reproduce user-reported bug: expanding upper item pushes lower item down; click
     // on lower item header should hit lower item (hit-test uses new layout), not node
     // at that position in old layout.
-    const render_engine = @import("../../core/render_engine/mod.zig");
+    const render_engine = @import("core").internal.render_engine;
     const alloc = std.testing.allocator;
     var ctx = try Cx.init(alloc, std.testing.io);
     defer ctx.deinit();
@@ -989,4 +1011,86 @@ test "accordion_item: mount 在任意分配点失败时不泄漏（sweep）" {
             return r.item;
         }
     }.m);
+}
+
+fn renderAccordionFrames(cx: *Cx, n: usize) void {
+    for (0..n) |_| {
+        cx.frame_count += 1;
+        cx.frame_time_ms += 16;
+        _ = cx.render();
+    }
+}
+
+test "AccordionItem: stateOf exposes the header parts; builtin motion animates by default" {
+    const alloc = std.testing.allocator;
+    var ctx = try Cx.init(alloc, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(480, 320);
+    const root = try box(ctx, .{ .width = .{ .px = 480 }, .height = .{ .px = 320 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(alloc, null, ctx.owner);
+    defer scope.dispose();
+
+    const open = try scope.createSignal(bool, false);
+    const result = try AccordionItem(.{ .title = "Details", .expanded = open }).mount(scope, ctx);
+    try root.appendChild(alloc, result.item);
+    const st = stateOf(result);
+    try std.testing.expect(st == itemState(result));
+    try std.testing.expect(st.header_node.?.parent == result.item);
+    try std.testing.expect(st.title_node.?.parent == st.header_node.?);
+    try std.testing.expect(st.chevron_node.?.parent == st.header_node.?);
+    try std.testing.expectEqualStrings("Details", st.title_node.?.getText().?.content);
+    try std.testing.expect(result.item.meta.per_frame.hooks.before_render.main != null);
+
+    renderAccordionFrames(ctx, 2);
+    open.set(true);
+    renderAccordionFrames(ctx, 2);
+    // Default: the item drives the content height / chevron rotation itself.
+    try std.testing.expect(st.anim_phase != .idle or st.content_node.?.style.height != .px);
+    renderAccordionFrames(ctx, 40);
+    try std.testing.expectApproxEqAbs(std.math.pi / 2.0, st.chevron_node.?.style.rotate(), 0.0001);
+}
+
+test "AccordionItem: builtin_motion=false leaves geometry to the app, focus ring and state still work" {
+    const alloc = std.testing.allocator;
+    var ctx = try Cx.init(alloc, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(480, 320);
+    const root = try box(ctx, .{ .width = .{ .px = 480 }, .height = .{ .px = 320 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(alloc, null, ctx.owner);
+    defer scope.dispose();
+
+    const open = try scope.createSignal(bool, false);
+    const result = try AccordionItem(.{ .title = "Details", .expanded = open, .builtin_motion = false }).mount(scope, ctx);
+    try root.appendChild(alloc, result.item);
+    const st = stateOf(result);
+    const header = st.header_node.?;
+    const content = st.content_node.?;
+    try std.testing.expect(result.item.meta.per_frame.hooks.before_render.main == null);
+
+    renderAccordionFrames(ctx, 2);
+    // Expand: state, a11y and title weight follow; the content height and chevron are untouched.
+    open.set(true);
+    renderAccordionFrames(ctx, 40);
+    try std.testing.expect(st.expanded);
+    try std.testing.expectEqual(true, header.behavior.interaction.a11y.?.expanded.?);
+    try std.testing.expectEqual(@as(u16, 600), st.title_node.?.getText().?.font_weight);
+    try std.testing.expectEqual(@as(f32, 0), content.style.height.px);
+    try std.testing.expect(content.frame_state.frame_local.runtime.commands == null or content.frame_state.frame_local.runtime.commands.?.count == 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), st.chevron_node.?.style.rotate(), 0.0001);
+    // An app-driven height stays as written.
+    content.style.height = .{ .px = 42 };
+    content.markLayoutDirty();
+    open.set(false);
+    renderAccordionFrames(ctx, 40);
+    try std.testing.expectEqual(@as(f32, 42), content.style.height.px);
+
+    // Keyboard toggling and the header focus ring keep working.
+    ctx.layout();
+    ctx.focus_manager.setFocus(header);
+    ctx.handleKeyDown(.@"return", .{});
+    try std.testing.expect(open.peek());
+    renderAccordionFrames(ctx, 20);
+    try std.testing.expect(header.style.outline() != null);
 }

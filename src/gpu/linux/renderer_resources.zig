@@ -148,6 +148,7 @@ pub fn For(comptime Driver: type) type {
                 const raw_usage: u32 = @bitCast(desc.usage);
                 if (raw_usage == 0) return error.InvalidDescriptor;
                 if (desc.usage._padding != 0) return error.InvalidDescriptor;
+                if (desc.in_place_stride != 0) return self.createInPlaceBuffer(allocator, desc);
 
                 var native_usage = raw_usage;
                 if (desc.usage.vertex) {
@@ -178,8 +179,40 @@ pub fn For(comptime Driver: type) type {
                 return .{ .owner = owner, .size = desc.size };
             }
 
+            /// `gpu.BufferDescriptor.in_place_stride`: draws bind the native buffer
+            /// itself. Its CPU bytes are the driver's persistent mapping where one
+            /// exists (Vulkan); otherwise a shadow that `didWrite` uploads.
+            fn createInPlaceBuffer(self: *Context, allocator: std.mem.Allocator, desc: gpu.BufferDescriptor) Error!Buffer {
+                if (desc.usage != gpu.BufferUsages{ .storage = true, .map_write = true }) return error.InvalidDescriptor;
+                if (desc.in_place_stride % 4 != 0 or desc.size % desc.in_place_stride != 0) return error.InvalidDescriptor;
+                var diagnostic: vk.Diagnostic = .{};
+                // A draw binds the whole buffer; refuse here what the driver would
+                // only reject inside a submission.
+                if (desc.size > try vk.resources.storageLimit(&self.device, &diagnostic)) return error.OutOfMemory;
+
+                const owner = try allocator.create(BufferOwner);
+                errdefer allocator.destroy(owner);
+                var inner = try vk.resources.Buffer.init(&self.device, desc.size, @bitCast(desc.usage), &diagnostic);
+                errdefer inner.destroy();
+                const mapped = comptime @hasDecl(vk.resources.Buffer, "mapping");
+                const bytes = if (mapped) try inner.mapping() else try allocator.alloc(u8, @intCast(desc.size));
+                @memset(bytes, 0);
+                owner.* = .{
+                    .context = self,
+                    .allocator = allocator,
+                    .inner = inner,
+                    .bytes = bytes,
+                    .owns_bytes = !mapped,
+                    .in_place_stride = desc.in_place_stride,
+                    .refs = 1,
+                };
+                self.resources += 1;
+                return .{ .owner = owner, .size = desc.size };
+            }
+
             /// Creates a texture in the supported subset: 2D, depth 1, one mip level,
-            /// one sample, R8/RGBA8/BGRA8 unorm or RGBA16 float, nonzero extents within the device's
+            /// one sample, R8/RGBA8/BGRA8 unorm, RGBA16 float or an attachment-only
+            /// depth32 float, nonzero extents within the device's
             /// `max_image_dimension_2d`, nonzero usage without padding bits, and view
             /// formats either empty or equal to the texture format. `host_upload`
             /// textures are cleared to zero immediately through the native
@@ -191,8 +224,11 @@ pub fn For(comptime Driver: type) type {
                     .rgba8_unorm => .rgba8_unorm,
                     .bgra8_unorm => .bgra8_unorm,
                     .rgba16_float => .rgba16_float,
+                    .depth32_float => .d32_float,
                     else => return error.UnsupportedTextureDescriptor,
                 };
+                if (format == .depth32_float and (desc.memory == .host_upload or desc.usage != gpu.TextureUsages{ .render_attachment = true }))
+                    return error.UnsupportedTextureDescriptor;
                 if (desc.dimension != .@"2d") return error.UnsupportedTextureDescriptor;
                 if (desc.size.depth != 1) return error.UnsupportedTextureDescriptor;
                 if (desc.mip_level_count != 1) return error.UnsupportedTextureDescriptor;
@@ -282,6 +318,10 @@ pub fn For(comptime Driver: type) type {
             allocator: std.mem.Allocator,
             inner: vk.resources.Buffer,
             bytes: []u8,
+            /// False when `bytes` is the native buffer's own mapping.
+            owns_bytes: bool = true,
+            /// Nonzero: draws bind `inner` directly instead of a snapshot of `bytes`.
+            in_place_stride: u32 = 0,
             refs: usize,
         };
 
@@ -302,6 +342,15 @@ pub fn For(comptime Driver: type) type {
                 const start: usize = @intCast(offset);
                 const end = start + @as(usize, @intCast(size));
                 return owner.bytes[start..end];
+            }
+
+            /// Publish CPU writes to the first `size` bytes of an in-place buffer.
+            pub fn didWrite(self: *Buffer, size: u64) Error!void {
+                const owner = self.owner orelse return error.InvalidDescriptor;
+                if (owner.in_place_stride == 0 or size > owner.bytes.len) return error.OutOfBounds;
+                var diagnostic: vk.Diagnostic = .{};
+                if (comptime @hasDecl(vk.resources.Buffer, "flush")) return owner.inner.flush(&diagnostic);
+                if (size != 0) try owner.inner.write(0, owner.bytes[0..@intCast(size)], &diagnostic);
             }
 
             /// Uploads the CPU shadow into the native buffer, then returns the real
@@ -341,7 +390,7 @@ pub fn For(comptime Driver: type) type {
             owner.inner.destroy();
             const allocator = owner.allocator;
             const context = owner.context;
-            allocator.free(owner.bytes);
+            if (owner.owns_bytes) allocator.free(owner.bytes);
             allocator.destroy(owner);
             context.resources -= 1;
         }

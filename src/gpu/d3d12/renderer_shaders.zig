@@ -8,3 +8,5 @@ pub const icon = @embedFile("shaders/icon.hlsl");
 pub const text = @embedFile("shaders/text.hlsl");
 pub const sdf = @embedFile("shaders/sdf_primitives.hlsl");
 pub const glass = @embedFile("shaders/glass.hlsl");
+pub const point_layer_prelude = @embedFile("shaders/point_layer_prelude.hlsl");
+pub const point_layer = point_layer_prelude ++ @embedFile("shaders/point_layer.hlsl");

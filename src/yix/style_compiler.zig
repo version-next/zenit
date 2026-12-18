@@ -1324,8 +1324,34 @@ const Compiler = struct {
             if (v.len == 2) try c.setAt(body, name_t, "border_color", try c.emitVal(v[1], "border_color", false));
             return;
         }
+        if (eq(field, "gradient")) return c.setAt(body, name_t, field, try c.gradientExpr(vals.items, name_t));
         if (vals.items.len != 1) return c.fail(name_t.start, "`{s}` takes one value", .{prop});
         return c.setAt(body, name_t, field, try c.emitVal(vals.items[0], field, false));
+    }
+
+    /// `gradient: from to [direction]`: two colors (token, #hex, rgb() / rgba(), mix(), `$p`)
+    /// and an optional direction (horizontal / vertical / diagonal / radial / conic; default
+    /// vertical, as ui.Gradient). A single `{zig}` value stays the escape hatch (a whole
+    /// ui.Gradient).
+    fn gradientExpr(c: *Compiler, v: []const Val, name_t: Tok) Error![]const u8 {
+        const usage = "`gradient` is `from to [direction]` (two colors, then horizontal / vertical / diagonal / radial / conic) or a `{{zig}}` ui.Gradient";
+        if (v.len == 1) {
+            if (v[0] == .raw or v[0] == .param or v[0] == .or_else) return c.emitVal(v[0], "gradient", false);
+            return c.fail(name_t.start, usage, .{});
+        }
+        if (v.len != 2 and v.len != 3) return c.fail(name_t.start, usage, .{});
+        for (v[0..2]) |x| if (x == .num) return c.fail(name_t.start, usage, .{});
+        const from = try c.emitVal(v[0], "background", false);
+        const to = try c.emitVal(v[1], "background", false);
+        if (v.len == 2) return std.fmt.allocPrint(c.a, ".{{ .from = {s}, .to = {s} }}", .{ from, to });
+        const dir = switch (v[2]) {
+            .ident => |id| id,
+            else => return c.fail(name_t.start, usage, .{}),
+        };
+        for ([_][]const u8{ "horizontal", "vertical", "diagonal", "radial", "conic" }) |d| {
+            if (eq(dir.name, d)) break;
+        } else return c.fail(dir.at, "`{s}` is not a gradient direction (expected horizontal, vertical, diagonal, radial or conic)", .{dir.name});
+        return std.fmt.allocPrint(c.a, ".{{ .from = {s}, .to = {s}, .direction = .{s} }}", .{ from, to, dir.name });
     }
 
     /// Write one property; generated value maps entire property name back to source: Zig compile

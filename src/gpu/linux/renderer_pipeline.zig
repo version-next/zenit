@@ -26,6 +26,7 @@ pub fn For(comptime Driver: type) type {
             fragment_function: ?*const ShaderFunction = null,
             color_attachment_formats: []const gpu.TextureFormat = &.{},
             depth_attachment_format: ?gpu.TextureFormat = null,
+            depth_state: ?gpu.DepthState = null,
             stencil_attachment_format: ?gpu.TextureFormat = null,
             sample_count: u32 = 1,
             vertex_buffers: []const VertexBufferLayoutDescriptor = &.{},
@@ -37,6 +38,8 @@ pub fn For(comptime Driver: type) type {
             inner: vk.pipeline.Pipeline,
             bindings: []Binding,
             format: gpu.TextureFormat,
+            /// `depth32_float`, the one supported depth format, or none.
+            has_depth: bool = false,
             instance_indexed: bool = false,
             refs: usize = 1,
         };
@@ -65,7 +68,7 @@ pub fn For(comptime Driver: type) type {
             if (vertex.entry.stage != .vertex or fragment.entry.stage != .fragment) return error.InvalidShaderStage;
             if (vertex.entry.code.len < 20 or fragment.entry.code.len < 20) return error.InvalidShaderFunction;
             if (!std.mem.eql(u8, vertex.entry.program, fragment.entry.program)) return error.ConflictingShaderProgram;
-            if (desc.color_attachment_formats.len != 1 or desc.depth_attachment_format != null or desc.stencil_attachment_format != null or desc.sample_count != 1 or desc.vertex_buffers.len != 0) return error.UnsupportedRenderPipeline;
+            if (desc.color_attachment_formats.len != 1 or (desc.depth_attachment_format orelse .depth32_float) != .depth32_float or desc.stencil_attachment_format != null or desc.sample_count != 1 or desc.vertex_buffers.len != 0) return error.UnsupportedRenderPipeline;
             const format = desc.color_attachment_formats[0];
             const native_format: vk.resources.Format = switch (format) {
                 .r8_unorm => .r8_unorm,
@@ -98,15 +101,24 @@ pub fn For(comptime Driver: type) type {
             for (entries.items, 0..) |entry, i| native_bindings[i] = .{ .group = entry.group, .binding = entry.binding, .kind = entry.kind, .stages = entry.stages };
             var state: vk.pipeline.State = .{ .format = native_format, .blend_enabled = 0, .destination_rgb = 0, .destination_alpha = 0 };
             if (desc.blend_state) |blend| state = .{ .format = native_format, .source_rgb = @backingInt(blend.source_rgb), .destination_rgb = @backingInt(blend.destination_rgb), .rgb_operation = @backingInt(blend.rgb_operation), .source_alpha = @backingInt(blend.source_alpha), .destination_alpha = @backingInt(blend.destination_alpha), .alpha_operation = @backingInt(blend.alpha_operation) };
+            if (desc.depth_attachment_format != null) {
+                const depth: gpu.DepthState = desc.depth_state orelse .{ .compare = .always, .write_enabled = false };
+                state.depth_format = @backingInt(vk.resources.Format.d32_float);
+                state.depth_compare = @backingInt(depth.compare);
+                state.depth_write = @intFromBool(depth.write_enabled);
+            }
             var diag: vk.Diagnostic = .{};
-            var inner = try vk.pipeline.Pipeline.initConfigured(&context.device, vertex.entry.code, vertex.entry.name, fragment.entry.code, fragment.entry.name, native_bindings[0..entries.items.len], state, &diag);
+            var inner = if (comptime @hasDecl(vk.pipeline.Pipeline, "initEntries"))
+                try vk.pipeline.Pipeline.initEntries(&context.device, vertex.entry, fragment.entry, native_bindings[0..entries.items.len], state, &diag)
+            else
+                try vk.pipeline.Pipeline.initConfigured(&context.device, vertex.entry.code, vertex.entry.name, fragment.entry.code, fragment.entry.name, native_bindings[0..entries.items.len], state, &diag);
             errdefer inner.destroy();
             const owner = try a.create(Owner);
             errdefer a.destroy(owner);
             const instance_indexed = for ([_][]const u8{ "sdf_vertex_main", "sdf_tiled_rect_vertex_main", "sdf_shadow_ring_vertex_main", "sdf_dual_shadow_vertex_main", "text_vertex_main", "image_vertex_main", "icon_vertex_main" }) |name| {
                 if (std.mem.eql(u8, vertex.entry.name, name)) break true;
             } else false;
-            owner.* = .{ .context = context, .inner = inner, .bindings = try entries.toOwnedSlice(a), .format = format, .instance_indexed = instance_indexed };
+            owner.* = .{ .context = context, .inner = inner, .bindings = try entries.toOwnedSlice(a), .format = format, .has_depth = desc.depth_attachment_format != null, .instance_indexed = instance_indexed };
             context.resources += 1;
             return .{ .owner = owner };
         }

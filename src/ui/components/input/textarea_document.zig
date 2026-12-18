@@ -4,7 +4,7 @@
 /// Uses contiguous u8 array + line_starts index, suitable for Textarea's mid-size text.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core_mod = @import("text_core");
+const core_mod = @import("zenit_piece_tree");
 pub const LineCol = core_mod.cursor.LineCol;
 
 pub const TextareaDocument = struct {
@@ -58,10 +58,17 @@ pub const TextareaDocument = struct {
         candidate.text.appendSliceAssumeCapacity(self.text.items[0..start]);
         candidate.text.appendSliceAssumeCapacity(input);
         candidate.text.appendSliceAssumeCapacity(self.text.items[end..]);
-        try candidate.line_starts.append(self.allocator, 0);
-        for (candidate.text.items, 0..) |byte, i| {
-            if (byte == '\n') try candidate.line_starts.append(self.allocator, i + 1);
+        // Existing starts at or before start stay valid. Starts after end
+        // come from untouched newlines and only need an offset adjustment.
+        // A first setText may populate a zero-initialized display document.
+        const prefix: []const usize = if (start == 0) &.{0} else self.line_starts.items[0 .. self.offsetToLineCol(start).line + 1];
+        const suffix: []const usize = if (end == self.totalLength()) &.{} else self.line_starts.items[self.offsetToLineCol(end).line + 1 ..];
+        try candidate.line_starts.ensureTotalCapacityPrecise(self.allocator, prefix.len + std.mem.count(u8, input, "\n") + suffix.len);
+        candidate.line_starts.appendSliceAssumeCapacity(prefix);
+        for (input, 0..) |byte, i| {
+            if (byte == '\n') candidate.line_starts.appendAssumeCapacity(start + i + 1);
         }
+        for (suffix) |offset| candidate.line_starts.appendAssumeCapacity(start + input.len + (offset - end));
         return .{ .owner = self, .candidate = candidate };
     }
 
@@ -174,12 +181,9 @@ pub const TextareaDocument = struct {
 
     // ===== Own methods =====
 
-    /// Compatibility wrapper: a failed replacement preserves the old document.
-    pub fn setText(self: *TextareaDocument, content: []const u8) void {
-        self.setTextChecked(content) catch return;
-    }
-
-    pub fn setTextChecked(self: *TextareaDocument, content: []const u8) !void {
+    /// Replace the entire document content and rebuild line/UTF-16 indexes atomically.
+    /// On allocation failure, the old document and its indexes remain intact.
+    pub fn setText(self: *TextareaDocument, content: []const u8) !void {
         var prepared = try self.prepareReplace(0, self.totalLength(), content);
         defer prepared.deinit();
         prepared.commit();
@@ -218,7 +222,7 @@ test "TextareaDocument: setText and lineCount" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("hello\nworld\nfoo");
+    try doc.setText("hello\nworld\nfoo");
     try std.testing.expectEqual(@as(usize, 15), doc.totalLength());
     try std.testing.expectEqual(@as(usize, 3), doc.lineCount());
 
@@ -235,7 +239,7 @@ test "TextareaDocument: offsetToLineCol" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("hello\nworld");
+    try doc.setText("hello\nworld");
     const lc0 = doc.offsetToLineCol(0);
     try std.testing.expectEqual(@as(usize, 0), lc0.line);
     try std.testing.expectEqual(@as(usize, 0), lc0.col);
@@ -258,7 +262,7 @@ test "TextareaDocument: lineColToOffset" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("hello\nworld");
+    try doc.setText("hello\nworld");
     try std.testing.expectEqual(@as(usize, 0), doc.lineColToOffset(0, 0));
     try std.testing.expectEqual(@as(usize, 3), doc.lineColToOffset(0, 3));
     try std.testing.expectEqual(@as(usize, 5), doc.lineColToOffset(0, 100)); // clamp
@@ -271,7 +275,7 @@ test "TextareaDocument: insertAt" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("helo");
+    try doc.setText("helo");
     try doc.insertAt(3, "l");
     try std.testing.expectEqualStrings("hello", doc.getText());
 
@@ -285,7 +289,7 @@ test "TextareaDocument: deleteRange" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("hello\nworld");
+    try doc.setText("hello\nworld");
     try doc.deleteRange(5, 1); // delete \n
     try std.testing.expectEqualStrings("helloworld", doc.getText());
     try std.testing.expectEqual(@as(usize, 1), doc.lineCount());
@@ -299,7 +303,7 @@ test "TextareaDocument: getByteAt" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("abc");
+    try doc.setText("abc");
     try std.testing.expectEqual(@as(?u8, 'a'), doc.getByteAt(0));
     try std.testing.expectEqual(@as(?u8, 'c'), doc.getByteAt(2));
     try std.testing.expectEqual(@as(?u8, null), doc.getByteAt(3));
@@ -310,7 +314,7 @@ test "TextareaDocument: getTextBuf and getTextAlloc" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("hello world");
+    try doc.setText("hello world");
     var buf: [5]u8 = undefined;
     const slice = try doc.getTextBuf(6, 5, &buf);
     try std.testing.expectEqualStrings("world", slice);
@@ -325,7 +329,7 @@ test "TextareaDocument: getLineLength" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("abc\nde\nfghij");
+    try doc.setText("abc\nde\nfghij");
     try std.testing.expectEqual(@as(usize, 3), doc.getLineLength(0));
     try std.testing.expectEqual(@as(usize, 2), doc.getLineLength(1));
     try std.testing.expectEqual(@as(usize, 5), doc.getLineLength(2));
@@ -337,7 +341,7 @@ test "TextareaDocument: DocCursor compatibility" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("hello\nworld");
+    try doc.setText("hello\nworld");
     var cursor = DocCursor(TextareaDocument){};
 
     // moveRight
@@ -363,7 +367,7 @@ test "TextareaDocument: WrapMap compatibility" {
     var doc = TextareaDocument.init(alloc);
     defer doc.deinit();
 
-    doc.setText("short\nthis is a longer line that might wrap");
+    try doc.setText("short\nthis is a longer line that might wrap");
 
     var wm = WrapMap(TextareaDocument).init(alloc, @import("std").testing.io);
     defer wm.deinit();
@@ -387,20 +391,25 @@ test "TextareaDocument allocation failure keeps replacement text and line index"
         var failing = t.FailingAllocator.init(t.allocator, .{});
         var doc = TextareaDocument.init(failing.allocator());
         defer doc.deinit();
-        doc.setText("keep\ntail");
+        try doc.setText("keep\ntail");
         const before_text = doc.text.items.ptr;
         const before_lines = doc.line_starts.items.ptr;
         failing.fail_index = failing.alloc_index;
         failing.resize_fail_index = failing.resize_index;
         if (insertion) {
             // Fits the existing text allocation, but exceeds line index capacity.
-            _ = doc.insertAt(0, (@as([("\n").len * (12)]u8, @bitCast(@as([12][("\n").len]u8, @splat(("\n").*)))) ++ "")) catch {};
-        } else doc.setText((@as([("new\n").len * (300)]u8, @bitCast(@as([300][("new\n").len]u8, @splat(("new\n").*)))) ++ ""));
+            try t.expectError(error.OutOfMemory, doc.insertAt(0, (@as([("\n").len * (12)]u8, @bitCast(@as([12][("\n").len]u8, @splat(("\n").*)))) ++ "")));
+        } else {
+            try t.expectError(error.OutOfMemory, doc.setText((@as([("new\n").len * (300)]u8, @bitCast(@as([300][("new\n").len]u8, @splat(("new\n").*)))) ++ "")));
+        }
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         try t.expect(failing.has_induced_failure);
         try t.expectEqualStrings("keep\ntail", doc.getText());
         try t.expectEqualSlices(usize, &.{ 0, 5 }, doc.line_starts.items);
+        try t.expectEqual(@as(usize, 0), doc.offsetToLineCol(0).line);
+        try t.expectEqual(@as(usize, 1), doc.offsetToLineCol(5).line);
+        try t.expectEqual(@as(usize, 4), doc.offsetToLineCol(9).col);
         try t.expectEqual(before_text, doc.text.items.ptr);
         try t.expectEqual(before_lines, doc.line_starts.items.ptr);
     }
@@ -415,12 +424,12 @@ test "TextareaDocument replacement and aliased insertion fail atomically at ever
             var doc = TextareaDocument.init(failing.allocator());
             defer doc.deinit();
             const initial = (@as([("a\n").len * (100)]u8, @bitCast(@as([100][("a\n").len]u8, @splat(("a\n").*)))) ++ "");
-            try doc.setTextChecked(initial);
+            try doc.setText(initial);
             const old_text = doc.text.items.ptr;
             const old_lines = doc.line_starts.items.ptr;
             failing.fail_index = failing.alloc_index + failure;
             failing.resize_fail_index = failing.resize_index;
-            const result = if (insertion) doc.insertAt(1, doc.getText()) else doc.setTextChecked((@as([("b\n").len * (300)]u8, @bitCast(@as([300][("b\n").len]u8, @splat(("b\n").*)))) ++ ""));
+            const result = if (insertion) doc.insertAt(1, doc.getText()) else doc.setText((@as([("b\n").len * (300)]u8, @bitCast(@as([300][("b\n").len]u8, @splat(("b\n").*)))) ++ ""));
             failing.fail_index = std.math.maxInt(usize);
             failing.resize_fail_index = std.math.maxInt(usize);
             if (result) |_| {
@@ -432,7 +441,7 @@ test "TextareaDocument replacement and aliased insertion fail atomically at ever
                 try t.expectEqual(old_lines, doc.line_starts.items.ptr);
                 try t.expectEqual(@as(usize, 101), doc.lineCount());
                 for (doc.line_starts.items, 0..) |offset, line| try t.expectEqual(line * 2, offset);
-                if (insertion) try doc.insertAt(1, doc.getText()) else try doc.setTextChecked((@as([("b\n").len * (300)]u8, @bitCast(@as([300][("b\n").len]u8, @splat(("b\n").*)))) ++ ""));
+                if (insertion) try doc.insertAt(1, doc.getText()) else try doc.setText((@as([("b\n").len * (300)]u8, @bitCast(@as([300][("b\n").len]u8, @splat(("b\n").*)))) ++ ""));
             }
             const expected = if (insertion) "a" ++ initial ++ initial[1..] else (@as([("b\n").len * (300)]u8, @bitCast(@as([300][("b\n").len]u8, @splat(("b\n").*)))) ++ "");
             try t.expectEqualStrings(expected, doc.getText());
@@ -455,7 +464,7 @@ test "TextareaDocument deletion allocates nothing and public ranges saturate" {
     var failing = t.FailingAllocator.init(t.allocator, .{});
     var doc = TextareaDocument.init(failing.allocator());
     defer doc.deinit();
-    try doc.setTextChecked("ab\ncd\nef");
+    try doc.setText("ab\ncd\nef");
     const max = std.math.maxInt(usize);
     var buffer: [20]u8 = undefined;
     try t.expectEqualStrings("d\nef", try doc.getTextBuf(4, max, &buffer));
@@ -501,4 +510,33 @@ pub fn displayLineBoundaries(allocator: std.mem.Allocator, doc: *const TextareaD
     }
     if (result.items[result.items.len - 1] != length) try result.append(allocator, @intCast(length));
     return result.toOwnedSlice(allocator);
+}
+
+test "TextareaDocument: replacement line index matches a fresh scan at every boundary" {
+    const original = "ab\n\n中\ncd\n";
+    const insertions = [_][]const u8{ "", "x", "\n", "ab\n中\n" };
+    var doc = TextareaDocument{ .allocator = std.testing.allocator };
+    defer doc.deinit();
+    try doc.setText(original);
+    for (0..original.len + 1) |start| {
+        for (start..original.len + 1) |end| {
+            for (insertions) |input| {
+                var prepared = try doc.prepareReplace(start, end, input);
+                defer prepared.deinit();
+                const result = prepared.candidate.getText();
+                try std.testing.expectEqualSlices(u8, original[0..start], result[0..start]);
+                try std.testing.expectEqualSlices(u8, input, result[start..][0..input.len]);
+                try std.testing.expectEqualSlices(u8, original[end..], result[start + input.len ..]);
+                const starts = prepared.candidate.line_starts.items;
+                try std.testing.expectEqual(@as(usize, 0), starts[0]);
+                var line: usize = 1;
+                for (result, 0..) |byte, i| if (byte == '\n') {
+                    try std.testing.expect(line < starts.len);
+                    try std.testing.expectEqual(i + 1, starts[line]);
+                    line += 1;
+                };
+                try std.testing.expectEqual(line, starts.len);
+            }
+        }
+    }
 }

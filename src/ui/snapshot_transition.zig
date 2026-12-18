@@ -1,7 +1,7 @@
 const std = @import("std");
 const core = @import("core.zig");
 const animation = @import("animation/mod.zig");
-const snapshot_layer = @import("components/snapshot_layer.zig");
+const snapshot_layer = @import("snapshot_layer.zig");
 
 const Cx = core.Cx;
 const Node = core.Node;

@@ -97,6 +97,8 @@ struct GlassUniforms {
     float4 base_veil;           // partial Glass.tint (tintColor alpha < 1): surface veil of the untinted share (sRGB); a < 0 = none (veil branch uses glass_tint)
     float4 veil_curve[5];       // single glass veil as a backdrop-luma transfer curve: 17 knots (sRGB, input k/16) in [0..17), [17] = enabled
     float4 tab_lens_params[6];  // iOS tab-bar selection lens ([2]: knob lens filter inputs {displacement amount A, SDF height H, inner refraction |R|, inner refraction height h}, pt; [3..5]: knob key highlight colour matrix rows {r, g, b, offset}) (single glass): [0].x > 0 marks the material; [0].y variant (0 tab, 1 slider thumb, 2 switch knob, see lens_sample_point); [0].z aberration scale (1 = the tab lens's, 0 = none); knobs: [1].rgb key rim colour, [1].w fill rim value
+    float4 thin_film[3];        // title-bar scroll edge (types.ThinFilm): {darken, lighten, normal, saturation}, {offset, fill sigma pt, enabled, amount}, {background replay rgb (sRGB), replay opacity}; [1].z = 0 off
+    float4 edge_line;           // macOS 27 regular glass edge (types.EdgeLine): x, y = outer hairline quadratic (ring = c * (x + y * c), c = min(backdrop, body) sRGB), z = top / bottom weight relative to the sides, w = side bright-rim cut; x = 0 off
 };
 
 struct GlassVertexOutput {
@@ -820,7 +822,12 @@ float4 native_glass(GlassVertexOutput in, constant GlassUniforms& u,
     bool a11y_ic = GLASS_A11Y && u.a11y_params.x > 1.5;
     float a11y_ow = 1.0 * s;
     bool a11y_tinted = tint_mode < 0.5 && glass_tint.a > 0.01;
-    if (mask < 0.001) {
+    // macOS 27 edge hairline (types.EdgeLine): the device pixels within 0.5 pt outside the
+    // contour run the whole material too, so the ring below can read the body there.
+    // Inactive windows drop the bright rim (`native_rim.y == 0`) while keeping the hairline.
+    bool edge_ring = shape_count == 0 && !a11y_ic && u.edge_line.x > 0.0
+        && d < 0.5 * s + 0.5;
+    if (mask < 0.001 && !edge_ring) {
         if (a11y_ic) {
             float oa = 1.0 - smoothstep(a11y_ow * 0.5 - aa, a11y_ow * 0.5 + aa, d);
             if (oa > 0.002) {
@@ -1375,36 +1382,84 @@ float4 native_glass(GlassVertexOutput in, constant GlassUniforms& u,
         e = clamp(e + u.knob_rim_light.x * light_w, 0.0, 1.0);
     }
 
-    if (native_rim.y > 0.0) {
-        float luma = dot(e, float3(0.2126, 0.7152, 0.0722));
-        float3 target = clamp(native_rim.x + native_rim.y * luma
-                            + native_rim.z * (e - luma), 0.0, 1.0);
-        // Pixel-normalized rim response identified on r28 gray controls and
-        // independently validated on radius16/capsule/circle. This is an
-        // empirical orientation/size response, not a continuous optical PSF.
-        float o = inset / s;
-        float size_t = saturate((size_dim - 64.0) / 136.0);
-        float2 radial = mix(float2(1.210494850, -0.841979399), float2(1.212851075, -0.851404302), size_t);
-        float2 angular = mix(float2(0.509299606, -1.011969480), float2(0.568294933, -1.057282943), size_t);
-        float normal_l1 = abs(out_n.x) + abs(out_n.y);
-        float diagonal = sqrt(max(0.0, 1.0 + 2.0 * out_n.x * out_n.y) + 1e-6) / sqrt(1.0 + 1e-6);
-        float directional_strength = mix(0.939641238, 0.021349595, size_t);
-        float directional = mix(1.0, diagonal, directional_strength);
-        float profile = o < 1.0 ? directional * max(0.0, radial.x + radial.y * o
-                             + (normal_l1 - 1.0) * (angular.x + angular.y * o)) : 0.0;
-        // First-pixel alpha is a captured-color normalization. Curved pixels
-        // can exceed that first sample; clipping alpha at one loses the peak.
-        e = clamp(e + (target - e) * sop * profile, 0.0, 1.0);
+    if (native_rim.y > 0.0 || edge_ring) {
+        float3 e_body = e;
+        if (native_rim.y > 0.0) {
+            float luma = dot(e, float3(0.2126, 0.7152, 0.0722));
+            float3 target = clamp(native_rim.x + native_rim.y * luma
+                                + native_rim.z * (e - luma), 0.0, 1.0);
+            // Pixel-normalized rim response identified on r28 gray controls and
+            // independently validated on radius16/capsule/circle. This is an
+            // empirical orientation/size response, not a continuous optical PSF.
+            float o = inset / s;
+            float size_t = saturate((size_dim - 64.0) / 136.0);
+            float2 radial = mix(float2(1.210494850, -0.841979399), float2(1.212851075, -0.851404302), size_t);
+            float2 angular = mix(float2(0.509299606, -1.011969480), float2(0.568294933, -1.057282943), size_t);
+            float normal_l1 = abs(out_n.x) + abs(out_n.y);
+            float diagonal = sqrt(max(0.0, 1.0 + 2.0 * out_n.x * out_n.y) + 1e-6) / sqrt(1.0 + 1e-6);
+            float directional_strength = mix(0.939641238, 0.021349595, size_t);
+            float directional = mix(1.0, diagonal, directional_strength);
+            float profile = o < 1.0 ? directional * max(0.0, radial.x + radial.y * o
+                                 + (normal_l1 - 1.0) * (angular.x + angular.y * o)) : 0.0;
+            // macOS 27: the bright rim sits on the top and bottom edges only (EdgeLine.rim_side_cut).
+            profile *= mix(1.0, out_n.y * out_n.y, saturate(u.edge_line.w));
+            // First-pixel alpha is a captured-color normalization. Curved pixels
+            // can exceed that first sample; clipping alpha at one loses the peak.
+            e = clamp(e + (target - e) * sop * profile, 0.0, 1.0);
+        }
         // Controlled gray corner fits support a gamma-space edge blend,
         // although the fixed SDF coverage and intrinsic rim still have an
         // independent curvature residual (see RIM_MODEL.md).
         float4 under = sharp_tex.sample(smp, clamp(in.uv, uv_lo, uv_hi));
         float3 under_gamma = clamp(under.rgb / max(under.a, 1e-3), 0.0, 1.0) * (1.0 - shadow_a);
+        if (edge_ring) {
+            // ring = c (a + b c), c = min(backdrop, body), per sRGB channel; full on the vertical
+            // sides, edge_line.z of it on the top and bottom; one 0.5 pt band past the contour.
+            float3 c = min(under_gamma, e_body);
+            float3 ring = c * (u.edge_line.x + u.edge_line.y * c);
+            float dir = mix(saturate(u.edge_line.z), 1.0, out_n.x * out_n.x);
+            float band = saturate(0.5 * s + 0.5 - max(d, 0.0));
+            under_gamma = mix(under_gamma, ring, dir * band * gi_gate);
+        }
         e = mix(under_gamma, e, mask * tl_cover);
         return float4(e, 1.0);
     }
 
     return float4(e * mask * tl_cover, mask * tl_cover);
+}
+
+// AppKit's scroll edge under a toolbar (macOS 27 NSScrollPocket "ThinFilm", see types.ThinFilm):
+// CA variableBlur in BlurFill mode (QuartzCore variable_blur_frag: lo/hi = min/max(c, F),
+// out = darken*lo + lighten*hi + (1 - darken - lighten)*c, then mix toward F by normal), the
+// content colour matrix (Rec.709 saturation + offset, sdrNormalize clamp), then the background
+// replay layer over it. Every term in sRGB-encoded values, like Core Animation.
+// blur_tex = c (variable-radius Gaussian along the band), coarse_tex = F (the fill blur), both in
+// the capture's UV space.
+static float4 thin_film_glass(GlassVertexOutput in, constant GlassUniforms& u,
+                              texture2d<float> blur_tex, texture2d<float> coarse_tex, sampler smp) {
+    float s = max(u.scale_factor, 0.1);
+    float2 rect_px = max(u.rect_size * s, float2(2.0));
+    float2 node_uv = (in.uv - u.content_uv.xy) / max(u.content_uv.zw, float2(1e-4));
+    float2 p = (node_uv - 0.5) * rect_px;
+    float d = sdf_rr(p, rect_px * 0.5, clamp(u.corner_radius * s, 0.0, 0.5 * min(rect_px.x, rect_px.y)));
+    float aa = max(fwidth(d) * 0.5, 0.5);
+    float mask = 1.0 - smoothstep(-aa, aa, d);
+    if (mask < 0.001) discard_fragment();
+    float2 uv = clamp(in.uv, u.valid_uv.xy, max(u.valid_uv.zw, u.valid_uv.xy));
+    float4 cs = blur_tex.sample(smp, blur_uv(uv, u));
+    float4 fs = coarse_tex.sample(smp, uv);
+    float3 c = saturate(cs.rgb / max(cs.a, 1e-3));
+    float3 F = saturate(fs.rgb / max(fs.a, 1e-3));
+    float dk = u.thin_film[0].x;
+    float lt = u.thin_film[0].y;
+    float3 f = dk * min(c, F) + lt * max(c, F) + (1.0 - dk - lt) * c;
+    f = mix(f, F, u.thin_film[0].z);
+    float l = dot(f, float3(0.2126, 0.7152, 0.0722));
+    f = saturate(mix(float3(l), f, u.thin_film[0].w) + u.thin_film[1].x);
+    f = mix(f, saturate(u.thin_film[2].rgb), saturate(u.thin_film[2].a));
+    // amount: the band fades over the content under it (premultiplied, no opacity layer).
+    float amount = saturate(u.thin_film[1].w);
+    return float4(f * mask * amount, mask * amount);
 }
 
 fragment float4 glass_fragment_main(
@@ -1418,6 +1473,8 @@ fragment float4 glass_fragment_main(
     sampler smp [[sampler(0)]],
     constant float4* tab_lens_table [[buffer(1)]]
 ) {
+    if (u.thin_film[1].z > 0.5)
+        return thin_film_glass(in, u, blur_tex, coarse_tex, smp);
     if (!GLASS_LEGACY || (round(u.surface_params.x) == 5.0 && u.native_params.x > 0.0))
         return native_glass(in, u, blur_tex, sharp_tex, soft_tex, coarse_tex, alternate_main_tex, smp, tab_lens_table);
     // -- Parameter preprocessing (all clamped, prevent jump/invalid into compute) --

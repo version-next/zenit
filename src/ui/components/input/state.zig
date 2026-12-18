@@ -2,9 +2,9 @@ const ImeReplacement = @import("ime_replacement.zig").ImeReplacement;
 /// TextInputState, Input/Textarea core state
 /// Defines TextInputState struct and all methods.
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
-const events = @import("../../events.zig");
+const events = @import("core").internal.events;
 const KeyCode = events.KeyCode;
 const editable_block = @import("../editable_block/mod.zig");
 const ImeText = @import("ime_text.zig").ImeText;
@@ -15,10 +15,10 @@ const HistoryStash = @import("history_stash.zig").HistoryStash;
 const textarea_doc_mod = @import("textarea_document.zig");
 pub const TextareaDocument = textarea_doc_mod.TextareaDocument;
 const core_mod = @import("text_core");
-const DocCursor = core_mod.cursor.DocCursor;
+const DocCursor = @import("zenit_piece_tree").DocCursor;
 const grapheme = core_mod.grapheme;
 const text_coordinates = core_mod.text_coordinates;
-const wrap_map_mod = core_mod.wrap_map;
+const wrap_map_mod = @import("zenit_piece_tree").wrap_map;
 pub const TextareaWrapMap = wrap_map_mod.WrapMap(TextareaDocument);
 pub const DisplayLineInfo = wrap_map_mod.DisplayLineInfo;
 pub const DisplayPoint = wrap_map_mod.DisplayPoint;
@@ -139,7 +139,7 @@ pub const TextInputState = struct {
 
     /// Horizontal scroll offset (pixels; positive = text scrolled left)
     scroll_x: f32 = 0,
-    a11y_scroll_request: ?@import("../../core.zig").A11yProps.TextScrollRequest = null,
+    a11y_scroll_request: ?@import("core").ui_core.A11yProps.TextScrollRequest = null,
 
     /// Dirty flag (needs redraw)
     dirty: bool = false,
@@ -195,6 +195,12 @@ pub const TextInputState = struct {
     /// Owns single-line undo/redo snapshots. Component mounts replace this fallback with Scope/Cx
     /// allocator and register deinit.
     allocator: std.mem.Allocator = std.heap.page_allocator,
+    /// The text the field had when it last gained focus (`Cx.input_escape`), owned; null while
+    /// unfocused.
+    focus_value: ?[]u8 = null,
+    focus_value_pending: bool = false,
+    /// A compound control can own Escape and discard its own filter draft.
+    restore_focus_value_on_escape: bool = true,
     // Border animation unified into Transition system (enableImplicitAnimation + setBorderColor)
     /// input_container global x (updated in on_before_render)
     container_x: f32 = 0,
@@ -204,6 +210,8 @@ pub const TextInputState = struct {
     char_width: f32 = 7.8,
     /// Text font weight (400=regular, 500=medium, 700=bold)
     font_weight: u16 = 400,
+    /// Family / monospace / italic of the display text the metrics above were synced from.
+    measured_font: text_utils.Font = .{},
     /// Text font size cache
     font_size: f32 = 13.0,
     /// Horizontal padding cache
@@ -226,6 +234,10 @@ pub const TextInputState = struct {
 
     /// Input type
     input_type: InputType = .text,
+    /// A `.password` field shows its characters instead of the mask. Only the display follows it:
+    /// the field stays secure for text services (no IME, no surrounding text), copy / cut stay
+    /// blocked and accessibility keeps the value hidden. Ignored for other types.
+    revealed: bool = false,
     /// User interaction may select/copy, but cannot mutate this document.
     readonly: bool = false,
     /// Whether multiline input
@@ -483,6 +495,7 @@ pub const TextInputState = struct {
     }
 
     pub fn deinit(self: *TextInputState) void {
+        self.clearFocusValue();
         if (self.cx_ref) |cx| cx.sprites.unregister(self);
         if (self.input_overflow) |bytes| self.allocator.free(bytes);
         self.input_overflow = null;
@@ -565,7 +578,7 @@ pub const TextInputState = struct {
     pub fn handleImeDeleteSurrounding(self: *TextInputState, before: u32, after: u32) !void {
         const caret = self.cursor_pos;
         const anchor = self.selection_anchor;
-        const range = @import("../../core/text_input_protocol.zig").deletion(self.getText(), caret, anchor orelse caret, before, after) orelse return;
+        const range = @import("core").internal.text_input_protocol.deletion(self.getText(), caret, anchor orelse caret, before, after) orelse return;
         var selected = try ImeText.init(self.allocator, self.getText()[range.selection_start..range.selection_end]);
         defer selected.deinit();
         try self.handleImeCommitReplaceEventChecked(selected.text(), @intCast(range.start), @intCast(range.end));
@@ -624,7 +637,7 @@ pub const TextInputState = struct {
         const visible = self.buildDisplayTextChecked(null) catch return;
         var display_doc: TextareaDocument = .{ .allocator = allocator };
         defer display_doc.deinit();
-        display_doc.setTextChecked(visible) catch return;
+        display_doc.setText(visible) catch return;
 
         var display_wrap = TextareaWrapMap.init(allocator, self.io);
         defer display_wrap.deinit();
@@ -651,14 +664,7 @@ pub const TextInputState = struct {
         const segment = display_doc.getText()[seg.start..seg.end];
         const local_cursor = @min(cursor_byte -| seg.start, segment.len);
 
-        var cursor_x = text_utils.utf8MeasuredAdvancePrefixCx(
-            self.cx_ref,
-            segment,
-            local_cursor,
-            self.char_width,
-            self.font_size,
-            self.font_weight,
-        );
+        var cursor_x = text_utils.utf8MeasuredAdvancePrefixCxWithFont(self.cx_ref, segment, local_cursor, self.char_width, self.font_size, self.font_weight, self.textFont());
         var underline_start_x = cursor_x;
         var underline_end_x = cursor_x;
         if (self.cx_ref) |cx| {
@@ -667,6 +673,9 @@ pub const TextInputState = struct {
                 .font_family = "system",
                 .font_size = self.font_size,
                 .font_weight = self.font_weight,
+                .font_family_id = self.textFont().family_id,
+                .use_monospace = self.textFont().monospace,
+                .use_italic = self.textFont().italic,
             }) catch null) |line| {
                 if (line.positionToCaret(.{
                     .byte = .{ .value = local_cursor },
@@ -979,8 +988,13 @@ pub const TextInputState = struct {
             text_utils.utf8GraphemeLen(self.preeditText());
     }
 
+    /// The display shows the mask ('*' per grapheme): a `.password` field not `revealed`.
+    pub fn masked(self: *const TextInputState) bool {
+        return self.input_type == .password and !self.revealed;
+    }
+
     pub fn visualCursorPos(self: *const TextInputState) usize {
-        if (self.input_type == .password) return self.maskedCpForBufferPrefix(self.cursor_pos) + self.maskedCpForPreeditPrefix(self.effectiveImeCursorOffset());
+        if (self.masked()) return self.maskedCpForBufferPrefix(self.cursor_pos) + self.maskedCpForPreeditPrefix(self.effectiveImeCursorOffset());
         const base_units = text_utils.utf8DisplayUnitsPrefix(self.singleLineBuffer()[0..self.buffer_len], self.cursor_pos);
         const preedit_units = text_utils.utf8DisplayUnitsPrefix(
             self.preeditText(),
@@ -1001,7 +1015,7 @@ pub const TextInputState = struct {
         {
             return self.cached_star_advance;
         }
-        const adv = text_utils.utf8MeasuredAdvanceCx(self.cx_ref, "*", self.char_width, self.font_size, self.font_weight);
+        const adv = text_utils.utf8MeasuredAdvanceCxWithFont(self.cx_ref, "*", self.char_width, self.font_size, self.font_weight, self.textFont());
         self.cached_star_advance = adv;
         self.cached_star_font_size = self.font_size;
         self.cached_star_font_weight = self.font_weight;
@@ -1016,8 +1030,17 @@ pub const TextInputState = struct {
         return text_utils.utf8GraphemeLen(self.preeditText()[0..@min(end_byte, self.ime_preedit_len)]);
     }
 
+    pub fn textFont(self: *const TextInputState) text_utils.Font {
+        if (self.text_display_node) |node| if (node.getText()) |text| return .{
+            .family_id = text.font_family,
+            .monospace = text.use_monospace_font,
+            .italic = text.use_italic_font,
+        };
+        return .{};
+    }
+
     pub fn visualCursorAdvance(self: *const TextInputState) f32 {
-        if (self.input_type == .password) {
+        if (self.masked()) {
             const star = @constCast(self).singleStarAdvance();
             const base_cp = self.maskedCpForBufferPrefix(self.cursor_pos);
             const preedit_cp = self.maskedCpForPreeditPrefix(self.effectiveImeCursorOffset());
@@ -1026,92 +1049,58 @@ pub const TextInputState = struct {
         if (self.cx_ref) |cx| {
             const display = @constCast(self).buildDisplayText(null);
             const display_byte = @min(self.cursor_pos + self.effectiveImeCursorOffset(), display.len);
-            if (text_utils.visualCaretX(cx, display, .{
+            if (text_utils.visualCaretXWithFont(cx, display, .{
                 .byte = .{ .value = display_byte },
                 .affinity = if (self.hasImePreedit()) .downstream else self.cursor_affinity,
-            }, self.font_size, self.font_weight)) |x| return x;
+            }, self.font_size, self.font_weight, self.textFont())) |x| return x;
         }
         const base_adv = if (self.cx_ref) |cx|
-            text_utils.visualCaretX(cx, self.singleLineBuffer()[0..self.buffer_len], .{
+            text_utils.visualCaretXWithFont(cx, self.singleLineBuffer()[0..self.buffer_len], .{
                 .byte = .{ .value = self.cursor_pos },
                 .affinity = self.cursor_affinity,
-            }, self.font_size, self.font_weight) orelse text_utils.utf8MeasuredAdvancePrefixCx(
-                self.cx_ref,
-                self.singleLineBuffer()[0..self.buffer_len],
-                self.cursor_pos,
-                self.char_width,
-                self.font_size,
-                self.font_weight,
-            )
+            }, self.font_size, self.font_weight, self.textFont()) orelse text_utils.utf8MeasuredAdvancePrefixCxWithFont(self.cx_ref, self.singleLineBuffer()[0..self.buffer_len], self.cursor_pos, self.char_width, self.font_size, self.font_weight, self.textFont())
         else
-            text_utils.utf8MeasuredAdvancePrefixCx(
-                null,
-                self.singleLineBuffer()[0..self.buffer_len],
-                self.cursor_pos,
-                self.char_width,
-                self.font_size,
-                self.font_weight,
-            );
-        const preedit_adv = text_utils.utf8MeasuredAdvancePrefixCx(
-            self.cx_ref,
-            self.preeditText(),
-            self.effectiveImeCursorOffset(),
-            self.char_width,
-            self.font_size,
-            self.font_weight,
-        );
+            text_utils.utf8MeasuredAdvancePrefixCxWithFont(null, self.singleLineBuffer()[0..self.buffer_len], self.cursor_pos, self.char_width, self.font_size, self.font_weight, self.textFont());
+        const preedit_adv = text_utils.utf8MeasuredAdvancePrefixCxWithFont(self.cx_ref, self.preeditText(), self.effectiveImeCursorOffset(), self.char_width, self.font_size, self.font_weight, self.textFont());
         return base_adv + preedit_adv;
     }
 
     pub fn displayedTextAdvance(self: *const TextInputState) f32 {
-        if (self.input_type == .password) {
+        if (self.masked()) {
             const star = @constCast(self).singleStarAdvance();
             return star * @as(f32, @floatFromInt(self.displayedTextLen()));
         }
         if (self.hasImePreedit()) {
             const display = @constCast(self).buildDisplayText(null);
-            return text_utils.utf8MeasuredAdvanceCx(self.cx_ref, display, self.char_width, self.font_size, self.font_weight);
+            return text_utils.utf8MeasuredAdvanceCxWithFont(self.cx_ref, display, self.char_width, self.font_size, self.font_weight, self.textFont());
         }
-        return text_utils.utf8MeasuredAdvanceCx(self.cx_ref, self.singleLineBuffer()[0..self.buffer_len], self.char_width, self.font_size, self.font_weight) +
-            text_utils.utf8MeasuredAdvanceCx(self.cx_ref, self.preeditText(), self.char_width, self.font_size, self.font_weight);
+        return text_utils.utf8MeasuredAdvanceCxWithFont(self.cx_ref, self.singleLineBuffer()[0..self.buffer_len], self.char_width, self.font_size, self.font_weight, self.textFont()) +
+            text_utils.utf8MeasuredAdvanceCxWithFont(self.cx_ref, self.preeditText(), self.char_width, self.font_size, self.font_weight, self.textFont());
     }
 
     pub fn imePreeditStartAdvance(self: *const TextInputState) f32 {
-        if (self.input_type == .password) {
+        if (self.masked()) {
             const star = @constCast(self).singleStarAdvance();
             const base_cp = self.maskedCpForBufferPrefix(self.cursor_pos);
             return star * @as(f32, @floatFromInt(base_cp));
         }
         if (self.cx_ref) |cx| {
             const display = @constCast(self).buildDisplayText(null);
-            if (text_utils.visualCaretX(cx, display, .{
+            if (text_utils.visualCaretXWithFont(cx, display, .{
                 .byte = .{ .value = @min(self.cursor_pos, display.len) },
                 .affinity = self.cursor_affinity,
-            }, self.font_size, self.font_weight)) |x| return x;
+            }, self.font_size, self.font_weight, self.textFont())) |x| return x;
         }
-        return text_utils.utf8MeasuredAdvancePrefixCx(
-            self.cx_ref,
-            self.singleLineBuffer()[0..self.buffer_len],
-            self.cursor_pos,
-            self.char_width,
-            self.font_size,
-            self.font_weight,
-        );
+        return text_utils.utf8MeasuredAdvancePrefixCxWithFont(self.cx_ref, self.singleLineBuffer()[0..self.buffer_len], self.cursor_pos, self.char_width, self.font_size, self.font_weight, self.textFont());
     }
 
     pub fn imePreeditAdvance(self: *const TextInputState) f32 {
-        if (self.input_type == .password) {
+        if (self.masked()) {
             const star = @constCast(self).singleStarAdvance();
             const preedit_cp = self.maskedCpForPreeditPrefix(self.ime_preedit_len);
             return star * @as(f32, @floatFromInt(preedit_cp));
         }
-        return text_utils.utf8MeasuredAdvanceCx(
-            self.cx_ref,
-            self.preeditText(),
-            self.char_width,
-            self.font_size,
-            self.font_weight,
-        );
+        return text_utils.utf8MeasuredAdvanceCxWithFont(self.cx_ref, self.preeditText(), self.char_width, self.font_size, self.font_weight, self.textFont());
     }
 
     pub fn hasVisualValue(self: *const TextInputState) bool {
@@ -1190,6 +1179,9 @@ pub const TextInputState = struct {
             .font_family = "system",
             .font_size = self.font_size,
             .font_weight = self.font_weight,
+            .font_family_id = self.textFont().family_id,
+            .use_monospace = self.textFont().monospace,
+            .use_italic = self.textFont().italic,
         }) catch return null;
         return .{ .start = start, .end = end, .display_line = display_line, .line = line };
     }
@@ -1261,13 +1253,7 @@ pub const TextInputState = struct {
             }
 
             const step = boundaries.next(i) - i;
-            const advance = text_utils.utf8MeasuredAdvanceCx(
-                self.cx_ref,
-                text[i .. i + step],
-                self.char_width,
-                self.font_size,
-                self.font_weight,
-            );
+            const advance = text_utils.utf8MeasuredAdvanceCxWithFont(self.cx_ref, text[i .. i + step], self.char_width, self.font_size, self.font_weight, self.textFont());
             if (self.shouldSoftWrap() and pos.x > 0 and pos.x + advance > self.input_inner_w) {
                 pos.row += 1;
                 pos.x = 0;
@@ -1307,14 +1293,7 @@ pub const TextInputState = struct {
                     return seg.start + position.byte.value;
                 }
                 // Font provider unavailable: keep the grapheme-safe fallback.
-                return seg.start + text_utils.utf8ByteOffsetForMeasuredXCx(
-                    self.cx_ref,
-                    seg_text,
-                    target_x,
-                    self.char_width,
-                    self.font_size,
-                    self.font_weight,
-                );
+                return seg.start + text_utils.utf8ByteOffsetForMeasuredXCxWithFont(self.cx_ref, seg_text, target_x, self.char_width, self.font_size, self.font_weight, self.textFont());
             }
         }
 
@@ -1362,13 +1341,7 @@ pub const TextInputState = struct {
             }
 
             const step = boundaries.next(i) - i;
-            const advance = text_utils.utf8MeasuredAdvanceCx(
-                self.cx_ref,
-                text[i .. i + step],
-                self.char_width,
-                self.font_size,
-                self.font_weight,
-            );
+            const advance = text_utils.utf8MeasuredAdvanceCxWithFont(self.cx_ref, text[i .. i + step], self.char_width, self.font_size, self.font_weight, self.textFont());
             if (line_x > 0 and line_x + advance > self.input_inner_w and out_len < out.len) {
                 out[out_len] = '\n';
                 out_len += 1;
@@ -1403,7 +1376,7 @@ pub const TextInputState = struct {
     pub fn buildDisplayTextChecked(self: *TextInputState, placeholder: ?[]const u8) ![]const u8 {
         const text = self.getText();
         if (text.len == 0 and self.ime_preedit_len == 0) return placeholder orelse "";
-        if (self.input_type == .password) {
+        if (self.masked()) {
             const out = try self.scratch(&self.display_buffer, &self.display_overflow, self.displayedTextLen());
             @memset(out, '*');
             return out;
@@ -1807,7 +1780,7 @@ pub const TextInputState = struct {
         }
         const local_x = global_x - self.container_x + self.scroll_x - self.padding_h;
         const target_x = if (local_x <= 0) 0 else local_x;
-        if (self.input_type == .password) {
+        if (self.masked()) {
             // Password screen displays mask '*' but buffer holds real UTF-8.
             // Click x must measure by mask to find char N, translate back to buffer byte offset.
             const buffer_text = self.getText();
@@ -1816,18 +1789,18 @@ pub const TextInputState = struct {
             const n = @min(grapheme_count, mask_buf.len);
             @memset(mask_buf[0..n], '*');
             const mask = mask_buf[0..n];
-            const mask_byte = text_utils.utf8ByteOffsetForMeasuredXCx(self.cx_ref, mask, target_x, self.char_width, self.font_size, self.font_weight);
+            const mask_byte = text_utils.utf8ByteOffsetForMeasuredXCxWithFont(self.cx_ref, mask, target_x, self.char_width, self.font_size, self.font_weight, self.textFont());
             // mask is ASCII, one byte per source grapheme.
             return text_utils.utf8ByteOffsetForGraphemeIndex(buffer_text, mask_byte);
         }
         const text = self.getText();
         if (self.cx_ref) |cx| {
-            if (text_utils.visualPositionForX(cx, text, target_x, self.font_size, self.font_weight)) |position| {
+            if (text_utils.visualPositionForXWithFont(cx, text, target_x, self.font_size, self.font_weight, self.textFont())) |position| {
                 self.cursor_affinity = position.affinity;
                 return position.byte.value;
             }
         }
-        return text_utils.utf8ByteOffsetForMeasuredXCx(self.cx_ref, text, target_x, self.char_width, self.font_size, self.font_weight);
+        return text_utils.utf8ByteOffsetForMeasuredXCxWithFont(self.cx_ref, text, target_x, self.char_width, self.font_size, self.font_weight, self.textFont());
     }
 
     pub fn hitTestCursorPosAt(self: *TextInputState, global_x: f32, global_y: f32) usize {
@@ -1897,7 +1870,7 @@ pub const TextInputState = struct {
         props.content = snapshot;
         props.owned = true;
         props.inline_len = 0;
-        self.display_text_hash = std.hash.Wyhash.hash(0, display);
+        self.display_text_hash = @import("trace").work_counters.hashText(0, display);
         text_node.setText(props);
         return true;
     }
@@ -1935,7 +1908,7 @@ pub const TextInputState = struct {
         const pointer = if (self.drag_pointer) |*p| p else return false;
         const elapsed = std.math.clamp(time_ms - pointer.time_ms, 0, 100);
         pointer.time_ms = time_ms;
-        if (!self.focused or !self.is_dragging or self.suspend_drag_until_mouse_up or self.multiline) return false;
+        if (!self.focused or !self.is_dragging or self.suspend_drag_until_mouse_up or self.multiline or core.host_native_text_fields) return false;
         const left = self.container_x + self.padding_h;
         const right = left + self.input_inner_w;
         const distance = if (pointer.x < left) pointer.x - left else if (pointer.x > right) pointer.x - right else return false;
@@ -1958,6 +1931,18 @@ pub const TextInputState = struct {
     /// unified dirty here.
     pub fn updateScrollX(self: *TextInputState) void {
         if (self.multiline) {
+            self.scroll_x = 0;
+            self.markVisualDirty();
+            return;
+        }
+        if (core.host_native_text_fields) {
+            // The native control scrolls itself and reports its offset (set_scroll).
+            self.markVisualDirty();
+            return;
+        }
+        if (!self.focused) {
+            // An unfocused field shows the start of its value (platform text fields; a
+            // browser <input> rewinds on blur). Focus scrolls to the caret.
             self.scroll_x = 0;
             self.markVisualDirty();
             return;
@@ -1992,6 +1977,36 @@ pub const TextInputState = struct {
     }
 
     // ========== Text operations ==========
+
+    /// A focus began: the focus-time text is taken right before the first user edit of this focus
+    /// (`takeFocusValue`), so a value the app writes while focusing (a cleared query bound through
+    /// a signal) counts as the focus-time value. Out of memory: no snapshot, Escape does not revert.
+    pub fn noteFocusValue(self: *TextInputState) void {
+        self.clearFocusValue();
+        self.focus_value_pending = self.restore_focus_value_on_escape;
+    }
+
+    /// The user is about to edit (text, IME, a key): fix the focus-time text if not done yet.
+    pub fn takeFocusValue(self: *TextInputState) void {
+        if (!self.focus_value_pending) return;
+        self.focus_value_pending = false;
+        self.focus_value = self.allocator.dupe(u8, self.getText()) catch null;
+    }
+
+    pub fn clearFocusValue(self: *TextInputState) void {
+        if (self.focus_value) |bytes| self.allocator.free(bytes);
+        self.focus_value = null;
+        self.focus_value_pending = false;
+    }
+
+    /// Put back the text the field had when it gained focus (one undoable edit). False when there
+    /// is no snapshot or the text is unchanged. The caller fires `on_change`.
+    pub fn revertToFocusValue(self: *TextInputState) bool {
+        const saved = self.focus_value orelse return false;
+        if (std.mem.eql(u8, saved, self.getText())) return false;
+        _ = self.setTextChecked(saved) catch return false;
+        return true;
+    }
 
     /// Get current text
     pub fn getText(self: *const TextInputState) []const u8 {
@@ -2428,7 +2443,7 @@ pub const TextInputState = struct {
             return;
         }
 
-        if (self.input_type != .password) {
+        if (!self.masked()) {
             if (self.cx_ref) |cx| {
                 const text = self.singleLineBuffer()[0..self.buffer_len];
                 if (cx.text.visualLine(.{
@@ -2436,6 +2451,9 @@ pub const TextInputState = struct {
                     .font_family = "system",
                     .font_size = self.font_size,
                     .font_weight = self.font_weight,
+                    .font_family_id = self.textFont().family_id,
+                    .use_monospace = self.textFont().monospace,
+                    .use_italic = self.textFont().italic,
                 }) catch null) |line| {
                     var current_index: ?usize = null;
                     for (line.caret_stops, 0..) |stop, i| {
@@ -2760,14 +2778,7 @@ pub const TextInputState = struct {
                             self.cursor_affinity = position.affinity;
                         } else {
                             const seg_text = doc.getText()[seg.start..seg.end];
-                            self.cursor_pos = seg.start + text_utils.utf8ByteOffsetForMeasuredXCx(
-                                self.cx_ref,
-                                seg_text,
-                                cur_x,
-                                self.char_width,
-                                self.font_size,
-                                self.font_weight,
-                            );
+                            self.cursor_pos = seg.start + text_utils.utf8ByteOffsetForMeasuredXCxWithFont(self.cx_ref, seg_text, cur_x, self.char_width, self.font_size, self.font_weight, self.textFont());
                             self.cursor_affinity = .downstream;
                         }
                     }
@@ -3039,7 +3050,7 @@ test "coordinate model: Textarea WrapMap uses visual bidi stops and pixel prefer
     const full_text = try std.fmt.bufPrint(&full_text_buf, "{s}\n{s}", .{ content, content });
     var doc = TextareaDocument.init(testing.allocator);
     defer doc.deinit();
-    doc.setText(full_text);
+    try doc.setText(full_text);
     var wrap = TextareaWrapMap.init(testing.allocator, @import("std").testing.io);
     defer wrap.deinit();
     wrap.setEnabled(true, &doc);
@@ -3414,7 +3425,7 @@ test "legacy input set and history restore survive every allocation failure" {
             var doc = TextareaDocument.init(failing.allocator());
             defer doc.deinit();
             const original = (@as([("keep\n").len * (80)]u8, @bitCast(@as([80][("keep\n").len]u8, @splat(("keep\n").*)))) ++ "");
-            try doc.setTextChecked(original);
+            try doc.setText(original);
 
             var s: TextInputState = .{ .io = @import("std").testing.io, .multiline = true, .textarea_doc = &doc, .allocator = failing.allocator() };
             defer s.deinit();
@@ -3588,7 +3599,7 @@ test "reconversion display geometry allocation failure preserves canonical model
     var failing = t.FailingAllocator.init(t.allocator, .{});
     var doc = TextareaDocument.init(failing.allocator());
     defer doc.deinit();
-    doc.setText("x漢字y");
+    try doc.setText("x漢字y");
     var wm = TextareaWrapMap.init(t.allocator, @import("std").testing.io);
     defer wm.deinit();
     var s: TextInputState = .{ .io = @import("std").testing.io, .multiline = true, .textarea_doc = &doc, .textarea_wrap = &wm, .allocator = t.allocator };
@@ -3711,7 +3722,7 @@ test "long fallback preedit wrapping preserves graphemes and complete display co
 
 test "long shared multiline preedit geometry uses the full visible document" {
     const t = std.testing;
-    const Map = @import("text_core").wrap_map.WrapMap(TextareaDocument);
+    const Map = @import("zenit_piece_tree").wrap_map.WrapMap(TextareaDocument);
     var doc = TextareaDocument.init(t.allocator);
     defer doc.deinit();
     var wm = Map.init(t.allocator, @import("std").testing.io);

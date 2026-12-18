@@ -5,7 +5,7 @@ const platform = @import("platform");
 pub const chrome = @import("system_sdk").window_chrome;
 const Window = platform.Window;
 pub const HitFn = *const fn (?*anyopaque, f32, f32) callconv(.c) c_int;
-extern fn macos_chrome_configure(*anyopaque, c_int, c_int, f32) c_int;
+extern fn macos_chrome_configure(*anyopaque, c_int, c_int, f32, c_int) c_int;
 extern fn macos_chrome_hit(*anyopaque, ?HitFn, ?*anyopaque) void;
 extern fn macos_chrome_state(*anyopaque, *chrome.NativeState) void;
 extern fn macos_chrome_action(*anyopaque, c_int, c_int) c_int;
@@ -35,10 +35,14 @@ pub fn postHeaderPointer(win: *Window, x: f32, y: f32, right: bool) !void {
     if (comptime builtin.os.tag != .macos) return error.UnsupportedNativeHeaderPointer;
     if (macos_fullscreen_header_post_pointer(handle(win), x, y, @intFromBool(right)) != 1) return error.HeaderNotVisible;
 }
-pub fn configureHeader(win: *Window, initial: chrome.State, policy: chrome.HeaderVisibility, height: f32) !void {
+pub fn configureHeader(win: *Window, initial: chrome.State, policy: chrome.HeaderVisibility, config: chrome.Config) !void {
     if (policy == .hidden) return;
     if (comptime builtin.os.tag != .macos) return error.UnsupportedFullscreenHeaderHost;
     if (initial.effective_mode != .custom or initial.controls_owner != .native) return error.UnsupportedFullscreenHeaderHost;
+    const height: f32 = switch (config) {
+        .custom => |c| c.height,
+        else => 0,
+    };
     if (macos_fullscreen_header_configure(handle(win), @intCast(@backingInt(policy)), height) != 1) return error.UnsupportedFullscreenHeaderHost;
 }
 pub fn headerLayout(win: *Window, locked: bool) [2]f32 {
@@ -100,14 +104,19 @@ fn handle(win: *Window) *anyopaque {
         else => unreachable,
     };
 }
-pub fn configure(win: *Window, config: chrome.Config, height: f32) !chrome.State {
+pub fn configure(win: *Window, config: chrome.Config) !chrome.State {
+    const height: f32 = switch (config) {
+        .custom => |c| c.height,
+        else => 0,
+    };
     if (config == .custom and (!std.math.isFinite(height) or height <= 0)) return error.InvalidTitlebarHeight;
     const mode: c_int = @intCast(@backingInt(std.meta.activeTag(config)));
     const automatic: c_int = if (config == .custom and config.custom.controls == .automatic) 1 else 0;
+    const toolbar: c_int = if (config == .custom and config.custom.titlebar == .toolbar) 1 else 0;
     var supported = true;
     var reason: chrome.FallbackReason = .none;
     switch (builtin.os.tag) {
-        .macos => if (macos_chrome_configure(handle(win), mode, automatic, height) != 1) return error.NativeChromeConfigurationFailed,
+        .macos => if (macos_chrome_configure(handle(win), mode, automatic, height, toolbar) != 1) return error.NativeChromeConfigurationFailed,
         .windows => {
             const result = zenit_win_chrome_configure(handle(win), mode, automatic, height);
             if (result == 0) return error.NativeChromeConfigurationFailed;
@@ -178,6 +187,13 @@ pub fn state(win: *Window, initial: chrome.State) chrome.State {
             result.effective_mode = .native;
             result.controls_owner = .native;
             result.fallback_reason = .decoration_unverified;
+        }
+    }
+    if (comptime builtin.os.tag == .windows) {
+        if (initial.effective_mode != .native and result.high_contrast) {
+            result.effective_mode = .native;
+            result.controls_owner = .native;
+            result.fallback_reason = .high_contrast;
         }
     }
     return result;

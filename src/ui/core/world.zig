@@ -66,6 +66,45 @@ pub const StyleOrigin = struct {
     kind: StyleOriginKind,
 };
 
+/// DevTools Locator source site metadata for Yix / Yss nodes.
+/// All slices are comptime string literals emitted by the Yix/Yss compilers, so
+/// storing a `SourceSite` incurs zero per-string heap allocations and zero
+/// DWARF overhead (works in both Debug and ReleaseFast).
+pub const SourceSite = struct {
+    /// Primary template source path (e.g. `src/app/preferences/controls.yix`).
+    file: []const u8 = "",
+    /// 1-based line and column of the opening tag / text run in `file`.
+    line: u32 = 0,
+    col: u32 = 0,
+    /// Lexical component path (e.g. `SettingRow`) and tag/receiver (e.g. `text`).
+    component: []const u8 = "",
+    receiver: []const u8 = "",
+    /// Optional caller template site when an outer `.yix` template instantiated
+    /// a component that produced this same root node (e.g. `<SettingRow>` at
+    /// `window.yix:118:9` calling `SettingRow` defined at `controls.yix:27:12`).
+    caller_file: []const u8 = "",
+    caller_line: u32 = 0,
+    caller_col: u32 = 0,
+    caller_component: []const u8 = "",
+    caller_receiver: []const u8 = "",
+    /// Optional associated `.yss` style declaration (jumped to with Alt/Option+Click).
+    style_file: []const u8 = "",
+    style_name: []const u8 = "",
+    style_line: u32 = 0,
+
+    pub fn hasPrimary(self: SourceSite) bool {
+        return self.file.len > 0 and self.line > 0;
+    }
+
+    pub fn hasCaller(self: SourceSite) bool {
+        return self.caller_file.len > 0 and self.caller_line > 0;
+    }
+
+    pub fn hasStyle(self: SourceSite) bool {
+        return self.style_file.len > 0;
+    }
+};
+
 const NodeStyleOrigins = struct {
     /// Common source for boxStyled/textStyled or inline builder.
     base: ?StyleOrigin = null,
@@ -99,11 +138,23 @@ pub const World = struct {
     dirty_set: id_hash.U32HashMapUnmanaged(DirtyFlags),
     /// Monotonic notification serial, including repeated marks of an already dirty node.
     mutation_epoch: u64 = 0,
+    /// Tree topology serial local to this window (append/detach/reorder of its nodes,
+    /// including detached retained subtrees, plus Node.invalidateTreeStructure).
+    structure_revision: u64 = 0,
+    /// Nodes of this window holding a child's deferred text re-measure (layout_engine L3,
+    /// `text_resize.child_deferred`). Exact: a layout pass looks for deferred texts only while it is
+    /// non-zero, so a count below the truth would leave a text laid out against a parent that never
+    /// re-measures it. Raised by deferTextResize, lowered when the pass settles the parent or when
+    /// the parent is destroyed first.
+    deferred_text_parents: usize = 0,
     /// DevTools-only sparse source table. Node body does not allocate for 50+ StyleFields;
     /// only styled / setStyle-modified nodes occupy an entry.
     style_origins: id_hash.U32HashMapUnmanaged(NodeStyleOrigins),
     /// Element ids of destroyed nodes are not reused while their entries go away.
     style_origin_removals: id_hash.TombstoneBudget = .{},
+    /// DevTools Locator sparse table mapping element_raw -> Yix/Yss SourceSite.
+    source_sites: id_hash.U32HashMapUnmanaged(SourceSite),
+    source_site_removals: id_hash.TombstoneBudget = .{},
 
     pub fn init(allocator: std.mem.Allocator) World {
         return .{
@@ -117,10 +168,12 @@ pub const World = struct {
             .layout_output = LayoutOutputTable.init(allocator),
             .dirty_set = .{},
             .style_origins = .{},
+            .source_sites = .{},
         };
     }
 
     pub fn deinit(self: *World) void {
+        self.source_sites.deinit(self.allocator);
         var origin_it = self.style_origins.valueIterator();
         while (origin_it.next()) |origins| origins.deinit(self.allocator);
         self.style_origins.deinit(self.allocator);
@@ -164,6 +217,7 @@ pub const World = struct {
     pub fn destroyElement(self: *World, id: ElementId) void {
         if (!self.elements.isValid(id)) return;
         self.clearStyleOrigins(id.raw());
+        self.clearSourceSite(id.raw());
         self.elements.destroy(id);
         _ = self.interaction.remove(id);
         _ = self.dirty_set.remove(id.raw());
@@ -180,14 +234,28 @@ pub const World = struct {
     }
 
     /// Record common source for declarative/inline builder and which fields it actually set.
+    /// `fields == 0` is still stored so node-level creation lookup (`styleOrigin(id, null)`)
+    /// can locate empty-style boxes (`ui.box(cx, .{}, .{})`), while per-field lookups still
+    /// require the corresponding bit in `base_fields`.
     /// DevTools is diagnostic; dropping one source on OOM won't drag down target app.
     pub fn recordStyleBase(self: *World, element_raw: u32, fields: u64, origin: StyleOrigin) void {
         if (builtin.strip_debug_info) return;
-        if (element_raw == 0xFFFFFFFF or origin.address == 0 or fields == 0) return;
+        if (element_raw == 0xFFFFFFFF or origin.address == 0) return;
         const gop = self.style_origins.getOrPut(self.allocator, element_raw) catch return;
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.base = origin;
         gop.value_ptr.base_fields = fields;
+    }
+
+    /// Update only the base origin address/kind while preserving previously recorded `base_fields`.
+    /// Used by wrapper entrypoints (e.g. `ui.view.mountOwned`) to attribute the mounted root to
+    /// the external caller instead of internal framework plumbing.
+    pub fn replaceStyleBaseOrigin(self: *World, element_raw: u32, origin: StyleOrigin) void {
+        if (builtin.strip_debug_info) return;
+        if (element_raw == 0xFFFFFFFF or origin.address == 0) return;
+        const gop = self.style_origins.getOrPut(self.allocator, element_raw) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.base = origin;
     }
 
     /// Record per-field last-writer from setStyle.
@@ -217,6 +285,79 @@ pub const World = struct {
         origins.deinit(self.allocator);
         if (self.style_origin_removals.noteRemoval(self.style_origins.count(), self.style_origins.capacity()))
             self.style_origins.rehash(id_hash.U32Context{});
+    }
+
+    /// Record a Yix template site for `element_raw`.
+    /// Innermost component definition stamps first; when the outer caller
+    /// `<MyComponent>` finishes emitting that same root node, the outer site is
+    /// stored in `caller_*` so Locator can step between definition and callsite.
+    pub fn recordSourceSite(
+        self: *World,
+        element_raw: u32,
+        file: []const u8,
+        line: u32,
+        col: u32,
+        component: []const u8,
+        receiver: []const u8,
+    ) void {
+        if (element_raw == 0xFFFFFFFF or file.len == 0 or line == 0) return;
+        const gop = self.source_sites.getOrPut(self.allocator, element_raw) catch return;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .file = file,
+                .line = line,
+                .col = col,
+                .component = component,
+                .receiver = receiver,
+            };
+            return;
+        }
+        const entry = gop.value_ptr;
+        if (!entry.hasPrimary()) {
+            entry.file = file;
+            entry.line = line;
+            entry.col = col;
+            entry.component = component;
+            entry.receiver = receiver;
+            return;
+        }
+        // Same exact site stamped twice (e.g. wrapper forwarding) — ignore.
+        if (entry.line == line and entry.col == col and std.mem.eql(u8, entry.file, file)) return;
+        // Outer caller site wrapping the component root node.
+        if (!entry.hasCaller()) {
+            entry.caller_file = file;
+            entry.caller_line = line;
+            entry.caller_col = col;
+            entry.caller_component = component;
+            entry.caller_receiver = receiver;
+        }
+    }
+
+    /// Associate a `.yss` style declaration with `element_raw` for `Option+Click`.
+    pub fn recordStyleSource(
+        self: *World,
+        element_raw: u32,
+        file: []const u8,
+        name: []const u8,
+        line: u32,
+    ) void {
+        if (element_raw == 0xFFFFFFFF or file.len == 0) return;
+        const gop = self.source_sites.getOrPut(self.allocator, element_raw) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.style_file = file;
+        gop.value_ptr.style_name = name;
+        gop.value_ptr.style_line = line;
+    }
+
+    pub fn sourceSite(self: *const World, element_raw: u32) ?SourceSite {
+        if (element_raw == 0xFFFFFFFF) return null;
+        return self.source_sites.get(element_raw);
+    }
+
+    pub fn clearSourceSite(self: *World, element_raw: u32) void {
+        if (!self.source_sites.remove(element_raw)) return;
+        if (self.source_site_removals.noteRemoval(self.source_sites.count(), self.source_sites.capacity()))
+            self.source_sites.rehash(id_hash.U32Context{});
     }
 
     /// Mark element dirty. Flags merged to existing entry via union.
@@ -298,7 +439,7 @@ test "World: style origins use base declarations with per-field last-writer over
 }
 
 test "World: style origins of destroyed elements do not accumulate tombstones" {
-    if (builtin.strip_debug_info) return error.SkipZigTest;
+    if (builtin.strip_debug_info) return error.SkipZigTest; // SKIP-REASON: style origins are not recorded when debug info is stripped
     var w = World.init(testing.allocator);
     defer w.deinit();
     for (1..301) |raw| w.recordStyleBase(@intCast(raw), 1, .{ .address = 0x1111, .kind = .styled });

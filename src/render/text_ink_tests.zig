@@ -196,6 +196,28 @@ test "text ink contains every glyph quad the encoder emits and is tight" {
     try std.testing.expectEqual(cases, tighter);
 }
 
+test "surface_cached text ink uses snapped nearest glyphs on a fractional raster scale" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const it: Item = .{
+        .geom = .{ .x = 10.25, .y = 40.5 },
+        .text_content = "Hello, World",
+        .text_font_size = 14,
+        .text_raster_policy = 2,
+    };
+    const scale: f32 = 99.0 / 64.0;
+    const drawn = (try fx.drawn(it, scale)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(fx.tr.instances_nearest.items.len > 0);
+    try std.testing.expectEqual(@as(usize, 0), fx.tr.instances_linear.items.len);
+    for (fx.tr.instances_nearest.items) |glyph| {
+        try std.testing.expect(glyph.metadata.snaps());
+        for (glyph.position) |p| try std.testing.expectApproxEqAbs(@round(p * scale), p * scale, 1e-3);
+    }
+    const ink = fx.cache.bounds(a, &fx.tr, &fx.selector, it, scale) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(contains(ink, drawn));
+}
+
 test "cached text ink stays a superset when the item moves by whole device pixels" {
     var fx: Fixture = undefined;
     try fx.init();

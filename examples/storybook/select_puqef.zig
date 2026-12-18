@@ -123,6 +123,7 @@ pub fn build(scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
         } }, W.Select(.{
             .size = .md, // RYMhT default field is 32px.
             .options = &search_options_ids,
+            .panel_width = .trigger,
             .searchable = true,
             .placeholder = "Search options...",
             .value = "one",
@@ -135,6 +136,7 @@ pub fn build(scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
         } }, W.Select(.{
             .size = .lg, // Keep explicit 40px LG coverage alongside RYMhT defaults.
             .options = &multiple_lg_options,
+            .panel_width = .trigger,
             .mode = .multiple,
             .values = &[_][]const u8{ "one", "two" },
         }))),

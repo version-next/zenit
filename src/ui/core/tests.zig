@@ -4,8 +4,22 @@ test {
     _ = @import("renderer_host_tests.zig");
     _ = @import("cursor_tests.zig");
     _ = @import("hover_reconcile_tests.zig");
+    _ = @import("hit_translation_tests.zig");
+    _ = @import("translate_render_tests.zig");
+    _ = @import("hook_verify_tests.zig");
+    _ = @import("r11_review_tests.zig");
+    _ = @import("r11_review2_tests.zig");
+    _ = @import("r11_review3_tests.zig");
+    _ = @import("r11_review4_tests.zig");
+    _ = @import("r12_overlay_hook_tests.zig");
+    _ = @import("r5_review_tests.zig");
+    _ = @import("render_engine/raw_shadow.zig");
     _ = @import("host_entry_lifetime_tests.zig");
     _ = @import("render_engine/incremental_verify.zig");
+    _ = @import("render_engine/effect_bridge.zig");
+    _ = @import("cx_runtime_index_tests.zig");
+    _ = @import("text_lines_tests.zig");
+    _ = @import("work_counter_tests.zig");
 }
 const builtin = @import("builtin");
 // task #161: historical build.zig misconfigured ui_core import; use relative path to allow
@@ -28,9 +42,1326 @@ const theme = ui.theme;
 const box = ui.box;
 const grid = ui.grid;
 const hstack = ui.hstack;
+const vstack = ui.vstack;
 const text = ui.text;
 const spacer = ui.spacer;
 const clickable = ui.clickable;
+
+test "hidden layout: settled branches skip visible sibling reflow and new descendants still settle" {
+    const layout = @import("layout_engine.zig");
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 100);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    cx.root = root;
+    const hidden = try box(cx, .{ .display = .none }, .{});
+    try root.appendChild(cx.allocator, hidden);
+    for (0..256) |_| try hidden.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 8 }, .height = .{ .px = 8 } }, .{}));
+    const visible = try text(cx, "short", .{});
+    try root.appendChild(cx.allocator, visible);
+    cx.layout();
+    const settled = layout.hidden_settle_visits;
+    try std.testing.expect(hidden.children.items[255].frame_state.state_bits.flags.is_mounted);
+    try visible.setTextContent(cx.allocator, "longer visible sibling causes parent reflow");
+    cx.layout();
+    try std.testing.expectEqual(settled, layout.hidden_settle_visits);
+    const extra = try box(cx, .{ .width = .{ .px = 12 }, .height = .{ .px = 9 } }, .{});
+    try hidden.appendChild(cx.allocator, extra);
+    cx.layout();
+    try std.testing.expect(extra.frame_state.state_bits.flags.is_mounted);
+    try std.testing.expect(!extra.frame_state.state_bits.dirty.core.layout);
+    try std.testing.expect(layout.hidden_settle_visits > settled);
+    hidden.setDisplay(.flex);
+    cx.layout();
+    try std.testing.expectApproxEqAbs(@as(f32, 12), extra.rectFromWorldOrFallback().w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 9), extra.rectFromWorldOrFallback().h, 0.001);
+}
+
+test "hidden layout: what changed deeper in a subtree while it was hidden is laid out when it is shown again" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 200);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill(), .direction = .column }, .{});
+    cx.root = root;
+    // card > body > [first]: laid out once while shown, so body has a settled layout of its own.
+    const card = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 80 }, .direction = .column }, .{});
+    const body = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 60 }, .direction = .column }, .{});
+    const first = try box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 10 }, .flex_shrink = 0 }, .{});
+    try body.appendChild(cx.allocator, first);
+    try card.appendChild(cx.allocator, body);
+    try root.appendChild(cx.allocator, card);
+    cx.layout();
+    try std.testing.expectApproxEqAbs(@as(f32, 40), first.rectFromWorldOrFallback().w, 0.001);
+    card.setDisplay(.none);
+    cx.layout();
+    // While hidden: a node is mounted two levels down and a sibling is resized. The hidden
+    // subtree is not laid out and its dirty marks are dropped (so they do not keep frames coming).
+    const late = try box(cx, .{ .width = .{ .px = 30 }, .height = .{ .px = 12 }, .flex_shrink = 0 }, .{});
+    try body.appendChild(cx.allocator, late);
+    first.setWidth(55);
+    body.markLayoutDirty();
+    cx.layout();
+    cx.layout();
+    try std.testing.expect(!body.frame_state.state_bits.dirty.core.layout);
+    try std.testing.expect(card.frame_state.frame_local.runtime.hidden.lost_below);
+    // Shown again: only the card is marked by the display change; the dropped marks come back.
+    card.setDisplay(.flex);
+    cx.layout();
+    try std.testing.expect(!card.frame_state.frame_local.runtime.hidden.lost_below);
+    try std.testing.expectApproxEqAbs(@as(f32, 30), late.rectFromWorldOrFallback().w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 12), late.rectFromWorldOrFallback().h, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 55), first.rectFromWorldOrFallback().w, 0.001);
+    try std.testing.expectApproxEqAbs(first.rectFromWorldOrFallback().y + 10, late.rectFromWorldOrFallback().y, 0.001);
+    // Nothing changed while hidden: showing again restores nothing (no extra relayout).
+    card.setDisplay(.none);
+    cx.layout();
+    cx.layout();
+    try std.testing.expect(!card.frame_state.frame_local.runtime.hidden.lost_below);
+}
+
+/// root(column) > [hidden(display none) > groups x leaves] [visible list(fit column)]
+const HiddenBench = struct {
+    cx: *Cx,
+    root: *Node,
+    hidden: *Node,
+    list: *Node,
+    groups: [50]*Node = undefined,
+    leaves: [50][20]*Node = undefined,
+
+    fn init() !HiddenBench {
+        const cx = try Cx.init(std.testing.allocator, std.testing.io);
+        cx.setViewport(400, 4000);
+        const root = try box(cx, .{ .width = .fill(), .height = .fill(), .direction = .column }, .{});
+        cx.root = root;
+        const hidden = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+        try root.appendChild(cx.allocator, hidden);
+        var self: HiddenBench = .{ .cx = cx, .root = root, .hidden = hidden, .list = undefined };
+        for (0..50) |g| {
+            const group = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .fit = .{} }, .direction = .row }, .{});
+            try hidden.appendChild(cx.allocator, group);
+            self.groups[g] = group;
+            for (0..20) |l| {
+                const leaf = try box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 8 }, .flex_shrink = 0 }, .{});
+                try group.appendChild(cx.allocator, leaf);
+                self.leaves[g][l] = leaf;
+            }
+        }
+        self.list = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+        try root.appendChild(cx.allocator, self.list);
+        cx.layout();
+        return self;
+    }
+    fn deinit(self: *HiddenBench) void {
+        self.cx.deinit();
+    }
+    fn hide(self: *HiddenBench) void {
+        self.hidden.setDisplay(.none);
+        self.cx.layout();
+    }
+    /// One streamed row in the visible list: the list grows, its parent re-lays out its children
+    /// and so revisits the hidden branch.
+    fn streamRow(self: *HiddenBench) !void {
+        try self.list.appendChild(self.cx.allocator, try box(self.cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 12 } }, .{}));
+        self.cx.layout();
+    }
+};
+
+test "hidden layout: an unchanged hidden subtree is not walked while nodes are mounted elsewhere every frame" {
+    const layout = @import("layout_engine.zig");
+    var b = try HiddenBench.init();
+    defer b.deinit();
+    b.hide();
+    try b.streamRow(); // the first settlement after hiding walks the subtree once
+    const visits = layout.hidden_settle_visits;
+    const stream_probes = layout.hidden_settle_probes;
+    for (0..30) |_| try b.streamRow();
+    try std.testing.expectEqual(visits, layout.hidden_settle_visits);
+    // One check of the hidden root per frame, nothing below it.
+    try std.testing.expect(layout.hidden_settle_probes - stream_probes <= 30);
+    const probes = layout.hidden_settle_probes;
+    try std.testing.expectEqual(@as(usize, 31), b.list.children.items.len);
+    // A node mounted deep in the hidden subtree: the next settlement walks its path only
+    // (hidden root, its group, the node) and fires its mount callback.
+    const late = try box(b.cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 8 } }, .{});
+    try b.groups[37].appendChild(b.cx.allocator, late);
+    try b.streamRow();
+    try std.testing.expect(late.frame_state.state_bits.flags.is_mounted);
+    try std.testing.expect(layout.hidden_settle_visits - visits <= 3);
+    // Each visited node checks its children once: the hidden root's 50 groups, the group's 21
+    // leaves, and the root itself.
+    try std.testing.expect(layout.hidden_settle_probes - probes <= 1 + 50 + 21 + 1);
+}
+
+test "hidden layout: a node mounted inside a hidden root nested in another is settled" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 100);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    cx.root = root;
+    const outer = try box(cx, .{ .display = .none }, .{});
+    try root.appendChild(cx.allocator, outer);
+    const mid = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 } }, .{});
+    try outer.appendChild(cx.allocator, mid);
+    const inner = try box(cx, .{ .display = .none }, .{});
+    try mid.appendChild(cx.allocator, inner);
+    const holder = try box(cx, .{ .width = .{ .px = 60 }, .height = .{ .px = 30 } }, .{});
+    try inner.appendChild(cx.allocator, holder);
+    const visible = try text(cx, "short", .{});
+    try root.appendChild(cx.allocator, visible);
+    cx.layout();
+    const extra = try box(cx, .{ .width = .{ .px = 12 }, .height = .{ .px = 9 } }, .{});
+    try holder.appendChild(cx.allocator, extra);
+    try visible.setTextContent(cx.allocator, "visible reflow revisits the outer hidden root");
+    cx.layout();
+    try std.testing.expect(extra.frame_state.state_bits.flags.is_mounted);
+    try std.testing.expect(!extra.frame_state.state_bits.dirty.core.layout);
+    // Both shown: the node is laid out.
+    outer.setDisplay(.flex);
+    inner.setDisplay(.flex);
+    cx.layout();
+    try std.testing.expectApproxEqAbs(@as(f32, 12), extra.rectFromWorldOrFallback().w, 0.001);
+}
+
+test "hidden layout: showing a large subtree in which one leaf changed while hidden re-lays out a bounded number of nodes" {
+    const layout = @import("layout_engine.zig");
+    var b = try HiddenBench.init();
+    defer b.deinit();
+    const leaf = b.leaves[23][7];
+    const next = b.leaves[23][8];
+    try std.testing.expectApproxEqAbs(@as(f32, 70), leaf.rectFromWorldOrFallback().x, 0.001);
+    b.hide();
+    leaf.setWidth(25);
+    b.cx.layout();
+    try b.streamRow();
+    try std.testing.expect(!leaf.frame_state.state_bits.dirty.core.layout);
+
+    layout.test_layout_calls = 0;
+    layout.test_hidden_restore_visits = 0;
+    b.hidden.setDisplay(.flex);
+    b.cx.layout();
+    // Restored: the hidden root, the group and the leaf (and the leaf's dropped parent mark).
+    try std.testing.expect(layout.test_hidden_restore_visits <= 3);
+    // Re-laid out: the root and the shown subtree's spine -- the hidden root, its 50 groups (one
+    // call each, the clean ones return at once), the changed group's 20 leaves -- and the visible
+    // list beside it. Restoring the whole subtree would lay out all 1051 nodes.
+    try std.testing.expect(layout.test_layout_calls <= 80); // measured 74
+    try std.testing.expectApproxEqAbs(@as(f32, 25), leaf.rectFromWorldOrFallback().w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 70 + 25), next.rectFromWorldOrFallback().x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 23 * 8), b.groups[23].rectFromWorldOrFallback().y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 50 * 8), b.hidden.rectFromWorldOrFallback().h, 0.001);
+}
+
+test "hidden layout: showing an outer hidden root leaves a still-hidden inner root's records for its own showing" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 200);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill(), .direction = .column }, .{});
+    cx.root = root;
+    const outer = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+    try root.appendChild(cx.allocator, outer);
+    const a = try box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 10 } }, .{});
+    try outer.appendChild(cx.allocator, a);
+    const inner = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+    try outer.appendChild(cx.allocator, inner);
+    const b = try box(cx, .{ .width = .{ .px = 30 }, .height = .{ .px = 10 } }, .{});
+    try inner.appendChild(cx.allocator, b);
+    cx.layout();
+    outer.setDisplay(.none);
+    inner.setDisplay(.none);
+    cx.layout();
+    a.setWidth(44);
+    b.setWidth(33);
+    cx.layout();
+    cx.layout();
+    outer.setDisplay(.flex);
+    cx.layout();
+    try std.testing.expectApproxEqAbs(@as(f32, 44), a.rectFromWorldOrFallback().w, 0.001);
+    try std.testing.expect(inner.frame_state.frame_local.runtime.hidden.hasLostRecord());
+    inner.setDisplay(.flex);
+    cx.layout();
+    try std.testing.expectApproxEqAbs(@as(f32, 33), b.rectFromWorldOrFallback().w, 0.001);
+    try std.testing.expect(!inner.frame_state.frame_local.runtime.hidden.hasLostRecord());
+}
+
+test "hidden layout: a node changed while hidden and then moved out to a shown parent is laid out" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 200);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill(), .direction = .column }, .{});
+    cx.root = root;
+    const hidden = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+    try root.appendChild(cx.allocator, hidden);
+    const holder = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .fit = .{} }, .direction = .row }, .{});
+    try hidden.appendChild(cx.allocator, holder);
+    try holder.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 10 } }, .{}));
+    cx.layout();
+    hidden.setDisplay(.none);
+    cx.layout();
+    const late = try box(cx, .{ .width = .{ .px = 15 }, .height = .{ .px = 11 } }, .{});
+    try holder.appendChild(cx.allocator, late);
+    cx.layout();
+    cx.layout();
+    try root.appendChild(cx.allocator, holder);
+    cx.layout();
+    try std.testing.expectApproxEqAbs(@as(f32, 15), late.rectFromWorldOrFallback().w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), late.rectFromWorldOrFallback().x, 0.001);
+}
+
+/// Every node's rect under `root`, in tree order.
+fn collectRects(node: *Node, out: *std.ArrayList(ui.ComputedRect)) !void {
+    try out.append(std.testing.allocator, node.rectFromWorldOrFallback());
+    for (node.children.items) |c| try collectRects(c, out);
+}
+
+fn markAllForLayout(node: *Node) void {
+    node.markSizingDirty();
+    for (node.children.items) |c| markAllForLayout(c);
+}
+
+/// The incremental result of the last layout equals a layout of the whole tree from scratch
+/// (every node marked, every intrinsic cache bypassed).
+fn expectMatchesFullRelayout(cx: *Cx) !void {
+    const root = cx.root.?;
+    var incremental: std.ArrayList(ui.ComputedRect) = .empty;
+    defer incremental.deinit(std.testing.allocator);
+    try collectRects(root, &incremental);
+    markAllForLayout(root);
+    cx.layout();
+    var full: std.ArrayList(ui.ComputedRect) = .empty;
+    defer full.deinit(std.testing.allocator);
+    try collectRects(root, &full);
+    try std.testing.expectEqual(full.items.len, incremental.items.len);
+    for (full.items, incremental.items, 0..) |f, i, index| {
+        errdefer std.debug.print("node #{d}: full {any} incremental {any}\n", .{ index, f, i });
+        try std.testing.expectApproxEqAbs(f.x, i.x, 0.001);
+        try std.testing.expectApproxEqAbs(f.y, i.y, 0.001);
+        try std.testing.expectApproxEqAbs(f.w, i.w, 0.001);
+        try std.testing.expectApproxEqAbs(f.h, i.h, 0.001);
+    }
+}
+
+fn expectIdle(cx: *Cx) !void {
+    const d = cx.root.?.frame_state.state_bits.dirty.core;
+    try std.testing.expect(!d.layout and !d.subtree_layout);
+}
+
+test "hidden layout: a fit subtree resized deep down while hidden is measured anew before its parent places its siblings" {
+    // row(px) > [shown(fit) > card(fit) > leaf(px)] [rest(grow)]: the row measures `shown` before
+    // laying it out; `card`'s intrinsic size must not come from the cache of before the change.
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 100);
+    const root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 100 }, .direction = .column }, .{});
+    cx.root = root;
+    const row = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 40 }, .direction = .row }, .{});
+    try root.appendChild(cx.allocator, row);
+    const shown = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+    try row.appendChild(cx.allocator, shown);
+    const card = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+    try shown.appendChild(cx.allocator, card);
+    const leaf = try box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 10 } }, .{});
+    try card.appendChild(cx.allocator, leaf);
+    const rest = try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 10 } }, .{});
+    try row.appendChild(cx.allocator, rest);
+    cx.layout();
+    try std.testing.expectApproxEqAbs(@as(f32, 40), rest.rectFromWorldOrFallback().x, 0.001);
+    shown.setDisplay(.none);
+    cx.layout();
+    leaf.setWidth(80);
+    cx.layout();
+    try expectIdle(cx);
+    shown.setDisplay(.flex);
+    cx.layout();
+    try expectIdle(cx);
+    try std.testing.expectApproxEqAbs(@as(f32, 80), shown.rectFromWorldOrFallback().w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 80), rest.rectFromWorldOrFallback().x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 320), rest.rectFromWorldOrFallback().w, 0.001);
+    try expectMatchesFullRelayout(cx);
+}
+
+test "hidden layout: showing again equals a full relayout (grid, wrap, absolute, isolation, nested and moved nodes)" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(500, 700);
+    const root = try box(cx, .{ .width = .{ .px = 500 }, .height = .{ .px = 700 }, .direction = .column }, .{});
+    cx.root = root;
+    // grid(auto, grow-ish) > [outer(fit, hidden) , neighbour]
+    const outer = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .fit = .{} }, .direction = .column, .gap = 4 }, .{});
+    const neighbour = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .px = 20 } }, .{});
+    try neighbour.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 30 }, .height = .{ .px = 20 } }, .{}));
+    const g = try grid(cx, .{ .columns = &.{ .auto, .auto }, .rows = &.{.auto}, .width = .{ .px = 500 }, .height = .{ .fit = .{} } }, .{ outer, neighbour });
+    try root.appendChild(cx.allocator, g);
+    // outer > card(fit) > leaf
+    const card = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+    try outer.appendChild(cx.allocator, card);
+    const leaf = try box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 10 } }, .{});
+    try card.appendChild(cx.allocator, leaf);
+    // outer > wrap row(px 120) > 6 chips
+    const wrap = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .fit = .{} }, .direction = .row }, .{});
+    wrap.style.ensureExtPanic(cx.allocator).flex_wrap = .wrap;
+    try outer.appendChild(cx.allocator, wrap);
+    for (0..6) |_| try wrap.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 30 }, .height = .{ .px = 10 }, .flex_shrink = 0 }, .{}));
+    // outer > anchor(px) > badge(absolute, fit) > dot
+    const anchor = try box(cx, .{ .width = .{ .px = 60 }, .height = .{ .px = 20 } }, .{});
+    try outer.appendChild(cx.allocator, anchor);
+    const badge = try box(cx, .{ .position = .absolute, .width = .{ .fit = .{} }, .height = .{ .fit = .{} } }, .{});
+    try anchor.appendChild(cx.allocator, badge);
+    const dot = try box(cx, .{ .width = .{ .px = 6 }, .height = .{ .px = 6 } }, .{});
+    try badge.appendChild(cx.allocator, dot);
+    // outer > island(isolation, px) > column
+    const island = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 }, .layout_isolation = true, .direction = .column }, .{});
+    try outer.appendChild(cx.allocator, island);
+    const column = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+    try island.appendChild(cx.allocator, column);
+    // outer > inner(hidden later) > deep
+    const inner = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+    try outer.appendChild(cx.allocator, inner);
+    const deep = try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 10 } }, .{});
+    try inner.appendChild(cx.allocator, deep);
+    // A second hidden subtree whose holder is moved out while hidden.
+    const parked = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+    try root.appendChild(cx.allocator, parked);
+    const holder = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .fit = .{} }, .direction = .row }, .{});
+    try parked.appendChild(cx.allocator, holder);
+    try holder.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 10 } }, .{}));
+    const tail = try box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 10 } }, .{});
+    try root.appendChild(cx.allocator, tail);
+    cx.layout();
+
+    outer.setDisplay(.none);
+    inner.setDisplay(.none);
+    parked.setDisplay(.none);
+    cx.layout();
+    // While hidden: resize deep, grow the wrap row by a line, resize what the absolute badge fits,
+    // mount below the isolation boundary, resize inside the nested hidden root, mount in the parked
+    // holder.
+    leaf.setWidth(90);
+    try wrap.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 30 }, .height = .{ .px = 10 }, .flex_shrink = 0 }, .{}));
+    dot.setWidth(14);
+    try column.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 70 }, .height = .{ .px = 9 } }, .{}));
+    deep.setWidth(33);
+    try holder.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 15 }, .height = .{ .px = 11 } }, .{}));
+    cx.layout();
+    try expectIdle(cx);
+
+    // The holder leaves its hidden parent for a shown one, carrying its records.
+    try root.insertChildBefore(cx.allocator, holder, tail);
+    cx.layout();
+    try expectIdle(cx);
+    try expectMatchesFullRelayout(cx);
+
+    // The outer root is shown, the nested one stays hidden.
+    outer.setDisplay(.flex);
+    cx.layout();
+    try expectIdle(cx);
+    try std.testing.expectApproxEqAbs(@as(f32, 90), leaf.rectFromWorldOrFallback().w, 0.001);
+    try std.testing.expect(inner.frame_state.frame_local.runtime.hidden.hasLostRecord());
+    try expectMatchesFullRelayout(cx);
+
+    inner.setDisplay(.flex);
+    cx.layout();
+    try expectIdle(cx);
+    try std.testing.expectApproxEqAbs(@as(f32, 33), deep.rectFromWorldOrFallback().w, 0.001);
+    try expectMatchesFullRelayout(cx);
+}
+
+test "hidden layout: a display none grid item reached by an incremental pass is settled, not laid out" {
+    const layout = @import("layout_engine.zig");
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 200);
+    const root = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 200 }, .direction = .column }, .{});
+    cx.root = root;
+    const item = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 30 } }, .{});
+    const holder = try box(cx, .{ .width = .{ .px = 60 }, .height = .{ .px = 20 } }, .{});
+    try item.appendChild(cx.allocator, holder);
+    const other = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 30 } }, .{});
+    const g = try grid(cx, .{ .columns = &.{ .{ .px = 100 }, .{ .px = 100 } }, .rows = &.{.{ .px = 40 }}, .width = .{ .px = 200 }, .height = .{ .px = 40 } }, .{ item, other });
+    try root.appendChild(cx.allocator, g);
+    cx.layout();
+    item.setDisplay(.none);
+    cx.layout();
+    try std.testing.expectEqual(@as(f32, 0), item.rectFromWorldOrFallback().w);
+    // Only a descendant changes: the grid takes the incremental path (no direct child is
+    // layout-dirty) and must still treat the hidden item as hidden.
+    const visits = layout.hidden_settle_visits;
+    try holder.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 5 }, .height = .{ .px = 5 } }, .{}));
+    cx.layout();
+    try std.testing.expectEqual(@as(f32, 0), item.rectFromWorldOrFallback().w);
+    try std.testing.expect(layout.hidden_settle_visits > visits);
+    try expectIdle(cx);
+}
+
+test "hidden layout: a style change below a layout-isolation boundary is reached as in a shown tree" {
+    // layout_isolation truncates dirty propagation (docs/LAYOUT_CSS_MAPPING.md): a change inside an
+    // island is laid out when a pass reaches the island. Two identical trees, one hidden while the
+    // change happens and shown again, one shown throughout, end in the same state.
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 200);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill(), .direction = .column }, .{});
+    cx.root = root;
+    var inners: [2]*Node = undefined;
+    var tops: [2]*Node = undefined;
+    for (0..2) |i| {
+        const top = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+        try root.appendChild(cx.allocator, top);
+        const mid = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .fit = .{} }, .direction = .column }, .{});
+        try top.appendChild(cx.allocator, mid);
+        const island = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 }, .layout_isolation = true }, .{});
+        try mid.appendChild(cx.allocator, island);
+        const inner = try box(cx, .{ .width = .{ .px = 60 }, .height = .{ .px = 30 } }, .{});
+        try island.appendChild(cx.allocator, inner);
+        inners[i] = inner;
+        tops[i] = top;
+    }
+    cx.layout();
+    tops[0].setDisplay(.none);
+    cx.layout();
+    for (inners) |inner| inner.setWidth(33);
+    cx.layout();
+    try expectIdle(cx);
+    tops[0].setDisplay(.flex);
+    cx.layout();
+    try expectIdle(cx);
+    // Neither pass reached the island: both still show the old box, the mark is still there.
+    for (inners) |inner| {
+        try std.testing.expectApproxEqAbs(@as(f32, 60), inner.rectFromWorldOrFallback().w, 0.001);
+        try std.testing.expect(inner.frame_state.state_bits.dirty.core.layout);
+    }
+    // A pass that reaches the islands lays both out.
+    for (tops) |top| top.children.items[0].markLayoutDirty();
+    cx.layout();
+    for (inners) |inner| try std.testing.expectApproxEqAbs(@as(f32, 33), inner.rectFromWorldOrFallback().w, 0.001);
+}
+
+test "hidden layout: newly mounted descendants cross layout isolation after sibling reflow" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 100);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    cx.root = root;
+    const hidden = try box(cx, .{ .display = .none }, .{});
+    try root.appendChild(cx.allocator, hidden);
+    const island = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .layout_isolation = true }, .{});
+    try hidden.appendChild(cx.allocator, island);
+    const inner = try box(cx, .{ .width = .{ .px = 60 }, .height = .{ .px = 30 } }, .{});
+    try island.appendChild(cx.allocator, inner);
+    const visible = try text(cx, "short", .{});
+    try root.appendChild(cx.allocator, visible);
+    cx.layout();
+    const extra = try box(cx, .{ .width = .{ .px = 12 }, .height = .{ .px = 9 } }, .{});
+    try inner.appendChild(cx.allocator, extra);
+    try std.testing.expect(!hidden.frame_state.state_bits.dirty.core.subtree_layout);
+    try visible.setTextContent(cx.allocator, "visible reflow also settles hidden mount callbacks");
+    cx.layout();
+    try std.testing.expect(extra.frame_state.state_bits.flags.is_mounted);
+    try std.testing.expect(!extra.frame_state.state_bits.dirty.core.layout);
+}
+
+const HiddenRailFixture = struct {
+    trigger: *Node,
+    rail: *Node,
+    hairline: *Node,
+    list: *Node,
+
+    fn init(cx: *Cx) !HiddenRailFixture {
+        cx.setViewport(600, 400);
+        const root = try box(cx, .{ .width = .fixed(600), .height = .fixed(400), .direction = .row }, .{});
+        cx.root = root;
+        const trigger = try appendBox(cx, root, .{ .width = .fill(), .height = .fill() });
+        const rail = try appendBox(cx, root, .{ .width = .fixed(200), .height = .fill(), .direction = .column, .overflow = .hidden });
+        const hairline = try appendBox(cx, rail, .{ .width = .fill(), .height = .{ .fit = .{} } });
+        const list = try appendBox(cx, hairline, .{
+            .width = .fill(),
+            .height = .{ .fit = .{} },
+            .direction = .column,
+            .gap = 4,
+            .padding = .{ .top = 6 },
+        });
+        const initial_row = try appendBox(cx, list, row_style);
+        trigger.addBeforeRenderScoped(Rebuild.run, .dirty_marking);
+        hairline.addBeforeRenderScoped(Rebuild.noteHairlineTick, .self);
+
+        cx.layout();
+        _ = cx.render();
+        const initial_rect = initial_row.rectFromWorldOrFallback();
+        try std.testing.expect(initial_rect.w > 0 and initial_rect.h > 0);
+        try std.testing.expectApproxEqAbs(@as(f32, 26), list.rectFromWorldOrFallback().h, 0.1);
+
+        rail.style.display = .none;
+        rail.markSizingDirty();
+        cx.layout();
+        _ = cx.render();
+        const hidden_rect = rail.rectFromWorldOrFallback();
+        try std.testing.expect(hidden_rect.w == 0 and hidden_rect.h == 0);
+        return .{ .trigger = trigger, .rail = rail, .hairline = hairline, .list = list };
+    }
+
+    fn rebuildInFrame(self: HiddenRailFixture, cx: *Cx, reveal: bool) ![2]*Node {
+        var rebuild: Rebuild = .{ .cx = cx, .rail = self.rail, .list = self.list, .reveal = reveal };
+        self.trigger.meta.per_frame.hooks.slots.anim_state = &rebuild;
+        self.hairline.meta.per_frame.hooks.slots.anim_state = &rebuild;
+        defer {
+            self.trigger.meta.per_frame.hooks.slots.anim_state = null;
+            self.hairline.meta.per_frame.hooks.slots.anim_state = null;
+        }
+        cx.requestRedraw();
+        cx.layout();
+        _ = cx.render();
+        const rows = try rebuild.rows;
+        // A revealed rail's own collapsed-rect check must let the tick reach its descendants.
+        try std.testing.expectEqual(reveal, rebuild.hairline_ticked);
+        return rows;
+    }
+
+    fn expectRebuiltLayout(self: HiddenRailFixture, rows: [2]*Node) !void {
+        const rail_rect = self.rail.rectFromWorldOrFallback();
+        try std.testing.expectEqual(@as(f32, 200), rail_rect.w);
+        try std.testing.expectEqual(@as(f32, 400), rail_rect.h);
+        const row_a = rows[0].globalRect();
+        const row_b = rows[1].globalRect();
+        try std.testing.expect(row_a.w > 0 and row_a.h > 0);
+        try std.testing.expect(row_b.w > 0 and row_b.h > 0);
+        try std.testing.expect(row_a.y >= self.list.globalRect().y + 6 - 0.1);
+        try std.testing.expect(row_b.y >= row_a.y + row_a.h + 4 - 0.1);
+        try std.testing.expectApproxEqAbs(@as(f32, 50), self.list.rectFromWorldOrFallback().h, 0.1);
+    }
+
+    const row_style: ui.BoxStyle = .{ .width = .fill(), .height = .fixed(20) };
+
+    fn appendBox(cx: *Cx, parent: *Node, style: ui.BoxStyle) !*Node {
+        const child = try box(cx, style, .{});
+        errdefer cx.freeNode(child);
+        try parent.appendChild(cx.allocator, child);
+        return child;
+    }
+
+    const Rebuild = struct {
+        cx: *Cx,
+        rail: *Node,
+        list: *Node,
+        reveal: bool,
+        rows: anyerror![2]*Node = error.TestUnexpectedResult,
+        hairline_ticked: bool = false,
+
+        fn run(node: *Node) void {
+            const slot = &node.meta.per_frame.hooks.slots.anim_state;
+            const self: *Rebuild = @ptrCast(@alignCast(slot.* orelse return));
+            slot.* = null;
+            self.rows = self.replaceRows();
+        }
+
+        fn noteHairlineTick(node: *Node) void {
+            const self: *Rebuild = @ptrCast(@alignCast(node.meta.per_frame.hooks.slots.anim_state orelse return));
+            self.hairline_ticked = true;
+        }
+
+        fn replaceRows(self: *Rebuild) ![2]*Node {
+            const old_row = self.list.children.items[0];
+            self.list.removeChild(old_row);
+            self.cx.freeNode(old_row);
+            const row_a = try appendBox(self.cx, self.list, row_style);
+            const row_b = try appendBox(self.cx, self.list, row_style);
+            self.list.markSizingDirty();
+            self.list.markLayoutDirty();
+            if (self.reveal) {
+                self.rail.style.display = .flex;
+                self.rail.markSizingDirty();
+                self.rail.markLayoutDirty();
+            }
+            return .{ row_a, row_b };
+        }
+    };
+};
+
+test "hidden layout: sibling before_render unhiding clipsOverflow subtree preserves rebuilt child layout" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const fixture = try HiddenRailFixture.init(cx);
+    const rows = try fixture.rebuildInFrame(cx, true);
+    try fixture.expectRebuiltLayout(rows);
+    try std.testing.expect(!cx.hasPendingSceneWork());
+}
+
+test "hidden layout: sibling before_render mutating still-hidden clipsOverflow subtree settles to idle and restores on show" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const fixture = try HiddenRailFixture.init(cx);
+    const rows = try fixture.rebuildInFrame(cx, false);
+    try std.testing.expect(!cx.hasPendingSceneWork());
+    try std.testing.expect(fixture.rail.frame_state.frame_local.runtime.hidden.lost_below);
+    for (rows) |row| try std.testing.expect(row.frame_state.frame_local.runtime.hidden.lost_layout);
+
+    fixture.rail.style.display = .flex;
+    fixture.rail.markSizingDirty();
+    cx.layout();
+    _ = cx.render();
+    try fixture.expectRebuiltLayout(rows);
+}
+
+// ---- Hidden reveal: content changed while display:none is laid out by the first layout ----
+//
+// A display:none subtree is not laid out; its pending layout is settled (dirty bits cleared) so
+// idle frames stay idle. Whatever changed below it while hidden must still be laid out by the
+// first layout after it shows again. The oracle is the same final tree built from scratch in a
+// separate Cx and laid out once: every descendant rect must match it exactly.
+
+const RevealPage = struct {
+    page: *Node,
+    header: *Node,
+    section: *Node,
+    list: *Node,
+    scroll_content: *Node,
+    filler: *Node,
+    badge_text: *Node,
+};
+
+const RevealSpec = struct {
+    header: []const u8 = "Settings",
+    rows: []const []const u8 = &.{ "alpha", "beta", "gamma" },
+    items: usize = 2,
+    filler_w: f32 = 40,
+    badge: []const u8 = "1",
+};
+
+fn revealRow(cx: *Cx, label: []const u8) !*Node {
+    return hstack(cx, .{ .width = .fill(), .gap = 8 }, .{
+        try text(cx, label, .{}),
+        try box(cx, .{ .width = .fill(), .height = .{ .px = 2 } }, .{}),
+        try text(cx, "value", .{}),
+    });
+}
+
+fn revealItem(cx: *Cx, i: usize) !*Node {
+    var buf: [32]u8 = undefined;
+    return text(cx, std.fmt.bufPrint(&buf, "item {d}", .{i}) catch unreachable, .{});
+}
+
+/// page (col) > header text, section (col, nesting level) > list (col of hstack rows), scroller
+/// (fixed height, overflow auto) > content (col of texts), fixed-width filler, absolute badge.
+fn buildRevealPage(cx: *Cx, spec: RevealSpec) !RevealPage {
+    const page = try vstack(cx, .{ .width = .fill(), .height = .fill(), .gap = 6, .padding = Padding.all(4) }, .{});
+    const header = try text(cx, spec.header, .{});
+    try page.appendChild(cx.allocator, header);
+    const section = try box(cx, .{ .width = .fill() }, .{});
+    try page.appendChild(cx.allocator, section);
+    const list = try vstack(cx, .{ .width = .fill(), .gap = 4 }, .{});
+    try section.appendChild(cx.allocator, list);
+    for (spec.rows) |label| try list.appendChild(cx.allocator, try revealRow(cx, label));
+    const scroller = try box(cx, .{ .width = .fill(), .height = .{ .px = 50 }, .overflow = .auto }, .{});
+    try page.appendChild(cx.allocator, scroller);
+    const scroll_content = try vstack(cx, .{ .width = .fill(), .gap = 2 }, .{});
+    try scroller.appendChild(cx.allocator, scroll_content);
+    for (0..spec.items) |i| try scroll_content.appendChild(cx.allocator, try revealItem(cx, i));
+    const filler = try box(cx, .{ .width = .{ .px = spec.filler_w }, .height = .{ .px = 10 } }, .{});
+    try page.appendChild(cx.allocator, filler);
+    const badge = try box(cx, .{ .position = .absolute, .inset = .{ .top = .{ .px = 2 }, .right = .{ .px = 2 } } }, .{});
+    try page.appendChild(cx.allocator, badge);
+    const badge_text = try text(cx, spec.badge, .{});
+    try badge.appendChild(cx.allocator, badge_text);
+    return .{ .page = page, .header = header, .section = section, .list = list, .scroll_content = scroll_content, .filler = filler, .badge_text = badge_text };
+}
+
+/// Mutations a background refresh makes to a hidden page: text, removals, insertions, a nested
+/// list rebuild, a scroll content change, a style change and a positioned child's content.
+/// The resulting tree equals `buildRevealPage(revealChangedSpec)`.
+const reveal_changed_spec = RevealSpec{
+    .header = "Settings and environment checks",
+    .rows = &.{ "gamma", "delta", "epsilon (a much longer label)", "zeta", "eta" },
+    .items = 7,
+    .filler_w = 90,
+    .badge = "12",
+};
+
+fn mutateRevealPage(cx: *Cx, p: RevealPage) !void {
+    try p.header.setTextContent(cx.allocator, reveal_changed_spec.header);
+    for (0..2) |_| {
+        const row = p.list.children.items[0];
+        cx.detachChild(p.list, row);
+        cx.freeNode(row);
+    }
+    for (reveal_changed_spec.rows[1..]) |label| try p.list.appendChild(cx.allocator, try revealRow(cx, label));
+    for (2..reveal_changed_spec.items) |i| try p.scroll_content.appendChild(cx.allocator, try revealItem(cx, i));
+    p.filler.setStyleInline(cx.allocator, .{ .width = .{ .px = reveal_changed_spec.filler_w } });
+    try p.badge_text.setTextContent(cx.allocator, reveal_changed_spec.badge);
+}
+
+fn expectSameLayout(actual: *Node, expected: *Node, depth: usize) !void {
+    const a = actual.globalRect();
+    const e = expected.globalRect();
+    if (actual.children.items.len != expected.children.items.len or
+        @abs(a.x - e.x) > 0.01 or @abs(a.y - e.y) > 0.01 or @abs(a.w - e.w) > 0.01 or @abs(a.h - e.h) > 0.01)
+    {
+        std.debug.print("layout mismatch at depth {d}: got ({d},{d} {d}x{d}) want ({d},{d} {d}x{d}), children {d} vs {d}\n", .{ depth, a.x, a.y, a.w, a.h, e.x, e.y, e.w, e.h, actual.children.items.len, expected.children.items.len });
+        return error.TestExpectedEqual;
+    }
+    for (actual.children.items, expected.children.items) |ac, ec| try expectSameLayout(ac, ec, depth + 1);
+}
+
+/// Reference: the final page in a fresh Cx with the same viewport, laid out once.
+fn expectRevealedLayout(actual_page: *Node, spec: RevealSpec, viewport: [2]f32) !void {
+    const ref = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ref.deinit();
+    ref.setViewport(viewport[0], viewport[1]);
+    const root = try vstack(ref, .{ .width = .fill(), .height = .fill() }, .{});
+    ref.root = root;
+    const p = try buildRevealPage(ref, spec);
+    try root.appendChild(ref.allocator, p.page);
+    ref.layout();
+    // Sanity: the oracle itself stacks the rows with real height.
+    var last_bottom: f32 = -1;
+    for (p.list.children.items) |row| {
+        const r = row.globalRect();
+        try std.testing.expect(r.h > 0 and r.y >= last_bottom);
+        last_bottom = r.y + r.h;
+    }
+    try expectSameLayout(actual_page, p.page, 0);
+}
+
+const reveal_viewport = [2]f32{ 320, 400 };
+
+fn revealFixture() !struct { cx: *Cx, root: *Node, p: RevealPage } {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    errdefer cx.deinit();
+    cx.setViewport(reveal_viewport[0], reveal_viewport[1]);
+    const root = try vstack(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    cx.root = root;
+    const p = try buildRevealPage(cx, .{});
+    try root.appendChild(cx.allocator, p.page);
+    cx.layout();
+    try expectRevealedLayout(p.page, .{}, reveal_viewport);
+    return .{ .cx = cx, .root = root, .p = p };
+}
+
+test "hidden reveal: content rebuilt while display:none is laid out by the first layout after showing" {
+    const f = try revealFixture();
+    defer f.cx.deinit();
+    f.p.page.setDisplay(.none);
+    f.cx.layout();
+    try mutateRevealPage(f.cx, f.p);
+    // Hidden frames settle the pending work; idle frames stay idle.
+    f.cx.layout();
+    f.cx.layout();
+    try std.testing.expect(!f.root.frame_state.state_bits.dirty.core.subtree_layout);
+    // The deferral is recorded on the hidden node, and it does not keep requesting frames.
+    try std.testing.expect(f.p.page.frame_state.frame_local.runtime.hidden.hasLostRecord());
+    const layout_mod = @import("layout_engine.zig");
+    const settled = layout_mod.hidden_settle_visits;
+    f.cx.layout();
+    try std.testing.expectEqual(settled, layout_mod.hidden_settle_visits);
+    f.p.page.setDisplay(.flex);
+    f.cx.layout();
+    try std.testing.expect(!f.p.page.frame_state.frame_local.runtime.hidden.hasLostRecord());
+    try expectRevealedLayout(f.p.page, reveal_changed_spec, reveal_viewport);
+}
+
+test "hidden reveal: unchanged hidden content keeps its layout and reveal does not relayout it" {
+    const layout = @import("layout_engine.zig");
+    const f = try revealFixture();
+    defer f.cx.deinit();
+    f.p.page.setDisplay(.none);
+    f.cx.layout();
+    f.cx.layout();
+    try std.testing.expect(!f.p.page.frame_state.frame_local.runtime.hidden.hasLostRecord());
+    f.p.page.setDisplay(.flex);
+    // Only the page itself is dirty: nothing below it changed while it was hidden.
+    try std.testing.expect(!f.p.list.frame_state.state_bits.dirty.core.layout);
+    try std.testing.expect(!f.p.header.frame_state.state_bits.dirty.core.layout);
+    const settled = layout.hidden_settle_visits;
+    f.cx.layout();
+    try std.testing.expectEqual(settled, layout.hidden_settle_visits);
+    try expectRevealedLayout(f.p.page, .{}, reveal_viewport);
+}
+
+test "hidden reveal: changes made before the first hidden layout and revealed the same frame" {
+    const f = try revealFixture();
+    defer f.cx.deinit();
+    // Hide, mutate and show again between two layouts: no hidden settle ever ran.
+    f.p.page.setDisplay(.none);
+    try mutateRevealPage(f.cx, f.p);
+    f.p.page.setDisplay(.flex);
+    f.cx.layout();
+    try expectRevealedLayout(f.p.page, reveal_changed_spec, reveal_viewport);
+    // And with one hidden frame in between, then a second hide/show cycle with no changes.
+    f.p.page.setDisplay(.none);
+    f.cx.layout();
+    f.p.page.setDisplay(.flex);
+    f.cx.layout();
+    try expectRevealedLayout(f.p.page, reveal_changed_spec, reveal_viewport);
+}
+
+test "hidden reveal: nested display:none levels, revealed inner-first and outer-first" {
+    inline for (.{ true, false }) |inner_first| {
+        const f = try revealFixture();
+        defer f.cx.deinit();
+        // Outer page and inner section both hidden; changes land below both.
+        f.p.section.setDisplay(.none);
+        f.cx.layout();
+        f.p.page.setDisplay(.none);
+        f.cx.layout();
+        try mutateRevealPage(f.cx, f.p);
+        f.cx.layout();
+        if (inner_first) {
+            f.p.section.setDisplay(.flex);
+            f.cx.layout(); // still under the hidden page
+            f.p.page.setDisplay(.flex);
+        } else {
+            f.p.page.setDisplay(.flex);
+            f.cx.layout(); // section still hidden: page lays out without it
+            try std.testing.expectEqual(@as(f32, 0), f.p.section.rectFromWorldOrFallback().h);
+            f.p.section.setDisplay(.flex);
+        }
+        f.cx.layout();
+        try expectRevealedLayout(f.p.page, reveal_changed_spec, reveal_viewport);
+    }
+}
+
+test "hidden reveal: a hidden section changed while its visible page was hidden and shown" {
+    const f = try revealFixture();
+    defer f.cx.deinit();
+    // The section is hidden while its page is visible; changes below the section are settled by
+    // the page's own hide. Showing the page must not lose them for the still-hidden section.
+    f.p.section.setDisplay(.none);
+    f.cx.layout();
+    f.p.page.setDisplay(.none);
+    f.cx.layout();
+    try mutateRevealPage(f.cx, f.p);
+    f.cx.layout();
+    f.p.page.setDisplay(.flex);
+    f.cx.layout();
+    f.cx.layout();
+    f.p.section.setDisplay(.flex);
+    f.cx.layout();
+    try expectRevealedLayout(f.p.page, reveal_changed_spec, reveal_viewport);
+}
+
+test "hidden reveal: display restored through an inline style write or a direct field write" {
+    inline for (.{ 0, 1 }) |path| {
+        const f = try revealFixture();
+        defer f.cx.deinit();
+        f.p.page.setStyleInline(f.cx.allocator, .{ .display = .none });
+        f.cx.layout();
+        try mutateRevealPage(f.cx, f.p);
+        f.cx.layout();
+        switch (path) {
+            0 => f.p.page.setStyleInline(f.cx.allocator, .{ .display = .flex }),
+            // TabPanel's binding: write the field, then mark the node.
+            else => {
+                f.p.page.style.display = .flex;
+                f.p.page.markLayoutDirty();
+            },
+        }
+        f.cx.layout();
+        try expectRevealedLayout(f.p.page, reveal_changed_spec, reveal_viewport);
+    }
+}
+
+test "hidden reveal: a mount callback that grows the hidden subtree is laid out on reveal" {
+    const f = try revealFixture();
+    defer f.cx.deinit();
+    f.p.page.setDisplay(.none);
+    f.cx.layout();
+    const Grow = struct {
+        cx: *Cx,
+        list: *Node,
+        fired: bool = false,
+        fn run(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.fired = true;
+            // Reentrant structure change from inside layout's mount publication.
+            self.list.appendChild(self.cx.allocator, revealRow(self.cx, "eta") catch @panic("oom")) catch @panic("oom");
+        }
+    };
+    var grow = Grow{ .cx = f.cx, .list = f.p.list };
+    try mutateRevealPage(f.cx, f.p);
+    // The last new row's mount appends one more row ("eta" twice in total below).
+    const last = f.p.list.children.items[f.p.list.children.items.len - 1];
+    last.meta.ownership.hooks.on_mount = .{ .callback = Grow.run, .context = &grow };
+    f.cx.layout();
+    f.cx.layout();
+    try std.testing.expect(grow.fired);
+    f.p.page.setDisplay(.flex);
+    f.cx.layout();
+    var spec = reveal_changed_spec;
+    spec.rows = &.{ "gamma", "delta", "epsilon (a much longer label)", "zeta", "eta", "eta" };
+    try expectRevealedLayout(f.p.page, spec, reveal_viewport);
+}
+
+test "hidden reveal: two windows hide and reveal independently" {
+    const a = try revealFixture();
+    defer a.cx.deinit();
+    const b = try revealFixture();
+    defer b.cx.deinit();
+    a.p.page.setDisplay(.none);
+    b.p.page.setDisplay(.none);
+    a.cx.layout();
+    b.cx.layout();
+    try mutateRevealPage(a.cx, a.p);
+    a.cx.layout();
+    // Only window A changed while hidden; B reveals unchanged content without relayout of it.
+    b.p.page.setDisplay(.flex);
+    try std.testing.expect(!b.p.list.frame_state.state_bits.dirty.core.layout);
+    b.cx.layout();
+    try expectRevealedLayout(b.p.page, .{}, reveal_viewport);
+    a.p.page.setDisplay(.flex);
+    a.cx.layout();
+    try expectRevealedLayout(a.p.page, reveal_changed_spec, reveal_viewport);
+}
+
+test "fixed bounds text: changed glyphs repaint without relayout or rebuilding hit indexes" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 100);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    cx.root = root;
+    const run = try text(cx, "123", .{ .font_size = 14, .monospace_char_width = 8 });
+    run.setStyleInline(cx.allocator, .{ .position = .absolute, .width = .{ .px = 64 }, .height = .{ .px = 22 } });
+    try root.appendChild(cx.allocator, run);
+    _ = cx.render();
+    const rect = run.globalRect();
+    const generation = run.meta.per_frame.caches.versions.content;
+    var props = run.getText().?;
+    props.content = "世界456";
+    run.setTextFixedBounds(props);
+    try std.testing.expect(run.meta.per_frame.caches.versions.content != generation);
+    try std.testing.expect(!root.frame_state.state_bits.dirty.core.subtree_layout);
+    try std.testing.expect(!run.frame_state.state_bits.dirty.hit.geometry);
+    cx.advanceFrameClock();
+    _ = cx.render();
+    try std.testing.expectEqual(rect, run.globalRect());
+    try std.testing.expectEqual(@as(u32, 0), cx.perf.interaction_full_rebuild_count);
+    try std.testing.expectEqual(@as(u32, 0), cx.perf.interaction_partial_rebuild_count);
+    var painted = false;
+    for (cx.display_list.items.items) |item| switch (item) {
+        .text_run => |r| if (std.mem.eql(u8, r.content, "世界456")) {
+            painted = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(painted);
+    // A later ordinary text update retains normal intrinsic sizing semantics.
+    props.content = "ordinary";
+    run.setText(props);
+    try std.testing.expect(root.frame_state.state_bits.dirty.core.subtree_layout);
+}
+
+test "fixed bounds text: changing back to fit invalidates prior intrinsic measurements" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 100);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    cx.root = root;
+    const run = try text(cx, "123", .{ .font_size = 14, .monospace_char_width = 8 });
+    run.setStyleInline(cx.allocator, .{ .position = .absolute, .height = .{ .px = 22 } });
+    try root.appendChild(cx.allocator, run);
+    _ = cx.render();
+    const short_w = run.globalRect().w;
+    run.setStyleInline(cx.allocator, .{ .width = .{ .px = 64 } });
+    _ = cx.render();
+    var props = run.getText().?;
+    props.content = "1234567890123456";
+    run.setTextFixedBounds(props);
+    _ = cx.render();
+    try std.testing.expectApproxEqAbs(@as(f32, 64), run.globalRect().w, 0.01);
+    run.setStyleInline(cx.allocator, .{ .width = .{ .fit = .{} } });
+    _ = cx.render();
+    try std.testing.expect(run.globalRect().w > short_w * 3);
+    try std.testing.expect(run.globalRect().w > 64);
+}
+
+test "fixed bounds text: fit and wrapped text retain their reflow contract" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 100);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    cx.root = root;
+    const run = try text(cx, "short", .{ .font_size = 14 });
+    try root.appendChild(cx.allocator, run);
+    _ = cx.render();
+    var props = run.getText().?;
+    props.content = "a longer intrinsic label";
+    run.setTextFixedBounds(props);
+    try std.testing.expect(root.frame_state.state_bits.dirty.core.subtree_layout);
+    _ = cx.render();
+    run.setStyleInline(cx.allocator, .{ .position = .absolute, .width = .{ .px = 80 }, .height = .{ .px = 40 } });
+    props = run.getText().?;
+    props.wrap = .word;
+    run.setText(props);
+    _ = cx.render();
+    props.content = "wrapped text must keep rebuilding its line breaks";
+    run.setTextFixedBounds(props);
+    try std.testing.expect(root.frame_state.state_bits.dirty.core.subtree_layout);
+}
+
+test "idle partial interaction rebuild also drains loose geometry in another branch" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 120);
+    const root = try ui.box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    const first = try ui.box(cx, .{ .position = .absolute, .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .{});
+    const second = try ui.box(cx, .{ .position = .absolute, .width = .{ .px = 40 }, .height = .{ .px = 20 }, .translate_x = 80 }, .{});
+    first.setFocusable(true);
+    second.setFocusable(true);
+    try root.appendChild(cx.allocator, first);
+    try root.appendChild(cx.allocator, second);
+    cx.root = root;
+    cx.layout();
+    _ = cx.render();
+    first.markInteractionDirty();
+    second.style.translate_x = 120;
+    second.frame_state.state_bits.dirty.hit.geometry = true;
+    @import("node_dirty.zig").bumpLooseInteractionGen();
+    cx.frame_time_ms += 16;
+    _ = cx.render();
+    try std.testing.expect(!second.frame_state.state_bits.dirty.hit.geometry);
+    try std.testing.expect(!cx.hasPendingSceneWork());
+    try std.testing.expect(cx.hitTest(125, 10) == second);
+    try std.testing.expect(cx.hitTest(85, 10) != second);
+}
+
+test "idle cached render drains geometry-only interaction work before skipping a frame" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 120);
+    const root = try ui.box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    const child = try ui.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .{});
+    child.setFocusable(true);
+    try root.appendChild(cx.allocator, child);
+    cx.root = root;
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    cx.needs_redraw = false;
+    // Geometry can remain dirty after layout without a paint or bubbling
+    // interaction flag. A host still needs to consume that index work.
+    child.frame_state.state_bits.dirty.hit.geometry = true;
+    @import("node_dirty.zig").bumpLooseInteractionGen();
+    try std.testing.expect(cx.wantsFrame());
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(!child.frame_state.state_bits.dirty.hit.geometry);
+    try std.testing.expect(!cx.hasPendingSceneWork());
+    try std.testing.expect(!cx.wantsFrame());
+}
+
+test "Cx.replaySubtreeTheme replays a detached retained branch missed by setTheme" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.root = try box(cx, .{}, .{});
+    const panel = try box(cx, .{}, .{});
+    defer cx.destroyDetached(panel);
+    const child = try box(cx, .{}, .{});
+    try panel.appendChild(cx.allocator, child);
+    const Counter = struct {
+        var calls: usize = 0;
+        fn hook(_: *Node) void {
+            calls += 1;
+        }
+    };
+    Counter.calls = 0;
+    child.addBeforeRenderScoped(Counter.hook, .self);
+    cx.setTheme(&theme.dark);
+    try std.testing.expectEqual(@as(usize, 0), Counter.calls);
+    cx.needs_redraw = false;
+    cx.replaySubtreeTheme(panel);
+    try std.testing.expectEqual(@as(usize, 1), Counter.calls);
+    try std.testing.expect(child.frame_state.state_bits.dirty.core.render);
+    try std.testing.expect(cx.needs_redraw);
+}
+
+fn schemeInk(t: *const theme.ThemeTokens) ui.TextStyle {
+    return .{ .color = t.tokens.color.fg_primary };
+}
+
+test "Cx.setColorScheme: a fixed subtree replays with the scheme tokens, its siblings with the app theme" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setTheme(&theme.light);
+    cx.root = try box(cx, .{}, .{});
+    const fixed = try box(cx, .{}, .{});
+    const sibling = try box(cx, .{}, .{});
+    try cx.root.?.appendChild(cx.allocator, fixed);
+    try cx.root.?.appendChild(cx.allocator, sibling);
+    const inner = try ui.textThemed(cx, "fixed", schemeInk);
+    const outer = try ui.textThemed(cx, "app", schemeInk);
+    try fixed.appendChild(cx.allocator, inner);
+    try sibling.appendChild(cx.allocator, outer);
+    const light_ink = theme.light.tokens.color.fg_primary;
+    const dark_ink = theme.dark.tokens.color.fg_primary;
+    try std.testing.expect(!ui.Color.eql(light_ink, dark_ink));
+
+    // (1) Fixing the scheme replays the subtree at once; the sibling keeps the app theme.
+    cx.setColorScheme(fixed, .dark);
+    try std.testing.expect(ui.Color.eql(dark_ink, inner.getText().?.color));
+    try std.testing.expect(ui.Color.eql(light_ink, outer.getText().?.color));
+    try std.testing.expectEqual(&theme.dark, cx.tokensFor(inner));
+    try std.testing.expectEqual(cx.tokens, cx.tokensFor(outer));
+
+    // (2) An app theme switch leaves the fixed subtree on its scheme.
+    cx.setTheme(&theme.high_contrast);
+    try std.testing.expect(ui.Color.eql(dark_ink, inner.getText().?.color));
+    try std.testing.expect(ui.Color.eql(theme.high_contrast.tokens.color.fg_primary, outer.getText().?.color));
+    cx.setTheme(&theme.light);
+
+    // (3) App-registered scheme tokens reach the fixed subtree; null restores zenit's.
+    var app_dark = theme.dark;
+    app_dark.tokens.color.fg_primary = ui.Color.rgb(1, 2, 3);
+    cx.setSchemeTokens(.dark, &app_dark);
+    try std.testing.expectEqual(@as(*const theme.ThemeTokens, &app_dark), cx.schemeTokens(.dark));
+    try std.testing.expect(ui.Color.eql(ui.Color.rgb(1, 2, 3), inner.getText().?.color));
+    try std.testing.expect(ui.Color.eql(light_ink, outer.getText().?.color));
+    cx.setSchemeTokens(.dark, null);
+    try std.testing.expect(ui.Color.eql(dark_ink, inner.getText().?.color));
+
+    // A detached branch re-attached under the fixed node resolves with replaySubtreeTheme.
+    const late = try ui.textThemed(cx, "late", schemeInk);
+    try std.testing.expect(ui.Color.eql(light_ink, late.getText().?.color));
+    try fixed.appendChild(cx.allocator, late);
+    cx.replaySubtreeTheme(late);
+    try std.testing.expect(ui.Color.eql(dark_ink, late.getText().?.color));
+
+    // (5) Releasing the scheme returns the subtree to the app theme.
+    cx.setColorScheme(fixed, null);
+    try std.testing.expect(ui.Color.eql(light_ink, inner.getText().?.color));
+    try std.testing.expect(ui.Color.eql(light_ink, late.getText().?.color));
+    try std.testing.expectEqual(cx.tokens, cx.tokensFor(inner));
+}
+
+test "Cx.trimIdleRenderCapacity releases spare item capacity and keeps the live replay" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 120);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    cx.root = root;
+    const big = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    for (0..2000) |i| try big.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 1 }, .height = .{ .px = 1 }, .background = Color.rgb(@intCast(i % 200), 10, 20) }, .{}));
+    try root.appendChild(cx.allocator, big);
+    const small = try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgb(1, 2, 3) }, .{});
+    try root.appendChild(cx.allocator, small);
+    cx.layout();
+    _ = cx.render();
+    cx.detachChild(root, big);
+    cx.freeNode(big);
+    cx.frame_time_ms += 16;
+    cx.layout();
+    const before = cx.render();
+    const live = before.len;
+    try std.testing.expect(live > 0);
+    const released = cx.trimIdleRenderCapacity(0);
+    try std.testing.expect(released > 0);
+    try std.testing.expectEqual(live, cx.display_list.items.items.len);
+    try std.testing.expectEqual(live, cx.display_list.items.capacity);
+    // A second trim has nothing left to release.
+    try std.testing.expectEqual(@as(usize, 0), cx.trimIdleRenderCapacity(0));
+    cx.frame_time_ms += 16;
+    small.markRenderDirty();
+    cx.layout();
+    var painted = false;
+    for (cx.render()) |item| switch (item) {
+        .fill_rect => |r| if (r.color.r == 1 and r.color.g == 2 and r.color.b == 3) {
+            painted = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(painted);
+}
+
+test "animated canvas below display:none does not repaint and resumes when shown" {
+    const v = @import("../view.zig");
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const scope = try ui.Scope.init(cx.allocator, null, cx.owner);
+    defer scope.dispose();
+    const Spin = struct {
+        fn draw(_: ui.DrawContext, _: u32, _: v.Frame) anyerror!void {}
+    };
+    const host = try box(cx, .{}, .{});
+    cx.root = host;
+    const canvas = try v.render(scope, cx, v.canvas(.{ .style = .{ .width = .{ .px = 10 }, .height = .{ .px = 10 } } }, v.paint(.{ .data = @as(u32, 1), .animate = true }, Spin.draw)));
+    try host.appendChild(cx.allocator, canvas);
+    try std.testing.expect(canvas.hasBeforeRenderHooks());
+    const runHooks = struct {
+        fn run(n: *Node) void {
+            for (n.meta.per_frame.hooks.before_render.hooks[0..n.meta.per_frame.hooks.before_render.count]) |cb| if (cb) |f| f(n);
+        }
+    }.run;
+    host.setDisplay(.none);
+    canvas.frame_state.state_bits.dirty.core.render = false;
+    runHooks(canvas);
+    try std.testing.expect(!canvas.frame_state.state_bits.dirty.core.render);
+    try std.testing.expect(canvas.hasBeforeRenderHooks());
+    host.setDisplay(.flex);
+    runHooks(canvas);
+    try std.testing.expect(canvas.frame_state.state_bits.dirty.core.render);
+}
+
+test "Cx: native drag session_ended distinguishes child boundaries from window exit and drop" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 200);
+    const DragEvent = @import("../events.zig").DragEvent;
+    const Entry = struct { target: u8, kind: DragEvent.Kind, ended: bool };
+    const Ledger = struct {
+        entries: [16]Entry = undefined,
+        count: usize = 0,
+        drop_payload_ok: bool = false,
+    };
+    const Probe = struct {
+        ledger: *Ledger,
+        target: u8,
+        fn onEvent(event: Event, raw: ?*anyopaque) EventResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event != .drag) return .ignored;
+            const drag = event.drag;
+            self.ledger.entries[self.ledger.count] = .{ .target = self.target, .kind = drag.kind, .ended = drag.session_ended };
+            self.ledger.count += 1;
+            if (drag.kind == .dropped) self.ledger.drop_payload_ok = drag.payload_kind == .file_or_url and std.mem.eql(u8, drag.paths, "file:///tmp/line%0Anext");
+            return .ignored;
+        }
+    };
+    var ledger: Ledger = .{};
+    var left_probe: Probe = .{ .ledger = &ledger, .target = 1 };
+    var right_probe: Probe = .{ .ledger = &ledger, .target = 2 };
+    const root = try ui.hstack(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 100 } }, .{});
+    const left = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 } }, .{});
+    left.behavior.events.on_event = Probe.onEvent;
+    left.behavior.events.event_context = &left_probe;
+    try root.appendChild(cx.allocator, left);
+    const right = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 } }, .{});
+    right.behavior.events.on_event = Probe.onEvent;
+    right.behavior.events.event_context = &right_probe;
+    try root.appendChild(cx.allocator, right);
+    cx.root = root;
+    cx.layout();
+
+    cx.handlePlatformDrag(50, 50, 0, "", 1, false, true);
+    cx.handlePlatformDrag(150, 50, 1, "", 1, false, true);
+    // Coordinates outside the window must terminate the drag on the old
+    // target; crossing a child above must leave its captured owner intact.
+    cx.handlePlatformDrag(-1, -1, 2, "", 1, false, true);
+    try std.testing.expect(cx.drag_hover_handle == null);
+    cx.handlePlatformDrag(50, 50, 0, "", 1, false, true);
+    // Drop directly on the other child: its synthetic boundary exits still
+    // do not terminate the session before the final payload is delivered.
+    cx.handlePlatformDrag(150, 50, 3, "file:///tmp/line%0Anext", 1, false, true);
+    const expected = [_]Entry{
+        .{ .target = 1, .kind = .entered, .ended = false },
+        .{ .target = 1, .kind = .exited, .ended = false },
+        .{ .target = 2, .kind = .entered, .ended = false },
+        .{ .target = 2, .kind = .updated, .ended = false },
+        .{ .target = 2, .kind = .exited, .ended = true },
+        .{ .target = 1, .kind = .entered, .ended = false },
+        .{ .target = 1, .kind = .exited, .ended = false },
+        .{ .target = 2, .kind = .entered, .ended = false },
+        .{ .target = 2, .kind = .dropped, .ended = true },
+    };
+    try std.testing.expectEqual(expected.len, ledger.count);
+    for (expected, ledger.entries[0..ledger.count]) |wanted, actual| try std.testing.expectEqualDeep(wanted, actual);
+    try std.testing.expect(ledger.drop_payload_ok);
+    try std.testing.expect(cx.drag_hover_handle == null);
+}
 
 fn emptyTextInputLength(_: *anyopaque) usize {
     return 0;
@@ -536,14 +1867,8 @@ test "render: retained frame populates display list and text blobs" {
                 try std.testing.expect(run.blob_id < cx.text_blob_store.blobs.items.len);
                 try std.testing.expectEqual(@as(u32, 0), run.blob_byte_start);
                 try std.testing.expectEqual(@as(u32, 27), run.blob_byte_end);
-                // content once asserted empty (blob_id indirect byte fetch). blob_id is frame-local
-                // sequence;
-                // cross-frame items land on others' blobs, terminal renders stale "plaintext"
-                // slice. Now item
-                // carries fallback slice; resolveTextRunContent detects via content_hash, reverts
-                // to fallback.
+                // The run carries its bytes; the blob is layout only.
                 try std.testing.expectEqualStrings("Hello retained display list", run.content);
-                try std.testing.expect(run.blob_content_hash != 0);
             },
             else => {},
         }
@@ -552,9 +1877,9 @@ test "render: retained frame populates display list and text blobs" {
     try std.testing.expect(saw_text);
 
     const blob = cx.text_blob_store.get(0).?;
-    try std.testing.expectEqual(@as(u16, 1), blob.line_count);
+    try std.testing.expectEqual(@as(u32, 1), blob.line_count);
     try std.testing.expect(blob.max_line_width > 0);
-    try std.testing.expectEqualStrings("Hello retained display list", blob.content);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, "Hello retained display list"), blob.content_hash);
 
     const root_runtime = cx.scene_runtime.get(root.id).?;
     try std.testing.expect(root_runtime.display_item_count >= 1);
@@ -581,21 +1906,18 @@ test "render: retained frame populates display list and text blobs" {
 
     const own_blobs = ui.render_engine.getNodeTextBlobs(&render_ctx, text_node.id, .own).?;
     try std.testing.expectEqual(@as(usize, 1), own_blobs.len);
-    try std.testing.expectEqualStrings("Hello retained display list", own_blobs[0].content);
+    try std.testing.expectEqual(blob.content_hash, own_blobs[0].content_hash);
 
     const subtree_blobs = ui.render_engine.getNodeTextBlobs(&render_ctx, root.id, .subtree).?;
     try std.testing.expectEqual(@as(usize, 1), subtree_blobs.len);
-    try std.testing.expectEqualStrings("Hello retained display list", subtree_blobs[0].content);
+    try std.testing.expectEqual(blob.content_hash, subtree_blobs[0].content_hash);
 
     const own_payload = ui.render_engine.getNodeDisplayPayload(&render_ctx, text_node.id, .own).?;
     try std.testing.expectEqual(own_items.len, own_payload.items.len);
     try std.testing.expectEqual(own_blobs.len, own_payload.blobs.len);
 
     switch (own_payload.items[0]) {
-        .text_run => |run| try std.testing.expectEqualStrings(
-            "Hello retained display list",
-            ui.display_list.resolveTextRunContent(&cx.text_blob_store, run),
-        ),
+        .text_run => |run| try std.testing.expectEqualStrings("Hello retained display list", run.content),
         else => {},
     }
 
@@ -727,6 +2049,90 @@ test "render: lowered path geometry is frame-owned instead of borrowing the node
     try std.testing.expect(frozen.commands.ptr != source.commands.ptr);
     try std.testing.expectEqualDeep(source.commands, frozen.commands);
     try std.testing.expect(!frozen.owned);
+}
+
+test "shape path: a path-shaped box fills, borders and hits along its shape, and survives restyling" {
+    const joined = @import("../joined.zig");
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 160);
+    const root = try box(cx, .{ .width = .{ .px = 240 }, .height = .{ .px = 160 } }, .{});
+    const fill_color = Color.rgba(40, 120, 220, 255);
+    const border_color = Color.rgba(200, 30, 30, 255);
+    const surface = try box(cx, .{
+        .width = .{ .px = 200 },
+        .height = .{ .px = 120 },
+        .background = fill_color,
+        .border = .{ .width = 1, .color = border_color, .radius = 0 },
+        .shadow = .{ .blur = 8, .color = Color.rgba(0, 0, 0, 80) },
+        .hit_behavior = .@"opaque",
+    }, .{});
+    try root.appendChild(cx.allocator, surface);
+    cx.root = root;
+    // A tab (x 40..100, 30 high) on a panel below it.
+    const members = [_]joined.Member{
+        .{ .rect = .{ .x = 40, .y = 0, .w = 60, .h = 30 }, .radii = @splat(8) },
+        .{ .rect = .{ .x = 0, .y = 30, .w = 200, .h = 90 }, .radii = @splat(12) },
+    };
+    var outline: joined.Outline = .{};
+    defer outline.deinit(std.testing.allocator);
+    var border: joined.Outline = .{};
+    defer border.deinit(std.testing.allocator);
+    try outline.solve(std.testing.allocator, .{ .members = &members, .join_radius = 10 }, 0);
+    try border.solve(std.testing.allocator, .{ .members = &members, .join_radius = 10 }, 0.5);
+    var fill_cmds: std.ArrayList(ui.PathCommand) = .empty;
+    defer fill_cmds.deinit(std.testing.allocator);
+    var border_cmds: std.ArrayList(ui.PathCommand) = .empty;
+    defer border_cmds.deinit(std.testing.allocator);
+    try outline.appendPath(std.testing.allocator, &fill_cmds);
+    try border.appendPath(std.testing.allocator, &border_cmds);
+    try surface.setShapePath(cx.allocator, joined.geometry(fill_cmds.items, &outline), joined.geometry(border_cmds.items, &border));
+    cx.layout();
+    _ = cx.render();
+
+    var fills: usize = 0;
+    var strokes: usize = 0;
+    for (cx.lowering.main_paint.items) |item| switch (item.kind) {
+        .path => if (item.stroke_width > 0) {
+            strokes += 1;
+            try std.testing.expect(item.color.toColor().eql(border_color));
+            try std.testing.expectEqual(@as(f32, 1), item.stroke_width);
+        } else {
+            fills += 1;
+            try std.testing.expect(item.color.toColor().eql(fill_color));
+        },
+        // No rectangle background, border or shadow: they would draw outside the shape.
+        .rect, .shadow, .gradient => return error.TestUnexpectedResult,
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), fills);
+    try std.testing.expectEqual(@as(usize, 1), strokes);
+
+    // Hits follow the shape: inside the tab and the panel, not beside the tab, and the concave
+    // join's fillet counts as inside (centre (30, 20), radius 10).
+    try std.testing.expect(cx.hitTest(70, 15) == surface);
+    try std.testing.expect(cx.hitTest(100, 80) == surface);
+    try std.testing.expect(cx.hitTest(10, 15) != surface);
+    try std.testing.expect(cx.hitTest(39, 29) == surface);
+    try std.testing.expect(cx.hitTest(31, 21) != surface);
+
+    // Restyling keeps the shape (it lives in the layout output, not the style).
+    surface.setStyleInline(cx.allocator, .{ .background = Color.rgba(10, 10, 10, 255) });
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(surface.shapePath() != null);
+    try std.testing.expect(cx.hitTest(10, 15) != surface);
+
+    // Cleared: the rectangle comes back (background rect, rectangular hits).
+    surface.clearShapePath(cx.allocator);
+    cx.layout();
+    _ = cx.render();
+    var rects: usize = 0;
+    for (cx.lowering.main_paint.items) |item| if (item.kind == .rect) {
+        rects += 1;
+    };
+    try std.testing.expect(rects >= 1);
+    try std.testing.expect(cx.hitTest(10, 15) == surface);
 }
 
 test "DisplayList owns path geometry across source teardown" {
@@ -1122,7 +2528,7 @@ test "render: scroll descendants do not use subtree display payload prepass" {
     const scroll = try box(cx, .{
         .width = .{ .px = 320 },
         .height = .{ .px = 220 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         content,
     });
@@ -1182,7 +2588,7 @@ test "render: scroll descendants do not reuse legacy overflow cache from offscre
         try box(cx, .{
             .width = .{ .grow = .{} },
             .height = .{ .px = 120 },
-            .overflow_hidden = true,
+            .overflow = .hidden,
             .background = Color.rgba(36, 44, 58, 255),
             .padding = Padding.all(12),
         }, .{
@@ -1197,7 +2603,7 @@ test "render: scroll descendants do not reuse legacy overflow cache from offscre
     const scroll = try box(cx, .{
         .width = .{ .px = 320 },
         .height = .{ .px = 220 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         body,
     });
@@ -1394,7 +2800,7 @@ test "render: clipped simple subtree can replay from display payload prepass und
         .gap = 6,
         .background = Color.rgba(42, 52, 70, 255),
         .padding = Padding.all(8),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         try text(cx, "Scaled clipped subtree", .{
             .font_size = 14,
@@ -1471,7 +2877,7 @@ test "render: clipped simple subtree can replay from display payload prepass und
         .gap = 6,
         .background = Color.rgba(36, 46, 66, 255),
         .padding = Padding.all(8),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         try text(cx, "Opacity scale clipped subtree", .{
             .font_size = 14,
@@ -1625,7 +3031,7 @@ test "render: self opacity and rounded clip subtree can replay from display payl
         .background = Color.rgba(42, 54, 72, 255),
         .padding = Padding.all(10),
         .opacity = 0.72,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         try text(cx, "Self opacity rounded subtree", .{
             .font_size = 14,
@@ -2032,7 +3438,7 @@ test "render: self scale blur and rounded clip subtree can replay from display p
         .gap = 6,
         .background = Color.rgba(42, 54, 72, 220),
         .padding = Padding.all(10),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         try text(cx, "Self scale blur rounded subtree", .{
             .font_size = 14,
@@ -2365,7 +3771,7 @@ test "render: self opacity and rounded clip subtree can replay from display payl
         .background = Color.rgba(42, 54, 72, 255),
         .padding = Padding.all(10),
         .opacity = 0.74,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         try text(cx, "Scaled parent self opacity rounded subtree", .{
             .font_size = 14,
@@ -2386,7 +3792,7 @@ test "render: self opacity and rounded clip subtree can replay from display payl
         .direction = .column,
         .padding = Padding.all(12),
         .opacity = 0.8,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         nested,
     });
@@ -2514,7 +3920,7 @@ test "render: self scale opacity and rounded clip subtree can replay from displa
         .background = Color.rgba(38, 48, 66, 255),
         .padding = Padding.all(10),
         .opacity = 0.7,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         try text(cx, "Self scale opacity rounded subtree", .{
             .font_size = 14,
@@ -3104,8 +4510,337 @@ test "render: display list uses visible ellipsis segments for truncated single-l
     try std.testing.expect(saw_blob_backed_prefix);
 }
 
+test "render: a struck-through single line cut by an ellipsis keeps its strikethrough across what is drawn" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(220, 80);
+    const text_node = try text(cx, "a very long struck-through label that cannot fit", .{ .font_size = 14, .line_height = 1.25, .text_overflow = .ellipsis, .strikethrough = true });
+    text_node.style.width = .{ .grow = .{} };
+    const root = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 32 } }, .{text_node});
+    cx.root = root;
+    cx.layout();
+    _ = cx.render();
+    var ellipsis_end: ?f32 = null;
+    var strike: ?ui.ComputedRect = null;
+    for (cx.display_list.items.items) |item| switch (item) {
+        .text_run => |run| if (std.mem.eql(u8, run.content, "\xe2\x80\xa6")) {
+            ellipsis_end = run.x + cx.text.measureTextWidth(run.content, 14, 400, false);
+        },
+        .fill_rect => |r| if (r.h == 1) {
+            strike = ui.ComputedRect.init(r.x, r.y, r.w, r.h);
+        },
+        else => {},
+    };
+    const end = ellipsis_end orelse return error.TestExpectedEllipsis;
+    const line = strike orelse return error.TestExpectedStrikethrough;
+    // The line runs under the drawn prefix and the ellipsis, not under the hidden rest.
+    try std.testing.expectApproxEqAbs(@as(f32, 0), line.x, 0.5);
+    try std.testing.expectApproxEqAbs(end, line.x + line.w, 1.0);
+    try std.testing.expect(line.x + line.w <= 120 + 0.5);
+}
+
+/// One text node in a fixed-width box, laid out and painted; its runs and rects in node space.
+const ClampRig = struct {
+    cx: *Cx,
+    node: *ui.Node,
+
+    const width: f32 = 120;
+    const size: f32 = 14;
+    const lh: f32 = 1.25;
+
+    fn init(content: []const u8, style: ui.TextStyle) !ClampRig {
+        const cx = try Cx.init(std.testing.allocator, std.testing.io);
+        errdefer cx.deinit();
+        cx.setViewport(400, 400);
+        var st = style;
+        st.font_size = size;
+        st.line_height = lh;
+        const node = try text(cx, content, st);
+        node.style.width = .{ .grow = .{} };
+        const root = try box(cx, .{ .width = .{ .px = width }, .height = .{ .px = 400 }, .direction = .column }, .{node});
+        cx.root = root;
+        cx.layout();
+        _ = cx.render();
+        return .{ .cx = cx, .node = node };
+    }
+
+    fn deinit(self: ClampRig) void {
+        self.cx.deinit();
+    }
+
+    fn rerender(self: ClampRig) void {
+        self.cx.layout();
+        _ = self.cx.render();
+    }
+
+    fn layout(self: ClampRig) *const @import("text_layout.zig").TextLayout {
+        return self.node.layoutTextLayout().?;
+    }
+
+    const ellipsis = "\xe2\x80\xa6";
+
+    /// The ellipsis runs (x, baseline y, colour).
+    fn ellipses(self: ClampRig, out: []@import("display_list.zig").TextRunItem) usize {
+        var n: usize = 0;
+        for (self.cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| if (std.mem.eql(u8, run.content, ellipsis)) {
+                if (n < out.len) out[n] = run;
+                n += 1;
+            },
+            else => {},
+        };
+        return n;
+    }
+
+    /// The row a baseline y falls on.
+    fn row(y: f32) usize {
+        return @intFromFloat(@floor(y / (size * lh)));
+    }
+
+    fn measure(self: ClampRig, s: []const u8) f32 {
+        return self.cx.text.measureTextWidth(s, size, 400, false);
+    }
+};
+
+test "render: line clamp — the ellipsis follows the last visible line, inside the box, for each overflow mode" {
+    const long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen";
+    const Case = struct { overflow: @import("types.zig").TextOverflow, max: u16, content: []const u8, want: bool };
+    for ([_]Case{
+        .{ .overflow = .ellipsis, .max = 2, .content = long, .want = true },
+        .{ .overflow = .ellipsis_smart, .max = 2, .content = long, .want = true },
+        .{ .overflow = .ellipsis, .max = 20, .content = long, .want = false },
+        .{ .overflow = .ellipsis, .max = 2, .content = "short", .want = false },
+        .{ .overflow = .clip, .max = 2, .content = long, .want = false },
+    }) |case| {
+        const rig = try ClampRig.init(case.content, .{ .wrap = .word, .max_lines = case.max, .text_overflow = case.overflow });
+        defer rig.deinit();
+        const layout = rig.layout();
+        try std.testing.expectEqual(case.content.len > 10 and case.max < 20, layout.lines_truncated);
+        var runs: [4]@import("display_list.zig").TextRunItem = undefined;
+        const n = rig.ellipses(&runs);
+        try std.testing.expectEqual(@as(usize, if (case.want) 1 else 0), n);
+        if (case.want) {
+            try std.testing.expectEqual(@as(usize, layout.line_count - 1), ClampRig.row(runs[0].y));
+            try std.testing.expect(runs[0].x + rig.measure(ClampRig.ellipsis) <= ClampRig.width + 0.5);
+            try std.testing.expect(runs[0].x > ClampRig.width / 2);
+        }
+        // Nothing past the cut is drawn.
+        const last = layout.lines()[layout.line_count - 1];
+        for (rig.cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| if (run.blob_byte_end > run.blob_byte_start) try std.testing.expect(run.blob_byte_end <= last.byte_end),
+            else => {},
+        };
+    }
+}
+
+test "render: line clamp — center / end aligned last line starts where the laid-out line starts" {
+    const long = "one two three four five six seven eight nine ten eleven twelve";
+    for ([_]ui.TextAlign{ .center, .end }) |text_align| {
+        const rig = try ClampRig.init(long, .{ .wrap = .word, .max_lines = 2, .text_overflow = .ellipsis, .text_align = text_align });
+        defer rig.deinit();
+        const layout = rig.layout();
+        const last = layout.lines()[layout.line_count - 1];
+        const want_x = @import("text_layout.zig").alignLineOffset(text_align, ClampRig.width, last.width);
+        var first_x: ?f32 = null;
+        var ellipsis_end: f32 = 0;
+        for (rig.cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| {
+                if (run.blob_byte_start == last.byte_start and run.blob_byte_end > run.blob_byte_start) first_x = run.x;
+                if (std.mem.eql(u8, run.content, ClampRig.ellipsis)) ellipsis_end = run.x + rig.measure(run.content);
+            },
+            else => {},
+        };
+        try std.testing.expectApproxEqAbs(want_x, first_x.?, 0.01);
+        try std.testing.expect(ellipsis_end <= ClampRig.width + 0.5);
+    }
+}
+
+test "render: line clamp — an empty last row shows the ellipsis alone; blank tails are not a cut" {
+    {
+        const rig = try ClampRig.init("a\n\nb", .{ .wrap = .word, .max_lines = 2, .text_overflow = .ellipsis });
+        defer rig.deinit();
+        var runs: [2]@import("display_list.zig").TextRunItem = undefined;
+        try std.testing.expectEqual(@as(usize, 1), rig.ellipses(&runs));
+        try std.testing.expectEqual(@as(usize, 1), ClampRig.row(runs[0].y));
+        try std.testing.expectApproxEqAbs(@as(f32, 0), runs[0].x, 0.01);
+    }
+    {
+        const rig = try ClampRig.init("a\nb\n\n   \n", .{ .wrap = .word, .max_lines = 2, .text_overflow = .ellipsis });
+        defer rig.deinit();
+        var runs: [2]@import("display_list.zig").TextRunItem = undefined;
+        try std.testing.expectEqual(@as(usize, 0), rig.ellipses(&runs));
+    }
+}
+
+test "render: line clamp — hanging spaces before the ellipsis are dropped (CJK, U+3000, break_all)" {
+    for ([_]struct { content: []const u8, wrap: @import("types.zig").TextWrap }{
+        .{ .content = "\xe3\x81\x82\xe3\x81\x84\xe3\x81\x86\xe3\x80\x80\xe3\x81\x88\xe3\x81\x8a\xe3\x81\x8b\xe3\x80\x80\xe3\x81\x8d\xe3\x81\x8f\xe3\x81\x91\xe3\x80\x80\xe3\x81\x93\xe3\x81\x95\xe3\x81\x97\xe3\x80\x80\xe3\x81\x99\xe3\x81\x9b", .wrap = .word },
+        .{ .content = "\xe4\xb8\x80\xe4\xba\x8c\xe4\xb8\x89\xe5\x9b\x9b\xe4\xba\x94\xe5\x85\xad\xe4\xb8\x83\xe5\x85\xab\xe4\xb9\x9d\xe5\x8d\x81\xe4\xb8\x80\xe4\xba\x8c\xe4\xb8\x89\xe5\x9b\x9b\xe4\xba\x94\xe5\x85\xad\xe4\xb8\x83\xe5\x85\xab\xe4\xb9\x9d\xe5\x8d\x81", .wrap = .word },
+        .{ .content = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm", .wrap = .break_all },
+    }) |case| {
+        const rig = try ClampRig.init(case.content, .{ .wrap = case.wrap, .max_lines = 1, .text_overflow = .ellipsis });
+        defer rig.deinit();
+        try std.testing.expect(rig.layout().lines_truncated);
+        var runs: [2]@import("display_list.zig").TextRunItem = undefined;
+        try std.testing.expectEqual(@as(usize, 1), rig.ellipses(&runs));
+        for (rig.cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| if (run.content.len > 0 and !std.mem.eql(u8, run.content, ClampRig.ellipsis)) {
+                try std.testing.expect(!std.mem.endsWith(u8, run.content, " "));
+                try std.testing.expect(!std.mem.endsWith(u8, run.content, "\xe3\x80\x80"));
+            },
+            else => {},
+        };
+        try std.testing.expect(runs[0].x + rig.measure(ClampRig.ellipsis) <= ClampRig.width + 0.5);
+    }
+}
+
+test "render: line clamp — strikethrough spans what the clamped line draws" {
+    const rig = try ClampRig.init("one two three four five six seven eight nine ten eleven twelve", .{ .wrap = .word, .max_lines = 2, .text_overflow = .ellipsis, .strikethrough = true });
+    defer rig.deinit();
+    var runs: [2]@import("display_list.zig").TextRunItem = undefined;
+    try std.testing.expectEqual(@as(usize, 1), rig.ellipses(&runs));
+    var struck_last = false;
+    for (rig.cx.display_list.items.items) |item| switch (item) {
+        .fill_rect => |r| if (r.h == 1 and ClampRig.row(r.y) == 1) {
+            try std.testing.expectApproxEqAbs(runs[0].x + rig.measure(ClampRig.ellipsis), r.x + r.w, 1.0);
+            struck_last = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(struck_last);
+}
+
+test "render: line clamp — a wider box relays the same text out without the cut" {
+    const rig = try ClampRig.init("one two three four five six seven eight nine ten", .{ .wrap = .word, .max_lines = 2, .text_overflow = .ellipsis });
+    defer rig.deinit();
+    var runs: [2]@import("display_list.zig").TextRunItem = undefined;
+    try std.testing.expectEqual(@as(usize, 1), rig.ellipses(&runs));
+    rig.cx.root.?.style.width = .{ .px = 2000 };
+    rig.cx.root.?.markLayoutDirty();
+    rig.cx.setViewport(2100, 400);
+    rig.rerender();
+    try std.testing.expect(!rig.layout().lines_truncated);
+    try std.testing.expectEqual(@as(usize, 0), rig.ellipses(&runs));
+}
+
+test "render: ellipsis with paint-only spans keeps the spans on the drawn part and takes their colour" {
+    const red = Color.rgba(220, 30, 30, 255);
+    const long = "one two three four five six seven eight nine ten eleven twelve";
+    for ([_]@import("types.zig").TextWrap{ .none, .word }) |wrap| {
+        const rig = try ClampRig.init(long, .{ .wrap = wrap, .max_lines = if (wrap == .none) 0 else 2, .text_overflow = .ellipsis });
+        defer rig.deinit();
+        var props = rig.node.getText().?;
+        const spans = [_]ui.TextSpan{.{ .start = 0, .end = @intCast(long.len), .color = red, .bg_color = Color.rgba(30, 30, 220, 255) }};
+        props.spans = &spans;
+        props.spans_affect_layout = false;
+        rig.node.setText(props);
+        rig.node.markLayoutDirty();
+        rig.rerender();
+        var runs: [2]@import("display_list.zig").TextRunItem = undefined;
+        try std.testing.expectEqual(@as(usize, 1), rig.ellipses(&runs));
+        try std.testing.expect(Color.eql(red, runs[0].color));
+        var saw_span_run = false;
+        for (rig.cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| if (run.spans != null and run.spans.?.len > 0) {
+                saw_span_run = true;
+            },
+            else => {},
+        };
+        try std.testing.expect(saw_span_run);
+    }
+}
+
+test "render: newline-only text ellipsizes each overflowing line and its clamped last line" {
+    {
+        const rig = try ClampRig.init("short\nthis row is far too long for the box\nshort", .{ .wrap = .newline_only, .text_overflow = .ellipsis });
+        defer rig.deinit();
+        var runs: [4]@import("display_list.zig").TextRunItem = undefined;
+        try std.testing.expectEqual(@as(usize, 1), rig.ellipses(&runs));
+        try std.testing.expectEqual(@as(usize, 1), ClampRig.row(runs[0].y));
+    }
+    {
+        const rig = try ClampRig.init("a\nb\nc", .{ .wrap = .newline_only, .max_lines = 2, .text_overflow = .ellipsis });
+        defer rig.deinit();
+        var runs: [4]@import("display_list.zig").TextRunItem = undefined;
+        try std.testing.expectEqual(@as(usize, 1), rig.ellipses(&runs));
+        try std.testing.expectEqual(@as(usize, 1), ClampRig.row(runs[0].y));
+    }
+}
+
+test "render: ellipsis_smart keeps the extension of the text being cut, on a line or after a line clamp" {
+    // Line clamp: the whole text's extension follows the ellipsis on the last line.
+    {
+        const rig = try ClampRig.init("quarterly report draft for the board final-version.pdf", .{ .wrap = .word, .max_lines = 1, .text_overflow = .ellipsis_smart });
+        defer rig.deinit();
+        var saw = false;
+        for (rig.cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| if (std.mem.eql(u8, run.content, ".pdf")) {
+                saw = true;
+            },
+            else => {},
+        };
+        try std.testing.expect(saw);
+    }
+    // An overflowing newline-only row keeps its own extension.
+    {
+        const rig = try ClampRig.init("a.txt\nan-overly-long-file-name-in-a-listing.json\nb.txt", .{ .wrap = .newline_only, .text_overflow = .ellipsis_smart });
+        defer rig.deinit();
+        var saw = false;
+        for (rig.cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| if (std.mem.eql(u8, run.content, ".json")) {
+                saw = true;
+            },
+            else => {},
+        };
+        try std.testing.expect(saw);
+    }
+}
+
+test "render: line clamp on right-to-left text stays inside the box and cuts at grapheme boundaries" {
+    const grapheme_mod = @import("text_primitives").grapheme;
+    for ([_][]const u8{
+        "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d \xd7\xa2\xd7\x95\xd7\x9c\xd7\x9d \xd7\x96\xd7\x94\xd7\x95 \xd7\x98\xd7\xa7\xd7\xa1\xd7\x98 \xd7\x90\xd7\xa8\xd7\x95\xd7\x9a \xd7\x9e\xd7\x90\xd7\x95\xd7\x93 \xd7\xa9\xd7\x9c\xd7\x90 \xd7\xa0\xd7\x9b\xd7\xa0\xd7\xa1 \xd7\x91\xd7\xa9\xd7\x95\xd7\xa8\xd7\x94 \xd7\x90\xd7\x97\xd7\xaa",
+        "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 \xd8\xa8\xd8\xa7\xd9\x84\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85 \xd9\x87\xd8\xb0\xd8\xa7 \xd9\x86\xd8\xb5 \xd8\xb7\xd9\x88\xd9\x8a\xd9\x84 \xd8\xac\xd8\xaf\xd8\xa7 \xd9\x84\xd8\xa7 \xd9\x8a\xd8\xaa\xd8\xb3\xd8\xb9 \xd9\x81\xd9\x8a \xd8\xb3\xd8\xb7\xd8\xb1 \xd9\x88\xd8\xa7\xd8\xad\xd8\xaf",
+    }) |content| {
+        const rig = try ClampRig.init(content, .{ .wrap = .word, .max_lines = 1, .text_overflow = .ellipsis });
+        defer rig.deinit();
+        var runs: [2]@import("display_list.zig").TextRunItem = undefined;
+        try std.testing.expectEqual(@as(usize, 1), rig.ellipses(&runs));
+        try std.testing.expect(runs[0].x + rig.measure(ClampRig.ellipsis) <= ClampRig.width + 0.5);
+        for (rig.cx.display_list.items.items) |item| switch (item) {
+            .text_run => |run| if (run.blob_byte_end > run.blob_byte_start) {
+                var cursor = grapheme_mod.BoundaryCursor.init(content);
+                var end: usize = run.blob_byte_start;
+                while (end < run.blob_byte_end) end = cursor.next(end);
+                try std.testing.expectEqual(@as(usize, run.blob_byte_end), end);
+            },
+            else => {},
+        };
+    }
+}
+
+test "render: Cx.textTruncation reports the cut the multi-line text draws its ellipsis for" {
+    const long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
+    const Case = struct { content: []const u8, style: ui.TextStyle, want: ui.TextTruncation, marks: usize };
+    for ([_]Case{
+        .{ .content = long, .style = .{ .wrap = .word, .max_lines = 2, .text_overflow = .ellipsis }, .want = .line_clamped, .marks = 1 },
+        .{ .content = long, .style = .{ .wrap = .word, .max_lines = 2 }, .want = .line_clamped, .marks = 0 },
+        .{ .content = long, .style = .{ .wrap = .word, .max_lines = 40, .text_overflow = .ellipsis }, .want = .none, .marks = 0 },
+        .{ .content = "a\nb\n\n  \n", .style = .{ .wrap = .word, .max_lines = 2, .text_overflow = .ellipsis }, .want = .none, .marks = 0 },
+        .{ .content = "short\nthis row is far too long for the box\nshort", .style = .{ .wrap = .newline_only, .text_overflow = .ellipsis }, .want = .overflowing, .marks = 1 },
+        .{ .content = "a\nb\nc", .style = .{ .wrap = .newline_only, .max_lines = 2, .text_overflow = .ellipsis }, .want = .line_clamped, .marks = 1 },
+    }) |case| {
+        const rig = try ClampRig.init(case.content, case.style);
+        defer rig.deinit();
+        try std.testing.expectEqual(case.want, rig.cx.textTruncation(rig.node).?);
+        try std.testing.expectEqual(case.want == .line_clamped, rig.layout().lines_truncated);
+        var runs: [4]@import("display_list.zig").TextRunItem = undefined;
+        try std.testing.expectEqual(case.marks, rig.ellipses(&runs));
+    }
+}
+
 test "render: ellipsis preserves compound graphemes with and without prefix cache" {
-    const grapheme = @import("text_core").grapheme;
+    const grapheme = @import("text_primitives").grapheme;
     for ([_][]const u8{ "👨🏻‍💻", "👩🏽‍🚀", "👨‍👩‍👧‍👦", "🇨🇳", "1️⃣", "e\u{301}" }) |cluster| {
         for ([_]usize{ 8, 1030 }) |tail_len| {
             for ([_]f32{ 6, 19, 33, 48, 73 }) |width| {
@@ -3159,7 +4894,7 @@ test "render: display list emits overflow fade gradients" {
         .height = .{ .px = 32 },
         .padding = Padding.all(4),
         .background = Color.rgba(20, 20, 20, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         try text(cx, "A very very very long line", .{
             .font_size = 14,
@@ -3273,7 +5008,7 @@ test "render: display list bridge preserves opacity layer and clip structure" {
         .height = .{ .px = 64 },
         .background = Color.rgba(40, 50, 60, 255),
         .opacity = 0.7,
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .padding = Padding.all(12),
     }, .{
         try text(cx, "Clip + opacity", .{
@@ -3956,7 +5691,7 @@ test "render: retained effect bridge preserves property-tree order" {
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .opacity = 0.5,
     }, .{});
     const root_ext = root.style.ensureExtPanic(cx.allocator);
@@ -4025,7 +5760,7 @@ test "render: retained effect subtree skips legacy overflow cache" {
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     root.style.ensureExtPanic(cx.allocator).corner_radius = ui.CornerRadius.uniform(12);
 
@@ -4123,7 +5858,7 @@ test "render: clip_shape none disables overflow clip in render runtime" {
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const root_ext = root.style.ensureExtPanic(cx.allocator);
     root_ext.corner_radius = ui.CornerRadius.uniform(12);
@@ -4163,7 +5898,7 @@ fn perCornerClipRootWithChild(cx: *Cx, radii: [4]f32, extra: ui.BoxStyle, child_
     var style = extra;
     style.width = .{ .px = 200 };
     style.height = .{ .px = 120 };
-    style.overflow_hidden = true;
+    style.overflow = .hidden;
     const root = try box(cx, style, .{});
     root.style.ensureExtPanic(cx.allocator).corner_radius = .{ .each = radii };
     var fill = child_style;
@@ -4331,7 +6066,7 @@ test "render: clip_shape ellipse emits ellipse clip fallback" {
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         // Clipped content: an empty clip scope is elided (render_engine elideEmptyScrollClipScope).
         try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 10, 10, 255) }, .{}),
@@ -4370,7 +6105,7 @@ test "render: clip_shape path emits polygon clip for single closed polyline" {
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         // Clipped content: an empty clip scope is elided (render_engine elideEmptyScrollClipScope).
         try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 10, 10, 255) }, .{}),
@@ -4432,7 +6167,7 @@ test "render: simple curved clip_shape path emits polygon clip approximation" {
         .width = .{ .px = 180 },
         .height = .{ .px = 120 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         // Clipped content: an empty clip scope is elided (render_engine elideEmptyScrollClipScope).
         try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 10, 10, 255) }, .{}),
@@ -4475,7 +6210,7 @@ test "render: single-subpath multi-curve clip_shape path stays polygon clip with
         .width = .{ .px = 200 },
         .height = .{ .px = 180 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         // Clipped content: an empty clip scope is elided (render_engine elideEmptyScrollClipScope).
         try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 10, 10, 255) }, .{}),
@@ -4517,7 +6252,7 @@ test "render: multi-subpath curved clip_shape path emits polygon clip with conto
         .width = .{ .px = 180 },
         .height = .{ .px = 120 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         // Clipped content: an empty clip scope is elided (render_engine elideEmptyScrollClipScope).
         try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 10, 10, 255) }, .{}),
@@ -4560,7 +6295,7 @@ test "render: clip_shape custom degrades to rect clip in render runtime" {
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         // Clipped content: an empty clip scope is elided (render_engine elideEmptyScrollClipScope).
         try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 10, 10, 255) }, .{}),
@@ -4607,7 +6342,7 @@ test "render: clip_shape custom uses polygon clip when path geometry exists" {
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         // Clipped content: an empty clip scope is elided (render_engine elideEmptyScrollClipScope).
         try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 10, 10, 255) }, .{}),
@@ -4649,7 +6384,7 @@ test "render: clip_shape custom uses dedicated custom clip geometry" {
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         // Clipped content: an empty clip scope is elided (render_engine elideEmptyScrollClipScope).
         try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 10, 10, 255) }, .{}),
@@ -4708,7 +6443,7 @@ test "render: clip_shape custom uses provider geometry when dedicated geometry i
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         // Clipped content: an empty clip scope is elided (render_engine elideEmptyScrollClipScope).
         try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 10, 10, 255) }, .{}),
@@ -4759,7 +6494,7 @@ test "render: overflow_hidden 子节点不把祖先的 opacity 层切成两段�
         .width = .{ .px = 100 },
         .height = .{ .px = 40 },
         .background = Color.rgba(30, 40, 60, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const wide = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 0, 0, 255) }, .{});
     try clipper.appendChild(std.testing.allocator, wide);
@@ -4823,7 +6558,7 @@ test "render: 自带离屏效果的 overflow_hidden 节点不再额外发 scroll
         .width = .{ .px = 160 },
         .height = .{ .px = 80 },
         .background = Color.rgba(30, 40, 60, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .opacity = 0.6,
     }, .{});
     const wide = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 20 }, .background = Color.rgba(200, 0, 0, 255) }, .{});
@@ -4851,7 +6586,7 @@ test "render: compositor plan drives rect clip for opacity layer" {
         .width = .{ .px = 160 },
         .height = .{ .px = 80 },
         .background = Color.rgba(30, 40, 60, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .opacity = 0.6,
     }, .{});
     // No shadow/stroke: owner content fully inside clip, overflow clip takes compositor
@@ -4930,7 +6665,7 @@ test "render: opacity plan clip bounds projected to owner-local content frame" {
         .width = .{ .px = 160 },
         .height = .{ .px = 80 },
         .background = Color.rgba(30, 40, 60, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .opacity = 0.6,
     }, .{});
     root.style.translate_x = 40;
@@ -5023,7 +6758,7 @@ test "render: scroll opacity subtree disables own payload replay in effect scope
     const scroll = try box(cx, .{
         .width = .{ .px = 320 },
         .height = .{ .px = 140 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{
         content,
     });
@@ -5066,7 +6801,7 @@ test "render: compositor plan preserves ellipse clip for opacity layer" {
         .width = .{ .px = 160 },
         .height = .{ .px = 80 },
         .background = Color.rgba(30, 40, 60, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .opacity = 0.6,
     }, .{});
     (try root.style.ensureExtFallible(cx.allocator)).clip_shape = .ellipse;
@@ -5119,7 +6854,7 @@ test "render: compositor plan applies clip before blur layer" {
         .width = .{ .px = 160 },
         .height = .{ .px = 80 },
         .background = Color.rgba(30, 40, 60, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const root_ext = try root.style.ensureExtFallible(cx.allocator);
     root_ext.clip_shape = .ellipse;
@@ -5214,7 +6949,7 @@ test "render: compositor plan preserves polygon clip for opacity layer" {
         .width = .{ .px = 180 },
         .height = .{ .px = 120 },
         .background = Color.rgba(36, 56, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .opacity = 0.7,
     }, .{});
     (try root.style.ensureExtFallible(cx.allocator)).clip_shape = .{ .path = .{ .fill_rule = .nonzero } };
@@ -5267,7 +7002,7 @@ test "render: compositor plan preserves multi-contour polygon clip for opacity l
         .width = .{ .px = 180 },
         .height = .{ .px = 120 },
         .background = Color.rgba(36, 56, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .opacity = 0.7,
     }, .{});
     (try root.style.ensureExtFallible(cx.allocator)).clip_shape = .{ .path = .{ .fill_rule = .evenodd } };
@@ -5316,7 +7051,7 @@ test "render: queryNode exposes clip fallback for non-effect overflow subtree" {
         .width = .{ .px = 160 },
         .height = .{ .px = 80 },
         .background = Color.rgba(30, 40, 60, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
 
     cx.root = root;
@@ -5352,7 +7087,7 @@ test "render: queryNode and queryEffect expose managed opacity clip bridge" {
         .width = .{ .px = 160 },
         .height = .{ .px = 80 },
         .background = Color.rgba(30, 40, 60, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .opacity = 0.6,
     }, .{});
     // No shadow/stroke: owner content fully inside clip, overflow clip takes compositor
@@ -5489,8 +7224,7 @@ test "render: positive sticky siblings obey z_index and match hit testing" {
     // Make the two siblings overlap without changing their logical order.
     const high_rect = high.rectFromWorldOrFallback();
     const low_rect = low_sticky.rectFromWorldOrFallback();
-    low_sticky.setStyle(null, .translate_x, high_rect.x - low_rect.x);
-    low_sticky.setStyle(null, .translate_y, high_rect.y - low_rect.y);
+    low_sticky.setStyleInline(cx.allocator, .{ .translate_x = high_rect.x - low_rect.x, .translate_y = high_rect.y - low_rect.y });
     _ = cx.render();
 
     var high_order: ?usize = null;
@@ -5534,7 +7268,7 @@ const StickySectionFixture = struct {
             .width = .{ .px = 200 },
             .height = .{ .px = 200 },
             .direction = .column,
-            .overflow_hidden = true,
+            .overflow = .hidden,
         }, .{});
         const content = try box(cx, .{ .width = .{ .px = 200 }, .direction = .column }, .{});
         const lead = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 500 } }, .{});
@@ -5556,7 +7290,7 @@ const StickySectionFixture = struct {
     }
 
     fn scrollTo(self: StickySectionFixture, cx: *Cx, scroll: f32) void {
-        self.content.setStyle(null, .translate_y, -scroll);
+        self.content.setStyleInline(cx.allocator, .{ .translate_y = -scroll });
         renderNextStickyFrame(cx);
     }
 };
@@ -5594,7 +7328,7 @@ test "sticky: clamp with scrolled parent (parent.translate_y != 0)" {
         .width = .{ .px = 200 },
         .height = .{ .px = 200 },
         .direction = .column,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const content = try box(cx, .{
         .width = .{ .px = 200 },
@@ -5615,12 +7349,12 @@ test "sticky: clamp with scrolled parent (parent.translate_y != 0)" {
 
     // S=380: header natural y=-280 -> offset 280; content bottom = 450-10-380 = 60, cap 60+280-40 =
     // 300, no constrain.
-    content.setStyle(null, .translate_y, -380);
+    content.setStyleInline(cx.allocator, .{ .translate_y = -380 });
     renderNextStickyFrame(cx);
     try std.testing.expectEqual(@as(f32, 280), header.frame_state.frame_local.runtime.sticky.y);
     // S=430: natural y=-330 -> want 330; content bottom = 10, cap 10+330-40 = 300 -> constrain to
     // 300.
-    content.setStyle(null, .translate_y, -430);
+    content.setStyleInline(cx.allocator, .{ .translate_y = -430 });
     renderNextStickyFrame(cx);
     try std.testing.expectEqual(@as(f32, 300), header.frame_state.frame_local.runtime.sticky.y);
     const g = header.globalRect();
@@ -5637,7 +7371,7 @@ test "sticky: offset resets when ancestor clip intersection is empty" {
         .width = .{ .px = 100 },
         .height = .{ .px = 100 },
         .direction = .column,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const content = try box(cx, .{ .width = .{ .px = 100 }, .direction = .column }, .{});
     const lead = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 50 } }, .{});
@@ -5652,13 +7386,13 @@ test "sticky: offset resets when ancestor clip intersection is empty" {
     cx.root = root;
     cx.layout();
 
-    content.setStyle(null, .translate_y, -100);
+    content.setStyleInline(cx.allocator, .{ .translate_y = -100 });
     renderNextStickyFrame(cx);
     try std.testing.expectEqual(@as(f32, 50), header.frame_state.frame_local.runtime.sticky.y);
 
     // Clipper whole moved offscreen: ancestor clip empty, sticky no stick zone,
     // offset must zero, can't stale prev frame's 50 (globalRect / hit / popover reads it).
-    clipper.setStyle(null, .translate_y, 1000);
+    clipper.setStyleInline(cx.allocator, .{ .translate_y = 1000 });
     renderNextStickyFrame(cx);
     try std.testing.expectEqual(@as(f32, 0), header.frame_state.frame_local.runtime.sticky.y);
     try std.testing.expectEqual(@as(f32, 1000 + 50 - 100), header.globalRect().y);
@@ -5669,7 +7403,7 @@ test "sticky: own translate participates in natural position" {
     var cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     const fx = try StickySectionFixture.build(cx);
-    fx.header.setStyle(null, .translate_y, 10);
+    fx.header.setStyleInline(cx.allocator, .{ .translate_y = 10 });
 
     // Pinned: natural y = 500-600+10 = -90 -> offset 90, visual top at stick line 0.
     fx.scrollTo(cx, 600);
@@ -5865,7 +7599,7 @@ test "render: legacy overflow cache replays escaped overlay exactly once" {
     const root = try box(cx, .{
         .width = .{ .px = 160 },
         .height = .{ .px = 100 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .background = Color.rgba(20, 30, 40, 255),
     }, .{});
     const overlay = try box(cx, .{
@@ -5923,7 +7657,7 @@ test "render: legacy overflow cache hit emits the owner's own content once, befo
     const track = try box(cx, .{
         .width = .{ .px = 200 },
         .height = .{ .px = 6 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .background = Color.rgba(30, 34, 48, 255),
     }, .{});
     const fill = try box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 6 }, .background = Color.rgba(199, 187, 179, 255) }, .{});
@@ -6004,7 +7738,7 @@ test "render: positive z child stays clipped on legacy overflow cache hit" {
     const clipper = try box(cx, .{
         .width = .{ .px = 160 },
         .height = .{ .px = 100 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .background = Color.rgba(20, 30, 40, 255),
     }, .{});
     const overlay_color = Color.rgba(220, 40, 60, 255);
@@ -6184,7 +7918,7 @@ test "render: C3 positive z grandchild change invalidates legacy overflow grandp
     const clipper = try box(cx, .{
         .width = .{ .px = 160 },
         .height = .{ .px = 120 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .background = Color.rgba(20, 30, 40, 255),
     }, .{});
     const mid = try box(cx, .{ .width = .{ .px = 140 }, .height = .{ .px = 100 } }, .{});
@@ -6233,7 +7967,7 @@ test "render: C3 positive z child change keeps legacy overflow parent cache hit"
     const clipper = try box(cx, .{
         .width = .{ .px = 160 },
         .height = .{ .px = 120 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .background = Color.rgba(20, 30, 40, 255),
     }, .{});
     const sibling = try box(cx, .{
@@ -6288,7 +8022,7 @@ test "render: C3 nested out-of-band hops keep legacy overflow ancestor cache hit
     const clipper = try box(cx, .{
         .width = .{ .px = 160 },
         .height = .{ .px = 120 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .background = Color.rgba(20, 30, 40, 255),
     }, .{});
     const portal = try box(cx, .{ .width = .{ .px = 160 }, .height = .{ .px = 120 } }, .{});
@@ -6548,7 +8282,7 @@ test "render: positive z child is clipped by overflow_hidden parent (fresh frame
     const clipper = try box(cx, .{
         .width = .{ .px = 100 },
         .height = .{ .px = 100 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .background = Color.rgba(20, 30, 40, 255),
     }, .{});
     const raised_color = Color.rgba(220, 40, 60, 255);
@@ -6587,7 +8321,7 @@ test "render: positive z grandchild clipped by grand-ancestor clip" {
     const outer = try box(cx, .{
         .width = .{ .px = 120 },
         .height = .{ .px = 90 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .background = Color.rgba(20, 30, 40, 255),
     }, .{});
     const mid = try box(cx, .{
@@ -6639,7 +8373,7 @@ test "render: sticky with positive z is clipped by scroll viewport and orders ab
         .width = .{ .px = 200 },
         .height = .{ .px = 200 },
         .direction = .column,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const content = try box(cx, .{ .width = .{ .px = 200 }, .direction = .column }, .{});
     const lead = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 500 } }, .{});
@@ -6669,7 +8403,7 @@ test "render: sticky with positive z is clipped by scroll viewport and orders ab
     cx.layout();
     _ = cx.render();
 
-    content.setStyle(null, .translate_y, -780);
+    content.setStyleInline(cx.allocator, .{ .translate_y = -780 });
     renderNextStickyFrame(cx);
     try std.testing.expectEqual(@as(f32, 260), header.frame_state.frame_local.runtime.sticky.y);
     const g = header.globalRect();
@@ -6792,7 +8526,6 @@ test "overlay: modal barrier is always portaled when root exists" {
             .enter_transition = .none,
             .exit_transition = .none,
         });
-        try std.testing.expect(res.portaled);
         const portal = cx.popover_portal_root orelse return error.PortalNotCreated;
         try std.testing.expect(portal.parent == root);
         try std.testing.expect(res.barrier.?.parent == portal);
@@ -6803,13 +8536,12 @@ test "overlay: modal barrier is always portaled when root exists" {
             .enter_transition = .none,
             .exit_transition = .none,
         });
-        try std.testing.expect(res2.portaled);
         try std.testing.expect(res2.barrier.?.parent == portal);
         try std.testing.expectEqual(@as(usize, 1), root.children.items.len);
     }
 
     {
-        // Pure unit test (cx.root == null): keep inline fallback, caller appends.
+        // Root not yet published (cx.root == null): host creates pending portal and attaches it on setRoot.
         var cx = try Cx.init(std.testing.allocator, std.testing.io);
         defer cx.deinit();
         const scope = try Scope.init(std.testing.allocator, null, cx.owner);
@@ -6820,13 +8552,45 @@ test "overlay: modal barrier is always portaled when root exists" {
             .enter_transition = .none,
             .exit_transition = .none,
         });
-        try std.testing.expect(!res.portaled);
-        try std.testing.expect(res.barrier.?.parent == null);
-        try std.testing.expect(cx.popover_portal_root == null);
-        // Caller mounts; here temporary tree attach avoids scope cleanup leak.
-        const host = try box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 10 } }, .{});
-        cx.root = host;
-        try host.appendChild(std.testing.allocator, res.barrier.?);
+        const portal = cx.popover_portal_root orelse return error.PortalNotCreated;
+        try std.testing.expect(portal.parent == null);
+        try std.testing.expect(res.barrier.?.parent == portal);
+
+        // Cancelled while queued before root publication: barrier detaches and frees cleanly.
+        const cancel_scope = try Scope.init(std.testing.allocator, null, cx.owner);
+        const cancelled = try overlay_mod.overlay(cancel_scope, cx, .{
+            .kind = .modal,
+            .barrier = .{ .color = Color.rgba(0, 0, 0, 120) },
+            .enter_transition = .none,
+            .exit_transition = .none,
+        });
+        try std.testing.expect(cancelled.barrier.?.parent == portal);
+        try std.testing.expectEqual(@as(usize, 2), portal.children.items.len);
+        cancel_scope.dispose();
+        try std.testing.expectEqual(@as(usize, 1), portal.children.items.len);
+
+        // Publishing root attaches the pending portal with only the surviving overlay.
+        const host = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+        try cx.setRoot(host);
+        try std.testing.expect(portal.parent == host);
+        try std.testing.expectEqual(@as(usize, 1), portal.children.items.len);
+        try std.testing.expect(portal.children.items[0] == res.barrier.?);
+    }
+
+    {
+        // Host destroyed before root is ever published: pending portal frees cleanly with zero leak.
+        var cx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer cx.deinit();
+        const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+        defer scope.dispose();
+        _ = try overlay_mod.overlay(scope, cx, .{
+            .kind = .modal,
+            .barrier = .{ .color = Color.rgba(0, 0, 0, 120) },
+            .enter_transition = .none,
+            .exit_transition = .none,
+        });
+        try std.testing.expect(cx.popover_portal_root != null);
+        try std.testing.expect(cx.popover_portal_root.?.parent == null);
     }
 }
 
@@ -6897,7 +8661,7 @@ test "render: promoted root layer prefers blur over opacity and rounded clip" {
         .width = .{ .px = 180 },
         .height = .{ .px = 100 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
         .opacity = 0.8,
     }, .{});
     const root_ext = try root.style.ensureExtFallible(cx.allocator);
@@ -7015,7 +8779,7 @@ test "render: icon quarter-turn rotation keeps affine surface transform" {
         .height = .{ .px = 200 },
     }, .{});
 
-    const icon = try ui.iconTint(cx, ui.svg_assets.common.chevron_right, Color.rgba(255, 255, 255, 255), .{
+    const icon = try ui.iconTint(cx, @import("icons").assets.common.chevron_right, Color.rgba(255, 255, 255, 255), .{
         .width = .{ .px = 16 },
         .height = .{ .px = 16 },
     });
@@ -7421,61 +9185,106 @@ test "render: font_smoothing = false reaches the encoder as TextFontFlag.no_smoo
     try std.testing.expectEqual(@as(u8, 3), seen);
 }
 
-test "render: transform-animated text subtree auto stabilizes raster policy" {
+/// Raster policy of the text "Overlay text" inside a z-indexed overlay whose own scale runs
+/// `config` (paint_table three-state: 0 static, 1 animated, 2 surface cached).
+fn scaleAnimatedOverlayTextPolicy(config: ui.animation.AnimateConfig) !u8 {
     var cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     cx.setViewport(320, 200);
-
-    const root = try box(cx, .{
-        .width = .{ .px = 320 },
-        .height = .{ .px = 200 },
-    }, .{});
-
-    const overlay = try box(cx, .{
-        .width = .{ .px = 160 },
-        .height = .{ .px = 48 },
-    }, .{});
+    const root = try box(cx, .{ .width = .{ .px = 320 }, .height = .{ .px = 200 } }, .{});
+    const overlay = try box(cx, .{ .width = .{ .px = 160 }, .height = .{ .px = 48 } }, .{});
     (try overlay.style.ensureExtFallible(cx.allocator)).z_index = 20;
-
-    const label = try text(cx, "Overlay text", .{
-        .font_size = 16,
-        .color = Color.rgba(255, 255, 255, 255),
-    });
+    const label = try text(cx, "Overlay text", .{ .font_size = 16, .color = Color.rgba(255, 255, 255, 255) });
     try overlay.appendChild(cx.allocator, label);
     try root.appendChild(cx.allocator, overlay);
-
-    ui.animateNode(overlay, cx.allocator, .{
-        .prop = .scale_x,
-        .from = 0.9,
-        .to = 1.0,
-        .duration = 0.3,
-    });
-
+    ui.animateNode(overlay, cx.allocator, config);
     cx.root = root;
     cx.layout();
     _ = cx.render();
-    const commands = cx.lowerForEncoderPaintTable();
-
-    const overlay_runtime = cx.scene_runtime.get(overlay.id).?;
-    try std.testing.expect(overlay_runtime.content_flags.has_text);
-    try std.testing.expect(overlay_runtime.promoted_layer_id != ui.SceneRuntimeInvalidId);
-
-    var saw_stabilized_text = false;
-    for (commands) |cmd| {
-        if (cmd.isText()) {
-            const t = cmd;
-            if (std.mem.eql(u8, t.text_content, "Overlay text")) {
-                // paint_table.DisplayItem.text_raster_policy three-state threshold:
-                // 0 = static_crisp; 1 = animated_stable/direct_animated; 2 = surface_cached.
-                // Animating overlay text must leave static path (1 or 2 both valid, depends promote
-                // timing).
-                try std.testing.expect(t.text_raster_policy != 0);
-                saw_stabilized_text = true;
-                break;
-            }
-        }
+    try std.testing.expect(cx.scene_runtime.get(overlay.id).?.content_flags.has_text);
+    for (cx.lowerForEncoderPaintTable()) |cmd| {
+        if (cmd.isText() and std.mem.eql(u8, cmd.text_content, "Overlay text")) return cmd.text_raster_policy;
     }
-    try std.testing.expect(saw_stabilized_text);
+    return error.TextNotPainted;
+}
+
+test "render: a single-run scale keeps captured text on its rest raster" {
+    // The surface renders without the owner's scale, its grid is anchored at the rest pose and a
+    // magnified one rasterizes at the rest magnification, so the text keeps the exact raster it
+    // settles with (e2e/text-motion-surface.test.ts). The animated raster here made every glyph
+    // differ from the settled picture for the whole flight and jump the frame it settled.
+    const a = try scaleAnimatedOverlayTextPolicy(.{ .prop = .scale_x, .from = 0.9, .to = 1.0, .duration = 0.3 });
+    const b = try scaleAnimatedOverlayTextPolicy(.{ .prop = .scale_x, .from = 1.0, .to = 1.08, .duration = 0.3 });
+    try std.testing.expect(a != 1);
+    try std.testing.expect(b != 1);
+}
+
+test "render: a repeating scale stabilizes captured text on the animated raster" {
+    // Its rest scale is unknown, so a magnified surface follows the current scale; snapped glyphs
+    // would re-round one by one each frame.
+    try std.testing.expectEqual(@as(u8, 1), try scaleAnimatedOverlayTextPolicy(.{ .prop = .scale_x, .from = 0.85, .to = 1.15, .duration = 6, .loops = 0, .yoyo = true }));
+}
+
+const layer_tree_mod = @import("layer_tree.zig");
+const lt_types = @import("types.zig");
+
+test "render: LayerTree.surfaceRest: a same-node nested effect rests at its source offset, scale 1" {
+    const src = lt_types.ComputedRect.init(-2.5, 3.25, 100, 40);
+    const rest = layer_tree_mod.LayerTree.surfaceRest(lt_types.Transform2D.identity(), true, null, src);
+    try std.testing.expectEqual([2]f32{ -2.5, 3.25 }, rest.origin.?);
+    try std.testing.expectEqual([2]f32{ 1, 1 }, rest.scale.?);
+}
+
+test "render: LayerTree.surfaceRest: rest scale pivots about the transform origin" {
+    // Content frame at (10, 20); rest scale 2 about origin (50, 20): source (0, 0) lands at
+    // 10 + 50 + 2 * (0 - 50) = -40, 20 + 20 + 2 * (0 - 20) = 0.
+    var runtime: @import("scene_runtime.zig").SceneNodeRuntime = undefined;
+    runtime = std.mem.zeroes(@import("scene_runtime.zig").SceneNodeRuntime);
+    runtime.content_transform = lt_types.Transform2D.translation(10, 20);
+    runtime.content_rest_scale = .{ 2, 2 };
+    runtime.transform_origin = .{ 50, 20 };
+    const rest = layer_tree_mod.LayerTree.surfaceRest(lt_types.Transform2D.identity(), false, runtime, lt_types.ComputedRect.init(0, 0, 100, 40));
+    try std.testing.expectApproxEqAbs(@as(f32, -40), rest.origin.?[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), rest.origin.?[1], 1e-4);
+    try std.testing.expectEqual([2]f32{ 2, 2 }, rest.scale.?);
+}
+
+/// A box with one text child whose translate-x transition is in flight; `extra` may add a sibling.
+fn motionCapturePromotes(comptime extra: ?fn (cx: *Cx, panel: *ui.Node) anyerror!void) !bool {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(320, 200);
+    const root = try box(cx, .{ .width = .{ .px = 320 }, .height = .{ .px = 200 } }, .{});
+    const panel = try box(cx, .{ .width = .{ .px = 160 }, .height = .{ .px = 48 } }, .{});
+    try panel.appendChild(cx.allocator, try text(cx, "Sliding text", .{ .font_size = 16 }));
+    if (extra) |f| try f(cx, panel);
+    try root.appendChild(cx.allocator, panel);
+    cx.root = root;
+    cx.layout();
+    _ = cx.render();
+    try panel.applyTransition(cx.allocator, &comptime ui.recipe.transition("translate-x 400ms ease-out-cubic"));
+    panel.setTranslateX(37.3);
+    return @import("render_engine/animation_checks.zig").promotesForTextMotion(panel);
+}
+
+test "render: a sliding text subtree is captured unless the capture would change it" {
+    try std.testing.expect(try motionCapturePromotes(null));
+    // Glass inside would sample the window instead of the subtree's own paint.
+    try std.testing.expect(!try motionCapturePromotes(struct {
+        fn f(cx: *Cx, panel: *ui.Node) anyerror!void {
+            const g = try box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .{});
+            (try g.style.ensureExtFallible(cx.allocator)).glass = .{ .backdrop_blur = 12 };
+            try panel.appendChild(cx.allocator, g);
+        }
+    }.f));
+    // A scaled descendant paints outside the layout children box the capture is sized by.
+    try std.testing.expect(!try motionCapturePromotes(struct {
+        fn f(cx: *Cx, panel: *ui.Node) anyerror!void {
+            const c = try box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .{});
+            c.setScale(cx.allocator, 2, 2);
+            try panel.appendChild(cx.allocator, c);
+        }
+    }.f));
 }
 
 /// Raster policy of the text "Settled text" inside an overlay box in one of the end-of-animation
@@ -7625,7 +9434,7 @@ test "render: legacy overflow cache skips subtrees with before-render hooks" {
         .width = .{ .px = 220 },
         .height = .{ .px = 120 },
         .background = Color.rgba(248, 248, 248, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     root.style.ensureExtPanic(cx.allocator).corner_radius = ui.CornerRadius.uniform(12);
 
@@ -7661,7 +9470,7 @@ test "render: overlay composite dirty preserves ancestor legacy overflow cache h
         .width = .{ .px = 220 },
         .height = .{ .px = 120 },
         .background = Color.rgba(20, 30, 40, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
 
     const body = try text(cx, "Body", .{
@@ -7711,7 +9520,7 @@ test "render: descendant composite dirty rebuilds promoted ancestor but preserve
         .width = .{ .px = 260 },
         .height = .{ .px = 140 },
         .background = Color.rgba(20, 30, 40, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
 
     const body = try text(cx, "Body", .{
@@ -7804,7 +9613,7 @@ test "render: promoted descendant composite dirty still rebuilds promoted ancest
         .width = .{ .px = 260 },
         .height = .{ .px = 140 },
         .background = Color.rgba(20, 30, 40, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
 
     const overlay_root = try box(cx, .{
@@ -7812,7 +9621,7 @@ test "render: promoted descendant composite dirty still rebuilds promoted ancest
         .height = .{ .px = 60 },
         .background = Color.rgba(60, 90, 140, 255),
         .opacity = 0.8,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     overlay_root.style.ensureExtPanic(cx.allocator).z_index = 20;
     overlay_root.style.ensureExtPanic(cx.allocator).overflow_fade = .{
@@ -7914,7 +9723,7 @@ test "Cx: overlay composite dirty still counts as pending scene work" {
     const root = try box(cx, .{
         .width = .{ .px = 220 },
         .height = .{ .px = 120 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
 
     const overlay = try text(cx, "Overlay", .{
@@ -7978,6 +9787,35 @@ test "render: fully transparent skipped child clears stale render/composite dirt
     try std.testing.expect(!hidden_text.frame_state.state_bits.dirty.core.subtree_render);
     try std.testing.expect(!hidden_text.frame_state.state_bits.dirty.pipeline.composite);
     try std.testing.expect(!hidden_text.frame_state.state_bits.dirty.pipeline.subtree_composite);
+}
+
+test "render: revealing a hidden isolation island paints its latest content" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 100);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    cx.root = root;
+    const hidden = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .opacity = 0 }, .{});
+    const island = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .layout_isolation = true }, .{});
+    const ink = try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgb(200, 10, 20) }, .{});
+    try root.appendChild(cx.allocator, hidden);
+    try hidden.appendChild(cx.allocator, island);
+    try island.appendChild(cx.allocator, ink);
+    _ = cx.render();
+    ink.setBackground(Color.rgb(10, 200, 20));
+    root.markRenderDirty();
+    _ = cx.render();
+    try std.testing.expect(!cx.hasPendingSceneWork());
+    hidden.setOpacity(1);
+    _ = cx.render();
+    var painted = false;
+    for (cx.display_list.items.items) |item| switch (item) {
+        .fill_rect => |rect| if (rect.color.g == 200 and rect.color.r == 10) {
+            painted = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(painted);
 }
 
 test "Cx: parent scale propagates to hit testing" {
@@ -8105,6 +9943,148 @@ test "Cx: setTransformOrigin updates hit testing without touching StyleExt direc
     try std.testing.expect(cx.hitTest(120, 90) == null);
 }
 
+fn clearSetterDirtyBits(node: *Node) void {
+    const dirty = &node.frame_state.state_bits.dirty;
+    dirty.pipeline.interaction = false;
+    dirty.pipeline.composite = false;
+    dirty.core.render = false;
+}
+
+fn expectSetterDirtyBits(node: *const Node, transform: bool, render: bool) !void {
+    const dirty = node.frame_state.state_bits.dirty;
+    try std.testing.expectEqual(transform, dirty.pipeline.interaction);
+    try std.testing.expectEqual(transform, dirty.pipeline.composite);
+    try std.testing.expectEqual(render, dirty.core.render);
+}
+
+test "Node setter equality: transform origin skips defaults and repeated values" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const node = try box(cx, .{}, .{});
+    cx.root = node;
+
+    clearSetterDirtyBits(node);
+    node.setTransformOrigin(cx.allocator, .centered());
+    try std.testing.expect(node.style.ext == null);
+    try expectSetterDirtyBits(node, false, false);
+
+    node.setTransformOrigin(cx.allocator, .topLeft());
+    try expectSetterDirtyBits(node, true, true);
+    clearSetterDirtyBits(node);
+    node.setTransformOrigin(cx.allocator, .topLeft());
+    try expectSetterDirtyBits(node, false, false);
+
+    const pixels: ui.TransformOrigin = .{ .x = .{ .px = 0 }, .y = .{ .percent = 0 } };
+    node.setTransformOrigin(cx.allocator, pixels);
+    try std.testing.expectEqual(pixels, node.style.transform_origin());
+    try expectSetterDirtyBits(node, true, true);
+}
+
+test "Node setter equality: equal transforms still establish explicit style overrides" {
+    const v = @import("../view.zig");
+    for ([_]bool{ false, true }) |hosted| {
+        const cx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer cx.deinit();
+        const scope = try ui.Scope.init(cx.allocator, null, cx.owner);
+        defer scope.dispose();
+        const ThemedBox = struct {
+            fn style(tokens: *const theme.ThemeTokens) ui.BoxStyle {
+                if (tokens == &theme.dark) return .{ .transform_origin = .topLeft(), .rotate = 0.5 };
+                return .{ .transform_origin = .centered(), .rotate = 0 };
+            }
+            pub fn mount(_: @This(), _: *ui.Scope, owner: *Cx) !*Node {
+                return ui.boxThemed(owner, style, .{});
+            }
+        };
+        cx.setTheme(&theme.light);
+        const node = if (hosted)
+            try v.render(scope, cx, v.attrs(.{ .style = v.hover(ui.BoxStyle{ .opacity = 0.5 }) }, v.with(ThemedBox{}, .{})))
+        else
+            try ui.boxThemed(cx, ThemedBox.style, .{});
+        cx.root = node;
+        try std.testing.expectEqual(hosted, node.meta.per_frame.hooks.style_host != null);
+
+        node.setTransformOrigin(cx.allocator, .centered());
+        node.setRotate(cx.allocator, 0);
+        clearSetterDirtyBits(node);
+        node.setTransformOrigin(cx.allocator, .centered());
+        node.setRotate(cx.allocator, 0);
+        try expectSetterDirtyBits(node, false, false);
+
+        cx.setTheme(&theme.dark);
+        try std.testing.expectEqual(ui.TransformOrigin.centered(), node.style.transform_origin());
+        try std.testing.expectEqual(@as(f32, 0), node.style.rotate());
+    }
+}
+
+test "Node setter equality: rotation skips repeated values and preserves transition targets" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const node = try box(cx, .{}, .{});
+    cx.root = node;
+
+    clearSetterDirtyBits(node);
+    node.setRotate(cx.allocator, 0);
+    try std.testing.expect(node.style.ext == null);
+    try expectSetterDirtyBits(node, false, false);
+    node.setRotate(cx.allocator, 0.5);
+    try expectSetterDirtyBits(node, true, true);
+    clearSetterDirtyBits(node);
+    node.setRotate(cx.allocator, 0.5);
+    try expectSetterDirtyBits(node, false, false);
+
+    try node.enableImplicitAnimation(cx.allocator, &.{.rotate}, .{ .duration_ms = 150 });
+    const slot = node.frame_state.frame_local.runtime.transitions.?.find(.rotate).?;
+    node.setRotate(cx.allocator, 0.5);
+    try std.testing.expect(!slot.active);
+    try expectSetterDirtyBits(node, false, false);
+
+    node.setRotate(cx.allocator, 1);
+    try std.testing.expect(slot.active);
+    try expectSetterDirtyBits(node, true, true);
+    clearSetterDirtyBits(node);
+    node.setRotate(cx.allocator, 1);
+    try expectSetterDirtyBits(node, false, false);
+
+    node.setRotate(cx.allocator, node.style.rotate());
+    try std.testing.expectEqual(@as(f32, 0.5), slot.to_value);
+    try expectSetterDirtyBits(node, true, true);
+}
+
+test "Node setter equality: text color only dirties on a color change or retarget" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const node = try text(cx, "ink", .{});
+    cx.root = node;
+    const red = Color.rgb(255, 0, 0);
+    const blue = Color.rgb(0, 0, 255);
+
+    node.setTextColor(red);
+    clearSetterDirtyBits(node);
+    node.setTextColor(red);
+    try expectSetterDirtyBits(node, false, false);
+    node.setTextColor(blue);
+    try std.testing.expect(Color.eql(blue, node.getText().?.color));
+    try expectSetterDirtyBits(node, false, true);
+
+    try node.enableImplicitAnimation(cx.allocator, &.{.text_color}, .{ .duration_ms = 150 });
+    const slot = node.frame_state.frame_local.runtime.transitions.?.find(.text_color).?;
+    clearSetterDirtyBits(node);
+    node.setTextColor(blue);
+    try std.testing.expect(!slot.active);
+    try expectSetterDirtyBits(node, false, false);
+
+    node.setTextColor(red);
+    try std.testing.expect(slot.active);
+    try expectSetterDirtyBits(node, false, true);
+    clearSetterDirtyBits(node);
+    node.setTextColor(red);
+    try expectSetterDirtyBits(node, false, false);
+    node.setTextColor(blue);
+    try std.testing.expect(Color.eql(blue, slot.to_color));
+    try expectSetterDirtyBits(node, false, true);
+}
+
 test "Cx: custom clip with path geometry constrains hit testing" {
     var cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
@@ -8113,7 +10093,7 @@ test "Cx: custom clip with path geometry constrains hit testing" {
     const root = try box(cx, .{
         .width = .{ .px = 200 },
         .height = .{ .px = 140 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     root.style.ensureExtPanic(cx.allocator).clip_shape = .custom;
     try root.setSvgPathHitGeometry(
@@ -8146,7 +10126,7 @@ test "Cx: custom clip with path geometry preserves nonzero fill rule in hit test
     const root = try box(cx, .{
         .width = .{ .px = 220 },
         .height = .{ .px = 160 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     root.style.ensureExtPanic(cx.allocator).clip_shape = .custom;
     try root.setSvgPathHitGeometry(
@@ -8179,7 +10159,7 @@ test "Cx: custom clip with dedicated custom clip geometry constrains hit testing
     const root = try box(cx, .{
         .width = .{ .px = 200 },
         .height = .{ .px = 140 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     root.style.ensureExtPanic(cx.allocator).clip_shape = .custom;
     try root.setSvgCustomClipGeometry(
@@ -8229,7 +10209,7 @@ test "Cx: custom clip provider geometry constrains hit testing" {
     const root = try box(cx, .{
         .width = .{ .px = 200 },
         .height = .{ .px = 140 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     (try root.style.ensureExtFallible(cx.allocator)).clip_shape = .custom;
     root.setCustomClipGeometryProvider(cx.allocator, callbacks.provide, @constCast(&provider_ctx));
@@ -8284,7 +10264,7 @@ test "render: custom clip provider geometry regenerates after layout change" {
         .width = .{ .px = 80 },
         .height = .{ .px = 60 },
         .background = Color.rgba(40, 60, 80, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     (try root.style.ensureExtFallible(cx.allocator)).clip_shape = .custom;
     root.setCustomClipGeometryProvider(cx.allocator, callbacks.provide, &provider_state);
@@ -8305,6 +10285,61 @@ test "render: custom clip provider geometry regenerates after layout change" {
     try std.testing.expectEqual(@as(usize, 2), provider_state.calls);
     try std.testing.expect(root.getLayoutOutput().vector.fill.custom_clip != null);
     try std.testing.expectApproxEqAbs(@as(f32, 60), root.getLayoutOutput().vector.fill.custom_clip.?.bounds.x, 0.001);
+}
+
+test "render: a Cx created after an a11y preference change does not invalidate its first frame" {
+    const prefs = @import("../a11y/preferences.zig");
+    const saved = prefs.current();
+    defer prefs.set(saved);
+    // Move the process-wide version before this Cx exists.
+    prefs.set(.{ .reduce_motion = !saved.reduce_motion });
+    prefs.set(saved);
+
+    const ProviderState = struct {
+        calls: usize = 0,
+    };
+    const callbacks = struct {
+        fn provide(node: *const ui.Node, allocator: std.mem.Allocator, ctx_ptr: ?*anyopaque) !ui.PathGeometry {
+            const state = @as(*ProviderState, @ptrCast(@alignCast(ctx_ptr.?)));
+            state.calls += 1;
+            const r = node.rectFromWorldOrFallback();
+            const commands = try allocator.dupe(ui.PathCommand, &.{
+                .{ .move_to = .{ .x = 0, .y = 0 } },
+                .{ .line_to = .{ .x = r.w, .y = 0 } },
+                .{ .line_to = .{ .x = r.w, .y = r.h } },
+                .close,
+            });
+            return .{
+                .commands = commands,
+                .fill_rule = .nonzero,
+                .bounds = .{ .x = 0, .y = 0, .w = r.w, .h = r.h },
+                .owned = true,
+            };
+        }
+    };
+
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 140);
+
+    var provider_state = ProviderState{};
+    const root = try box(cx, .{
+        .width = .{ .px = 80 },
+        .height = .{ .px = 60 },
+        .overflow = .hidden,
+    }, .{});
+    (try root.style.ensureExtFallible(cx.allocator)).clip_shape = .custom;
+    root.setCustomClipGeometryProvider(cx.allocator, callbacks.provide, &provider_state);
+
+    cx.root = root;
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expectEqual(@as(usize, 1), provider_state.calls);
+
+    // A change while this Cx is alive still invalidates the tree.
+    prefs.set(.{ .reduce_motion = !saved.reduce_motion });
+    _ = cx.render();
+    try std.testing.expectEqual(@as(usize, 2), provider_state.calls);
 }
 
 test "render: custom clip provider geometry regenerates after render-only change" {
@@ -8341,7 +10376,7 @@ test "render: custom clip provider geometry regenerates after render-only change
         .width = .{ .px = 120 },
         .height = .{ .px = 60 },
         .background = Color.rgba(20, 60, 80, 80),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     (try root.style.ensureExtFallible(cx.allocator)).clip_shape = .custom;
     root.setCustomClipGeometryProvider(cx.allocator, callbacks.provide, &provider_state);
@@ -8560,6 +10595,8 @@ test "Cx: inspector chord yields to an application binding for the same keys" {
     cx.root = root;
     cx.layout();
 
+    @import("../devtools.zig").attach(cx);
+
     // Ctrl+Shift+I is "insert image" in an editor on Windows: the app wins.
     const chord = ui.Modifiers{ .ctrl = true, .shift = true };
     cx.handleKeyDown(.i, chord);
@@ -8627,14 +10664,14 @@ test "Cx: pointer capture release refreshes hover target" {
     cx.root = root;
     cx.layout();
 
-    cx.handleMouseMove(10, 10);
+    cx.handleMouseMoveEx(10, 10, .{});
     try std.testing.expect(cx.hovered_node == left);
 
     cx.handleMouseDown(10, 10, .{});
-    cx.handleMouseMove(150, 10);
+    cx.handleMouseMoveEx(150, 10, .{});
     try std.testing.expect(cx.hovered_node == left);
 
-    cx.handleMouseUp(150, 10);
+    cx.handleMouseUpEx(150, 10, .left, .{});
     try std.testing.expect(cx.hovered_node == right);
 }
 
@@ -8710,14 +10747,14 @@ test "Cx: mouseUp can replace root during pointer capture without stale root der
     cx.root = old_root;
     cx.layout();
 
-    cx.handleMouseMove(10, 10);
+    cx.handleMouseMoveEx(10, 10, .{});
     try std.testing.expect(cx.hovered_node == left);
 
     cx.handleMouseDown(10, 10, .{});
-    cx.handleMouseMove(150, 10);
+    cx.handleMouseMoveEx(150, 10, .{});
     try std.testing.expect(cx.hovered_node == left);
 
-    cx.handleMouseUp(150, 10);
+    cx.handleMouseUpEx(150, 10, .left, .{});
     try std.testing.expect(cx.root == new_root);
     try std.testing.expect(cx.hovered_node == replacement);
 }
@@ -8765,7 +10802,7 @@ test "Cx: same-position hover keeps pending scene work for idle loop" {
 
     try std.testing.expect(!cx.hasPendingSceneWork());
 
-    cx.handleMouseMove(20, 16);
+    cx.handleMouseMoveEx(20, 16, .{});
 
     try std.testing.expect(hovered);
     try std.testing.expect(cx.hovered_node == button);
@@ -8866,7 +10903,7 @@ test "Cx: mouseMove syncs translated dirty subtree before render" {
     container.style.translate_y = 80;
     container.markLayoutDirty(); // translate change needs layout to update hitTest position.
 
-    cx.handleMouseMove(10, 90);
+    cx.handleMouseMoveEx(10, 90, .{});
 
     try std.testing.expect(cx.hovered_node == button);
 }
@@ -9300,7 +11337,7 @@ test "Cx: mouse interaction path does not fall back to tree hit test" {
     cx.root = root;
     cx.layout();
 
-    cx.handleMouseMove(20, 20);
+    cx.handleMouseMoveEx(20, 20, .{});
 
     try std.testing.expect(hovered);
 }
@@ -9343,6 +11380,140 @@ test "Cx: scroll interaction path does not fall back to tree hit test" {
     cx.handleScroll(.{ .x = 20, .y = 20, .dx = 0, .dy = -10, .phase = .changed });
 
     try std.testing.expect(scrolled);
+}
+
+test "Cx: a wheel over a wheel-transparent strip reaches the scroll owner under it" {
+    // A card that swallows wheels (scroll owner) holds a list (scroll owner) and an edge strip
+    // laid over the list's right edge (pointer only: a drag handle). The pointer route picks the
+    // strip; its nearest scroll owner is the card, so the wheel stops there. Marked
+    // wheel-transparent, the strip is looked through and the list under it scrolls.
+    const Probe = struct {
+        card_hits: u32 = 0,
+        list_hits: u32 = 0,
+        strip_events: u32 = 0,
+        fn card(_: @import("../events.zig").ScrollEvent, context: ?*anyopaque) EventResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.card_hits += 1;
+            return .stop;
+        }
+        fn list(event: Event, context: ?*anyopaque) EventResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (event == .scroll) {
+                self.list_hits += 1;
+                return .stop;
+            }
+            return .ignored;
+        }
+        fn strip(event: Event, context: ?*anyopaque) EventResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (event == .scroll) self.strip_events += 1;
+            return .ignored;
+        }
+    };
+    var probe: Probe = .{};
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 300);
+
+    const root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    const card = try box(cx, .{ .width = .{ .px = 240 }, .height = .{ .px = 200 } }, .{});
+    card.behavior.events.on_scroll = Probe.card;
+    card.behavior.events.event_context = &probe;
+    const list = try box(cx, .{ .width = .{ .px = 240 }, .height = .{ .px = 200 } }, .{});
+    list.tag = .scroll;
+    list.behavior.events.on_event = Probe.list;
+    list.behavior.events.event_context = &probe;
+    const strip = try box(cx, .{ .position = .absolute, .inset = .{ .left = .{ .px = 234 }, .top = .{ .px = 0 } }, .width = .{ .px = 6 }, .height = .{ .px = 200 } }, .{});
+    strip.behavior.events.on_event = Probe.strip;
+    strip.behavior.events.event_context = &probe;
+    try card.appendChild(cx.allocator, list);
+    try card.appendChild(cx.allocator, strip);
+    try root.appendChild(cx.allocator, card);
+    cx.root = root;
+    cx.layout();
+
+    // Before: the strip's pointer route ends at the card.
+    cx.handleScroll(.{ .x = 237, .y = 100, .dx = 0, .dy = -10 });
+    try std.testing.expectEqual(@as(u32, 1), probe.card_hits);
+    try std.testing.expectEqual(@as(u32, 0), probe.list_hits);
+
+    strip.setWheelTransparent(true);
+    cx.handleScroll(.{ .x = 237, .y = 100, .dx = 0, .dy = -10 });
+    try std.testing.expectEqual(@as(u32, 1), probe.card_hits);
+    try std.testing.expectEqual(@as(u32, 1), probe.list_hits);
+    try std.testing.expectEqual(@as(u32, 0), probe.strip_events);
+
+    // Away from the strip nothing changes: the list takes the wheel directly.
+    cx.handleScroll(.{ .x = 100, .y = 100, .dx = 0, .dy = -10 });
+    try std.testing.expectEqual(@as(u32, 2), probe.list_hits);
+
+    // Hover and press still find the strip: only wheel routing looks through it.
+    const hit = cx.hitTestQuery(.{ .kind = .pointer, .world_x = 237, .world_y = 100 });
+    try std.testing.expect(hit != null);
+    try std.testing.expectEqual(strip.id, hit.?.node_id);
+}
+
+test "Cx: a wheel transaction follows routing changes under a resting pointer (transparency back, scroll role removed)" {
+    const Probe = struct {
+        card_hits: u32 = 0,
+        list_hits: u32 = 0,
+        fn card(_: @import("../events.zig").ScrollEvent, context: ?*anyopaque) EventResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.card_hits += 1;
+            return .stop;
+        }
+        fn list(event: Event, context: ?*anyopaque) EventResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (event == .scroll) {
+                self.list_hits += 1;
+                return .stop;
+            }
+            return .ignored;
+        }
+        // A pointer handler makes the strip a pointer hit (a drag handle).
+        fn strip(_: Event, _: ?*anyopaque) EventResult {
+            return .ignored;
+        }
+    };
+    var probe: Probe = .{};
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(400, 300);
+    const root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    const card = try box(cx, .{ .width = .{ .px = 240 }, .height = .{ .px = 200 } }, .{});
+    card.behavior.events.on_scroll = Probe.card;
+    card.behavior.events.event_context = &probe;
+    const list = try box(cx, .{ .width = .{ .px = 240 }, .height = .{ .px = 200 } }, .{});
+    list.tag = .scroll;
+    list.behavior.events.on_event = Probe.list;
+    list.behavior.events.event_context = &probe;
+    const strip = try box(cx, .{ .position = .absolute, .inset = .{ .left = .{ .px = 234 }, .top = .{ .px = 0 } }, .width = .{ .px = 6 }, .height = .{ .px = 200 } }, .{});
+    strip.behavior.events.on_event = Probe.strip;
+    strip.behavior.events.event_context = &probe;
+    try card.appendChild(cx.allocator, list);
+    try card.appendChild(cx.allocator, strip);
+    try root.appendChild(cx.allocator, card);
+    cx.root = root;
+    cx.layout();
+
+    // Transparent strip: the list. Made opaque again: the card (no stale transaction to the list).
+    strip.setWheelTransparent(true);
+    cx.handleScroll(.{ .x = 237, .y = 100, .dx = 0, .dy = -10 });
+    try std.testing.expectEqual(@as(u32, 1), probe.list_hits);
+    strip.setWheelTransparent(false);
+    cx.handleScroll(.{ .x = 237, .y = 100, .dx = 0, .dy = -10 });
+    try std.testing.expectEqual(@as(u32, 1), probe.card_hits);
+    try std.testing.expectEqual(@as(u32, 1), probe.list_hits);
+
+    // Over the list itself: the list; its scroll role removed under the resting pointer: the card.
+    cx.handleScroll(.{ .x = 100, .y = 100, .dx = 0, .dy = -10 });
+    try std.testing.expectEqual(@as(u32, 2), probe.list_hits);
+    list.tag = .box;
+    list.markHitSemanticsDirty();
+    cx.layout();
+    cx.handleScroll(.{ .x = 100, .y = 100, .dx = 0, .dy = -10 });
+    try std.testing.expectEqual(@as(u32, 2), probe.card_hits);
+    try std.testing.expectEqual(@as(u32, 2), probe.list_hits);
 }
 
 test "Cx: registered texture svg hit shape auto-attaches to image nodes" {
@@ -9794,7 +11965,7 @@ test "Cx: clipped layout dirty uses partial interaction rebuild" {
     const clipper = try box(cx, .{
         .width = .{ .px = 60 },
         .height = .{ .px = 40 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const button = try box(cx, .{
         .width = .{ .px = 40 },
@@ -10279,7 +12450,7 @@ test "fit container relayouts on deep wrapped text height change" {
         .width = .{ .px = 120 },
         .height = .{ .fit = .{} },
         .direction = .column,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const row = try box(cx, .{
         .width = .{ .grow = .{} },
@@ -10446,6 +12617,39 @@ test "row_reverse: children laid out right-to-left" {
     try std.testing.expectEqual(@as(f32, 200), a.rectFromWorldOrFallback().x);
     try std.testing.expectEqual(@as(f32, 150), b.rectFromWorldOrFallback().x);
     try std.testing.expectEqual(@as(f32, 0), c.rectFromWorldOrFallback().x);
+}
+
+test "row_reverse / column_reverse: padding stays on its own side" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 300);
+    // Content box [12, 290) x [4, 280): reversed children still sit inside it.
+    const row = try box(cx, .{
+        .width = .{ .px = 300 },
+        .height = .{ .px = 100 },
+        .direction = .row_reverse,
+        .padding = .{ .left = 12, .right = 10, .top = 4, .bottom = 20 },
+    }, .{
+        try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 10 } }, .{}), // A
+        try box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 10 } }, .{}), // B
+    });
+    cx.root = row;
+    cx.layout();
+    try std.testing.expectEqual(@as(f32, 190), row.children.items[0].rectFromWorldOrFallback().x); // 290 - 100
+    try std.testing.expectEqual(@as(f32, 140), row.children.items[1].rectFromWorldOrFallback().x);
+
+    const col = try box(cx, .{
+        .width = .{ .px = 100 },
+        .height = .{ .px = 300 },
+        .direction = .column_reverse,
+        .padding = .{ .left = 0, .right = 0, .top = 4, .bottom = 20 },
+    }, .{
+        try box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 100 } }, .{}),
+    });
+    cx.root = col;
+    defer cx.freeNode(row);
+    cx.layout();
+    try std.testing.expectEqual(@as(f32, 180), col.children.items[0].rectFromWorldOrFallback().y); // 280 - 100
 }
 
 test "column_reverse: children laid out bottom-to-top" {
@@ -11162,6 +13366,26 @@ test "Layout: no_cross_stretch only suppresses inherited stretch" {
     }
 }
 
+test "Layout: no_cross_stretch keeps an explicit cross-axis fill" {
+    // A control (no_cross_stretch) that declares `fill` on its parent's cross axis
+    // asks to fill it; only the inherited stretch is suppressed. Both directions.
+    for ([_]bool{ false, true }) |row| {
+        var cx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer cx.deinit();
+        cx.setViewport(200, 100);
+        const filled = try box(cx, if (row) .{ .width = .{ .px = 40 }, .height = .fill() } else .{ .width = .fill(), .height = .{ .px = 20 } }, .{});
+        const intrinsic = try box(cx, if (row) .{ .width = .{ .px = 40 }, .height = .{ .fit = .{} } } else .{ .width = .{ .fit = .{} }, .height = .{ .px = 20 } }, .{try box(cx, .{ .width = .{ .px = 30 }, .height = .{ .px = 10 } }, .{})});
+        for ([_]*Node{ filled, intrinsic }) |node| (try node.style.ensureExtFallible(cx.allocator)).no_cross_stretch = true;
+        const root = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 }, .direction = if (row) .row else .column, .align_items = .stretch }, .{ filled, intrinsic });
+        cx.root = root;
+        cx.layout();
+        const cross_filled = if (row) filled.rectFromWorldOrFallback().h else filled.rectFromWorldOrFallback().w;
+        const cross_intrinsic = if (row) intrinsic.rectFromWorldOrFallback().h else intrinsic.rectFromWorldOrFallback().w;
+        try std.testing.expectApproxEqAbs(@as(f32, if (row) 100 else 200), cross_filled, 0.001);
+        try std.testing.expectApproxEqAbs(@as(f32, if (row) 10 else 30), cross_intrinsic, 0.001);
+    }
+}
+
 test "Layout: stretched fit keeps its CSS allocated size and main alignment" {
     // A fit row is auto on its parent's cross axis. CSS stretch keeps the
     // allocated 200px width, including across recursive fit layout.
@@ -11257,7 +13481,7 @@ test "Layout: fit back-fill relayout does not flip-flop child positions" {
     defer cx.deinit();
     cx.setViewport(200, 100);
 
-    const inner = try box(cx, .{ .width = .{ .px = 30 }, .height = .{ .px = 20 }, .overflow_hidden = true }, .{});
+    const inner = try box(cx, .{ .width = .{ .px = 30 }, .height = .{ .px = 20 }, .overflow = .hidden }, .{});
     const child = try box(cx, .{
         .width = .{ .fit = .{} },
         .height = .{ .fit = .{} },
@@ -11468,35 +13692,34 @@ test "Cx.freeNode releases transition slots" {
     cx.root = root;
 }
 
-// ==================== StyleOverride tests ====================
+// ==================== ui.BoxStyle tests ====================
 
-const StyleOverride = ui.StyleOverride;
 const Style = ui.Style;
 const Sizing = ui.Sizing;
 const Border = ui.Border;
 
-test "StyleOverride: isEmpty — 默认构造为空" {
-    const s = StyleOverride{};
+test "ui.BoxStyle: isEmpty — 默认构造为空" {
+    const s = ui.BoxStyle{};
     try std.testing.expect(s.isEmpty());
 }
 
-test "StyleOverride: isEmpty — 设置任意字段后非空" {
-    const s = StyleOverride{ .background = Color.hex(0xFF0000) };
+test "ui.BoxStyle: isEmpty — 设置任意字段后非空" {
+    const s = ui.BoxStyle{ .background = Color.hex(0xFF0000) };
     try std.testing.expect(!s.isEmpty());
 }
 
-test "StyleOverride: isEmpty — margin_spec counts as non-empty" {
-    const s = StyleOverride{ .margin_spec = ui.Margin.autoHorizontal() };
+test "ui.BoxStyle: isEmpty — margin_spec counts as non-empty" {
+    const s = ui.BoxStyle{ .margin_spec = ui.Margin.autoHorizontal() };
     try std.testing.expect(!s.isEmpty());
 }
 
-test "StyleOverride: merge — other 覆盖 self" {
-    const base = StyleOverride{
+test "ui.BoxStyle: merge — other 覆盖 self" {
+    const base = ui.BoxStyle{
         .background = Color.hex(0xFF0000),
         .opacity = 0.5,
         .font_weight = 400,
     };
-    const over = StyleOverride{
+    const over = ui.BoxStyle{
         .background = Color.hex(0x00FF00),
         .gap = 16,
     };
@@ -11514,16 +13737,16 @@ test "StyleOverride: merge — other 覆盖 self" {
     try std.testing.expect(result.border == null);
 }
 
-test "StyleOverride: merge — 空 merge 空 = 空" {
-    const a = StyleOverride{};
-    const b = StyleOverride{};
+test "ui.BoxStyle: merge — 空 merge 空 = 空" {
+    const a = ui.BoxStyle{};
+    const b = ui.BoxStyle{};
     const result = a.merge(b);
     try std.testing.expect(result.isEmpty());
 }
 
-test "StyleOverride: merge — margin_spec overrides previous margin_spec" {
-    const base = StyleOverride{ .margin_spec = (ui.Margin{ .left = 8 }).withAutoLeft() };
-    const over = StyleOverride{ .margin_spec = (ui.Margin{ .right = 12 }).withAutoRight() };
+test "ui.BoxStyle: merge — margin_spec overrides previous margin_spec" {
+    const base = ui.BoxStyle{ .margin_spec = (ui.Margin{ .left = 8 }).withAutoLeft() };
+    const over = ui.BoxStyle{ .margin_spec = (ui.Margin{ .right = 12 }).withAutoRight() };
     const result = base.merge(over);
     try std.testing.expect(result.margin_spec != null);
     try std.testing.expectEqual(@as(f32, 12), result.margin_spec.?.right);
@@ -11531,10 +13754,10 @@ test "StyleOverride: merge — margin_spec overrides previous margin_spec" {
     try std.testing.expect(!result.margin_spec.?.leftIsAuto());
 }
 
-test "StyleOverride: applyTo — 覆盖 Style 字段" {
+test "ui.BoxStyle: applyTo — 覆盖 Style 字段" {
     var style = Style{};
 
-    const ov = StyleOverride{
+    const ov = ui.BoxStyle{
         .background = Color.hex(0xFF0000),
         .opacity = 0.8,
         .gap = 12,
@@ -11558,7 +13781,7 @@ test "StyleOverride: applyTo — 覆盖 Style 字段" {
     try std.testing.expectEqual(style.direction, .column);
 }
 
-test "StyleOverride: applyTo — margin_spec writes auto flags" {
+test "ui.BoxStyle: applyTo — margin_spec writes auto flags" {
     var cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     var style = ui.Style{};
@@ -11570,7 +13793,7 @@ test "StyleOverride: applyTo — margin_spec writes auto flags" {
         .bottom = 6,
     }).withAutoLeft().withAutoRight();
 
-    (ui.StyleOverride{
+    (ui.BoxStyle{
         .margin_spec = spec,
     }).applyTo(&style, cx.allocator);
 
@@ -11582,10 +13805,10 @@ test "StyleOverride: applyTo — margin_spec writes auto flags" {
     try std.testing.expect(!style.marginBottomIsAuto());
 }
 
-test "StyleOverride: applyTo — null 字段不影响 Style" {
+test "ui.BoxStyle: applyTo — null 字段不影响 Style" {
     var style = Style{};
 
-    const ov = StyleOverride{ .gap = 8 };
+    const ov = ui.BoxStyle{ .gap = 8 };
     ov.applyTo(&style, null);
 
     // no paint fields in override -> paintOverride() returns all null
@@ -11596,12 +13819,12 @@ test "StyleOverride: applyTo — null 字段不影响 Style" {
     try std.testing.expectEqual(@as(f32, 8), style.gap);
 }
 
-test "StyleOverride: applyTo — border side widths" {
+test "ui.BoxStyle: applyTo — border side widths" {
     var style = Style{
         .border = .{ .width = 2, .color = Color.hex(0x112233) },
     };
 
-    const ov = StyleOverride{
+    const ov = ui.BoxStyle{
         .border_right_width = 4,
         .border_bottom_width = 0,
     };
@@ -11614,11 +13837,11 @@ test "StyleOverride: applyTo — border side widths" {
     try std.testing.expectEqual(@as(f32, 2), w[Border.SIDE_LEFT]);
 }
 
-test "StyleOverride: applyTo — border side colors" {
+test "ui.BoxStyle: applyTo — border side colors" {
     var style = Style{
         .border = .{ .width = 1, .color = Color.hex(0x112233) },
     };
-    const ov = StyleOverride{
+    const ov = ui.BoxStyle{
         .border_top_color = Color.hex(0xAA0000),
         .border_left_color = Color.hex(0x00AA00),
     };
@@ -11636,10 +13859,10 @@ test "StyleOverride: applyTo — border side colors" {
     }
 }
 
-test "StyleOverride: applyTo — corner_radius 写入 ext" {
+test "ui.BoxStyle: applyTo — corner_radius 写入 ext" {
     var style = Style{};
 
-    const ov = StyleOverride{ .corner_radius = 12 };
+    const ov = ui.BoxStyle{ .corner_radius = 12 };
     ov.applyTo(&style, std.testing.allocator);
 
     // ext should be allocated and corner_radius set
@@ -11730,10 +13953,10 @@ test "Node.resolveTextFontSize/Weight: 继承生效" {
     try std.testing.expectEqual(@as(u16, 700), leaf.resolveTextFontWeight().?);
 }
 
-test "StyleOverride: applyTo — text 继承属性写入 ext" {
+test "ui.BoxStyle: applyTo — text 继承属性写入 ext" {
     var style = Style{};
 
-    const ov = StyleOverride{
+    const ov = ui.BoxStyle{
         .text_color = Color.hex(0xFF0000),
         .font_size = 18,
         .font_weight = 600,
@@ -12004,6 +14227,19 @@ test "Snapshot.captureWithOptions node_rect locks geometry to live node rect" {
     try std.testing.expectApproxEqAbs(@as(f32, 40.0), displayed_snapshot.local_bounds.h, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), displayed_snapshot.local_transform_origin.x, 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 40.0), displayed_snapshot.local_transform_origin.y, 0.001);
+
+    // node_offset: where the node's own rect sits in snapshot-local space. The default bounds
+    // start at the shadow's top-left, so the node is offset into them; node_rect has none.
+    try std.testing.expect(default_snapshot.node_offset.x > 1 and default_snapshot.node_offset.y > 1);
+    try std.testing.expectEqual(@as(f32, 0), locked_snapshot.node_offset.x);
+    try std.testing.expectEqual(@as(f32, 0), locked_snapshot.node_offset.y);
+    // nodeRectToRect maps the node's rect (not the shadow bounds) onto the destination.
+    const node_in_local = ui.ComputedRect.init(default_snapshot.node_offset.x, default_snapshot.node_offset.y, 80, 40);
+    const drawn = default_snapshot.nodeRectToRect(80, 40, ui.ComputedRect.init(10, 20, 160, 80)).transformRect(node_in_local);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), drawn.x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), drawn.y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 160), drawn.w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 80), drawn.h, 0.001);
 }
 
 test "Snapshot deep-copies text commands" {
@@ -12388,7 +14624,7 @@ test "mountSelectHeadless render_trigger slot — caller 自定义 trigger 节�
                 .height = .{ .px = 24 },
             }, .{});
             // use special component_name for fixture verification
-            n.meta.ownership.meta.component_name = "MyCustomTrigger";
+            n.component_name = "MyCustomTrigger";
             return n;
         }
 
@@ -12408,10 +14644,10 @@ test "mountSelectHeadless render_trigger slot — caller 自定义 trigger 节�
     try std.testing.expect(CustomTrigger.was_called);
     try std.testing.expectEqualStrings("Pick A or B", CustomTrigger.captured_label);
     // result.trigger_label should point to caller's custom node
-    try std.testing.expect(result.trigger_label.meta.ownership.meta.component_name != null);
+    try std.testing.expect(result.trigger_label.component_name != null);
     try std.testing.expectEqualStrings(
         "MyCustomTrigger",
-        result.trigger_label.meta.ownership.meta.component_name.?,
+        result.trigger_label.component_name.?,
     );
 }
 
@@ -12450,7 +14686,7 @@ test "mountSelectHeadless render_item slot — caller 自定义每个 option 行
             var buf: [16]u8 = undefined;
             const label_str = std.fmt.bufPrintSentinel(&buf, "item-{d}", .{ctx.option.value}, 0) catch "item";
             const owned = c.allocator.dupe(u8, label_str) catch return n;
-            n.meta.ownership.meta.component_name = owned;
+            n.component_name = owned;
             return n;
         }
 
@@ -12469,18 +14705,18 @@ test "mountSelectHeadless render_item slot — caller 自定义每个 option 行
     try std.testing.expectEqual(@as(usize, 3), select_headless.stateOf(i32, result).item_nodes.len);
     try std.testing.expectEqualStrings(
         "item-1",
-        select_headless.stateOf(i32, result).item_nodes[0].meta.ownership.meta.component_name.?,
+        select_headless.stateOf(i32, result).item_nodes[0].component_name.?,
     );
     try std.testing.expectEqualStrings(
         "item-3",
-        select_headless.stateOf(i32, result).item_nodes[2].meta.ownership.meta.component_name.?,
+        select_headless.stateOf(i32, result).item_nodes[2].component_name.?,
     );
 
     // free duplicated strings
     for (select_headless.stateOf(i32, result).item_nodes) |n| {
-        if (n.meta.ownership.meta.component_name) |name| {
+        if (n.component_name) |name| {
             std.testing.allocator.free(name);
-            n.meta.ownership.meta.component_name = null;
+            n.component_name = null;
         }
     }
 }
@@ -13566,6 +15802,65 @@ test "a11y on demand: no projection until the first assistive query, then every 
     try std.testing.expectEqual(a11y_tree_mod.Role.checkbox, cx.accessibility_tree.getNode(eid).?.role);
 }
 
+test "a11y projection policy: on-demand hosts defer on macOS (until a client) and Windows" {
+    const policy = @import("cx_a11y.zig").projectionPolicy;
+    try std.testing.expectEqual(.eager, policy(.macos, false, false));
+    try std.testing.expectEqual(.eager, policy(.windows, false, false));
+    try std.testing.expectEqual(.eager, policy(.linux, true, false));
+    try std.testing.expectEqual(.defer_until_query, policy(.macos, true, false));
+    try std.testing.expectEqual(.eager, policy(.macos, true, true));
+    // UIA client presence is per window and comes and goes; the publisher
+    // decides per frame, so Windows frames always defer.
+    try std.testing.expectEqual(.defer_until_publish, policy(.windows, true, false));
+    try std.testing.expectEqual(.defer_until_publish, policy(.windows, true, true));
+}
+
+test "a11y on demand: deferred frames skip projection and projectA11yIfStale catches up once" {
+    const builtin_os = @import("builtin").os.tag;
+    // SKIP-REASON: only macOS and Windows defer frame-end projection.
+    if (builtin_os != .macos and builtin_os != .windows) return error.SkipZigTest;
+    if (builtin_os == .macos) @import("../a11y/macos_bridge.zig").resetClientsSeenForTesting();
+    defer if (builtin_os == .macos) @import("../a11y/macos_bridge.zig").resetClientsSeenForTesting();
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.a11y_on_demand = true;
+    cx.setViewport(400, 300);
+    const root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+    cx.root = root;
+    const btn = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 30 } }, .{});
+    btn.behavior.interaction.a11y = .{ .role = .button, .label = "Save" };
+    try root.appendChild(std.testing.allocator, btn);
+    const eid = ui.world.ElementId.fromRaw(btn.element_id_raw);
+
+    cx.layout();
+    for (0..3) |_| {
+        cx.needs_redraw = true;
+        _ = cx.render();
+    }
+    try std.testing.expectEqual(@as(u64, 0), cx.a11y_projection_count);
+    try std.testing.expect(cx.a11y_projection_stale);
+    try std.testing.expect(cx.accessibility_tree.getNode(eid) == null);
+
+    cx.projectA11yIfStale();
+    try std.testing.expectEqual(@as(u64, 1), cx.a11y_projection_count);
+    try std.testing.expect(!cx.a11y_projection_stale);
+    try std.testing.expectEqual(a11y_tree_mod.Role.button, cx.accessibility_tree.getNode(eid).?.role);
+    // Fresh tree: no second projection.
+    cx.projectA11yIfStale();
+    try std.testing.expectEqual(@as(u64, 1), cx.a11y_projection_count);
+
+    // A later change is deferred again and reaches the tree on the next catch-up.
+    btn.behavior.interaction.a11y = .{ .role = .checkbox, .label = "Save" };
+    btn.markRenderDirty();
+    cx.needs_redraw = true;
+    _ = cx.render();
+    try std.testing.expect(cx.a11y_projection_stale);
+    try std.testing.expectEqual(a11y_tree_mod.Role.button, cx.accessibility_tree.getNode(eid).?.role);
+    cx.projectA11yIfStale();
+    try std.testing.expectEqual(@as(u64, 2), cx.a11y_projection_count);
+    try std.testing.expectEqual(a11y_tree_mod.Role.checkbox, cx.accessibility_tree.getNode(eid).?.role);
+}
+
 test "a11y on demand: a replacement Cx on the same window does not inherit the old demand" {
     // SKIP-REASON: drives the macOS accessibility bridge, which exists only on macOS.
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
@@ -14510,7 +16805,7 @@ test "cx.registerGesture wires tap recognizer through arena" {
 
     // mouse down + up at same position -> tap.ended emit
     cx.handleMouseDown(50, 50, .{});
-    cx.handleMouseUp(50, 50);
+    cx.handleMouseUpEx(50, 50, .left, .{});
 
     try std.testing.expectEqual(@as(u32, 1), counter.ended);
     try std.testing.expectEqual(@as(u32, 0), counter.failed);
@@ -14530,18 +16825,18 @@ test "pan recognizer fires began on movement > threshold" {
 
     cx.handleMouseDown(50, 50, .{});
     // move 5px (< 10px threshold) -> no began
-    cx.handleMouseMove(55, 50);
+    cx.handleMouseMoveEx(55, 50, .{});
     try std.testing.expectEqual(@as(u32, 0), counter.began);
 
     // move to 70 (20px from origin > 10px) -> began
-    cx.handleMouseMove(70, 50);
+    cx.handleMouseMoveEx(70, 50, .{});
     try std.testing.expectEqual(@as(u32, 1), counter.began);
 
     // continue move -> changed
-    cx.handleMouseMove(80, 50);
+    cx.handleMouseMoveEx(80, 50, .{});
     try std.testing.expectEqual(@as(u32, 1), counter.changed);
 
-    cx.handleMouseUp(80, 50);
+    cx.handleMouseUpEx(80, 50, .left, .{});
     try std.testing.expectEqual(@as(u32, 1), counter.ended);
 }
 
@@ -14558,8 +16853,8 @@ test "tap recognizer fails when movement > threshold (no ended)" {
     _ = try cx.registerGesture(root, .tap, .{ .tap_max_movement_px = 8 }, GestureCount.cb, &counter);
 
     cx.handleMouseDown(50, 50, .{});
-    cx.handleMouseMove(70, 50); // 20px > 8px → failed
-    cx.handleMouseUp(70, 50);
+    cx.handleMouseMoveEx(70, 50, .{}); // 20px > 8px → failed
+    cx.handleMouseUpEx(70, 50, .left, .{});
 
     try std.testing.expectEqual(@as(u32, 1), counter.failed);
     try std.testing.expectEqual(@as(u32, 0), counter.ended);
@@ -14586,7 +16881,7 @@ test "long_press began emit on cx.render() tick after threshold" {
     _ = cx.render();
     try std.testing.expectEqual(@as(u32, 1), counter.began);
 
-    cx.handleMouseUp(50, 50);
+    cx.handleMouseUpEx(50, 50, .left, .{});
     try std.testing.expectEqual(@as(u32, 1), counter.ended);
 }
 
@@ -14676,7 +16971,7 @@ test "render: rotated leaf inside ancestor clip emits surface-local apply_clip" 
     const clipper = try box(cx, .{
         .width = .{ .px = 400 },
         .height = .{ .px = 400 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     clipper.style.translate_x = 200;
 
@@ -14730,7 +17025,7 @@ test "render: blur layer ancestor clip stays in parent frame before begin_blur_l
     const clipper = try box(cx, .{
         .width = .{ .px = 400 },
         .height = .{ .px = 400 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     clipper.style.translate_x = 200;
 
@@ -15242,7 +17537,7 @@ test "render: legacy overflow replay keeps own background once and before blende
             try root.appendChild(cx.allocator, first);
         }
         const parent_color = Color.rgba(128, 192, 64, 128);
-        const parent = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .background = parent_color, .overflow_hidden = true, .corner_radius = 30 }, .{});
+        const parent = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .background = parent_color, .overflow = .hidden, .corner_radius = 30 }, .{});
         const child = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .background = Color.rgba(192, 64, 128, 255) }, .{});
         (try child.style.ensureExtFallible(cx.allocator)).blend_mode = .multiply;
         try parent.appendChild(cx.allocator, child);
@@ -15856,6 +18151,154 @@ test "hook scope: hook 摘除后不得 splice 到陈旧缓存条目" {
     }
 }
 
+test "render traversal: deep transparent branches finish descendant animations" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(120, 80);
+    const root = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 80 } }, .{});
+    const hidden = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .opacity = 0 }, .{});
+    try root.appendChild(cx.allocator, hidden);
+    var leaf = hidden;
+    for (0..40) |_| {
+        const child = try box(cx, .{ .width = .{ .px = 60 }, .height = .{ .px = 30 } }, .{});
+        try leaf.appendChild(cx.allocator, child);
+        leaf = child;
+    }
+    cx.root = root;
+    _ = cx.render(); // Establish this Cx's clock before scheduling the animation.
+    ui.animateNode(leaf, cx.allocator, .{
+        .prop = .opacity,
+        .from = 0.2,
+        .to = 1,
+        .duration = 1,
+        .easing = .linear,
+    });
+    cx.frame_time_ms = 500;
+    _ = cx.render();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), leaf.getOpacity(), 0.01);
+    cx.frame_time_ms = 1000;
+    _ = cx.render();
+    try std.testing.expectApproxEqAbs(@as(f32, 1), leaf.getOpacity(), 0.01);
+    try std.testing.expect(leaf.frame_state.frame_local.runtime.commands == null);
+}
+
+test "render traversal: hidden animation callback retiring an ancestor stops sibling callbacks" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(120, 80);
+    const root = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 80 } }, .{});
+    const hidden = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .opacity = 0 }, .{});
+    const first = try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 10 } }, .{});
+    const second = try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 10 } }, .{});
+    try hidden.appendChild(cx.allocator, first);
+    try hidden.appendChild(cx.allocator, second);
+    try root.appendChild(cx.allocator, hidden);
+    cx.root = root;
+    _ = cx.render();
+    const State = struct {
+        cx: *Cx,
+        root: *Node,
+        hidden: *Node,
+        first_calls: usize = 0,
+        second_calls: usize = 0,
+        fn retire(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.first_calls += 1;
+            self.cx.detachChild(self.root, self.hidden);
+            self.cx.freeNode(self.hidden);
+        }
+        fn count(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.second_calls += 1;
+        }
+    };
+    var state = State{ .cx = cx, .root = root, .hidden = hidden };
+    ui.animateNode(first, cx.allocator, .{ .prop = .opacity, .from = 0.2, .to = 1, .duration = 1, .on_complete = State.retire, .on_complete_ctx = &state });
+    ui.animateNode(second, cx.allocator, .{ .prop = .opacity, .from = 0.2, .to = 1, .duration = 1, .on_complete = State.count, .on_complete_ctx = &state });
+    cx.frame_time_ms = 1000;
+    _ = cx.render();
+    try std.testing.expectEqual(@as(usize, 1), state.first_calls);
+    try std.testing.expectEqual(@as(usize, 0), state.second_calls);
+    try std.testing.expectEqual(@as(usize, 0), root.children.items.len);
+}
+
+test "render: legacy overflow cache preserves nested prebuilt image wrappers" {
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 120);
+    const root = try box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    const panel = try box(cx, .{ .position = .absolute, .width = .{ .px = 160 }, .height = .{ .px = 80 }, .inset = .{ .left = .{ .px = 40 }, .top = .{ .px = 20 } }, .overflow = .hidden, .corner_radii = .uniform(14) }, .{});
+    const plane = try box(cx, .{ .position = .absolute, .width = .{ .px = 240 }, .height = .{ .px = 120 }, .inset = .{ .left = .{ .px = -40 }, .top = .{ .px = -20 } } }, .{});
+    const floor = try box(cx, .{ .position = .absolute, .width = .fill(), .height = .fill(), .background = Color.BLACK }, .{});
+    try plane.appendChild(cx.allocator, floor);
+    const images = try box(cx, .{ .position = .absolute, .width = .fill(), .height = .fill() }, .{});
+    const image = try ui.image(cx, 777, .{ .position = .absolute, .width = .fill(), .height = .{ .px = 96 } });
+    image.setStyleInline(cx.allocator, .{ .inset = .{ .top = .{ .px = 12 } } });
+    try images.appendChild(cx.allocator, image);
+    try plane.appendChild(cx.allocator, images);
+    const hidden = try box(cx, .{ .position = .absolute, .width = .fill(), .height = .fill() }, .{});
+    hidden.setDisplay(.none);
+    try plane.appendChild(cx.allocator, hidden);
+    const tint = try box(cx, .{ .position = .absolute, .width = .fill(), .height = .fill(), .background = Color.rgba(20, 20, 20, 128) }, .{});
+    try plane.appendChild(cx.allocator, tint);
+    try panel.appendChild(cx.allocator, plane);
+    try root.appendChild(cx.allocator, panel);
+    cx.root = root;
+    cx.layout();
+    for (0..3) |frame| {
+        cx.frame_time_ms = @as(f64, @floatFromInt(frame)) * 16;
+        const items = cx.render();
+        var count: usize = 0;
+        for (items) |item| switch (item) {
+            .image_quad => |quad| if (quad.texture_id == 777) {
+                count += 1;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(@as(usize, 1), count);
+        try std.testing.expect(panel.meta.per_frame.caches.commands.own != null);
+        if (frame > 0) try std.testing.expect(cx.perf.render_cache_hit > 0);
+    }
+}
+
+test "render traversal: promotion summaries follow visible branches across frames" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(320, 200);
+
+    const root = try box(cx, .{ .width = .{ .px = 320 }, .height = .{ .px = 200 } }, .{});
+    const first = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .background = Color.rgb(20, 40, 60) }, .{});
+    first.style.ensureExtPanic(cx.allocator).composited_group = true;
+    const branch = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 60 }, .display = .none }, .{});
+    const second = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .background = Color.rgb(60, 40, 20) }, .{});
+    second.style.ensureExtPanic(cx.allocator).composited_group = true;
+    try branch.appendChild(cx.allocator, second);
+    try root.appendChild(cx.allocator, first);
+    try root.appendChild(cx.allocator, branch);
+    cx.root = root;
+
+    _ = cx.render();
+    try std.testing.expect(cx.scene_runtime.get(first.id).?.promoted_layer_id != ui.SceneRuntimeInvalidId);
+    try std.testing.expect(cx.scene_runtime.get(root.id).?.has_promoted_descendant_subtree);
+    try std.testing.expect(cx.scene_runtime.get(branch.id) == null);
+    try std.testing.expect(cx.scene_runtime.get(second.id) == null);
+
+    first.setDisplay(.none);
+    branch.setDisplay(.flex);
+    cx.frame_time_ms = 16;
+    _ = cx.render();
+    try std.testing.expect(cx.scene_runtime.get(first.id) == null);
+    try std.testing.expect(cx.scene_runtime.get(second.id).?.promoted_layer_id != ui.SceneRuntimeInvalidId);
+    try std.testing.expect(cx.scene_runtime.get(branch.id).?.has_promoted_descendant_subtree);
+    try std.testing.expect(cx.scene_runtime.get(root.id).?.has_promoted_descendant_subtree);
+
+    branch.setDisplay(.none);
+    cx.frame_time_ms = 32;
+    _ = cx.render();
+    try std.testing.expectEqual(@as(u32, 0), cx.layer_tree.frame_promoted_count);
+    try std.testing.expect(!cx.scene_runtime.get(root.id).?.has_promoted_descendant_subtree);
+}
+
 test "subtree payload cache isolates a disable_render_cache boundary in both directions" {
     var cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
@@ -16139,9 +18582,7 @@ test "a11y: Modal / Sheet 在 a11y 树里是 role=dialog（此前挂在从不进
     defer scope.dispose();
 
     const m = try modal_mod.Modal(.{ .title = "Delete file?", .open = true }).mount(scope, cx);
-    if (!m.portaled) try root.appendChild(std.testing.allocator, m.overlay);
     const sh = try sheet_mod.Sheet(.{ .open = true }).mount(scope, cx);
-    if (!sh.portaled) try root.appendChild(std.testing.allocator, sh.overlay);
     cx.layout();
     _ = cx.render();
 
@@ -17223,7 +19664,7 @@ test "render: 同帧两个 blur+rounded_clip 岛，各自内容落在自己的 e
             .width = .{ .px = 240 },
             .height = .{ .px = 300 },
             .background = Color.rgba(255, 255, 255, 224),
-            .overflow_hidden = true,
+            .overflow = .hidden,
         }, .{});
         const ext = try island.style.ensureExtFallible(cx.allocator);
         ext.corner_radius = ui.CornerRadius.uniform(12);
@@ -17242,7 +19683,7 @@ test "render: 同帧两个 blur+rounded_clip 岛，各自内容落在自己的 e
             .width = .{ .px = 200 },
             .height = .{ .px = 30 },
             .background = Color.rgba(90, 90, 90, 255),
-            .overflow_hidden = true,
+            .overflow = .hidden,
         }, .{});
         (try clipped_row.style.ensureExtFallible(cx.allocator)).corner_radius = ui.CornerRadius.uniform(6);
         try island.appendChild(cx.allocator, clipped_row);
@@ -17443,8 +19884,7 @@ test "BulkQuad: 填充参数与 Node 路径逐字段一致" {
         .background = fill,
     }, .{});
     child.style.ensureExtPanic(cx_node.allocator).corner_radius = .{ .all = radius };
-    child.setStyle(null, .translate_x, @as(f32, 40));
-    child.setStyle(null, .translate_y, @as(f32, 24));
+    child.setStyleInline(cx_node.allocator, .{ .translate_x = 40, .translate_y = 24 });
     try root.appendChild(cx_node.allocator, child);
     cx_node.root = root;
     cx_node.layout();
@@ -17891,7 +20331,7 @@ fn buildBulkShell(allocator: std.mem.Allocator) !BulkShell {
         .width = .{ .px = 900 },
         .height = .{ .px = 700 },
         .background = Color.hex(0xF5F5F5),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     try root.appendChild(cx.allocator, canvas);
 
@@ -18076,7 +20516,7 @@ fn buildEmptyCanvasBulkShell(allocator: std.mem.Allocator) !BulkShell {
         .position = .absolute,
         .width = .{ .px = 900 },
         .height = .{ .px = 700 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     try root.appendChild(cx.allocator, canvas);
 
@@ -18144,7 +20584,7 @@ fn buildOverlayBulkShell(allocator: std.mem.Allocator, out_overlay: *[2]u32) !Bu
         .width = .{ .px = 900 },
         .height = .{ .px = 700 },
         .background = Color.hex(0xF5F5F5),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     try root.appendChild(cx.allocator, canvas);
 
@@ -18155,7 +20595,7 @@ fn buildOverlayBulkShell(allocator: std.mem.Allocator, out_overlay: *[2]u32) !Bu
         .height = .{ .px = 8 },
         .background = Color.hex(0xFFFFFF),
     }, .{});
-    handle.setStyle(cx.allocator, .z_index, @as(i16, 32000));
+    handle.setStyleInline(cx.allocator, .{ .z_index = 32000 });
     try canvas.appendChild(cx.allocator, handle);
 
     const size_pill = try ui.box(cx, .{
@@ -18164,7 +20604,7 @@ fn buildOverlayBulkShell(allocator: std.mem.Allocator, out_overlay: *[2]u32) !Bu
         .height = .{ .px = 19 },
         .background = Color.hex(0x4A90D9),
     }, .{});
-    size_pill.setStyle(cx.allocator, .z_index, @as(i16, 31600));
+    size_pill.setStyleInline(cx.allocator, .{ .z_index = 31600 });
     try canvas.appendChild(cx.allocator, size_pill);
 
     out_overlay.* = .{ handle.id, size_pill.id };
@@ -18260,7 +20700,7 @@ fn buildGlassChromeBulkShell(allocator: std.mem.Allocator, out_chrome: *[2]u32) 
         .position = .absolute,
         .width = .{ .px = 900 },
         .height = .{ .px = 700 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     try root.appendChild(cx.allocator, canvas);
 
@@ -18388,7 +20828,7 @@ test "BulkQuad: 选择态开关不改变层级（点击恢复/再点又坏 的�
             .height = .{ .px = 8 },
             .background = Color.hex(0xFFFFFF),
         }, .{});
-        handle.setStyle(shell.cx.allocator, .z_index, @as(i16, 32000));
+        handle.setStyleInline(shell.cx.allocator, .{ .z_index = 32000 });
         try shell.canvas.appendChild(shell.cx.allocator, handle);
 
         var quads: std.ArrayListUnmanaged(ui.BulkQuad) = .empty;
@@ -18430,7 +20870,7 @@ test "BulkQuad: 找不到插入点时宁可不画,也不得追加到末尾且不
         .position = .absolute,
         .width = .{ .px = 900 },
         .height = .{ .px = 700 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     try root.appendChild(cx.allocator, canvas);
     cx.root = root;
@@ -18478,7 +20918,7 @@ test "BulkQuad: 锚点子树被销毁后自动关层，render 不得解引用悬
         .position = .absolute,
         .width = .{ .px = 900 },
         .height = .{ .px = 700 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     try root.appendChild(cx.allocator, canvas);
 
@@ -18616,7 +21056,7 @@ test "BulkQuad 分段：带 z 的 quad 与 Node 逐个交错" {
         .height = .{ .px = 10 },
         .background = Color.hex(0xFF0000),
     }, .{});
-    mid.setStyle(a, .z_index, @as(i16, 50));
+    mid.setStyleInline(a, .{ .z_index = 50 });
     try root.appendChild(a, mid);
 
     try cx.setBulkQuads(root, &[_]ui.BulkQuad{
@@ -18686,7 +21126,7 @@ test "BulkQuad 分段：不带 z 时行为与原来完全一致（整层在 Node
         .height = .{ .px = 10 },
         .background = Color.hex(0xFF0000),
     }, .{});
-    node.setStyle(a, .z_index, @as(i16, 50));
+    node.setStyleInline(a, .{ .z_index = 50 });
     try root.appendChild(a, node);
 
     // No z_index => legacy: entire layer over all Nodes.
@@ -18802,8 +21242,8 @@ test "drag: pending 短点击仍派发 click，无 drag callback" {
     f.attachClickCounter();
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(12, 11); // below threshold
-    f.cx.handleMouseUp(12, 11);
+    f.cx.handleMouseMoveEx(12, 11, .{}); // below threshold
+    f.cx.handleMouseUpEx(12, 11, .left, .{});
 
     try std.testing.expectEqual(@as(usize, 0), f.rec.len);
     try std.testing.expectEqual(@as(u32, 1), f.rec.clicks);
@@ -18818,14 +21258,14 @@ test "drag: 越阈值后 start/move/end，无 click，capture/cursor 清理" {
 
     f.cx.handleMouseDown(10, 10, .{});
     try std.testing.expect(b.isPending());
-    f.cx.handleMouseMove(30, 10);
+    f.cx.handleMouseMoveEx(30, 10, .{});
     try std.testing.expect(b.isDragging());
     try std.testing.expect(f.cx.dispatcher.hasPointerCapture());
     try std.testing.expectEqual(ui.CursorShape.grabbing, f.cx.current_cursor);
     try std.testing.expectEqual(ui.cursor.Source.capture, f.cx.cursor_state.decision.source);
     try std.testing.expect(f.cx.cursor_override == null);
-    f.cx.handleMouseMove(50, 20);
-    f.cx.handleMouseUp(60, 25);
+    f.cx.handleMouseMoveEx(50, 20, .{});
+    f.cx.handleMouseUpEx(60, 25, .left, .{});
 
     try std.testing.expectEqual(@as(usize, 3), f.rec.len);
     try std.testing.expectEqual(drag_mod.Phase.start, f.rec.events[0].phase);
@@ -18841,7 +21281,7 @@ test "drag: 越阈值后 start/move/end，无 click，capture/cursor 清理" {
 
     // normal click resumes after
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseUp(10, 10);
+    f.cx.handleMouseUpEx(10, 10, .left, .{});
     try std.testing.expectEqual(@as(u32, 1), f.rec.clicks);
 }
 
@@ -18855,12 +21295,12 @@ test "drag: automation cursor mirrors grabbing state and release pulse" {
     try std.testing.expect(f.cx.virtual_cursor.visible);
     try std.testing.expect(f.cx.virtual_cursor.pressed);
 
-    f.cx.handleMouseMove(30, 10);
+    f.cx.handleMouseMoveEx(30, 10, .{});
     f.cx.updateAutomationCursor(30, 10, null);
     try std.testing.expectEqual(ui.CursorShape.grabbing, f.cx.virtual_cursor.shape);
     try std.testing.expect(f.cx.virtual_cursor.pressed);
 
-    f.cx.handleMouseUp(30, 10);
+    f.cx.handleMouseUpEx(30, 10, .left, .{});
     f.cx.updateAutomationCursor(30, 10, false);
     try std.testing.expect(!f.cx.virtual_cursor.pressed);
     try std.testing.expect(f.cx.virtual_cursor.click_pulse_end_ms > f.cx.frame_time_ms);
@@ -18872,8 +21312,8 @@ test "drag: capture 后移出 source 仍收 move；axis horizontal 投影" {
     _ = try f.attach(.{ .activation_distance = 4, .axis = .horizontal });
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(250, 180); // far beyond source region
-    f.cx.handleMouseUp(280, 190);
+    f.cx.handleMouseMoveEx(250, 180, .{}); // far beyond source region
+    f.cx.handleMouseUpEx(280, 190, .left, .{});
 
     try std.testing.expectEqual(@as(usize, 2), f.rec.len);
     try std.testing.expectEqual(@as(f32, 270), f.rec.events[1].delta.x);
@@ -18888,7 +21328,7 @@ test "drag: 无 move 但 up 跨阈值，顺序 start/end 且无 click" {
     f.attachClickCounter();
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseUp(60, 10);
+    f.cx.handleMouseUpEx(60, 10, .left, .{});
 
     try std.testing.expectEqual(@as(usize, 2), f.rec.len);
     try std.testing.expectEqual(drag_mod.Phase.start, f.rec.events[0].phase);
@@ -18904,7 +21344,7 @@ test "drag: Escape 取消 active，恰好一次 cancel，up 幂等无 click" {
     f.attachClickCounter();
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(40, 10);
+    f.cx.handleMouseMoveEx(40, 10, .{});
     f.cx.handleKeyDown(.escape, .{});
 
     try std.testing.expectEqual(@as(usize, 2), f.rec.len);
@@ -18919,7 +21359,7 @@ test "drag: Escape 取消 active，恰好一次 cancel，up 幂等无 click" {
     try std.testing.expectEqual(@as(usize, 2), f.rec.len);
 
     // late up does idempotent cleanup only, no click
-    f.cx.handleMouseUp(40, 10);
+    f.cx.handleMouseUpEx(40, 10, .left, .{});
     try std.testing.expectEqual(@as(usize, 2), f.rec.len);
     try std.testing.expectEqual(@as(u32, 0), f.rec.clicks);
 }
@@ -18935,7 +21375,7 @@ test "drag: pending Escape 静默清理，up 不 click" {
     try std.testing.expectEqual(@as(usize, 0), f.rec.len);
     try std.testing.expect(f.cx.drag_manager.session == null);
 
-    f.cx.handleMouseUp(10, 10);
+    f.cx.handleMouseUpEx(10, 10, .left, .{});
     try std.testing.expectEqual(@as(u32, 0), f.rec.clicks);
     try std.testing.expectEqual(@as(usize, 0), f.rec.len);
 }
@@ -18946,7 +21386,7 @@ test "drag: window blur 取消 active" {
     _ = try f.attach(.{});
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(40, 10);
+    f.cx.handleMouseMoveEx(40, 10, .{});
     f.cx.cancelPointerInteractions(.window_blur);
 
     try std.testing.expectEqual(drag_mod.Phase.cancel, f.rec.events[f.rec.len - 1].phase);
@@ -18960,16 +21400,16 @@ test "drag: setEnabled(false) 取消 active；disabled 时不 claim" {
     const b = try f.attach(.{});
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(40, 10);
+    f.cx.handleMouseMoveEx(40, 10, .{});
     b.setEnabled(false);
     try std.testing.expectEqual(drag_mod.Phase.cancel, f.rec.events[f.rec.len - 1].phase);
     try std.testing.expectEqual(@as(?drag_mod.CancelReason, .disabled), f.rec.events[f.rec.len - 1].cancel_reason);
 
-    f.cx.handleMouseUp(40, 10);
+    f.cx.handleMouseUpEx(40, 10, .left, .{});
     const len_before = f.rec.len;
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(40, 10);
-    f.cx.handleMouseUp(40, 10);
+    f.cx.handleMouseMoveEx(40, 10, .{});
+    f.cx.handleMouseUpEx(40, 10, .left, .{});
     try std.testing.expectEqual(len_before, f.rec.len);
     try std.testing.expect(f.cx.drag_manager.session == null);
 }
@@ -18980,7 +21420,7 @@ test "drag: source detach 取消 active（source_detached）" {
     _ = try f.attach(.{});
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(40, 10);
+    f.cx.handleMouseMoveEx(40, 10, .{});
     f.cx.detachChild(f.root, f.source);
 
     try std.testing.expectEqual(drag_mod.Phase.cancel, f.rec.events[f.rec.len - 1].phase);
@@ -18999,8 +21439,8 @@ test "drag: move callback 中销毁 source 子树不 UAF，终止恰好一次" {
     f.rec.detach_child_on_move = f.source;
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(40, 10); // start
-    f.cx.handleMouseMove(50, 10); // move -> detach in callback -> sync cancel
+    f.cx.handleMouseMoveEx(40, 10, .{}); // start
+    f.cx.handleMouseMoveEx(50, 10, .{}); // move -> detach in callback -> sync cancel
 
     // start, move, cancel(source_detached)
     try std.testing.expectEqual(@as(usize, 3), f.rec.len);
@@ -19008,8 +21448,8 @@ test "drag: move callback 中销毁 source 子树不 UAF，终止恰好一次" {
     try std.testing.expectEqual(@as(?drag_mod.CancelReason, .source_detached), f.rec.events[2].cancel_reason);
 
     // subsequent input idempotent
-    f.cx.handleMouseMove(60, 10);
-    f.cx.handleMouseUp(60, 10);
+    f.cx.handleMouseMoveEx(60, 10, .{});
+    f.cx.handleMouseUpEx(60, 10, .left, .{});
     try std.testing.expectEqual(@as(usize, 3), f.rec.len);
     f.cx.freeNode(f.source);
 }
@@ -19022,9 +21462,9 @@ test "drag: can_start 拒绝 → 只询问一次、无 callback、up 无 click" 
     f.rec.allow_start = false;
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(40, 10);
-    f.cx.handleMouseMove(80, 40);
-    f.cx.handleMouseUp(90, 50);
+    f.cx.handleMouseMoveEx(40, 10, .{});
+    f.cx.handleMouseMoveEx(80, 40, .{});
+    f.cx.handleMouseUpEx(90, 50, .left, .{});
 
     try std.testing.expectEqual(@as(u32, 1), f.rec.can_start_calls);
     try std.testing.expectEqual(@as(usize, 0), f.rec.len);
@@ -19034,8 +21474,8 @@ test "drag: can_start 拒绝 → 只询问一次、无 callback、up 无 click" 
     // next sequence re-asks
     f.rec.allow_start = true;
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(40, 10);
-    f.cx.handleMouseUp(40, 10);
+    f.cx.handleMouseMoveEx(40, 10, .{});
+    f.cx.handleMouseUpEx(40, 10, .left, .{});
     try std.testing.expectEqual(@as(u32, 2), f.rec.can_start_calls);
     try std.testing.expectEqual(@as(usize, 2), f.rec.len);
 }
@@ -19050,7 +21490,7 @@ test "drag: activation_distance=0 down 当场 start，on_pending_down 先行" {
     try std.testing.expectEqual(@as(usize, 1), f.rec.len);
     try std.testing.expectEqual(drag_mod.Phase.start, f.rec.events[0].phase);
     try std.testing.expectEqual(@as(f32, 0), f.rec.events[0].delta.x);
-    f.cx.handleMouseUp(10, 10);
+    f.cx.handleMouseUpEx(10, 10, .left, .{});
     try std.testing.expectEqual(drag_mod.Phase.end, f.rec.events[1].phase);
 }
 
@@ -19060,7 +21500,7 @@ test "drag: scope dispose 中途取消（scope_disposed），无 UAF" {
     _ = try f.attach(.{});
 
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseMove(40, 10);
+    f.cx.handleMouseMoveEx(40, 10, .{});
     f.scope.dispose();
 
     try std.testing.expectEqual(drag_mod.Phase.cancel, f.rec.events[f.rec.len - 1].phase);
@@ -19085,7 +21525,7 @@ test "drag: scope dispose before first mouse down detaches event slots" {
     // A later layout/input pass must not call through the freed Binding.
     f.cx.layout();
     f.cx.handleMouseDown(10, 10, .{});
-    f.cx.handleMouseUp(10, 10);
+    f.cx.handleMouseUpEx(10, 10, .left, .{});
     try std.testing.expectEqual(@as(usize, 0), f.rec.len);
 }
 
@@ -19110,8 +21550,8 @@ test "drag: 嵌套 draggable 最深命中者获胜" {
 
     cx.handleMouseDown(10, 10, .{});
     try std.testing.expect(inner_b.isPending());
-    cx.handleMouseMove(40, 10);
-    cx.handleMouseUp(40, 10);
+    cx.handleMouseMoveEx(40, 10, .{});
+    cx.handleMouseUpEx(40, 10, .left, .{});
 
     try std.testing.expectEqual(@as(usize, 2), inner_rec.len);
     try std.testing.expectEqual(@as(usize, 0), outer_rec.len);
@@ -19137,10 +21577,10 @@ test "drag: 第二个 binding 在 session 期间不 claim" {
     cx.layout();
 
     cx.handleMouseDown(10, 10, .{});
-    cx.handleMouseMove(40, 10); // a active, capture takes effect
+    cx.handleMouseMoveEx(40, 10, .{}); // a active, capture takes effect
     try std.testing.expect(ba.isDragging());
     try std.testing.expect(!bc.isPending());
-    cx.handleMouseUp(40, 10);
+    cx.handleMouseUpEx(40, 10, .left, .{});
     try std.testing.expectEqual(@as(usize, 0), rec_c.len);
 }
 
@@ -19181,7 +21621,7 @@ test "render: fresh re-record and cached splice agree on text x at fractional or
         .width = .{ .px = 228 },
         .height = .{ .px = 120 },
         .direction = .column,
-        .overflow_hidden = true,
+        .overflow = .hidden,
         // fractional padding -> line/text at subpixel coordinates (equivalent to real sidebar)
         .padding = .{ .left = 6.5, .top = 3.5, .right = 6, .bottom = 0 },
     }, .{row});
@@ -19212,12 +21652,12 @@ test "render: fresh re-record and cached splice agree on text x at fractional or
     const t2 = findText(cx.lowerForEncoderPaintTable()) orelse return error.TestExpectedText;
 
     // Frame 3: row bg direct write (= hover), row subtree fresh redraw.
-    row.setStyle(null, .background, Color.rgba(0, 0, 0, 20));
+    row.setStyleInline(cx.allocator, .{ .background = Color.rgba(0, 0, 0, 20) });
     _ = cx.render();
     const t3 = findText(cx.lowerForEncoderPaintTable()) orelse return error.TestExpectedText;
 
     // Frame 4: bg back to transparent (= leave hover).
-    row.setStyle(null, .background, Color.rgba(0, 0, 0, 0));
+    row.setStyleInline(cx.allocator, .{ .background = Color.rgba(0, 0, 0, 0) });
     _ = cx.render();
     const t4 = findText(cx.lowerForEncoderPaintTable()) orelse return error.TestExpectedText;
 
@@ -19452,7 +21892,7 @@ test "render: node-local overflow clip follows text across surfaces and retained
         root.style.translate_x = 70;
         root.style.translate_y = 40;
         const panel = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 150 }, .padding = Padding.all(24), .opacity = if (layers > 0) 0.7 else 1 }, .{});
-        const clipper = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 30 }, .overflow_hidden = true }, .{});
+        const clipper = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 30 }, .overflow = .hidden }, .{});
         const label = try text(cx, "placeholder", .{ .font_size = 14 });
         try clipper.appendChild(cx.allocator, label);
         try panel.appendChild(cx.allocator, clipper);
@@ -19491,7 +21931,7 @@ test "Snapshot.capture preserves descendant clip and paint placement" {
     defer cx.deinit();
     cx.setViewport(500, 300);
     const painted = try box(cx, .{ .width = .{ .px = 160 }, .height = .{ .px = 30 }, .background = Color.rgb(210, 20, 20) }, .{});
-    const clipper = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 }, .overflow_hidden = true }, .{painted});
+    const clipper = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 }, .overflow = .hidden }, .{painted});
     const panel = try box(cx, .{ .width = .{ .px = 260 }, .height = .{ .px = 140 }, .padding = Padding.all(20) }, .{clipper});
     const root = try box(cx, .{ .width = .{ .px = 500 }, .height = .{ .px = 300 }, .padding = Padding.all(50) }, .{panel});
     cx.root = root;
@@ -19552,7 +21992,7 @@ test "Snapshot frozen clip and paint survive source teardown and property tree r
     defer cx.deinit();
     cx.setViewport(500, 300);
     const painted = try box(cx, .{ .width = .{ .px = 160 }, .height = .{ .px = 30 }, .background = Color.rgb(210, 20, 20) }, .{});
-    const clipper = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 }, .overflow_hidden = true }, .{painted});
+    const clipper = try box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 }, .overflow = .hidden }, .{painted});
     const panel = try box(cx, .{ .width = .{ .px = 260 }, .height = .{ .px = 140 }, .padding = Padding.all(20), .opacity = 0.8 }, .{clipper});
     panel.style.translate_x = 50;
     cx.root = panel;
@@ -19659,6 +22099,104 @@ test "Snapshot.captureDisplayed 换长文本后仍取到上一帧显示的内容
     try std.testing.expect(found);
 }
 
+fn expectDisplayedTexts(snap: *const Snapshot, expected: []const []const u8) !void {
+    var seen: usize = 0;
+    for (snap.commands.commands) |item| {
+        if (item != .text_run) continue;
+        try std.testing.expect(seen < expected.len);
+        try std.testing.expectEqualStrings(expected[seen], item.text_run.content);
+        seen += 1;
+    }
+    try std.testing.expectEqual(expected.len, seen);
+}
+
+// The displayed frame owns the bytes it shows. Between that frame and the next paint the tree is
+// free to change: a text node inside the captured subtree may be destroyed, an application buffer
+// a node borrowed may be released after the node took other text, the text table may relocate.
+// None of it may reach what `captureDisplayed` freezes.
+test "Snapshot.captureDisplayed: a text node destroyed after the displayed frame is still frozen as shown" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 200);
+    const kept = try text(cx, "kept line that stays in the tree", .{ .font_size = 14 });
+    const gone = try text(cx, "destroyed line longer than sixteen", .{ .font_size = 14 });
+    const card = try box(cx, .{ .width = .{ .px = 280 }, .height = .{ .px = 120 }, .direction = .column }, .{ kept, gone });
+    const root = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 200 } }, .{card});
+    cx.root = root;
+    cx.layout();
+    _ = cx.render();
+
+    card.removeChild(gone);
+    cx.freeNode(gone);
+    // What the application does next: allocate text of the same size (the allocator hands the
+    // freed block out again).
+    const reuse = try cx.allocator.dupe(u8, "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
+    defer cx.allocator.free(reuse);
+    cx.layout();
+
+    const snap = (try Snapshot.captureDisplayed(cx, card)).?;
+    defer snap.deinit();
+    try expectDisplayedTexts(snap, &.{ "kept line that stays in the tree", "destroyed line longer than sixteen" });
+}
+
+test "Snapshot.captureDisplayed: borrowed text released by its owner after the node took other text" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 200);
+    const label = try text(cx, "", .{ .font_size = 14 });
+    const app_buffer = try std.testing.allocator.dupe(u8, "application owned line of text");
+    var app_buffer_live = true;
+    defer if (app_buffer_live) std.testing.allocator.free(app_buffer);
+    var t = label.getText().?;
+    t.content = app_buffer;
+    label.setText(t);
+    const root = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 200 } }, .{label});
+    cx.root = root;
+    cx.layout();
+    _ = cx.render();
+
+    t = label.getText().?;
+    t.content = "another borrowed line of text!";
+    label.setText(t);
+    std.testing.allocator.free(app_buffer);
+    app_buffer_live = false;
+    cx.layout();
+
+    const snap = (try Snapshot.captureDisplayed(cx, label)).?;
+    defer snap.deinit();
+    try expectDisplayedTexts(snap, &.{"application owned line of text"});
+}
+
+test "Snapshot.captureDisplayed: inline text survives its node's destruction and a text table relocation" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(300, 200);
+    const kept = try text(cx, "", .{ .font_size = 14 });
+    const gone = try text(cx, "", .{ .font_size = 14 });
+    for ([_]*Node{ kept, gone }, [_][]const u8{ "inline kept", "inline gone" }) |node, content| {
+        var t = node.getText().?;
+        try t.setInlineContent(content);
+        node.setText(t);
+    }
+    const card = try box(cx, .{ .width = .{ .px = 280 }, .height = .{ .px = 120 }, .direction = .column }, .{ kept, gone });
+    const root = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 200 } }, .{card});
+    cx.root = root;
+    cx.layout();
+    _ = cx.render();
+
+    card.removeChild(gone);
+    cx.freeNode(gone);
+    // Enough new elements to move the text table (inline bytes live in its entries).
+    const filler = try box(cx, .{ .width = .{ .px = 1 }, .height = .{ .px = 1 } }, .{});
+    for (0..512) |_| try filler.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 1 }, .height = .{ .px = 1 } }, .{}));
+    try root.appendChild(cx.allocator, filler);
+    cx.layout();
+
+    const snap = (try Snapshot.captureDisplayed(cx, card)).?;
+    defer snap.deinit();
+    try expectDisplayedTexts(snap, &.{ "inline kept", "inline gone" });
+}
+
 test "Snapshot.captureDisplayed preserves last displayed content when node is dirty" {
     var cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
@@ -19688,7 +22226,7 @@ test "render: blur clip and composite use the enclosing surface frame" {
     cx.setViewport(600, 400);
     const blurred = try box(cx, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .background = Color.rgb(100, 120, 140) }, .{});
     blurred.style.ensureExtPanic(cx.allocator).glass = .{ .backdrop_blur = 8 };
-    const clipper = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 60 }, .overflow_hidden = true }, .{blurred});
+    const clipper = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 60 }, .overflow = .hidden }, .{blurred});
     const outer = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 200 }, .padding = Padding.all(30), .opacity = 0.8 }, .{clipper});
     outer.style.translate_x = 120;
     outer.style.translate_y = 50;
@@ -19957,10 +22495,10 @@ const SwapRepro = struct {
 
     fn buildList(cx: *Cx) !*Node {
         const l = try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .direction = .column }, .{});
-        l.style.overflow_hidden = true;
+        l.style.overflow = .hidden;
         for (0..ROWS) |_| {
             const r = try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = ROW_H } }, .{});
-            r.meta.ownership.meta.test_id = "row";
+            r.setTestId("row");
             r.behavior.events.on_event = rowHandler;
             try l.appendChild(cx.allocator, r);
         }
@@ -19995,7 +22533,7 @@ const SwapRepro = struct {
 
         const root = try box(cx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 }, .direction = .column }, .{});
         const body = try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .direction = .row }, .{});
-        body.meta.ownership.meta.test_id = "body";
+        body.setTestId("body");
         body.behavior.events.on_event = bodyHandler;
         try root.appendChild(cx.allocator, body);
         const w = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .grow = .{} }, .direction = .column }, .{});
@@ -20022,12 +22560,12 @@ const SwapRepro = struct {
         while (i < 6) : (i += 1) {
             const y = ROW_H * 1.5;
             const before = cx.hitTest(100, y);
-            const tid = if (before) |n| n.meta.ownership.meta.test_id orelse "(none)" else "(null)";
+            const tid = if (before) |n| n.testId() orelse "(none)" else "(null)";
             try std.testing.expectEqualStrings("row", tid);
             cx.handleClick(100, y);
             var f: usize = 0;
             while (f < 5) : (f += 1) {
-                cx.handleMouseMove(100, y + @as(f32, @floatFromInt(f)));
+                cx.handleMouseMoveEx(100, y + @as(f32, @floatFromInt(f)), .{});
                 _ = cx.render();
             }
         }
@@ -20066,7 +22604,7 @@ test "freeNode outside tick/reactive depth clears pressed/hovered/last-mouse-dow
     cx.layout();
     _ = cx.render();
 
-    cx.handleMouseMove(10, 10);
+    cx.handleMouseMoveEx(10, 10, .{});
     cx.handleMouseDown(10, 10, .{});
     try std.testing.expect(cx.pressed_node == row);
 
@@ -20076,7 +22614,7 @@ test "freeNode outside tick/reactive depth clears pressed/hovered/last-mouse-dow
     try std.testing.expect(cx.pressed_handle == null);
     try std.testing.expect(cx.hovered_node == null);
     try std.testing.expect(cx.last_mouse_down_target == null);
-    cx.handleMouseUp(10, 10);
+    cx.handleMouseUpEx(10, 10, .left, .{});
     _ = cx.render();
 }
 
@@ -20090,7 +22628,7 @@ test "popover portal under an overflow-hidden window root logs no clipping error
     defer cx.deinit();
     cx.setViewport(400, 300);
     const root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 }, .direction = .column }, .{});
-    root.style.overflow_hidden = true;
+    root.style.overflow = .hidden;
     cx.root = root;
     const portal = try cx.ensurePopoverPortalRoot();
     try std.testing.expect(portal.parent == root);
@@ -20251,7 +22789,7 @@ fn textFillCase(wrap: ui.TextWrap, start_hidden: bool) !usize {
     try root.appendChild(cx.allocator, wrap_box);
     if (start_hidden) {
         wrap_box.style.height = .{ .px = 0 };
-        wrap_box.style.overflow_hidden = true;
+        wrap_box.style.overflow = .hidden;
         wrap_box.setOpacityRaw(0);
     }
     const row = try box(cx, .{ .width = .fill(), .direction = .row, .gap = 10 }, .{});
@@ -20419,7 +22957,7 @@ fn buildShadowedClipPanel(cx: *Cx, composited: bool, child_color: Color) !*Node 
         .padding = Padding.all(8),
         .background = Color.rgba(245, 245, 245, 255),
         .border = .{ .width = 1, .color = Color.rgba(200, 200, 200, 255), .radius = 10 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     panel.style.translate_x = 40;
     panel.style.translate_y = 40;
@@ -20458,6 +22996,28 @@ test "render: overflow clip spares owner shadow and stops at border inner edge (
     try expectOwnClipContract(cx, child_color);
 }
 
+test "render: glass overflow clip preserves floating shadow and clips children" {
+    for ([_]bool{ false, true }) |composited| {
+        var cx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer cx.deinit();
+        cx.setViewport(320, 240);
+        const child_color = Color.rgba(79, 70, 229, 255);
+        cx.root = try buildShadowedClipPanel(cx, composited, child_color);
+        const panel = cx.root.?.children.items[0];
+        panel.setStyleInline(cx.allocator, .{ .glass = .{ .backdrop_blur = 12 } });
+        cx.layout();
+        for (0..2) |frame| {
+            cx.frame_time_ms = @as(f64, @floatFromInt(frame)) * 16;
+            _ = cx.render();
+            const probe = try ownClipProbe(cx, 104, 300, child_color);
+            try std.testing.expectEqual(@as(?usize, 0), probe.shadow_depth);
+            try std.testing.expect(probe.child_found);
+            // Glass uses the border box for the filtered backdrop and child clip.
+            try std.testing.expectEqual(@as(?ui.ComputedRect, ui.ComputedRect.init(40, 40, 120, 80)), probe.child_scissor);
+        }
+    }
+}
+
 test "render: composited owner overflow clip spares owner shadow and stops at border inner edge, fresh and cached" {
     var cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
@@ -20487,6 +23047,31 @@ test "render: composited owner overflow clip spares owner shadow and stops at bo
     try std.testing.expectEqual(@as(?usize, 0), probe.shadow_depth);
     try std.testing.expect(probe.child_found);
     try std.testing.expectEqual(@as(?ui.ComputedRect, ui.ComputedRect.init(43, 41, 118, 78)), probe.child_scissor);
+}
+
+test "render: glass owner overflow clip spares owner shadow (no node-level rounded mask)" {
+    // A glass capsule with a drop shadow and a hairline border clipping its content
+    // (a pill card): the rounded_clip mask is node-level and would cut the shadow to the
+    // border box; like an opacity owner, the children get a node-local clip instead.
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(320, 240);
+    const child_color = Color.rgba(79, 70, 229, 255);
+    const root = try buildShadowedClipPanel(cx, false, child_color);
+    const panel = root.children.items[0];
+    (try panel.style.ensureExtFallible(cx.allocator)).glass = .{ .backdrop_blur = 20, .glass_intensity = 0 };
+    cx.root = root;
+    cx.layout();
+    _ = cx.render();
+    const probe = try ownClipProbe(cx, 104, 300, child_color);
+    try std.testing.expectEqual(@as(?usize, 0), probe.shadow_depth);
+    try std.testing.expect(probe.child_found);
+    // Glass clips stay at the border box (clipBorderInsets: the glass draws its own rim).
+    try std.testing.expectEqual(@as(?ui.ComputedRect, ui.ComputedRect.init(40, 40, 120, 80)), probe.child_scissor);
+    for (cx.layer_tree.frame_ops.items) |op| switch (op) {
+        .apply_clip => |clip| try std.testing.expect(clip.bounds.w != 120 or clip.bounds.h != 80),
+        else => {},
+    };
 }
 
 // ── display: none (framework-native hiding: layout/render/hit/focus/a11y all excluded) ──
@@ -20618,7 +23203,7 @@ test "Node.setTint：icon 表与 image 两种存储都改到，无图形内容�
     const blue = Color.hex(0x0000FF);
 
     // resource with icon_id -> icon table
-    const icon_node = try ui.iconTint(cx, ui.svg_assets.common.star, red, .{ .width = .{ .px = 16 }, .height = .{ .px = 16 } });
+    const icon_node = try ui.iconTint(cx, @import("icons").assets.common.star, red, .{ .width = .{ .px = 16 }, .height = .{ .px = 16 } });
     defer cx.freeNode(icon_node);
     try std.testing.expect(icon_node.getIcon() != null);
     try std.testing.expect(icon_node.setTint(blue));
@@ -20635,6 +23220,29 @@ test "Node.setTint：icon 表与 image 两种存储都改到，无图形内容�
     const plain = try ui.box(cx, .{}, .{});
     defer cx.freeNode(plain);
     try std.testing.expect(!plain.setTint(blue));
+}
+
+test "Node.setIcon invalidates retained drawing when a mounted glyph changes" {
+    const a = std.testing.allocator;
+    const cx = try Cx.init(a, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(200, 100);
+    cx.root = try ui.box(cx, .{ .width = .fill(), .height = .fill() }, .{});
+    const icon = try ui.iconTint(cx, @import("icons").assets.common.star, Color.hex(0xff0000), .{ .width = .{ .px = 16 }, .height = .{ .px = 16 } });
+    try cx.root.?.appendChild(a, icon);
+    _ = cx.render();
+
+    const version = icon.meta.per_frame.caches.versions.content;
+    const before = icon.getIcon().?;
+    icon.setIcon(before);
+    try std.testing.expectEqual(version, icon.meta.per_frame.caches.versions.content);
+
+    const asset = @import("icons").assets.common.chevron_right;
+    const next: ui.IconProps = .{ .icon_id = asset.icon_id.?, .rep = asset.pickRep(16).?, .tint = Color.hex(0x0000ff) };
+    icon.setIcon(next);
+    try std.testing.expectEqualDeep(next, icon.getIcon().?);
+    try std.testing.expect(icon.meta.per_frame.caches.versions.content != version);
+    try std.testing.expect(cx.root.?.frame_state.state_bits.dirty.core.subtree_render);
 }
 
 test "降低透明度：玻璃变成不透明磨砂（a11y 主体 242、保留 16% 色度；折射 / 扭曲 / 放大归零，模糊与高光保留），关闭后原样" {
@@ -20776,9 +23384,17 @@ test "hook scope: 混有 .subtree hook 时保持保守语义" {
     // are only reused through the paint-cursor resume (prebuild resumed after the hooked node).
     // With the resume off (escape hatch semantics) that path yields no reuse at all, unlike the
     // all-.self case where the prefix never breaks.
+    // Without the raw-state verification (ZENIT_DISABLE_HOOK_VERIFY): today's semantics.
+    const raw_shadow = @import("render_engine/raw_shadow.zig");
+    raw_shadow.disabled_override = true;
+    defer raw_shadow.disabled_override = null;
     try std.testing.expect(try spliceCountWithHookScopes(&.{ .self, .subtree }) > 0);
     try std.testing.expectEqual(@as(u32, 0), try spliceCountWithHookScopesNoResume(&.{ .self, .subtree }));
     try std.testing.expect(try spliceCountWithHookScopesNoResume(&.{ .self, .self }) > 0);
+    // With it, the verified .subtree hook is cache-trusted for the frame like a .dirty_marking one:
+    // its siblings splice even with the resume off.
+    raw_shadow.disabled_override = false;
+    try std.testing.expect(try spliceCountWithHookScopesNoResume(&.{ .self, .subtree }) > 0);
 }
 
 test "hook scope: removeBeforeRender keeps each remaining hook's scope" {
@@ -21116,6 +23732,69 @@ fn countEmptyClipScopesForTest(items: []const display_list.DisplayItem) usize {
     return n;
 }
 
+test "scroll clip: a cached glass owner whose children paint nothing replays no empty clip pair" {
+    // A backdrop-blur owner with a shadow and overflow_hidden wraps its children in a node-local
+    // clip pair (scrollClipWanted, ClipNode.owner_wraps_children, since glass owners keep their
+    // outer shadow outside their own clip). When its children paint nothing (here the content
+    // under a wrapper is at opacity 0, as a collapsed Notification back card's) the paint pass
+    // elides the empty scope (elideEmptyScrollClipScope), but the promoted cache was assembled
+    // with the pair anyway: a frame replaying it emitted a stale empty push_clip / pop_clip the
+    // full path does not. The undeclared hook sibling breaks the prebuild prefix so the panel is
+    // recorded by the paint pass (finalizeNodeCaches) rather than prebuilt.
+    for ([_]bool{ false, true }) |scaled| {
+        var cx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer cx.deinit();
+        cx.setViewport(320, 240);
+        const root = try box(cx, .{ .width = .{ .px = 320 }, .height = .{ .px = 240 } }, .{});
+        const hooked = try box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 20 }, .background = Color.rgba(1, 2, 3, 255) }, .{});
+        hooked.meta.per_frame.hooks.before_render.main = prefixBreakingHookForTest;
+        try root.appendChild(cx.allocator, hooked);
+        const positioner = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 80 } }, .{});
+        positioner.style.translate_x = 40;
+        positioner.style.translate_y = 40;
+        if (scaled) {
+            const pe = try positioner.style.ensureExtFallible(cx.allocator);
+            pe.scale_x = 0.96;
+            pe.scale_y = 0.96;
+        }
+        const panel = try box(cx, .{
+            .width = .{ .px = 120 },
+            .height = .{ .px = 80 },
+            .padding = Padding.all(8),
+            .background = Color.rgba(245, 245, 245, 128),
+            .border = .{ .width = 1, .color = Color.rgba(200, 200, 200, 255), .radius = 10 },
+            .overflow = .hidden,
+        }, .{});
+        const ext = try panel.style.ensureExtFallible(cx.allocator);
+        ext.setShadow(.{ .color = Color.rgba(0, 0, 0, 40), .blur = 12, .offset_y = 6 });
+        panel.setStyleInline(cx.allocator, .{ .glass = .{ .backdrop_blur = 12 } });
+        const wrapper = try box(cx, .{ .width = .{ .px = 104 }, .height = .{ .px = 60 } }, .{});
+        const content = try box(cx, .{ .width = .{ .px = 104 }, .height = .{ .px = 60 }, .background = Color.rgba(79, 70, 229, 255) }, .{});
+        content.setOpacityRaw(0);
+        try wrapper.appendChild(cx.allocator, content);
+        try panel.appendChild(cx.allocator, wrapper);
+        try positioner.appendChild(cx.allocator, panel);
+        try root.appendChild(cx.allocator, positioner);
+        const other = try box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 10 }, .background = Color.rgba(5, 5, 5, 255) }, .{});
+        try root.appendChild(cx.allocator, other);
+        cx.root = root;
+
+        cx_render_for_tests.setVerifyIncrementalForTest(true);
+        defer cx_render_for_tests.setVerifyIncrementalForTest(null);
+        cx.incremental_verify_mismatch_total = 0;
+        for (0..6) |frame| {
+            cx.frame_time_ms = @as(f64, @floatFromInt(frame)) * 16;
+            other.markRenderDirty();
+            cx.layout();
+            _ = cx.render();
+            // The cache the panel just wrote holds no empty clip scope.
+            const cache = panel.meta.per_frame.caches.commands.promoted orelse return error.TestExpectedPromotedCache;
+            try std.testing.expectEqual(@as(usize, 0), countEmptyClipScopesForTest(cache.commands));
+        }
+        try std.testing.expectEqual(@as(u64, 0), cx.incremental_verify_mismatch_total);
+    }
+}
+
 test "scroll clip: 前缀里已预建的 overflow_hidden 容器，绘制 pass 不再在尾部补一对空裁剪" {
     // PaintReplay story at rest: an overflow_hidden + background container is prebuilt by the
     // fallback path (its own content and children land in the prefix, inside the prebuild's own
@@ -21131,7 +23810,7 @@ test "scroll clip: 前缀里已预建的 overflow_hidden 容器，绘制 pass �
         .width = .{ .px = 320 },
         .height = .{ .px = 8 },
         .background = Color.rgba(30, 34, 48, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const fill = try box(cx, .{ .width = .{ .px = 120 }, .height = .{ .px = 8 }, .background = Color.rgba(76, 195, 138, 255) }, .{});
     try track.appendChild(cx.allocator, fill);
@@ -21278,7 +23957,7 @@ test "legacy overflow cache: 祖先切换线性文本状态（不标脏后代）
         .width = .{ .px = 200 },
         .height = .{ .px = 30 },
         .background = Color.rgba(30, 34, 48, 255),
-        .overflow_hidden = true,
+        .overflow = .hidden,
     }, .{});
     const label = try text(cx, "clipped label", .{ .font_size = 13 });
     try track.appendChild(cx.allocator, label);
@@ -21606,7 +24285,7 @@ test "retained memo: 静止子树与平移的滚动内容复用上一帧的 prop
     const root = try box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 800 }, .direction = .row }, .{});
     // Static panel and a clipped scroll viewport whose content moves by translate.
     const panel = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 800 }, .direction = .column }, .{});
-    const viewport = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 700 }, .overflow_hidden = true }, .{});
+    const viewport = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 700 }, .overflow = .hidden }, .{});
     const content = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 600 }, .direction = .column }, .{});
     var i: usize = 0;
     while (i < 12) : (i += 1) {
@@ -21667,7 +24346,7 @@ test "retained memo: 平移后会进入/离开裁剪区的子树不按平移复�
     defer cx.deinit();
     cx.setViewport(640, 400);
     const root = try box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 400 } }, .{});
-    const viewport = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 100 }, .overflow_hidden = true }, .{});
+    const viewport = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 100 }, .overflow = .hidden }, .{});
     const content = try box(cx, .{ .width = .{ .px = 300 }, .height = .{ .px = 2000 }, .direction = .column }, .{});
     var i: usize = 0;
     while (i < 60) : (i += 1) {
@@ -21835,9 +24514,9 @@ test "display payload: fallback-prebuilt child stays in the enclosing overflow c
         defer cx.deinit();
         cx.setViewport(640, 400);
         const root = try box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 400 }, .direction = .column }, .{});
-        const stage = try box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 300 }, .overflow_hidden = true, .background = Color.rgba(10, 10, 10, 255) }, .{});
+        const stage = try box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 300 }, .overflow = .hidden, .background = Color.rgba(10, 10, 10, 255) }, .{});
         const layer = try box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 300 } }, .{});
-        const card = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 }, .overflow_hidden = true, .background = Color.rgba(200, 10, 10, 255) }, .{});
+        const card = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 }, .overflow = .hidden, .background = Color.rgba(200, 10, 10, 255) }, .{});
         const inner = try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(10, 200, 10, 255) }, .{});
         const other = try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(10, 10, 200, 255) }, .{});
         try card.appendChild(cx.allocator, inner);
@@ -21864,6 +24543,97 @@ test "display payload: fallback-prebuilt child stays in the enclosing overflow c
     }
 }
 
+// A child split between the prebuild prefix and the paint-pass tail is recorded as both parts
+// (SceneNodeRuntime.subtreeDisplaySegments). The enclosing overflow container assembles its
+// cross-frame cache from both, in the split frame itself, and what it replays on the following
+// clean frames is what a frame recorded from scratch holds.
+test "display payload: a cache assembled over a split child holds both of its parts" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(640, 400);
+    const root = try box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 400 }, .direction = .column }, .{});
+    const stage = try box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 300 }, .overflow = .hidden, .background = Color.rgba(10, 10, 10, 255) }, .{});
+    const layer = try box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 300 } }, .{});
+    const card = try box(cx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 }, .overflow = .hidden, .background = Color.rgba(200, 10, 10, 255) }, .{});
+    const inner = try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(10, 200, 10, 255) }, .{});
+    const other = try box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.rgba(10, 10, 200, 255) }, .{});
+    try card.appendChild(cx.allocator, inner);
+    try layer.appendChild(cx.allocator, card);
+    try layer.appendChild(cx.allocator, other);
+    try stage.appendChild(cx.allocator, layer);
+    try root.appendChild(cx.allocator, stage);
+    cx.root = root;
+
+    const Entry = struct { tag: std.meta.Tag(display_list.DisplayItem), node_id: u32 };
+    var scratch: [16]Entry = undefined;
+    var scratch_len: usize = 0;
+    const in_layer = struct {
+        fn f(ids: [4]u32, id: u32) bool {
+            return std.mem.indexOfScalar(u32, &ids, id) != null;
+        }
+    }.f;
+    const layer_ids = [4]u32{ layer.id, card.id, inner.id, other.id };
+
+    var f: usize = 0;
+    while (f < 6) : (f += 1) {
+        // A sibling repaints while the card stays clean: the card replays its own cache, which
+        // splits the layer between the prefix (card background) and the paint-pass tail.
+        if (f == 2) other.setBackground(Color.rgba(10, 10, 201, 255));
+        renderNextFrame(cx);
+        const items = cx.display_list.items.items;
+        if (f == 1) {
+            // Recorded from scratch (frame 0) and replayed once: the list a whole subtree gives.
+            scratch_len = items.len;
+            for (items, scratch[0..items.len]) |item, *entry| entry.* = .{ .tag = std.meta.activeTag(item), .node_id = item.header().node_id };
+        }
+        if (f == 2) {
+            const segments = cx.scene_runtime.get(layer.id).?.subtreeDisplaySegments();
+            try std.testing.expect(segments[0].count != 0 and segments[1].count != 0);
+            try std.testing.expect(segments[0].end() <= segments[1].start);
+            // The two parts are the layer's items, all of them and only they. (What lies between
+            // is the stage's clip, closed in the prefix and opened again in the tail.)
+            var listed: usize = 0;
+            for (segments) |segment| {
+                for (segment.slice(display_list.DisplayItem, items)) |item| {
+                    try std.testing.expect(in_layer(layer_ids, item.header().node_id));
+                    listed += 1;
+                }
+            }
+            var displayed: usize = 0;
+            for (items) |item| {
+                if (in_layer(layer_ids, item.header().node_id)) displayed += 1;
+            }
+            try std.testing.expectEqual(displayed, listed);
+            try std.testing.expect(segments[1].start > segments[0].end());
+            // Assembled this frame, from both parts.
+            try std.testing.expect(stage.meta.per_frame.caches.commands.own != null);
+            // A capture of the displayed frame freezes both parts as one stream: the picture a
+            // fresh capture of the layer records, inside the stage's clip it was displayed under
+            // (opened once around both parts; the stage's own tokens between them are left out).
+            const shown = (try Snapshot.captureDisplayed(cx, layer)).?;
+            defer shown.deinit();
+            const fresh = (try Snapshot.capture(cx, layer)).?;
+            defer fresh.deinit();
+            const shown_items = shown.commands.commands;
+            try std.testing.expectEqual(fresh.commands.commands.len + 2, shown_items.len);
+            try std.testing.expect(shown_items[0] == .push_clip and shown_items[shown_items.len - 1] == .pop_clip);
+            for (fresh.commands.commands, shown_items[1 .. shown_items.len - 1]) |want, got| {
+                try std.testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+                try std.testing.expectEqual(display_list.contentFingerprint(&want), display_list.contentFingerprint(&got));
+            }
+        }
+        if (f >= 3) {
+            try std.testing.expectEqual(scratch_len, items.len);
+            for (items, scratch[0..scratch_len]) |item, entry| {
+                try std.testing.expectEqual(entry.tag, std.meta.activeTag(item));
+                try std.testing.expectEqual(entry.node_id, item.header().node_id);
+            }
+            try std.testing.expect(displayListHasFillColorForTest(items, other.id, Color.rgba(10, 10, 201, 255)));
+            try std.testing.expect(displayListHasFillColorForTest(items, card.id, Color.rgba(200, 10, 10, 255)));
+        }
+    }
+}
+
 const DragSettleScene = struct {
     stage: *Node,
     layer: *Node,
@@ -21876,7 +24646,7 @@ const DragSettleScene = struct {
 /// tile (with a corner toggle) and its edge bar.
 fn buildDragSettleScene(cx: *Cx) !DragSettleScene {
     const root = try box(cx, .{ .width = .{ .px = 800 }, .height = .{ .px = 400 }, .direction = .column }, .{});
-    const stage = try box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 256 }, .overflow_hidden = true, .background = Color.rgba(30, 30, 34, 255), .corner_radius = 12 }, .{});
+    const stage = try box(cx, .{ .width = .{ .px = 640 }, .height = .{ .px = 256 }, .overflow = .hidden, .background = Color.rgba(30, 30, 34, 255), .corner_radius = 12 }, .{});
     const zones = try absBoxForTest(cx, 0, 0, 640, 256, null);
     try zones.appendChild(cx.allocator, try absBoxForTest(cx, 205, 6, 150, 62, Color.rgba(40, 40, 60, 255)));
     const home = try absBoxForTest(cx, 232, 70, 176, 116, Color.rgba(250, 250, 250, 255));
@@ -21966,4 +24736,344 @@ test "retained memo: 拖放回弹（平移动画）期间舞台其它部分重�
     const missing_on = try runDragSettleSession(true, &drops);
     try std.testing.expectEqual(@as(usize, 0), missing_off);
     try std.testing.expectEqual(@as(usize, 0), missing_on);
+}
+
+test "Flex text measurement reuses wrapping and invalidates on content, width, and font changes" {
+    const Probe = struct {
+        var calls: usize = 0;
+        fn measure(bytes: []const u8, _: f32, _: u16, _: bool, _: bool) f32 {
+            calls += 1;
+            var width: f32 = 0;
+            for (bytes) |byte| width += if (byte == 'W') @as(f32, 20) else 10;
+            return width;
+        }
+    };
+    const cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    var content = "aaaa".*;
+    const node = try text(cx, "", .{ .font_size = 10, .line_height = 1, .wrap = .char });
+    defer cx.freeNode(node);
+    var borrowed = node.getText().?;
+    borrowed.content = &content;
+    node.setText(borrowed);
+    ui.text_layout.setShapeMeasureFn(Probe.measure);
+    defer ui.text_layout.setShapeMeasureFn(null);
+    Probe.calls = 0;
+
+    const layout = ui.layout_engine;
+    const width_40: @import("types.zig").LayoutConstraints = .{ .definite_width = 40 };
+    try std.testing.expectEqual(@as(f32, 10), layout.measureNode(node, width_40).height);
+    const measured_calls = Probe.calls;
+    try std.testing.expect(measured_calls > 0);
+    try std.testing.expectEqual(@as(f32, 10), layout.measureNode(node, width_40).height);
+    try std.testing.expectEqual(measured_calls, Probe.calls);
+
+    try std.testing.expectEqual(@as(f32, 20), layout.measureNode(node, .{ .definite_width = 39.75 }).height);
+    try std.testing.expectEqual(@as(f32, 10), layout.measureNode(node, width_40).height);
+    content[0] = 'W';
+    node.setText(node.getText().?);
+    try std.testing.expectEqual(@as(f32, 20), layout.measureNode(node, width_40).height);
+
+    var props = node.getText().?;
+    props.line_height = 2;
+    node.setText(props);
+    try std.testing.expectEqual(@as(f32, 40), layout.measureNode(node, width_40).height);
+
+    const before_invalidation = Probe.calls;
+    ui.text_layout.invalidateMeasureCache();
+    try std.testing.expectEqual(@as(f32, 40), layout.measureNode(node, width_40).height);
+    try std.testing.expect(Probe.calls > before_invalidation);
+}
+
+/// Fractional advances proportional to the font size, through the authoritative drawn-width hook
+/// (the layout pass installs its own shaping bridge, so `setShapeMeasureFn` cannot inject them).
+/// One context per sample: the drawn-width memo is keyed by it.
+const FractionalAdvance = struct {
+    var per_em_byte: f32 = 0.3040693;
+    fn measure(_: *anyopaque, content: []const u8, font_size: f32, _: u16, _: bool, _: bool, _: u16, _: bool, _: f32) ?f32 {
+        return @as(f32, @floatFromInt(content.len)) * font_size * per_em_byte;
+    }
+};
+
+test "a fit row hands a wrapping text back exactly its own measured width (one line, no ulp shrink)" {
+    const layout = @import("layout_engine.zig");
+    var markers: [48]u8 = @splat(0);
+    defer layout.setDrawnTextMeasure(null, null);
+    const content = "Pick this and the target opens after one confirmation.";
+    var shrunk_before_fix: usize = 0;
+    for (&markers, 0..) |*marker, i| {
+        FractionalAdvance.per_em_byte = 0.41245 + @as(f32, @floatFromInt(i)) * 3.1e-7;
+        layout.setDrawnTextMeasure(&FractionalAdvance.measure, @ptrCast(marker));
+        const natural = @as(f32, @floatFromInt(content.len)) * 11 * FractionalAdvance.per_em_byte;
+        // What the old item-by-item free space handed the column: (round(16 + t)) − 16 − t.
+        if ((16 + natural) - 16 - natural != 0) shrunk_before_fix += 1;
+
+        var cx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer cx.deinit();
+        cx.setViewport(800, 200);
+        const root = try box(cx, .{ .width = .{ .px = 800 }, .height = .{ .px = 200 }, .direction = .column, .align_items = .start }, .{});
+        cx.root = root;
+        // [16 dot] gap 8 [fit column [wrapping text]], the row as wide as its content.
+        const row = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .fit = .{} }, .direction = .row, .gap = 8, .align_items = .start }, .{});
+        try root.appendChild(cx.allocator, row);
+        try row.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 16 }, .height = .{ .px = 16 }, .flex_shrink = 0 }, .{}));
+        const column = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .fit = .{} }, .min_width = 0, .direction = .column }, .{});
+        try row.appendChild(cx.allocator, column);
+        const label = try text(cx, content, .{ .font_size = 11, .line_height = 1.5, .wrap = .word });
+        try column.appendChild(cx.allocator, label);
+        cx.layout();
+        try std.testing.expectEqual(natural, column.rectFromWorldOrFallback().w);
+        try std.testing.expectEqual(natural, label.rectFromWorldOrFallback().w);
+        try std.testing.expectEqual(@as(u16, 1), label.layoutTextLayout().?.line_count);
+    }
+    // The sweep did exercise widths the old arithmetic shrank.
+    try std.testing.expect(shrunk_before_fix > 0);
+}
+
+test "a wrapping text in a padded fit box stays on one line (cross-axis add / subtract round trip)" {
+    const layout = @import("layout_engine.zig");
+    var markers: [48]u8 = @splat(0);
+    defer layout.setDrawnTextMeasure(null, null);
+    const content = "Pick this and the target opens after one confirmation.";
+    var short_round_trips: usize = 0;
+    for (&markers, 0..) |*marker, i| {
+        FractionalAdvance.per_em_byte = 0.41245 + @as(f32, @floatFromInt(i)) * 3.1e-7;
+        layout.setDrawnTextMeasure(&FractionalAdvance.measure, @ptrCast(marker));
+        const natural = @as(f32, @floatFromInt(content.len)) * 11 * FractionalAdvance.per_em_byte;
+        if ((natural + 24) - 24 < natural) short_round_trips += 1;
+
+        var cx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer cx.deinit();
+        cx.setViewport(800, 200);
+        const root = try box(cx, .{ .width = .{ .px = 800 }, .height = .{ .px = 200 }, .direction = .column, .align_items = .start }, .{});
+        cx.root = root;
+        const panel = try box(cx, .{ .width = .{ .fit = .{} }, .height = .{ .fit = .{} }, .padding = Padding.all(12), .direction = .column }, .{});
+        try root.appendChild(cx.allocator, panel);
+        const label = try text(cx, content, .{ .font_size = 11, .line_height = 1.5, .wrap = .word });
+        try panel.appendChild(cx.allocator, label);
+        cx.layout();
+        try std.testing.expectEqual(@as(u16, 1), label.layoutTextLayout().?.line_count);
+    }
+    try std.testing.expect(short_round_trips > 0);
+}
+
+test "layout observer: runs once per pass that lays its node out, with final rects, past the queue capacity too" {
+    const Probe = struct {
+        var calls: [80]u32 = @splat(0);
+        var last_w: [80]f32 = @splat(0);
+        fn run(node: *Node, ctx: ?*anyopaque) void {
+            const i: usize = @intFromPtr(ctx.?) - 1;
+            calls[i] += 1;
+            last_w[i] = node.rectFromWorldOrFallback().w;
+        }
+    };
+    Probe.calls = @splat(0);
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(800, 600);
+    const root = try box(cx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 }, .direction = .column }, .{});
+    cx.root = root;
+    var observed: [80]*Node = undefined;
+    for (&observed, 0..) |*slot, i| {
+        const n = try box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 4 } }, .{});
+        try root.appendChild(cx.allocator, n);
+        try n.appendChild(cx.allocator, try box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 4 } }, .{}));
+        n.setLayoutObserver(Probe.run, @ptrFromInt(i + 1));
+        slot.* = n;
+    }
+    cx.layout();
+    for (Probe.calls) |c| try std.testing.expectEqual(@as(u32, 1), c);
+    for (Probe.last_w) |w| try std.testing.expectEqual(@as(f32, 800), w);
+    // A clean tree: no layout pass, no call.
+    cx.layout();
+    for (Probe.calls) |c| try std.testing.expectEqual(@as(u32, 1), c);
+    // The root narrows: every observer sees the new width once.
+    root.setStyleInline(cx.allocator, .{ .width = .{ .px = 500 } });
+    cx.layout();
+    for (Probe.calls) |c| try std.testing.expectEqual(@as(u32, 2), c);
+    for (Probe.last_w) |w| try std.testing.expectEqual(@as(f32, 500), w);
+    // Removed: no further calls.
+    for (observed) |n| n.setLayoutObserver(null, null);
+    root.setStyleInline(cx.allocator, .{ .width = .{ .px = 600 } });
+    cx.layout();
+    for (Probe.calls) |c| try std.testing.expectEqual(@as(u32, 2), c);
+}
+
+test "S2 regression: overflow=.hidden clips render and hit identically and restores on .visible" {
+    const a = std.testing.allocator;
+    var cx = try Cx.init(a, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(200, 100);
+
+    const Handler = struct {
+        fn click(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+
+    const child = try box(cx, .{
+        .width = .{ .px = 80 },
+        .height = .{ .px = 30 },
+        .background = Color.hex(0x2266cc),
+    }, .{});
+    child.behavior.events.on_click = Cx.simpleHandler(Handler.click, @ptrCast(&dummy));
+
+    const viewport = try box(cx, .{
+        .width = .{ .px = 40 },
+        .height = .{ .px = 30 },
+        .overflow = .hidden,
+    }, .{child});
+
+    const root = try box(cx, .{
+        .width = .{ .px = 200 },
+        .height = .{ .px = 100 },
+    }, .{viewport});
+    cx.root = root;
+
+    cx.layout();
+    const list_hidden = cx.render();
+    var has_clip_hidden = false;
+    for (list_hidden) |item| {
+        if (item == .push_clip) {
+            has_clip_hidden = true;
+            break;
+        }
+    }
+    try std.testing.expect(has_clip_hidden);
+    try std.testing.expect(cx.hitTest(20, 15) == child);
+    try std.testing.expect(cx.hitTest(55, 15) != child);
+
+    // Runtime switch to .visible restores both render and hit outside 40px viewport.
+    try viewport.setStyleInlineFallible(a, .{ .overflow = .visible });
+    cx.layout();
+    const list_visible = cx.render();
+    var has_clip_visible = false;
+    for (list_visible) |item| {
+        if (item == .push_clip) {
+            has_clip_visible = true;
+            break;
+        }
+    }
+    try std.testing.expect(!has_clip_visible);
+    try std.testing.expect(cx.hitTest(20, 15) == child);
+    try std.testing.expect(cx.hitTest(55, 15) == child);
+
+    // Switch back to .hidden clips both again.
+    try viewport.setStyleInlineFallible(a, .{ .overflow = .hidden });
+    cx.layout();
+    const list_rehidden = cx.render();
+    var has_clip_rehidden = false;
+    for (list_rehidden) |item| {
+        if (item == .push_clip) {
+            has_clip_rehidden = true;
+            break;
+        }
+    }
+    try std.testing.expect(has_clip_rehidden);
+    try std.testing.expect(cx.hitTest(20, 15) == child);
+    try std.testing.expect(cx.hitTest(55, 15) != child);
+}
+
+test "S2 regression: nested overflow clip, scroll translation and transform match full vs incremental hit index" {
+    const a = std.testing.allocator;
+    var cx = try Cx.init(a, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(240, 160);
+
+    const Handler = struct {
+        fn click(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+
+    const target = try box(cx, .{
+        .width = .{ .px = 120 },
+        .height = .{ .px = 40 },
+        .translate_x = 0,
+        .scale_x = 1.0,
+        .background = Color.hex(0x44aa66),
+    }, .{});
+    target.behavior.events.on_click = Cx.simpleHandler(Handler.click, @ptrCast(&dummy));
+
+    const inner = try box(cx, .{
+        .width = .{ .px = 60 },
+        .height = .{ .px = 50 },
+        .overflow = .scroll,
+    }, .{target});
+    inner.behavior.interaction.hit_layer = true;
+
+    const outer = try box(cx, .{
+        .width = .{ .px = 90 },
+        .height = .{ .px = 80 },
+        .overflow = .auto,
+        .padding = Padding.all(10),
+    }, .{inner});
+
+    const root = try box(cx, .{
+        .width = .{ .px = 240 },
+        .height = .{ .px = 160 },
+    }, .{outer});
+    cx.root = root;
+
+    cx.layout();
+    _ = cx.render();
+
+    // Inner clip is [10..70] x [10..60]. Inside hits target, outside misses.
+    try std.testing.expect(cx.hitTest(40, 25) == target);
+    try std.testing.expect(cx.hitTest(80, 25) != target);
+    try std.testing.expect(cx.hitTest(110, 25) != target);
+
+    // Scroll translation + transform update (incremental hit index update).
+    try target.setStyleInlineFallible(a, .{ .translate_x = -50, .scale_x = 0.8 });
+    cx.layout();
+    _ = cx.render();
+
+    // Compare incremental hit results against a fresh full rebuild over a grid.
+    var inc_hits: [16]?u64 = undefined;
+    const xs = [_]f32{ 5, 15, 35, 55, 65, 75, 95, 115 };
+    const ys = [_]f32{ 20, 45 };
+    var idx: usize = 0;
+    for (ys) |y| {
+        for (xs) |x| {
+            inc_hits[idx] = if (cx.hitTest(x, y)) |n| n.id else null;
+            idx += 1;
+        }
+    }
+
+    // Force full hit index rebuild and verify exact match at every point.
+    try cx.interaction_index.rebuild(root, &cx.node_registry);
+    idx = 0;
+    for (ys) |y| {
+        for (xs) |x| {
+            const full_hit: ?u64 = if (cx.hitTest(x, y)) |n| n.id else null;
+            try std.testing.expectEqual(full_hit, inc_hits[idx]);
+            idx += 1;
+        }
+    }
+
+    // Toggle inner from .scroll -> .visible (incremental) and compare again against full rebuild.
+    try inner.setStyleInlineFallible(a, .{ .overflow = .visible });
+    cx.layout();
+    _ = cx.render();
+    // Outer clip [0..90] still clips past 90, while [70..89] is now exposed if target covers it.
+    try target.setStyleInlineFallible(a, .{ .translate_x = 0, .scale_x = 1.0 });
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(cx.hitTest(80, 25) == target);
+    try std.testing.expect(cx.hitTest(100, 25) != target);
+
+    idx = 0;
+    for (ys) |y| {
+        for (xs) |x| {
+            inc_hits[idx] = if (cx.hitTest(x, y)) |n| n.id else null;
+            idx += 1;
+        }
+    }
+    try cx.interaction_index.rebuild(root, &cx.node_registry);
+    idx = 0;
+    for (ys) |y| {
+        for (xs) |x| {
+            const full_hit: ?u64 = if (cx.hitTest(x, y)) |n| n.id else null;
+            try std.testing.expectEqual(full_hit, inc_hits[idx]);
+            idx += 1;
+        }
+    }
 }

@@ -10,8 +10,8 @@
 //! Coordinate system: start angle from -pi/2 (12 o'clock).
 const std = @import("std");
 const math = std.math;
-const ui = @import("../../ui.zig");
-const core = @import("../../core.zig");
+const ui = @import("../component_ui.zig");
+const core = @import("core").ui_core;
 const Color = core.Color;
 
 /// Animation period (seconds)

@@ -49,7 +49,7 @@ fn mount(app: *App) !void {
     try second.onCleanup(State, &state, State.second);
     const node = try ui.box(app.cx, .{ .position = .absolute, .width = .{ .px = 300 }, .height = .{ .px = 80 }, .background = ui.Color.WHITE }, .{});
     (try node.style.ensureExtFallible(app.allocator)).inset = .{ .left = .{ .px = 400 }, .top = .{ .px = 350 } };
-    node.meta.ownership.meta.test_id = "review.scope-reentry.unmount";
+    node.setTestId("review.scope-reentry.unmount");
     node.behavior.events.on_click = ui.Cx.simpleHandler(State.unmount, &state);
     const label = try ui.text(app.cx, "Dispose scope with sibling cleanup", .{ .font_size = 18, .color = ui.Color.BLACK });
     try node.appendChild(app.allocator, label);

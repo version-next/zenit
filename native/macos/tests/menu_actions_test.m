@@ -54,6 +54,61 @@ uint64_t zenit_text_input_utf8_for_utf16(uint32_t w, uint64_t n) { return n; }
 
 void zenit_test_menu_reset(void) { g_menu_actions=[NSMutableArray array]; }
 void zenit_test_menu_enqueue(uint64_t window_id, int action) { pushMenuActionForWindow((MenuActionType)action,window_id); }
+
+@interface PasteMenuProbeApp : NSApplication
+@property (nonatomic, strong) NSWindow *probeWindow;
+@end
+
+@implementation PasteMenuProbeApp
+- (NSWindow *)keyWindow { return self.probeWindow; }
+@end
+
+static void expectPastePacket(WindowWrapper *wrapper) {
+    uint16_t code = 0;
+    uint32_t modifiers = 0;
+    char character = 0;
+    int pressed = 0;
+    void *handle = (__bridge void *)wrapper;
+    assert(macos_get_key_event(handle, &code, &modifiers, &character, &pressed, NULL) == 1);
+    assert(code == 9 && modifiers == NSEventModifierFlagCommand && character == 'v' && pressed);
+    assert(macos_get_key_event(handle, &code, &modifiers, &character, &pressed, NULL) == 0);
+}
+
+static void testStandardPasteMenu(void) {
+    PasteMenuProbeApp *app = (PasteMenuProbeApp *)[PasteMenuProbeApp sharedApplication];
+    [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    NSRect frame = NSMakeRect(0, 0, 200, 200);
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskTitled
+                                                    backing:NSBackingStoreBuffered defer:YES];
+    window.releasedWhenClosed = NO;
+    MetalView *view = [[MetalView alloc] initWithFrame:frame];
+    window.contentView = view;
+    WindowWrapper *wrapper = [WindowWrapper new];
+    wrapper.window = window;
+    wrapper.metalView = view;
+    registerWindowWrapper(window, wrapper);
+    app.probeWindow = window;
+    assert([window makeFirstResponder:view]);
+
+    assert(macos_menu_begin());
+    assert(macos_menu_add_menu(1, 0, "Edit", 4));
+    assert(macos_menu_add_item(2, 1, "Paste", 5, "v", 1, 8, 12, 0, 1, 0));
+    assert(macos_menu_commit());
+    NSMenuItem *item = [app.mainMenu itemAtIndex:0].submenu.itemArray.firstObject;
+    assert([app targetForAction:item.action to:nil from:item] == view);
+    NSEvent *cmdV = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                              modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:window.windowNumber
+                                    context:nil characters:@"v" charactersIgnoringModifiers:@"v" isARepeat:NO keyCode:9];
+    assert([app.mainMenu performKeyEquivalent:cmdV]);
+    expectPastePacket(wrapper);
+    assert([app sendAction:item.action to:nil from:item]);
+    expectPastePacket(wrapper);
+    unregisterWindowWrapper(window);
+    app.probeWindow = nil;
+    [window close];
+    fprintf(stderr, "PASS: standard Paste menu and shortcut each queue one Cmd+V\n");
+}
+
 #ifndef ZENIT_MENU_ACTIONS_NO_MAIN
 int main(void) {
  @autoreleasepool {
@@ -73,6 +128,7 @@ int main(void) {
   assert(macos_get_menu_action_event(&window,&action)==1 && window==2002 && action==MenuActionCloseWindow);
   assert(macos_get_menu_action_event(&window,&action)==0);
   fprintf(stderr,"PASS: legacy 40/300 actions, captured window IDs, ordered delivery and scoped cleanup\n");
+  testStandardPasteMenu();
  }
  return 0;
 }

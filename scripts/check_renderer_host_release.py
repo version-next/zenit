@@ -84,6 +84,20 @@ def main():
             if matches:
                 raise RuntimeError(optimize + ' retained renderer seam')
             report['mount'][optimize] = measure(bins, ROOT, evidence, optimize, pairs=9)
+        # Live preview does not subscribe to the seam, so a -Ddev-preview=true build must
+        # erase it too (host_enabled is tests and the Web host only).
+        run([args.zig, 'build', 'component-mount-bench', '-Doptimize=fast', '-Ddev-preview=true',
+             '-j1', '--summary', 'all'], ROOT, 'fast-dev-preview-build')
+        preview = evidence / 'fast-dev-preview'
+        shutil.copy2(ROOT / 'zig-out/bin/lp3-mount-bench', preview)
+        symbols = run(['nm', '-a', str(preview)], ROOT, 'fast-dev-preview-symbols').decode()
+        strings = run(['strings', '-a', str(preview)], ROOT, 'fast-dev-preview-strings').decode(errors='replace')
+        if not symbols.strip():
+            raise RuntimeError('dev-preview symbol scan produced no evidence')
+        matches = [line for line in (symbols + '\n' + strings).splitlines() if PATTERN.search(line)]
+        report['symbols']['fast-dev-preview'] = dict(scanned=len(symbols.splitlines()), matches=matches)
+        if matches:
+            raise RuntimeError('dev-preview build retained renderer seam')
         report['passed'] = all(value['passed'] for value in report['mount'].values())
     except BaseException as exc:
         report['error'] = f'{type(exc).__name__}: {exc}'

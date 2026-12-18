@@ -153,8 +153,10 @@ const Doc = struct {
     /// repairAt)
     repair: ?Repair = null,
     yix_diag: ?compiler.Diagnostic = null,
-    /// ZLS's latest diagnostic on virtual (already mapped back to .yix JSON snippet)
-    zls_diags: []u8 = &.{},
+    /// Zig diagnostics of the virtual text, mapped back to the source (JSON items). Yix
+    /// family: parse + ast-check computed by the proxy for exactly `mapped` (zigDiagnostics);
+    /// a pass-through .zig document keeps ZLS's notifications.
+    zig_diags: []u8 = &.{},
 
     fn deinit(d: *Doc, gpa: Allocator) void {
         // .yss diagnostics stay with this doc (compiler allocates per caller); check uri before
@@ -165,7 +167,7 @@ const Doc = struct {
         gpa.free(d.text);
         if (d.mapped) |m| m.deinit(gpa);
         if (d.mapped_text) |t| gpa.free(t);
-        gpa.free(d.zls_diags);
+        gpa.free(d.zig_diags);
     }
 
     /// mapBack only when current text == successful-compile text (repair compile only services that
@@ -349,17 +351,26 @@ fn completionItem(a: Allocator, label: []const u8, kind: i64, detail: []const u8
 }
 
 /// Parse Zig source `<name>Props = struct { ... }` fields: (name, type text, doc comment)
-fn propsFields(a: Allocator, source: []const u8, props_name: []const u8) !std.ArrayList(json.Value) {
-    var items: std.ArrayList(json.Value) = .empty;
+/// What `props_name` is in `source`: a struct (its fields as completion items), or an alias
+/// to follow: `pub const ButtonProps = button_view.ButtonProps;` (`import` = the path of
+/// `const button_view = @import("...")`) or `pub const Props = OtherProps;` (same file).
+const PropsDecl = union(enum) {
+    fields: std.ArrayList(json.Value),
+    alias: struct { import: ?[]const u8, name: []const u8 },
+    missing,
+};
+
+fn propsDecl(a: Allocator, source: []const u8, props_name: []const u8) !PropsDecl {
     const z = try a.dupeSentinel(u8, source, 0);
     var ast = try std.zig.Ast.parse(a, z, .{});
     var buf: [2]std.zig.Ast.Node.Index = undefined;
-    for (ast.rootDecls()) |decl| {
+    const init = for (ast.rootDecls()) |decl| {
         const var_decl = ast.fullVarDecl(decl) orelse continue;
-        const name_tok = var_decl.ast.mut_token + 1;
-        if (!std.mem.eql(u8, ast.tokenSlice(name_tok), props_name)) continue;
-        const init = var_decl.ast.init_node.unwrap() orelse continue;
-        const container = ast.fullContainerDecl(&buf, init) orelse continue;
+        if (!std.mem.eql(u8, ast.tokenSlice(var_decl.ast.mut_token + 1), props_name)) continue;
+        break var_decl.ast.init_node.unwrap() orelse return .missing;
+    } else return .missing;
+    if (ast.fullContainerDecl(&buf, init)) |container| {
+        var items: std.ArrayList(json.Value) = .empty;
         for (container.ast.members) |member| {
             const field = ast.fullContainerField(member) orelse continue;
             const fname = ast.tokenSlice(field.ast.main_token);
@@ -375,9 +386,27 @@ fn propsFields(a: Allocator, source: []const u8, props_name: []const u8) !std.Ar
             }
             try items.append(a, try completionItem(a, try camel(a, fname), 5, ty, doc.items));
         }
-        break;
+        return .{ .fields = items };
     }
-    return items;
+    switch (ast.nodeTag(init)) {
+        .identifier => return .{ .alias = .{ .import = null, .name = ast.tokenSlice(ast.nodeMainToken(init)) } },
+        .field_access => {
+            const lhs, const name_tok = ast.nodeData(init).node_and_token;
+            if (ast.nodeTag(lhs) != .identifier) return .missing;
+            const namespace = ast.tokenSlice(ast.nodeMainToken(lhs));
+            for (ast.rootDecls()) |decl| {
+                const var_decl = ast.fullVarDecl(decl) orelse continue;
+                if (!std.mem.eql(u8, ast.tokenSlice(var_decl.ast.mut_token + 1), namespace)) continue;
+                const ns_init = var_decl.ast.init_node.unwrap() orelse return .missing;
+                const text = ast.getNodeSource(ns_init);
+                const prefix = "@import(\"";
+                if (!std.mem.startsWith(u8, text, prefix) or !std.mem.endsWith(u8, text, "\")")) return .missing;
+                return .{ .alias = .{ .import = text[prefix.len .. text.len - 2], .name = ast.tokenSlice(name_tok) } };
+            }
+            return .missing;
+        },
+        else => return .missing,
+    }
 }
 
 const Server = struct {
@@ -620,7 +649,7 @@ const Server = struct {
             configured = true;
             for (b.array.items) |x| if (x == .string) try argv.append(a, x.string);
         };
-        if (!configured) if (@import("zenit_environment").getOwned(a, "YIX_BUILD_ON_SAVE")) |v| {
+        if (!configured) if (@import("zenit_environment").getSystemOwned(a, "YIX_BUILD_ON_SAVE")) |v| {
             configured = true;
             if (!std.mem.eql(u8, std.mem.trim(u8, v, " "), "off")) {
                 var it = std.mem.tokenizeScalar(u8, v, ' ');
@@ -965,8 +994,8 @@ const Server = struct {
         doc.mapped_text = text_owned;
         doc.repair = null;
         doc.virtual_version += 1;
-        s.gpa.free(doc.zls_diags);
-        doc.zls_diags = &.{};
+        s.gpa.free(doc.zig_diags);
+        doc.zig_diags = &.{};
         const body = if (!doc.virtual_open)
             try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{f},\"languageId\":\"zig\",\"version\":{d},\"text\":{f}}}}}}}", .{ json.fmt(doc.virtual_uri, .{}), doc.virtual_version, json.fmt(m.output, .{}) })
         else
@@ -1000,6 +1029,7 @@ const Server = struct {
                     return err;
                 };
                 try s.installMapped(a, doc, m, text_owned);
+                doc.zig_diags = try zigDiagnostics(s.gpa, a, doc, m);
                 try s.publish(a, doc);
                 return;
             },
@@ -1015,9 +1045,9 @@ const Server = struct {
             try items.appendSlice(a, try std.fmt.allocPrint(a, "{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"severity\":1,\"source\":\"yix\",\"message\":{f}}}", .{ p.line, p.character, e.line, e.character, json.fmt(d.message, .{}) }));
         }
         // Source text changed (compile fail): ZLS diagnostic for old text, don't publish
-        if (doc.current() != null and doc.zls_diags.len != 0) {
+        if (doc.current() != null and doc.zig_diags.len != 0) {
             if (items.items.len != 0) try items.append(a, ',');
-            try items.appendSlice(a, doc.zls_diags);
+            try items.appendSlice(a, doc.zig_diags);
         }
         if (s.build.diags.get(doc.uri)) |b| if (b.len != 0) {
             if (items.items.len != 0) try items.append(a, ',');
@@ -1123,6 +1153,13 @@ const Server = struct {
         }
     }
 
+    /// Text of a definition target: an open document's latest generated twin, else the file.
+    fn definitionSource(s: *Server, a: Allocator, uri: []const u8) ?[]const u8 {
+        if (s.docByVirtual(uri)) |d| return if (d.mapped) |mm| mm.output else null;
+        const path = (uriToPath(a, uri) catch return null) orelse return null;
+        return std.Io.Dir.cwd().readFileAlloc(s.io, path, a, .limited(16 * 1024 * 1024)) catch null;
+    }
+
     /// ZLS returned component def: read def file, parse `<name>Props`, props completion to editor
     fn finishPropsLookup(s: *Server, a: Allocator, editor_id: []const u8, lookup: PropsLookup, result: ?json.Value) !void {
         var arr = json.Array.init(a);
@@ -1133,20 +1170,30 @@ const Server = struct {
                 else => null,
             };
             if (loc) |l| {
-                const uri = (l.object.get("uri") orelse l.object.get("targetUri").?).string;
-                const source: ?[]const u8 = if (s.docByVirtual(uri)) |d|
-                    (if (d.mapped) |mm| mm.output else null)
-                else if (std.mem.startsWith(u8, uri, "file://"))
-                    std.Io.Dir.cwd().readFileAlloc(s.io, uri["file://".len..], a, .limited(16 * 1024 * 1024)) catch null
-                else
-                    null;
-                if (source) |src| {
-                    // Yix components generate `<name>Props`; hand-written by convention
-                    // `<name>Props`
-                    const props_name = try std.fmt.allocPrint(a, "{s}Props", .{lookup.prefix});
-                    const fields = try propsFields(a, src, props_name);
-                    for (fields.items) |f| {
-                        if (!presentHas(lookup.present, f.object.get("label").?.string)) try arr.append(f);
+                // Yix components generate `<name>Props`; hand-written by convention
+                // `<name>Props`. A module may re-export both from the file that defines them
+                // (`pub const ButtonProps = button_view.ButtonProps;`): follow such aliases.
+                var uri: []const u8 = (l.object.get("uri") orelse l.object.get("targetUri").?).string;
+                var props_name: []const u8 = try std.fmt.allocPrint(a, "{s}Props", .{lookup.prefix});
+                var hops: usize = 0;
+                while (hops < 8) : (hops += 1) {
+                    const src = s.definitionSource(a, uri) orelse break;
+                    switch (try propsDecl(a, src, props_name)) {
+                        .fields => |fields| {
+                            for (fields.items) |f| {
+                                if (!presentHas(lookup.present, f.object.get("label").?.string)) try arr.append(f);
+                            }
+                            break;
+                        },
+                        .alias => |alias| {
+                            props_name = alias.name;
+                            const import = alias.import orelse continue;
+                            if (!std.mem.endsWith(u8, import, ".zig")) break;
+                            const path = (try uriToPath(a, uri)) orelse break;
+                            const dir = std.fs.path.dirname(path) orelse break;
+                            uri = try pathToUri(a, try std.fs.path.resolve(a, &.{ dir, import }));
+                        },
+                        .missing => break,
                     }
                 }
             }
@@ -1269,8 +1316,12 @@ const Server = struct {
     fn zlsDiagnostics(s: *Server, a: Allocator, params: json.Value) !void {
         const uri = params.object.get("uri").?.string;
         const doc = s.docByVirtual(uri) orelse return;
-        // Notifications may be coalesced or repeated: their count is not a
-        // document version. Versionless ZLS notifications are best effort.
+        // ZLS publishes without a document version and generates diagnostics
+        // concurrently, so a notification for an earlier virtual text can
+        // arrive after the next didChange and would be mapped through the
+        // wrong segment table. Yix-family documents use the proxy's own
+        // diagnostics for the exact compile instead (zigDiagnostics).
+        if (isYixFamily(doc.uri)) return;
         if (params.object.get("version")) |version| {
             if (version == .integer and version.integer != doc.virtual_version) return;
         }
@@ -1293,8 +1344,8 @@ const Server = struct {
             if (out.items.len != 0) try out.append(a, ',');
             try out.appendSlice(a, try json.Stringify.valueAlloc(a, d.*, .{}));
         }
-        s.gpa.free(doc.zls_diags);
-        doc.zls_diags = try s.gpa.dupe(u8, out.items);
+        s.gpa.free(doc.zig_diags);
+        doc.zig_diags = try s.gpa.dupe(u8, out.items);
         try s.publish(a, doc);
     }
 };
@@ -1335,6 +1386,43 @@ fn degradedInitialize(a: Allocator) !json.Value {
     try info.put(a, "name", .{ .string = "yix-lsp (no ZLS)" });
     try result.put(a, "serverInfo", .{ .object = info });
     return .{ .object = result };
+}
+
+/// Zig syntax and ast-check errors (what ZLS reports for an open document) of the
+/// generated text `m.output`, mapped back to the source as comma-separated JSON
+/// diagnostics. Owned by `gpa`; scratch in `a`.
+fn zigDiagnostics(gpa: Allocator, a: Allocator, doc: *const Doc, m: compiler.Mapped) ![]u8 {
+    const source = try a.dupeSentinel(u8, m.output, 0);
+    const tree = try std.zig.Ast.parse(a, source, .{});
+    var out: std.ArrayList(u8) = .empty;
+    if (tree.errors.len != 0) {
+        for (tree.errors) |e| {
+            if (e.is_note) continue;
+            var message: std.Io.Writer.Allocating = .init(a);
+            try tree.renderError(e, &message.writer);
+            try appendZigDiagnostic(a, &out, doc, m, tree.tokenStart(e.token) + tree.errorOffset(e), message.written());
+        }
+    } else {
+        const zir = try std.zig.AstGen.generate(a, tree);
+        if (zir.hasCompileErrors()) {
+            var wip = try std.zig.ErrorBundle.Wip.init(a);
+            try wip.addZirErrorMessages(zir, tree, source, "");
+            const eb = try wip.toOwnedBundle("");
+            for (eb.getMessages()) |index| {
+                const message = eb.getErrorMessage(index);
+                if (message.src_loc == .none) continue;
+                const loc = eb.getSourceLocation(message.src_loc);
+                try appendZigDiagnostic(a, &out, doc, m, loc.span_main, eb.nullTerminatedString(message.msg));
+            }
+        }
+    }
+    return gpa.dupe(u8, out.items);
+}
+
+fn appendZigDiagnostic(a: Allocator, out: *std.ArrayList(u8), doc: *const Doc, m: compiler.Mapped, generated: usize, message: []const u8) !void {
+    const sp = posOf(doc.mapped_text.?, genToSrcNearest(m.segments, generated));
+    if (out.items.len != 0) try out.append(a, ',');
+    try out.print(a, "{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"severity\":1,\"source\":\"zig\",\"message\":{f}}}", .{ sp.line, sp.character, sp.line, sp.character + 1, json.fmt(message, .{}) });
 }
 
 fn posValue(a: Allocator, p: Pos) !json.Value {
@@ -1412,7 +1500,7 @@ fn mapRange(a: Allocator, r: *json.Value, doc: *Doc, m: compiler.Mapped) !void {
 fn findZls(io: std.Io, gpa: Allocator, args: []const []const u8) ![]const u8 {
     var i: usize = 1;
     while (i + 1 < args.len) : (i += 1) if (std.mem.eql(u8, args[i], "--zls")) return gpa.dupe(u8, args[i + 1]);
-    if (@import("zenit_environment").getOwned(gpa, "YIX_ZLS")) |p| return p else |_| {}
+    if (@import("zenit_environment").getSystemOwned(gpa, "YIX_ZLS")) |p| return p else |_| {}
     if (std.process.executablePathAlloc(io, gpa)) |exe| {
         defer gpa.free(exe);
         const name = if (@import("builtin").os.tag == .windows) "zenit-zls.exe" else "zenit-zls";
@@ -1428,7 +1516,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = gpa_state.allocator();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const zls_path = try findZls(init.io, gpa, args);
-    if (@import("zenit_environment").getOwned(gpa, "YIX_LSP_DEBUG")) |v| {
+    if (@import("zenit_environment").getSystemOwned(gpa, "YIX_LSP_DEBUG")) |v| {
         gpa.free(v);
         debug = true;
     } else |_| {}
@@ -1597,6 +1685,33 @@ test "segment mapping prefers the smallest enclosing segment and falls back for 
     try std.testing.expectEqual(@as(?usize, 30), srcToGen(&segs, 200));
     try std.testing.expectEqual(@as(?usize, 200), genToSrc(&segs, 35));
     try std.testing.expectEqual(@as(usize, 120), genToSrcNearest(&segs, 25));
+}
+
+test "props lookup reads a struct and reports aliases to follow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const module =
+        \\const button_view = @import("_button.yix.zig");
+        \\pub const Button = button_view.Button;
+        \\pub const ButtonProps = button_view.ButtonProps;
+        \\pub const LocalProps = ButtonProps;
+        \\pub const IconProps = struct {
+        \\    /// Glyph side.
+        \\    icon_position: u8 = 0,
+        \\    label: []const u8 = "",
+        \\};
+    ;
+    const via_import = (try propsDecl(a, module, "ButtonProps")).alias;
+    try std.testing.expectEqualStrings("_button.yix.zig", via_import.import.?);
+    try std.testing.expectEqualStrings("ButtonProps", via_import.name);
+    const local = (try propsDecl(a, module, "LocalProps")).alias;
+    try std.testing.expect(local.import == null);
+    try std.testing.expectEqualStrings("ButtonProps", local.name);
+    const fields = (try propsDecl(a, module, "IconProps")).fields;
+    try std.testing.expectEqual(@as(usize, 2), fields.items.len);
+    try std.testing.expectEqualStrings("iconPosition", fields.items[0].object.get("label").?.string);
+    try std.testing.expect(try propsDecl(a, module, "MissingProps") == .missing);
 }
 
 // Twin files: position mapping and write-back

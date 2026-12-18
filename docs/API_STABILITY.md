@@ -52,6 +52,19 @@ VirtualList / ScrollArea / Grid / Form / GlassBox
 What is frozen: **the props struct + the mount entry signature + the existing fields of
 the returned struct**.
 
+Additive, default-preserving props: `Checkbox` `size: ?f32 = null` (box edge; the glyph
+scales 12:16) and `label_font_size: ?f32 = null`; `Progress` `sweep: ProgressSweep = .gloss`
+(`.flat` drops the indeterminate bar highlight) and `ProgressStatus.warning`. Control colors
+read the component role tokens listed in `src/tokens/roles.zig` (see
+DESIGN_SYSTEM_TOKENS.md 8.0).
+
+Not in the frozen list: `ControlShell` (the Yix layout + style base Button / Input /
+Select / DatePicker / Chip compose, exported as `ui.widgets.ControlShell` with
+`ControlVariant` / `ControlSize` / `IconFit`) is still settling its parameters. Pooled
+widgets' raw callback fields are plumbing, not app API: Table's `render_cell`
+(`CellRenderFn`, which now receives the cell's owning `*Scope`) and VirtualList's
+`mountScoped` / `mountWithContext` sit below `.cells(ctx, cell)` / `.rows(ctx, row)`.
+
 ## Unstable (explicitly exempted in v1)
 
 - `ui.hit` (hit-test queries): bound to internal index structures
@@ -62,7 +75,14 @@ the returned struct**.
 - The slot-customization surface of `ui.select_headless` (`render_trigger` / `render_item` ctx structs)
 - The `FrameStats` field set
 - DevTools presentation helpers, the recipe system (`ConditionalStyle` parsing details)
-- `ui.fx`, `GlassParams / GlassSurface` (Liquid Glass is still iterating)
+- `ui.fx`, `GlassParams / GlassSurface` (Liquid Glass is still iterating), including
+  `GlassParams.capture_source` (`GlassCaptureSource`: `.window_backdrop` default, or
+  `.current_surface` to blur what an offscreen layer has drawn so far)
+- App extension points: `World.structure_revision`,
+  `Node.ownedTreeStructureRevision` / `Node.invalidateTreeStructure` (window-local tree
+  topology serial next to the global `Node.treeStructureRevision`)
+- `ui.types` (raw `core/types.zig` definitions; prefer the top-level aliases such as
+  `Display / Overflow / TextOverflow / TextSpan / BoxStyle`)
 - `ui.control_flow` (exports beyond `Show/For/Match`)
 - Fields labeled "internal" in mount results (e.g. `InputResult.state`)
 - Harness developer entry points: `installHarnessClient` in `build.zig`, the installed
@@ -70,11 +90,23 @@ the returned struct**.
   per minor; production builds do not provide this capability)
 - Icon provider build entry points: the `icon-set` dependency option, `IconProvider`,
   `attachWithOptions`. Lucide is the public default; provider injection may evolve.
+- Exact numeric font weights (default off): `FontDescriptor.numeric_weight: ?u16 = null`,
+  `FontRegistry.setExactWeight(family, enabled)` / `exactWeight(family)`, `Font.variableWeight()`
+  (CoreText), and the C exports `coretext_find_font_exact_weight`,
+  `coretext_font_weight_range(family, *min, *max, *default) int` and
+  `coretext_font_weight_value(font) double` (-1 = non-variable). With the switch off, lookup
+  stays on the 9-tier path; when it is on, variable faces get the exact `wght` coordinate and
+  non-variable faces get the nearest tier.
 
 ## Internal
 
 - Everything in `ui.core` not re-exported at the top level (render_engine / lowering / layerize / hit_runtime …)
-- `src/render`, `src/gpu`, `src/platform`, `src/system_sdk` (below the `App` abstraction)
+- `src/render`, `src/gpu`, `src/platform`, `src/system_sdk` (below the `App` abstraction).
+  macOS application extension points living here are kept compatible but are not part of
+  the v1 frozen surface: `MacOSWindow.setTrafficLightsLayout(center_x, center_y, ?diameter)`
+  and the native event filter (`native/macos/zenit_native_event_filter.h`,
+  `MacOSWindow.addNativeEventFilter` / `removeNativeEventFilter`), which lets an app's own
+  AppKit panel take events before zenit routes them.
 - The `test_harness` Zig module and its queue/executor implementation (externally you
   only use the TypeScript facade above)
 
@@ -169,6 +201,10 @@ node.behavior.events.on_drop =
 // fn onDrop(self: *MyState, paths: []const u8) void
 // paths = newline-separated path list; iterate with std.mem.splitScalar(u8, paths, '\n')
 ```
+
+On macOS a file whose name contains a newline is delivered as one percent-encoded
+`file://` URL entry (decode it with your URL parser) instead of a plain path, so the
+newline-separated list can never be split into forged entries.
 
 ⚠ The `paths` slice is **valid only during the callback** (it points into the backend's
 per-frame buffer); you must dupe it yourself if you need to keep it. This is the same general

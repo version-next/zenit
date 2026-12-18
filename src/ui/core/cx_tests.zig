@@ -15,7 +15,7 @@ const Signal = core.Signal;
 const World = core.World;
 const actions_mod = @import("../actions.zig");
 const bindScopeToNode = core.bindScopeToNode;
-const boxStyled = core.boxStyled;
+const boxThemed = core.boxThemed;
 const builders = @import("builders.zig");
 const clearNodeScopes = core.clearNodeScopes;
 const core_node = @import("node.zig");
@@ -27,13 +27,253 @@ const image = core.image;
 const layout_engine = core.layout_engine;
 const text = core.text;
 const textFmt = core.textFmt;
-const textStyled = core.textStyled;
-const text_core_module = @import("text_core");
+const textThemed = core.textThemed;
+const text_primitives = @import("text_primitives");
 const text_layout = core.text_layout;
 const text_module = @import("text");
 const theme = core.theme;
 const transition = core.transition;
 const world = core.world;
+
+test "frame request consumption paints timer edits without a trailing frame" {
+    const t = std.testing;
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    cx.root = try core.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, .{});
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    const Edit = struct {
+        node: *Node,
+        calls: usize = 0,
+        fn run(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            self.node.setBackgroundRaw(Color.rgb(255, 0, 0));
+            self.node.markRenderDirty();
+        }
+    };
+    var edit: Edit = .{ .node = cx.root.? };
+    _ = try cx.setTimer(0, Edit.run, &edit);
+    try t.expect(cx.wantsFrame());
+    cx.advanceFrameClock();
+    cx.layout();
+    const items = cx.render();
+    try t.expectEqual(@as(usize, 1), edit.calls);
+    try t.expect(items.len == 1 and items[0] == .fill_rect);
+    try t.expect(Color.eql(Color.rgb(255, 0, 0), items[0].fill_rect.color));
+    try t.expect(Color.eql(Color.rgb(255, 0, 0), cx.root.?.getBackground()));
+    try t.expect(!cx.hasPendingSceneWork());
+    try t.expect(!cx.wantsFrame());
+}
+
+test "frame request consumption preserves hook continuation and newly due timers" {
+    const t = std.testing;
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    cx.root = try core.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, .{});
+    const Probe = struct {
+        cx: *Cx,
+        calls: usize = 0,
+        fn timer(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            if (self.calls == 1) _ = self.cx.setTimer(0, timer, self) catch unreachable;
+        }
+        fn hook(node: *Node) void {
+            node.markRenderDirty();
+        }
+    };
+    var probe: Probe = .{ .cx = cx };
+    _ = try cx.setTimer(0, Probe.timer, &probe);
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try t.expectEqual(@as(usize, 1), probe.calls);
+    try t.expect(cx.wantsFrame()); // The newly created timer still gets a turn.
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try t.expectEqual(@as(usize, 2), probe.calls);
+    try t.expect(!cx.wantsFrame());
+    // An explicit public timer pump, outside painting, still requests paint.
+    _ = try cx.setTimer(0, Probe.timer, &probe);
+    cx.fireDueTimers();
+    try t.expect(cx.needs_redraw);
+    cx.root.?.addBeforeRender(Probe.hook);
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try t.expect(cx.wantsFrame()); // Hooks retain the existing continuation API.
+}
+
+test "frame request consumption runs hooks for timer state without dirty nodes" {
+    const t = std.testing;
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    cx.root = try core.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, .{});
+    const Probe = struct {
+        var changed = false;
+        fn timer(_: ?*anyopaque) void {
+            changed = true;
+        }
+        fn hook(node: *Node) void {
+            if (changed) node.setBackgroundRaw(Color.rgb(255, 0, 0));
+        }
+    };
+    Probe.changed = false;
+    cx.root.?.addBeforeRender(Probe.hook);
+    cx.layout();
+    _ = cx.render();
+    _ = try cx.setTimer(0, Probe.timer, null);
+    // Deliberately frozen clock, no node dirty bits: consuming the timer's
+    // request must not let the cache bypass its hook on this very frame.
+    cx.layout();
+    const items = cx.render();
+    try t.expect(items.len == 1 and items[0] == .fill_rect);
+    try t.expect(Color.eql(Color.rgb(255, 0, 0), items[0].fill_rect.color));
+    try t.expect(Probe.changed);
+    try t.expect(Color.eql(Color.rgb(255, 0, 0), cx.root.?.getBackground()));
+}
+
+test "frame request consumption runs after-layout hooks on requests raised after an idle clock advance" {
+    const t = std.testing;
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    try cx.setTestFrameStep(100);
+    cx.root = try core.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, .{});
+    const Probe = struct {
+        calls: usize = 0,
+        dt_ms: f32 = -1,
+        fn run(raw: *anyopaque, _: u8, _: bool) core.AfterLayoutResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.dt_ms = core.render_engine.saveFrameClock().dt_ms;
+            return .done;
+        }
+    };
+    var probe: Probe = .{};
+    try cx.addAfterLayoutHook(&probe, Probe.run);
+    defer cx.removeAfterLayoutHook(&probe);
+    // Harness loop without layout(): the request comes after the clock found
+    // nothing to do, so the clock stays frozen and frame_count never moves.
+    for (0..6) |_| {
+        cx.advanceFrameClock();
+        cx.requestRedraw();
+        _ = cx.render();
+    }
+    const frozen = cx.frame_time_ms;
+    const before = probe.calls;
+    for (0..3) |i| {
+        cx.advanceFrameClock();
+        cx.requestRedraw();
+        _ = cx.render();
+        try t.expectEqual(before + i + 1, probe.calls);
+        try t.expectEqual(@as(f32, 0), probe.dt_ms); // No time passed: no stale dt.
+    }
+    try t.expectEqual(frozen, cx.frame_time_ms);
+    // An unrequested repaint of the same frame still coalesces.
+    _ = cx.render();
+    try t.expectEqual(before + 3, probe.calls);
+    try t.expect(!cx.wantsFrame());
+}
+
+test "frame request consumption matches the main hook and preserves sibling animations" {
+    const t = std.testing;
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    cx.root = try core.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, .{});
+    const Hooks = struct {
+        var current_calls: usize = 0;
+        var animation_calls: usize = 0;
+        var request_cx: ?*Cx = null;
+        fn current(node: *Node) void {
+            @import("redraw.zig").consumeCurrentFrame(node, @intFromPtr(&current));
+            current_calls += 1;
+            node.markRenderDirty();
+            if (request_cx) |owner| owner.requestRedraw();
+        }
+        fn animation(node: *Node) void {
+            animation_calls += 1;
+            node.setBackgroundRaw(Color.rgb(255, 0, 0));
+            node.markRenderDirty();
+        }
+    };
+    Hooks.current_calls = 0;
+    Hooks.animation_calls = 0;
+    Hooks.request_cx = null;
+    defer Hooks.request_cx = null;
+    cx.root.?.meta.per_frame.hooks.before_render.main = Hooks.current;
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try t.expectEqual(@as(usize, 1), Hooks.current_calls);
+    try t.expect(!cx.wantsFrame());
+    cx.root.?.addBeforeRender(Hooks.animation);
+    cx.requestRedraw();
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try t.expectEqual(@as(usize, 1), Hooks.animation_calls);
+    try t.expect(cx.wantsFrame());
+    cx.root.?.removeBeforeRender(Hooks.animation);
+    cx.root.?.meta.per_frame.hooks.before_render.main = Hooks.animation;
+    cx.requestRedraw();
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try t.expectEqual(@as(usize, 2), Hooks.animation_calls);
+    try t.expect(cx.wantsFrame()); // A replacement does not inherit the opt-out.
+    Hooks.request_cx = cx;
+    cx.root.?.meta.per_frame.hooks.before_render.main = Hooks.current;
+    cx.requestRedraw();
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try t.expectEqual(@as(usize, 3), Hooks.current_calls);
+    try t.expect(cx.wantsFrame()); // Explicit continuation still wins.
+}
+
+test "frame request consumption restores nested scopes and ignores wrappers and foreign nodes" {
+    const t = std.testing;
+    const tick = @import("render_engine/tick.zig");
+    const redraw = @import("redraw.zig");
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    cx.root = try core.box(cx, .{}, .{});
+    const child = try core.box(cx, .{}, .{});
+    try cx.root.?.appendChild(t.allocator, child);
+    const Hooks = struct {
+        var child_node: *Node = undefined;
+        var inner_continues: bool = true;
+        fn current(node: *Node) void {
+            redraw.consumeCurrentFrame(node, @intFromPtr(&current));
+            node.markRenderDirty();
+        }
+        fn wrapper(node: *Node) void {
+            node.setBackgroundRaw(Color.rgb(1, 2, 3));
+            current(node); // Direct call cannot consume wrapper's request.
+        }
+        fn nested(node: *Node) void {
+            inner_continues = tick.runBeforeRenderHook(child_node, current);
+            node.markRenderDirty();
+        }
+        fn foreign(node: *Node) void {
+            redraw.consumeCurrentFrame(child_node, @intFromPtr(&foreign));
+            node.markRenderDirty();
+        }
+    };
+    Hooks.child_node = child;
+    cx.layout();
+    try t.expect(!tick.runBeforeRenderHook(child, Hooks.current));
+    try t.expect(tick.runBeforeRenderHook(cx.root.?, Hooks.wrapper));
+    try t.expect(tick.runBeforeRenderHook(cx.root.?, Hooks.nested));
+    try t.expect(!Hooks.inner_continues);
+    try t.expect(tick.runBeforeRenderHook(cx.root.?, Hooks.foreign));
+    // Outside a managed call this is ignored, leaving the next hook's default intact.
+    redraw.consumeCurrentFrame(cx.root.?, @intFromPtr(&Hooks.wrapper));
+    try t.expect(tick.runBeforeRenderHook(cx.root.?, Hooks.wrapper));
+}
 
 test "loose interaction memo survives alternating windows and invalidates on mutation" {
     const t = std.testing;
@@ -208,7 +448,7 @@ test "host frame convergence consumes hover geometry changes and stays idle" {
     }.onHover, child);
     child.markHitSemanticsDirty();
     _ = try expectSceneConverges(cx);
-    cx.handleMouseMove(20, 16);
+    cx.handleMouseMoveEx(20, 16, .{});
     try std.testing.expect(cx.hovered_node == child);
     _ = try expectSceneConverges(cx);
     try std.testing.expectApproxEqAbs(@as(f32, 120), child.rectFromWorldOrFallback().w, 0.001);
@@ -921,7 +1161,7 @@ test "Cx 服务 Signal（theme / a11y 偏好）在任何 OOM 点都不半建、�
     }.run, .{});
 }
 
-test "boxStyled/textStyled: setTheme 重放具名样式函数（含 paint_state 背景路径）" {
+test "boxThemed/textThemed: setTheme 重放具名样式函数（含 paint_state 背景路径）" {
     const testing = std.testing;
 
     var cx = try Cx.init(testing.allocator, std.testing.io);
@@ -940,9 +1180,9 @@ test "boxStyled/textStyled: setTheme 重放具名样式函数（含 paint_state 
         }
     };
 
-    const root = try builders.boxStyled(cx, S.card, .{});
+    const root = try builders.boxThemed(cx, S.card, .{});
     cx.root = root;
-    const label_node = try builders.textStyled(cx, S.label, "hello");
+    const label_node = try builders.textThemed(cx, "hello", S.label);
     try root.appendChild(testing.allocator, label_node);
 
     // DevTools precise origin: named style field points original style fn;
@@ -954,7 +1194,7 @@ test "boxStyled/textStyled: setTheme 重放具名样式函数（含 paint_state 
     try testing.expect(root.styleOrigin(.gap) == null);
     try testing.expectEqual(@intFromPtr(&S.label), label_node.styleOrigin(.text_color).?.address);
 
-    root.setStyle(null, .translate_x, @as(f32, 7));
+    root.setStyleInline(testing.allocator, .{ .translate_x = 7 });
     const translate_origin = root.styleOrigin(.translate_x).?;
     try testing.expectEqual(world.StyleOriginKind.set_style, translate_origin.kind);
     try testing.expect(translate_origin.address != 0);
@@ -995,7 +1235,7 @@ test "invalidateSubtreeHookState 摘除 on_theme hook" {
         }
     };
 
-    const node = try builders.boxStyled(cx, S.card, .{});
+    const node = try builders.boxThemed(cx, S.card, .{});
     cx.root = node;
     try testing.expect(node.meta.per_frame.hooks.on_theme != null);
 
@@ -1254,7 +1494,7 @@ test "shapeVisualLine extracts CoreText grapheme and mixed-bidi caret geometry" 
     // A + one ZWJ grapheme + B yields exactly four logical boundaries; CoreText
     // may add secondary bidi carets, but must never expose interior scalar stops.
     for (emoji_line.value.caret_stops) |stop| {
-        try std.testing.expect(text_core_module.text_coordinates.isGraphemeBoundary(emoji, stop.position.byte.value));
+        try std.testing.expect(text_primitives.text_coordinates.isGraphemeBoundary(emoji, stop.position.byte.value));
     }
 
     const cached_a = try cx.text.visualLine(.{ .text = content, .font_family = "system", .font_size = 16 });
@@ -1275,13 +1515,13 @@ test "shapeVisualLine paragraph base direction follows UAX 9 outside isolates" {
     const ltr = "\u{2067}\u{05D0}\u{05D1}\u{2069}abc";
     var ltr_line = try cx.text.shapeVisualLine(.{ .text = ltr, .font_family = "system", .font_size = 16 });
     defer ltr_line.deinit();
-    try std.testing.expectEqual(text_core_module.text_coordinates.Direction.ltr, ltr_line.value.base_direction);
+    try std.testing.expectEqual(text_primitives.text_coordinates.Direction.ltr, ltr_line.value.base_direction);
 
     // Symmetric case: isolated Latin does not override the Hebrew paragraph.
     const rtl = "\u{2066}abc\u{2069}\u{05D0}\u{05D1}";
     var rtl_line = try cx.text.shapeVisualLine(.{ .text = rtl, .font_family = "system", .font_size = 16 });
     defer rtl_line.deinit();
-    try std.testing.expectEqual(text_core_module.text_coordinates.Direction.rtl, rtl_line.value.base_direction);
+    try std.testing.expectEqual(text_primitives.text_coordinates.Direction.rtl, rtl_line.value.base_direction);
 }
 
 // Contract lock: measureTextWidth must be same-origin as the GlyphRun pipeline
@@ -1401,7 +1641,7 @@ test "caret x 与选区宽度 = 真实 shaping 度量（emoji/CJK/组合/ZWJ）"
         // 1) Each caret stop x == that prefix true shaping width.
         for (line.caret_stops) |stop| {
             const byte = stop.position.byte.value;
-            try std.testing.expect(text_core_module.text_coordinates.isGraphemeBoundary(s, byte));
+            try std.testing.expect(text_primitives.text_coordinates.isGraphemeBoundary(s, byte));
             const prefix = cx.text.measureTextWidth(s[0..byte], font_size, 400, false);
             try std.testing.expectApproxEqAbs(prefix, stop.x.value, 0.05);
         }
@@ -1410,7 +1650,7 @@ test "caret x 与选区宽度 = 真实 shaping 度量（emoji/CJK/组合/ZWJ）"
         // that glyph advance.
         const glyph_start: usize = 1;
         const glyph_end: usize = s.len - 1;
-        var storage: [8]text_core_module.text_coordinates.SelectionRect = undefined;
+        var storage: [8]text_primitives.text_coordinates.SelectionRect = undefined;
         const rects = try line.selectionRects(
             .{ .value = glyph_start },
             .{ .value = glyph_end },
@@ -1455,12 +1695,12 @@ test "点击命中在宽字形上吸附到字形边界（emoji/CJK/ZWJ）" {
 
         // Click 75% right -> snap glyph right boundary.
         const right = line.xToPosition(.{ .value = x0 + (x1 - x0) * 0.75 });
-        try std.testing.expect(text_core_module.text_coordinates.isGraphemeBoundary(s, right.byte.value));
+        try std.testing.expect(text_primitives.text_coordinates.isGraphemeBoundary(s, right.byte.value));
         try std.testing.expectEqual(glyph_end, right.byte.value);
 
         // Click 25% left -> snap glyph left boundary.
         const left = line.xToPosition(.{ .value = x0 + (x1 - x0) * 0.25 });
-        try std.testing.expect(text_core_module.text_coordinates.isGraphemeBoundary(s, left.byte.value));
+        try std.testing.expect(text_primitives.text_coordinates.isGraphemeBoundary(s, left.byte.value));
         try std.testing.expectEqual(glyph_start, left.byte.value);
     }
 }
@@ -1832,6 +2072,179 @@ test "transition setters: writing the current value never starts a transition" {
     try std.testing.expect(n.frame_state.frame_local.runtime.transitions.?.any_active);
 }
 
+test "setOpacity lands a converging motion's last tiny step on the target" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const n = try builders.box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 10 } }, .{});
+    defer cx.freeNode(n);
+    n.setOpacity(0.9993);
+    n.setOpacity(1);
+    try std.testing.expectEqual(@as(f32, 1), n.getOpacity());
+    n.setOpacity(0.9556);
+    n.setOpacity(0.955);
+    try std.testing.expectEqual(@as(f32, 0.955), n.getOpacity());
+}
+
+test "setTheme and replaySubtreeTheme start theme transitions on this window's clock" {
+    // A publication outside this Cx's frame must not borrow the clock of whichever window rendered
+    // last: a later clock would start the transition in this window's future (it never progresses
+    // until a second publication restarts it), an earlier one would skip it.
+    const recipe_mod = @import("../recipe.zig");
+    const render_engine = @import("render_engine/mod.zig");
+    const saved = render_engine.saveFrameClock();
+    defer render_engine.restoreFrameClock(saved);
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    try cx.setTestFrameStep(16);
+    const n = try builders.box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 10 }, .background = Color.hex(0x336699) }, .{});
+    cx.root = n;
+    defer cx.root = null;
+    defer cx.freeNode(n);
+    try n.applyTransition(cx.allocator, &comptime recipe_mod.transition("background 150ms ease-out"));
+    n.meta.per_frame.hooks.on_theme = struct {
+        fn paint(node: *Node, t: *const core.ThemeTokens, _: Allocator) void {
+            node.setBackground(t.tokens.color.bg_primary);
+        }
+    }.paint;
+    const slot = n.frame_state.frame_local.runtime.transitions.?.find(.background).?;
+    for ([_]*const core.ThemeTokens{ &core.theme.light, &core.theme.dark }) |t| {
+        render_engine.current_frame_time_ms = cx.frame_time_ms + 10_000;
+        cx.setTheme(t);
+        try std.testing.expect(slot.active);
+        try std.testing.expectEqual(cx.frame_time_ms, slot.start_time_ms);
+        // The outer clock is restored for the caller.
+        try std.testing.expectEqual(cx.frame_time_ms + 10_000, render_engine.current_frame_time_ms);
+    }
+    slot.active = false;
+    n.setBackgroundRaw(Color.hex(0x336699));
+    render_engine.current_frame_time_ms = cx.frame_time_ms + 10_000;
+    cx.replaySubtreeTheme(n);
+    try std.testing.expect(slot.active);
+    try std.testing.expectEqual(cx.frame_time_ms, slot.start_time_ms);
+    try std.testing.expectEqual(cx.frame_time_ms + 10_000, render_engine.current_frame_time_ms);
+}
+
+test "a transition stamped by a later window clock still runs on this window's frames" {
+    // A style write outside this window's frame takes the process-wide clock of the window that
+    // rendered last. A later clock must not freeze the transition at its from-value.
+    const recipe_mod = @import("../recipe.zig");
+    const render_engine = @import("render_engine/mod.zig");
+    const saved = render_engine.saveFrameClock();
+    defer render_engine.restoreFrameClock(saved);
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    try cx.setTestFrameStep(100);
+    cx.setViewport(20, 20);
+    const n = try builders.box(cx, .{ .width = .{ .px = 10 }, .height = .{ .px = 10 }, .background = Color.hex(0x336699) }, .{});
+    cx.root = n;
+    defer cx.root = null;
+    defer cx.freeNode(n);
+    try n.applyTransition(cx.allocator, &comptime recipe_mod.transition("background 150ms ease-out"));
+    cx.layout();
+    _ = cx.render();
+    render_engine.current_frame_time_ms = cx.frame_time_ms + 10_000;
+    n.setBackground(Color.hex(0x112233));
+    const slot = n.frame_state.frame_local.runtime.transitions.?.find(.background).?;
+    try std.testing.expect(slot.active);
+    for (0..4) |_| {
+        cx.requestRedraw();
+        cx.advanceFrameClock();
+        cx.layout();
+        _ = cx.render();
+    }
+    try std.testing.expect(!slot.active);
+    try std.testing.expectEqual(Color.hex(0x112233), n.getBackground());
+}
+
+test "a handler after an event-time hit refresh starts its transition on the event clock" {
+    // The host renders nothing while the window is idle, so the frame clock stays at the last
+    // active frame. An event that finds scene work pending refreshes the hit scene with a tick
+    // at that frozen clock; its handler must still stamp transitions with the event's time, or
+    // the first frame after it (a whole idle stretch later) completes them at once.
+    const recipe_mod = @import("../recipe.zig");
+    const render_engine = @import("render_engine/mod.zig");
+    const saved = render_engine.saveFrameClock();
+    defer render_engine.restoreFrameClock(saved);
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(40, 40);
+    const n = try builders.box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.hex(0x336699) }, .{});
+    cx.root = n;
+    defer cx.root = null;
+    defer cx.freeNode(n);
+    try n.applyTransition(cx.allocator, &comptime recipe_mod.transition("background 150ms ease-out"));
+    const Press = struct {
+        fn onEvent(event: events_mod.Event, ctx: ?*anyopaque) events_mod.EventResult {
+            if (event == .mouse_down) @as(*Node, @ptrCast(@alignCast(ctx.?))).setBackground(Color.hex(0x112233));
+            return .ignored;
+        }
+    };
+    n.behavior.events.on_event = Press.onEvent;
+    n.behavior.events.event_context = n;
+    n.markInteractionDirty();
+    for (0..2) |_| {
+        cx.requestRedraw();
+        cx.advanceFrameClock();
+        cx.layout();
+        _ = cx.render();
+    }
+    cx.advanceFrameClock(); // idle: the clock freezes
+    // A second passes without a frame; then scene work (a timer's content update) is pending
+    // as the press arrives.
+    cx.clock_epoch.?.timestamp -= std.time.ns_per_s;
+    cx.last_frame_instant.?.timestamp -= std.time.ns_per_s;
+    n.markRenderDirty();
+    cx.handleMouseDown(10, 10, .{});
+    const slot = n.frame_state.frame_local.runtime.transitions.?.find(.background).?;
+    try std.testing.expect(slot.active);
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(slot.active);
+    try std.testing.expect(!Color.eql(Color.hex(0x112233), n.getBackground()));
+}
+
+test "an event-time hit refresh does not pull an event-stamped transition back to the frame clock" {
+    // A pointer move (the harness's automation cursor update after a click, a real pointer
+    // jitter after release) refreshes the hit scene at the frozen frame clock before the next
+    // frame. The click-time start lies ahead of that clock but is no other window's future: it
+    // must not be re-anchored to the stale frame time.
+    const recipe_mod = @import("../recipe.zig");
+    const render_engine = @import("render_engine/mod.zig");
+    const saved = render_engine.saveFrameClock();
+    defer render_engine.restoreFrameClock(saved);
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.setViewport(40, 40);
+    const n = try builders.box(cx, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 }, .background = Color.hex(0x336699) }, .{});
+    cx.root = n;
+    defer cx.root = null;
+    defer cx.freeNode(n);
+    try n.applyTransition(cx.allocator, &comptime recipe_mod.transition("background 150ms ease-out"));
+    for (0..2) |_| {
+        cx.requestRedraw();
+        cx.advanceFrameClock();
+        cx.layout();
+        _ = cx.render();
+    }
+    cx.advanceFrameClock(); // idle: the clock freezes
+    cx.clock_epoch.?.timestamp -= std.time.ns_per_s;
+    cx.last_frame_instant.?.timestamp -= std.time.ns_per_s;
+    // A host entry (the click) starts the transition at the event's time.
+    cx.bindEventClock();
+    n.setBackground(Color.hex(0x112233));
+    const slot = n.frame_state.frame_local.runtime.transitions.?.find(.background).?;
+    const start = slot.start_time_ms;
+    try std.testing.expect(start > cx.frame_time_ms + 500);
+    cx.handleMouseMoveEx(11, 10, .{});
+    try std.testing.expectEqual(start, slot.start_time_ms);
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try std.testing.expect(slot.active);
+    try std.testing.expect(!Color.eql(Color.hex(0x112233), n.getBackground()));
+}
+
 test "theme replay skips an independent root destroyed by an earlier hook" {
     const cx = try Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
@@ -1952,4 +2365,149 @@ test "a one-off frame-arena spike is released by the next render instead of pinn
     cx.layout();
     _ = cx.render();
     try t.expectEqual(steady, cx.frame_arena.queryCapacity());
+}
+
+test "structure revision: per-window World serial, global serial and manual invalidation" {
+    const a = try Cx.init(std.testing.allocator, std.testing.io);
+    defer a.deinit();
+    const b = try Cx.init(std.testing.allocator, std.testing.io);
+    defer b.deinit();
+    const root_a = try core.box(a, .{}, .{});
+    a.root = root_a;
+    const root_b = try core.box(b, .{}, .{});
+    b.root = root_b;
+    try std.testing.expect(root_a.world_ref == &a.world);
+    try std.testing.expect(root_b.world_ref == &b.world);
+
+    const global0 = Node.treeStructureRevision();
+    const a0 = root_a.ownedTreeStructureRevision();
+    const b0 = root_b.ownedTreeStructureRevision();
+    try std.testing.expectEqual(a.world.structure_revision, a0);
+
+    // Append / reorder / detach in window A leave window B's serial alone.
+    const c1 = try core.box(a, .{}, .{});
+    const c2 = try core.box(a, .{}, .{});
+    try root_a.appendChild(a.allocator, c1);
+    try root_a.appendChild(a.allocator, c2);
+    try root_a.replaceChildOrder(a.allocator, &.{ c2, c1 });
+    a.detachChild(root_a, c1);
+    a.destroyDetached(c1);
+    try std.testing.expect(root_a.ownedTreeStructureRevision() >= a0 + 4);
+    try std.testing.expectEqual(c2.ownedTreeStructureRevision(), root_a.ownedTreeStructureRevision());
+    try std.testing.expectEqual(b0, root_b.ownedTreeStructureRevision());
+    try std.testing.expect(Node.treeStructureRevision() >= global0 + 4);
+
+    // Window B's change does not move A.
+    const a1 = root_a.ownedTreeStructureRevision();
+    const d = try core.box(b, .{}, .{});
+    try root_b.appendChild(b.allocator, d);
+    try std.testing.expectEqual(a1, root_a.ownedTreeStructureRevision());
+    try std.testing.expect(root_b.ownedTreeStructureRevision() > b0);
+
+    // Manual invalidation moves only the owner window (and the global serial).
+    const b1 = root_b.ownedTreeStructureRevision();
+    const global1 = Node.treeStructureRevision();
+    c2.invalidateTreeStructure();
+    try std.testing.expectEqual(a1 + 1, root_a.ownedTreeStructureRevision());
+    try std.testing.expectEqual(b1, root_b.ownedTreeStructureRevision());
+    try std.testing.expectEqual(global1 + 1, Node.treeStructureRevision());
+}
+
+test "NodeScopeBinding: rebinding a bound node shadows the inner binding until the node is freed" {
+    const testing = std.testing;
+    const NodeScopeBinding = @import("cx_node_lifetime.zig").NodeScopeBinding;
+    var cx = try Cx.init(testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const outer_scope = try Scope.init(testing.allocator, null, cx.owner);
+    defer outer_scope.dispose();
+    const inner_scope = try outer_scope.childScope();
+
+    // A native component binds its own root; a component returning that root rebinds it.
+    const node = try Node.create(testing.allocator, cx.nextId(), .box, .{});
+    const inner = try NodeScopeBinding.create(inner_scope);
+    inner.attach(node);
+    const slot = node.meta.ownership.scope.node_slot.?;
+    const outer = try NodeScopeBinding.create(outer_scope);
+    outer.attach(node);
+    // The outer binding owns the node; the inner slot still reads the live node.
+    try testing.expectEqual(outer_scope, node.meta.ownership.scope.scope.?);
+    try testing.expectEqual(&outer.node, node.meta.ownership.scope.node_slot.?);
+    try testing.expectEqual(node, slot.*.?);
+    // Detach + reattach of the outer (a component rebuild) keeps the inner reading freed after
+    // the detach, as before shadowing.
+    outer.detach();
+    try testing.expect(slot.* == null);
+    try testing.expect(node.meta.ownership.scope.scope == null);
+    inner.attach(node);
+    outer.attach(node);
+    try testing.expectEqual(node, slot.*.?);
+    // Freeing the node clears its scopes first (freeNodeNow): every binding reads freed, the
+    // inner slot included. (freeNode would then dispose the bound scope, bindings and all.)
+    core.clearNodeScopes(node);
+    try testing.expect(slot.* == null);
+    try testing.expect(outer.node == null and outer.shadowed == null and inner.shadowed_by == null);
+    cx.freeNode(node);
+}
+
+test "NodeScopeBinding: a shadowed binding disposed first leaves the outer binding intact" {
+    const testing = std.testing;
+    const NodeScopeBinding = @import("cx_node_lifetime.zig").NodeScopeBinding;
+    var cx = try Cx.init(testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const outer_scope = try Scope.init(testing.allocator, null, cx.owner);
+    defer outer_scope.dispose();
+    const inner_scope = try outer_scope.childScope();
+    const node = try Node.create(testing.allocator, cx.nextId(), .box, .{});
+    defer cx.freeNode(node);
+    (try NodeScopeBinding.create(inner_scope)).attach(node);
+    const outer = try NodeScopeBinding.create(outer_scope);
+    outer.attach(node);
+    inner_scope.dispose();
+    try testing.expect(outer.shadowed == null);
+    try testing.expectEqual(outer_scope, node.meta.ownership.scope.scope.?);
+    try testing.expectEqual(&outer.node, node.meta.ownership.scope.node_slot.?);
+}
+
+test "external frame sources gate frames: idle sources never request one" {
+    const t = std.testing;
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    cx.root = try core.box(cx, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, .{});
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    const Source = struct {
+        pending: bool = false,
+        polls: usize = 0,
+        fn poll(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.polls += 1;
+            const p = self.pending;
+            self.pending = false; // latch: one frame per new frame of data
+            return p;
+        }
+    };
+    var src: Source = .{};
+    try cx.addFrameSource(.{ .ctx = &src, .poll = Source.poll });
+    // Registration asks for one frame (the layer's first render).
+    try t.expect(cx.wantsFrame());
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    // Idle: polled, but no frame.
+    try t.expect(!cx.wantsFrame());
+    try t.expect(src.polls >= 1);
+    // New data (device thread published): exactly one frame.
+    src.pending = true;
+    try t.expect(cx.wantsFrame());
+    cx.advanceFrameClock();
+    cx.layout();
+    _ = cx.render();
+    try t.expect(!cx.wantsFrame());
+    // Removed sources are no longer polled.
+    cx.removeFrameSource(&src);
+    const before = src.polls;
+    src.pending = true;
+    try t.expect(!cx.wantsFrame());
+    try t.expectEqual(before, src.polls);
 }

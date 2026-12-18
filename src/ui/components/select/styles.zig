@@ -1,4 +1,4 @@
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Color = core.Color;
 const SelectSize = @import("../control_shell/mod.zig").ControlSize;
 pub const Metrics = struct {
@@ -43,7 +43,7 @@ pub fn metrics(size: SelectSize) Metrics {
         }),
         // TODO(token): font_size.tag_xs = 10 (RYMhT 14px multi-select tag).
         .tag_font = switch (size) {
-            .xs => @import("../../ui.zig").arb.px(10),
+            .xs => @import("../component_ui.zig").arb.px(10),
             .sm => 11,
             .md => 12,
             .lg => 13,
@@ -93,6 +93,8 @@ pub fn palette(t: *const core.theme.ThemeTokens) Palette {
 pub const TriggerFrame = struct {
     size: @import("../control_shell/mod.zig").ControlSize,
     width: f32,
+    /// Fill the parent instead of the fixed `width` (`SelectProps.fill`).
+    fill: bool = false,
     multiple: bool,
     tag_height: f32,
 };
@@ -101,7 +103,8 @@ pub fn triggerFrame(f: TriggerFrame, t: *const core.ThemeTokens) core.BoxStyle {
     const cm = @import("../input/styles.zig").fieldMetrics(t, f.size);
     const pad_y = if (f.multiple) @min(cm.padding_y, (cm.derivedHeight() - f.tag_height) / 2) else cm.padding_y;
     return .{
-        .width = .{ .px = f.width },
+        .width = if (f.fill) .fill() else .{ .px = f.width },
+        .min_width = if (f.fill) 0 else -1,
         .height = .{ .fit = .{} },
         .padding = .{ .top = pad_y, .right = cm.padding_h, .bottom = pad_y, .left = if (f.multiple) cm.padding_h / 2 else cm.padding_leading_icon },
         .corner_radius = cm.radius,
@@ -110,7 +113,7 @@ pub fn triggerFrame(f: TriggerFrame, t: *const core.ThemeTokens) core.BoxStyle {
     };
 }
 
-const css = @import("../../css.zig").css;
+const css = @import("core").internal.css.css;
 pub const footerStyle = css(.{ .border_overlay = true, .width = .fill, .height = 28, .padding = .{ .x = .space200 }, .border_top_width = 1, .border_color = .border, .align_items = .center, .justify = .space_between });
 pub const footerText = css(.{ .font_size = .xs, .color = .fg_tertiary });
 pub const overflowText = css(.{ .font_size = .sm, .color = .fg_secondary });

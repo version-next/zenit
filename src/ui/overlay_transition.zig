@@ -60,6 +60,9 @@ pub const Transition = enum {
     /// opacity + scale 0.98 (origin at anchor side). 6px slide-to-anchor via
     /// Popover positioner (exclusive translate); see dropdownSlideOffset.
     dropdown,
+    /// Fade while sliding 4px toward the anchor. A bottom panel rises into
+    /// place. Enter 150ms, exit 100ms.
+    anchored_fade,
     /// Liquid Glass popover (macOS .popover; measured in native_menu_morph.swift):
     /// spring-scale from origin (arrow tip to anchor), opacity = min(scale, 1).
     /// Enter: spring(0.336, 0.783), peak 1.019. Exit: 1 - spring(0.378, 0.797),
@@ -73,6 +76,15 @@ pub const Transition = enum {
     slide_right,
     slide_left,
     slide_top,
+
+    /// Signed travel on enter. Positive moves away from the anchor.
+    pub fn anchorSlidePx(self: Transition) f32 {
+        return switch (self) {
+            .dropdown => 6,
+            .anchored_fade => -4,
+            else => 0,
+        };
+    }
 };
 
 pub const glass_popover_enter_ms: f32 = 460;
@@ -169,6 +181,10 @@ pub const TransitionController = struct {
                 .entering => 160,
                 .exiting => 120,
             },
+            .anchored_fade => switch (direction) {
+                .entering => 150,
+                .exiting => 100,
+            },
             .glass_popover => switch (direction) {
                 .entering => glass_popover_enter_ms,
                 .exiting => glass_popover_exit_ms,
@@ -194,7 +210,7 @@ pub const TransitionController = struct {
         return switch (transition) {
             .none => .linear,
             .fade, .fade_fast => .ease_out_quad,
-            .scale_fade, .dropdown => .ease_out_cubic,
+            .scale_fade, .dropdown, .anchored_fade => .ease_out_cubic,
             // Visual value from glassPopoverScale directly; no easing applied.
             .glass_popover, .menu_fade => .linear,
             // iOS sheet feel: high initial velocity, long-tail deceleration; smoother
@@ -207,7 +223,7 @@ pub const TransitionController = struct {
         return switch (transition) {
             .none => 0,
             .fade, .fade_fast => 24,
-            .scale_fade, .dropdown, .glass_popover, .menu_fade => 24,
+            .scale_fade, .dropdown, .anchored_fade, .glass_popover, .menu_fade => 24,
             .slide_bottom, .slide_right, .slide_left, .slide_top => 24,
         };
     }
@@ -246,6 +262,18 @@ pub const TransitionController = struct {
         ctrl.last_tick_time_ms = now_ms;
         ctrl.pending_first_tick = transition != .none;
         return ctrl;
+    }
+
+    /// Time (ms) the transition still has to play at nominal speed: what update() would need
+    /// before it reports completion, delay included. 0 when it completes on its next update
+    /// (no transition, reduced motion). Never NaN or negative.
+    pub fn remainingMs(self: *const TransitionController) f32 {
+        if (render_engine.current_reduced_motion or self.transition == .none) return 0;
+        const dur = durationMs(self.transition, self.direction);
+        if (!(dur > 0)) return 0;
+        const elapsed = if (std.math.isFinite(self.elapsed_ms)) std.math.clamp(self.elapsed_ms, 0.0, dur) else 0.0;
+        const delay = if (std.math.isFinite(self.delay_remaining_ms)) @max(self.delay_remaining_ms, 0.0) else 0.0;
+        return (dur - elapsed) + delay;
     }
 
     /// Advance animation (timestamp-driven). Returns true = complete.
@@ -319,7 +347,7 @@ pub const TransitionController = struct {
             .fade, .fade_fast => {
                 node.setOpacityRaw(opacity_t);
             },
-            .dropdown => {
+            .dropdown, .anchored_fade => {
                 // Host owns translate (Popover writes rest + current offset each frame);
                 // here applies delta = new - old (old inferred from node opacity), same
                 // frame.
@@ -477,6 +505,20 @@ pub const TransitionController = struct {
         return ctrl;
     }
 
+    /// This controller at its completed end: what `update` leaves once it reports completion
+    /// (an enter fully shown, an exit fully hidden). Host-fed state (the dropdown `slide`) is kept.
+    pub fn finished(self: TransitionController) TransitionController {
+        var ctrl = self;
+        ctrl.progress = switch (ctrl.direction) {
+            .entering => 1.0,
+            .exiting => 0.0,
+        };
+        ctrl.elapsed_ms = durationMs(ctrl.transition, ctrl.direction);
+        ctrl.delay_remaining_ms = 0;
+        ctrl.pending_first_tick = false;
+        return ctrl;
+    }
+
     pub fn isComplete(self: *const TransitionController) bool {
         if (self.transition == .none) return true;
         return switch (self.direction) {
@@ -518,14 +560,14 @@ pub const TransitionController = struct {
 pub fn transitionAffectsOpacity(transition: Transition) bool {
     return switch (transition) {
         .none => false,
-        .fade, .fade_fast, .scale_fade, .dropdown, .glass_popover, .menu_fade, .slide_bottom, .slide_right, .slide_left, .slide_top => true,
+        .fade, .fade_fast, .scale_fade, .dropdown, .anchored_fade, .glass_popover, .menu_fade, .slide_bottom, .slide_right, .slide_left, .slide_top => true,
     };
 }
 
 /// Whether transition affects transform (translate / scale).
 pub fn transitionAffectsTransform(transition: Transition) bool {
     return switch (transition) {
-        .scale_fade, .dropdown, .glass_popover, .slide_bottom, .slide_right, .slide_left, .slide_top => true,
+        .scale_fade, .dropdown, .anchored_fade, .glass_popover, .slide_bottom, .slide_right, .slide_left, .slide_top => true,
         .none, .fade, .fade_fast, .menu_fade => false,
     };
 }

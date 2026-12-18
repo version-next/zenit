@@ -447,7 +447,7 @@ static void zenitReleaseHeaderPixels(void *info,const void *data,size_t size) { 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^{
         @autoreleasepool {
             id<CAMetalDrawable> drawable=[layer nextDrawable];
-            if(getenv("ZENIT_DEBUG_HEADER")) fprintf(stderr,"[header] acquire %p %lux%lu\n",(__bridge void *)drawable,(unsigned long)drawable.texture.width,(unsigned long)drawable.texture.height);
+            if(zenitAutomationEnvironment("ZENIT_DEBUG_HEADER")) fprintf(stderr,"[header] acquire %p %lux%lu\n",(__bridge void *)drawable,(unsigned long)drawable.texture.width,(unsigned long)drawable.texture.height);
             [self.drawableLock lock];
             BOOL valid=generation==self.generation && serial==self.acquisitionSerial;
             if(valid) self.cachedDrawable=drawable;
@@ -559,7 +559,7 @@ static void zenitReleaseHeaderPixels(void *info,const void *data,size_t size) { 
     // second native drawable/copy/presentation on every body frame.
     if(!self.active) return;
     [self.drawableLock lock];id<CAMetalDrawable> drawable=self.cachedDrawable;self.cachedDrawable=nil;[self.drawableLock unlock];
-    if(getenv("ZENIT_DEBUG_HEADER")) fprintf(stderr,"[header] encode src=%lux%lu dst=%lux%lu visible=%g window=%ld frame=%s shown=%d level=%ld alpha=%g\n",(unsigned long)source.width,(unsigned long)source.height,(unsigned long)drawable.texture.width,(unsigned long)drawable.texture.height,self.header.visibleRect.size.height,(long)self.header.window.windowNumber,NSStringFromRect(self.header.window.frame).UTF8String,self.header.window.visible,(long)self.header.window.level,[self.owner.window standardWindowButton:NSWindowCloseButton].alphaValue);
+    if(zenitAutomationEnvironment("ZENIT_DEBUG_HEADER")) fprintf(stderr,"[header] encode src=%lux%lu dst=%lux%lu visible=%g window=%ld frame=%s shown=%d level=%ld alpha=%g\n",(unsigned long)source.width,(unsigned long)source.height,(unsigned long)drawable.texture.width,(unsigned long)drawable.texture.height,self.header.visibleRect.size.height,(long)self.header.window.windowNumber,NSStringFromRect(self.header.window.frame).UTF8String,self.header.window.visible,(long)self.header.window.level,[self.owner.window standardWindowButton:NSWindowCloseButton].alphaValue);
     if(!self.owner.chromeFullscreenTransition && drawable && drawable.texture.width==source.width && drawable.texture.height<=source.height) {
         if (!metal_command_buffer_copy_texture_region_render((__bridge void *)buffer, (__bridge void *)source,
             0,0,(unsigned int)source.width,(unsigned int)drawable.texture.height,(__bridge void *)drawable.texture,0,0,0)) {

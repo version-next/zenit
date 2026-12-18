@@ -33,6 +33,11 @@ struct Uniforms
     uint clip_pad;
     uvec4 clip_polygon_end_points[2];
     vec4 clip_polygon_points[16];
+    vec4 edge_fade_rect;
+    vec4 edge_fade_width;
+    vec4 edge_fade_clear;
+    vec4 edge_fade_strength;
+    vec4 edge_fade_uv_map;
 };
 
 float _498 = 0.0;

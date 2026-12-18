@@ -48,6 +48,25 @@ pub const SlotPresence = struct {
     }
 };
 
+/// Permissions a component explicitly grants on one named part exposed via `pub const public_parts`
+/// on its mount Result struct. Any part or property omitted here is rejected at compile time by
+/// `ui.view` `.parts`, preventing callers from clobbering component-owned handlers, accessibility
+/// bindings, focusability, or visibility.
+pub const PartAccess = struct {
+    test_id: bool = true,
+    style: bool = true,
+    window_region: bool = false,
+    a11y: bool = false,
+    visible: bool = false,
+    hit_test: bool = false,
+    focusable: bool = false,
+    on_click: bool = false,
+    on_hover: bool = false,
+    on_leave: bool = false,
+    on_focus: bool = false,
+    on_blur: bool = false,
+};
+
 pub const ViewParts = struct {
     /// Node attached to parent. null = component attached elsewhere (e.g., portal to overlay layer
     /// Modal), nothing placed in parent.
@@ -65,4 +84,10 @@ pub const ViewParts = struct {
     /// Trigger slot (Popover / Tooltip / Menu): children of `ui.view.with(...).trigger(.{ ... })`
     /// go here, follow caller scope.
     trigger: ?*Node = null,
+
+    pub const public_parts = .{
+        .root = PartAccess{ .test_id = true, .style = true },
+        .slot = PartAccess{ .test_id = true, .style = true },
+        .trigger = PartAccess{ .test_id = true, .style = true },
+    };
 };

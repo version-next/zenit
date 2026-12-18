@@ -2,18 +2,25 @@
 const options = @import("build_options");
 const native = @import("zenit_native_environment");
 
+pub const enabled = native.enabled;
+pub const getRaw = native.getRaw;
 pub const getNative = native.getNative;
 pub const has = native.has;
 pub const flag = native.flag;
 pub const getBorrowed = native.getBorrowed;
 pub const GetError = native.GetError;
 pub const getOwned = native.getOwned;
+pub const getSystemOwned = native.getSystemOwned;
 
 pub const lp3b_template = @hasDecl(options, "lp3b_template") and options.lp3b_template;
 pub const dev_preview = @hasDecl(options, "dev_preview") and options.dev_preview;
+/// Web DOM host build: enables the renderer host seam in release wasm graphs.
+pub const web_host = @import("builtin").cpu.arch.isWasm();
 pub const lp2_gate = @hasDecl(options, "lp2_gate") and options.lp2_gate;
 pub const lp4_gate = @hasDecl(options, "lp4_gate") and options.lp4_gate;
 pub const lp3_gate = @hasDecl(options, "lp3_gate") and options.lp3_gate;
+/// Test knob `-Dtext-inline-lines`: inline line capacity of a TextLayout (0 = default 1024).
+pub const text_inline_lines: usize = if (@hasDecl(options, "text_inline_lines")) options.text_inline_lines else 0;
 
 /// Parsers are absent from production release graphs. Repository fixture
 /// adapters are exposed only to their explicit LP2/LP3 test graphs.

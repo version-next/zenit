@@ -98,11 +98,11 @@ pub const RETAINED_IDLE_FRAMES: u64 = 60;
 /// `retained_hashes: [64]` + `damage_ranges: [64]`:
 ///   - seq >= 64 opacity layer can't get content_version (`break :blk 0`),
 ///     0 fingerprint is rejected by `acquireRetained` -> not a retained entry at all;
-///   - `storeRetainedDamageItems` sole call (opacity_layer.zig:609) first checks
+///   - `endOpacityLayer` checks
 ///     `retained_seq < damage_ranges.len` (64); out of bounds stores null (invalid).
 /// So **same-frame** max is 64 baselines. Cross-frame residue is released with entry slots
 /// (sweepRetained/dropRetained/evict/deinit all free), so it won't accumulate.
-/// 64 slots = 64 x (128x24 + 8) ~= 197 KB, saves 2/3 vs. inlining into 128 PoolEntry,
+/// 64 slots use about 198 KB, which saves 2/3 vs. inlining into 128 PoolEntry,
 /// and scales with damage need, not pool capacity.
 ///
 /// Capacity exhausted (theoretically unreachable) -> **safe degradation**: no baseline = next
@@ -152,6 +152,10 @@ pub const OffscreenTexturePool = struct {
     /// Render-thread confined. Maintenance may never run while commands can
     /// still acquire/write pooled textures.
     encoder_active: bool = false,
+    /// True while at least one entry is pinned by deferred bank passes
+    /// (`backdrop_blur.bank_draws`) that have not yet been encoded into the
+    /// GPU command buffer.
+    has_evict_pins: bool = false,
 
     entries: [MAX_POOL]?PoolEntry = @splat(null),
     transients: [MAX_TRANSIENT]?TransientEntry = @splat(null),
@@ -173,6 +177,12 @@ pub const OffscreenTexturePool = struct {
     /// latter.
     damage_slots: [MAX_DAMAGE_SLOTS]DamageSlot = undefined,
     damage_slot_used: [MAX_DAMAGE_SLOTS]bool = @as([MAX_DAMAGE_SLOTS]bool, @splat(false)),
+    /// Per entry slot (bypath, like damage_slots: only retained entries use it): the layer rect
+    /// (x, y, w, h, layer-local) a retained entry's texture was last claimed for
+    /// (noteRetainedGeometry); NaN until then and after every new claim of the slot.
+    /// opacity_layer.holdRetainedGeometry keeps a layer on it across arithmetic noise, so the
+    /// raster key does not change with it.
+    retained_geometry: [MAX_POOL][4]f32 = @splat(@splat(std.math.nan(f32))),
 
     /// Pull-only developer accounting. Logical texel bytes are not Metal
     /// allocatedSize or resident graphics pages; callers must keep them separate.
@@ -275,6 +285,11 @@ pub const OffscreenTexturePool = struct {
         /// yet
         /// most slots are normal entries that never write a baseline. Bypath keeps PoolEntry ~72 B.
         damage_slot: u8 = NO_DAMAGE_SLOT,
+        /// Deferred bank passes (`backdrop_blur.bank_draws`) hold a raw binding
+        /// to this texture and have not yet encoded it into the command buffer.
+        /// Same-size reuse is still safe (dependency levels serialize it), but
+        /// destroying the underlying GPU texture would leave a dangling binding.
+        evict_pinned: bool = false,
     };
 
     /// Sentinel for `PoolEntry.damage_slot`.
@@ -284,6 +299,7 @@ pub const OffscreenTexturePool = struct {
     const DamageSlot = struct {
         items: [MAX_DAMAGE_ITEMS]DamageItem = undefined,
         count: u16 = 0,
+        raster_key: u64 = 0,
     };
 
     /// Return damage slot entry occupied (idempotent). **Must** call when retained entry
@@ -323,6 +339,7 @@ pub const OffscreenTexturePool = struct {
         reusable_after_frame: u64 = 0,
         last_used_frame: u64 = 0,
         last_used_ns: u64 = 0,
+        evict_pinned: bool = false,
     };
 
     fn bumpGeneration(generation: *u32) void {
@@ -367,6 +384,8 @@ pub const OffscreenTexturePool = struct {
     /// Match both size and pixel format: float intermediates must never reuse
     /// an sRGB render target, even when their dimensions are identical.
     pub fn acquireWithFormat(self: *OffscreenTexturePool, device: *gpu.Backend.Device, width: u32, height: u32, frame_index: u64, format: gpu.TextureFormat) ?TextureLease {
+        const max_dim = device.limits.max_texture_dimension_2d;
+        if (width == 0 or height == 0 or (max_dim > 0 and (width > max_dim or height > max_dim))) return null;
         for (&self.entries, 0..) |*entry, slot| {
             if (entry.*) |*e| {
                 // Retained entry exclusive to one layer, size-based reuse never touches it.
@@ -479,7 +498,7 @@ pub const OffscreenTexturePool = struct {
         var best_key: u128 = std.math.maxInt(u128);
         for (&self.transients, 0..) |*entry, slot| {
             const e = if (entry.*) |*value| value else return slot;
-            if (e.in_use) continue;
+            if (e.in_use or e.evict_pinned) continue;
             const guarded: u128 = @intFromBool(e.reusable_after_frame > frame_index);
             const key = (guarded << 64) | e.last_used_frame;
             if (key < best_key) {
@@ -540,6 +559,7 @@ pub const OffscreenTexturePool = struct {
         for (&self.entries, 0..) |*entry, i| {
             if (entry.*) |*e| {
                 if (e.retained_id != NO_RETAINED_OWNER) continue;
+                if (e.evict_pinned) continue;
                 if (!e.in_use and e.reusable_after_frame <= frame_index and e.last_used_frame < best_frame) {
                     best = i;
                     best_frame = e.last_used_frame;
@@ -560,6 +580,7 @@ pub const OffscreenTexturePool = struct {
             for (&self.entries, 0..) |*entry, i| {
                 if (entry.*) |*e| {
                     if (e.retained_id == NO_RETAINED_OWNER) continue;
+                    if (e.evict_pinned) continue;
                     if (e.last_used_frame >= frame_index) continue; // Using this frame
                     if (e.reusable_after_frame > frame_index) continue; // Still in in-flight guard period
                     if (e.last_used_frame < best_frame) {
@@ -640,10 +661,47 @@ pub const OffscreenTexturePool = struct {
         }
     }
 
+    /// Pin any pooled or transient texture matching `binding` against eviction
+    /// until `unpinAllDeferredEncode()` runs after deferred passes are encoded.
+    pub fn pinTextureForDeferredEncode(self: *OffscreenTexturePool, binding_to_pin: gpu.Backend.TextureBinding) void {
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.*) |*e| {
+                if (e.texture.binding().eql(binding_to_pin)) {
+                    e.evict_pinned = true;
+                    self.has_evict_pins = true;
+                    return;
+                }
+            }
+        }
+        for (&self.transients) |*entry| {
+            if (entry.*) |*e| {
+                if (e.texture.binding().eql(binding_to_pin)) {
+                    e.evict_pinned = true;
+                    self.has_evict_pins = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Release all deferred-encode eviction pins after the passes referencing
+    /// them have been encoded into the GPU command buffer.
+    pub fn unpinAllDeferredEncode(self: *OffscreenTexturePool) void {
+        if (!self.has_evict_pins) return;
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.*) |*e| e.evict_pinned = false;
+        }
+        for (&self.transients) |*entry| {
+            if (entry.*) |*e| e.evict_pinned = false;
+        }
+        self.has_evict_pins = false;
+    }
+
     /// Reset all in_use flags at frame start. Retained entries **don't** participate,
     /// cross-frame held, in_use perpetually true means 'exclusive to layer'. Clear means gave
     /// back pool texture still in use. Their recycle via `sweepRetained` (idle frames after).
     pub fn resetFrame(self: *OffscreenTexturePool) void {
+        self.unpinAllDeferredEncode();
         for (&self.entries) |*entry| {
             if (entry.*) |*e| {
                 if (e.retained_id != NO_RETAINED_OWNER) continue;
@@ -747,6 +805,7 @@ pub const OffscreenTexturePool = struct {
                         self.adoptAsRetained(new_slot, retained_id, glass, content_version, frame_index);
                         return .{ .lease = self.pooledLease(new_slot), .content_matches = false };
                     }
+                    if (e.evict_pinned) return null;
                     const fresh = createTexture(device, width, height) orelse return null;
                     e.texture.destroy();
                     e.texture = fresh;
@@ -820,6 +879,7 @@ pub const OffscreenTexturePool = struct {
                 return null;
             };
         };
+        self.retained_geometry[slot] = @splat(std.math.nan(f32));
         self.entries[slot] = .{
             .texture = new_texture,
             .width = width,
@@ -869,6 +929,7 @@ pub const OffscreenTexturePool = struct {
         e.retained_glass = glass;
         e.retained_content_version = content_version;
         e.retained_primed = false;
+        self.retained_geometry[slot] = @splat(std.math.nan(f32));
         e.in_use = true;
         e.last_used_frame = frame_index;
         e.last_used_ns = self.clock_ns;
@@ -904,14 +965,39 @@ pub const OffscreenTexturePool = struct {
         return true;
     }
 
-    /// Damage-rect: fetch retained entry prior frame per-item baseline (invalid returns
-    /// null).
-    pub fn retainedDamageItems(self: *OffscreenTexturePool, retained_id: u32) ?[]const DamageItem {
+    /// Fetch the prior per-item damage baseline for the same raster grid.
+    /// The layer rect a retained layer's texture was last claimed for (null: no entry, or none
+    /// noted yet). Layer ids only; a glass owner id names another space.
+    pub fn retainedGeometry(self: *const OffscreenTexturePool, retained_id: u32) ?[4]f32 {
+        if (retained_id == NO_RETAINED_OWNER) return null;
+        for (&self.entries, 0..) |*entry, slot| {
+            const e = &(entry.* orelse continue);
+            if (e.retained_id != retained_id or e.retained_glass) continue;
+            const g = self.retained_geometry[slot];
+            return if (std.math.isNan(g[0])) null else g;
+        }
+        return null;
+    }
+
+    /// Record the layer rect a retained layer's texture is claimed for this frame.
+    pub fn noteRetainedGeometry(self: *OffscreenTexturePool, retained_id: u32, geometry: [4]f32) void {
+        if (retained_id == NO_RETAINED_OWNER) return;
+        for (&self.entries, 0..) |*entry, slot| {
+            if (entry.*) |*e| {
+                if (e.retained_id != retained_id or e.retained_glass) continue;
+                self.retained_geometry[slot] = geometry;
+                return;
+            }
+        }
+    }
+
+    pub fn retainedDamageItems(self: *OffscreenTexturePool, retained_id: u32, raster_key: u64) ?[]const DamageItem {
         for (&self.entries) |*entry| {
             if (entry.*) |*e| {
                 if (e.retained_id != retained_id or e.retained_glass) continue;
                 if (e.damage_slot == NO_DAMAGE_SLOT or e.damage_slot >= MAX_DAMAGE_SLOTS) continue;
                 const slot = &self.damage_slots[e.damage_slot];
+                if (slot.raster_key != raster_key) return null;
                 return slot.items[0..slot.count];
             }
         }
@@ -920,7 +1006,7 @@ pub const OffscreenTexturePool = struct {
 
     /// Damage-rect: after content pass encodes, write this frame per-item baseline. Items
     /// exceed limit -> invalid (better next full-repaint, never truncate diff).
-    pub fn storeRetainedDamageItems(self: *OffscreenTexturePool, retained_id: u32, items: ?[]const DamageItem) void {
+    pub fn storeRetainedDamageItems(self: *OffscreenTexturePool, retained_id: u32, items: ?[]const DamageItem, raster_key: u64) void {
         for (&self.entries) |*entry| {
             if (entry.*) |*e| {
                 if (e.retained_id != retained_id or e.retained_glass) continue;
@@ -930,6 +1016,7 @@ pub const OffscreenTexturePool = struct {
                         if (self.acquireDamageSlot(e)) |slot| {
                             @memcpy(slot.items[0..list.len], list);
                             slot.count = @intCast(list.len);
+                            slot.raster_key = raster_key;
                             return;
                         }
                     }
@@ -1143,7 +1230,10 @@ test "releaseForReuseInFrame makes texture immediately reacquirable in same fram
     try std.testing.expect(pool.releaseForReuseInFrame(lease));
     try std.testing.expect(!pool.entries[0].?.in_use);
     try std.testing.expectEqual(@as(u64, 0), pool.entries[0].?.reusable_after_frame);
-    const got = pool.acquire(undefined, 64, 64, 10) orelse return error.TestUnexpectedResult;
+    // The seeded hit reads device limits without allocating a texture.
+    var device: gpu.Backend.Device = undefined;
+    device.limits = .{};
+    const got = pool.acquire(&device, 64, 64, 10) orelse return error.TestUnexpectedResult;
     try std.testing.expect(got.eql(lease));
     try std.testing.expect(pool.entries[0].?.in_use);
 }
@@ -1191,8 +1281,45 @@ test "acquireWithFormat keeps pooled and transient formats separate and reuses m
     try std.testing.expectEqual(created, device.texture_count);
 }
 
+test "deferred-encode pin prevents evicting released textures until unpinned" {
+    // SKIP-REASON: Null supplies deterministic allocation without a live GPU.
+    if (comptime gpu.backend_kind != .null_backend) return error.SkipZigTest;
+    var device = gpu.Backend.Device{};
+    var pool = OffscreenTexturePool{};
+    defer pool.deinit();
+
+    // Fill the pool, pinning the only released entry (simulating a texture
+    // released via releaseForReuseInFrame while still referenced by bank_draws).
+    const victim = pool.acquire(&device, 16, 16, 10) orelse return error.TestUnexpectedResult;
+    const victim_binding = pool.binding(victim) orelse return error.TestUnexpectedResult;
+    pool.pinTextureForDeferredEncode(victim_binding);
+    try std.testing.expect(pool.releaseForReuseInFrame(victim));
+
+    while (pool.count < OffscreenTexturePool.MAX_POOL) {
+        _ = pool.acquire(&device, 4, 4, 10) orelse return error.TestUnexpectedResult;
+    }
+
+    // Requesting a different size must overflow into transients rather than
+    // destroying the pinned pooled texture.
+    const other = pool.acquireWithFormat(&device, 32, 32, 10, .rgba16_float) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(TextureLease.Kind.transient, other.kind);
+    try std.testing.expect(pool.resolveTexture(victim) != null);
+
+    // Same-size reuse of the pinned texture remains allowed (the underlying
+    // GPU texture stays alive).
+    const reused = pool.acquire(&device, 16, 16, 10) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(reused.eql(victim));
+    try std.testing.expect(pool.releaseForReuseInFrame(reused));
+
+    // Once deferred passes are encoded and unpinned, normal LRU eviction resumes.
+    pool.unpinAllDeferredEncode();
+    const evicted_into = pool.acquireWithFormat(&device, 64, 64, 10, .rgba16_float) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(TextureLease.Kind.pooled, evicted_into.kind);
+    try std.testing.expect(pool.resolveTexture(victim) == null);
+}
+
 test "acquireWithFormat recovers a failed allocation after eviction without reviving a stale lease" {
-    // SKIP-REASON: Null can deterministically reject an invalid descriptor.
+    // SKIP-REASON: The failure injection depends on Null's texture limit check.
     if (comptime gpu.backend_kind != .null_backend) return error.SkipZigTest;
     var device = gpu.Backend.Device{};
     var pool = OffscreenTexturePool{};
@@ -1202,7 +1329,14 @@ test "acquireWithFormat recovers a failed allocation after eviction without revi
         _ = pool.acquire(&device, 4, 4, 10) orelse return error.TestUnexpectedResult;
     }
     try std.testing.expect(pool.releaseForReuseInFrame(old));
-    try std.testing.expect(pool.acquireWithFormat(&device, 0, 8, 10, .rgba16_float) == null);
+
+    // The pool treats a zero limit as unspecified and reaches eviction, while
+    // Null rejects the positive dimensions when it tries to create the texture.
+    const original_limit = device.limits.max_texture_dimension_2d;
+    device.limits.max_texture_dimension_2d = 0;
+    const failed = pool.acquireWithFormat(&device, 8, 8, 10, .rgba16_float);
+    device.limits.max_texture_dimension_2d = original_limit;
+    try std.testing.expect(failed == null);
     try std.testing.expect(pool.resolveTexture(old) == null);
     try std.testing.expect(pool.entries[old.slot] == null);
     try std.testing.expectEqual(@as(usize, OffscreenTexturePool.MAX_POOL), pool.count);
@@ -1430,8 +1564,8 @@ test "retained: a glass owner and a layer with the same id keep separate texture
     pool.dropRetained(42, 6);
     try std.testing.expectEqual(NO_RETAINED_OWNER, pool.entries[0].?.retained_id);
     try std.testing.expectEqual(@as(u32, 42), pool.entries[1].?.retained_id);
-    pool.storeRetainedDamageItems(42, null);
-    try std.testing.expectEqual(@as(?[]const DamageItem, null), pool.retainedDamageItems(42));
+    pool.storeRetainedDamageItems(42, null, 1);
+    try std.testing.expectEqual(@as(?[]const DamageItem, null), pool.retainedDamageItems(42, 1));
 }
 
 test "retained: an in-frame release never hands out a retained texture early" {
@@ -1495,8 +1629,8 @@ test "damage-rect: 基线存取 + 尺寸变化作废 + was_primed 语义" {
         .{ .digest = 111, .bounds = .{ 0, 0, 10, 10 } },
         .{ .digest = 222, .bounds = .{ 10, 10, 20, 20 } },
     };
-    pool.storeRetainedDamageItems(42, items[0..]);
-    const got_items = pool.retainedDamageItems(42) orelse return error.TestUnexpectedResult;
+    pool.storeRetainedDamageItems(42, items[0..], 1);
+    const got_items = pool.retainedDamageItems(42, 1) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 2), got_items.len);
     try std.testing.expectEqual(@as(u64, 222), got_items[1].digest);
 
@@ -1505,13 +1639,14 @@ test "damage-rect: 基线存取 + 尺寸变化作废 + was_primed 语义" {
         return error.TestUnexpectedResult;
     try std.testing.expect(!got.content_matches);
     try std.testing.expect(got.was_primed);
+    try std.testing.expect(pool.retainedDamageItems(42, 2) == null);
 
     // Explicit invalidation.
-    pool.storeRetainedDamageItems(42, null);
-    try std.testing.expect(pool.retainedDamageItems(42) == null);
+    pool.storeRetainedDamageItems(42, null, 1);
+    try std.testing.expect(pool.retainedDamageItems(42, 1) == null);
 
     // Re-store, size-change path must invalidate baseline.
-    pool.storeRetainedDamageItems(42, items[0..]);
+    pool.storeRetainedDamageItems(42, items[0..], 1);
     pool.entries[0].?.reusable_after_frame = 0;
     // Can't call real createTexture (needs device), assert field semantics directly:
     try std.testing.expect(pool.entries[0].?.damage_slot != OffscreenTexturePool.NO_DAMAGE_SLOT);
@@ -1527,7 +1662,7 @@ test "damage-rect: 旁路槽位随条目回收，绝不串味" {
     seedRetained(&pool, 0, 42, 7, 128, 128);
     const items = [_]DamageItem{.{ .digest = 111, .bounds = .{ 0, 0, 10, 10 } }};
 
-    pool.storeRetainedDamageItems(42, items[0..]);
+    pool.storeRetainedDamageItems(42, items[0..], 1);
     const slot = pool.entries[0].?.damage_slot;
     try std.testing.expect(slot != OffscreenTexturePool.NO_DAMAGE_SLOT);
     try std.testing.expect(pool.damage_slot_used[slot]);
@@ -1537,16 +1672,16 @@ test "damage-rect: 旁路槽位随条目回收，绝不串味" {
     pool.sweepRetained(100 + RETAINED_IDLE_FRAMES);
     try std.testing.expectEqual(OffscreenTexturePool.NO_DAMAGE_SLOT, pool.entries[0].?.damage_slot);
     try std.testing.expect(!pool.damage_slot_used[slot]);
-    try std.testing.expect(pool.retainedDamageItems(42) == null);
+    try std.testing.expect(pool.retainedDamageItems(42, 1) == null);
 
     // Same entry claimed by **another** id afterward must never read previous owner's baseline
     // (cross-contamination = missing damage regions).
     pool.entries[0].?.retained_id = 43;
-    try std.testing.expect(pool.retainedDamageItems(43) == null);
+    try std.testing.expect(pool.retainedDamageItems(43, 1) == null);
 
     // dropRetained also returns slot.
     pool.entries[0].?.retained_id = 44;
-    pool.storeRetainedDamageItems(44, items[0..]);
+    pool.storeRetainedDamageItems(44, items[0..], 1);
     try std.testing.expect(pool.entries[0].?.damage_slot != OffscreenTexturePool.NO_DAMAGE_SLOT);
     pool.dropRetained(44, 200);
     try std.testing.expectEqual(OffscreenTexturePool.NO_DAMAGE_SLOT, pool.entries[0].?.damage_slot);
@@ -1570,21 +1705,21 @@ test "damage-rect: 槽位耗尽是安全降级（不截断、不复用别人的�
     // Fill all slots (ids start at 1, skip NO_RETAINED_OWNER).
     for (0..fill_n) |i| {
         seedRetained(&pool, i, @intCast(i + 1), 7, 64, 64);
-        pool.storeRetainedDamageItems(@intCast(i + 1), items[0..]);
+        pool.storeRetainedDamageItems(@intCast(i + 1), items[0..], 1);
         try std.testing.expect(pool.entries[i].?.damage_slot != OffscreenTexturePool.NO_DAMAGE_SLOT);
     }
     // Entry N+1: no slot available -> don't store baseline (whole layer redraws next frame), don't
     // steal others'.
     seedRetained(&pool, fill_n, 9999, 7, 64, 64);
-    pool.storeRetainedDamageItems(9999, items[0..]);
+    pool.storeRetainedDamageItems(9999, items[0..], 1);
     try std.testing.expectEqual(
         OffscreenTexturePool.NO_DAMAGE_SLOT,
         pool.entries[fill_n].?.damage_slot,
     );
-    try std.testing.expect(pool.retainedDamageItems(9999) == null);
+    try std.testing.expect(pool.retainedDamageItems(9999, 1) == null);
     // All existing baselines untouched.
     for (0..fill_n) |i| {
-        try std.testing.expect(pool.retainedDamageItems(@intCast(i + 1)) != null);
+        try std.testing.expect(pool.retainedDamageItems(@intCast(i + 1), 1) != null);
     }
 }
 
@@ -1592,14 +1727,14 @@ test "damage-rect: 超上限的 items 置 invalid 且释放已占槽" {
     var pool = OffscreenTexturePool{};
     seedRetained(&pool, 0, 42, 7, 128, 128);
     const ok = [_]DamageItem{.{ .digest = 1, .bounds = .{ 0, 0, 1, 1 } }};
-    pool.storeRetainedDamageItems(42, ok[0..]);
-    try std.testing.expect(pool.retainedDamageItems(42) != null);
+    pool.storeRetainedDamageItems(42, ok[0..], 1);
+    try std.testing.expect(pool.retainedDamageItems(42, 1) != null);
 
     // Over MAX_DAMAGE_ITEMS: prefer whole-layer redraw, never truncate diff.
     var big: [MAX_DAMAGE_ITEMS + 1]DamageItem = undefined;
     for (&big) |*it| it.* = .{ .digest = 2, .bounds = .{ 0, 0, 1, 1 } };
-    pool.storeRetainedDamageItems(42, big[0..]);
-    try std.testing.expect(pool.retainedDamageItems(42) == null);
+    pool.storeRetainedDamageItems(42, big[0..], 1);
+    try std.testing.expect(pool.retainedDamageItems(42, 1) == null);
     try std.testing.expectEqual(OffscreenTexturePool.NO_DAMAGE_SLOT, pool.entries[0].?.damage_slot);
 }
 
@@ -1686,16 +1821,16 @@ test "wallclock maintenance waits for a fence and invalidates retained damage wi
     pool.setClock(10 * std.time.ns_per_s);
     const retained = pool.acquireRetained(&device, 9, 44, 64, 64, 1).?;
     try std.testing.expect(pool.markRetainedPrimed(retained.lease));
-    pool.storeRetainedDamageItems(9, &.{});
+    pool.storeRetainedDamageItems(9, &.{}, 1);
     const count = device.texture_count;
     const next = pool.nextMaintenanceDelayNs(10 * std.time.ns_per_s).?;
     try std.testing.expectEqual(OffscreenTexturePool.RETAINED_IDLE_NS, next);
     pool.maintain(14 * std.time.ns_per_s, false);
     try std.testing.expect(pool.resolveTexture(retained.lease) != null);
-    try std.testing.expect(pool.retainedDamageItems(9) != null);
+    try std.testing.expect(pool.retainedDamageItems(9, 1) != null);
     pool.maintain(14 * std.time.ns_per_s, true);
     try std.testing.expect(pool.resolveTexture(retained.lease) == null);
-    try std.testing.expect(pool.retainedDamageItems(9) == null);
+    try std.testing.expect(pool.retainedDamageItems(9, 1) == null);
     const fresh = pool.acquireRetained(&device, 9, 44, 64, 64, 1).?;
     try std.testing.expect(!fresh.content_matches and !fresh.was_primed);
     try std.testing.expect(!fresh.lease.eql(retained.lease));

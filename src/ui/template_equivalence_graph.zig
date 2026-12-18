@@ -1,7 +1,7 @@
 //! Test-only ownership and subscription projection. Raw graph slot/generation
 //! allocation is mapped to scope preorder + kind/order within its owning scope.
 const std = @import("std");
-const ui = @import("ui.zig");
+const ui = @import("ui");
 const Graph = @import("reactive/graph.zig");
 const t = std.testing;
 
@@ -25,11 +25,13 @@ fn generation(cx: *ui.Cx, raw: u32) bool {
 // A tagged effect capturing even one business signal fails; ordinary effects
 // remain in the graph projection.
 // Preference observers, empty effects and unknown dependencies never disappear.
-fn styleObserver(cx: *ui.Cx, node: Graph.GraphNode) !bool {
-    if (!node.test_preview_style_infrastructure) return false;
-    if (node.kind != .effect or node.sources.items.len == 0) return error.ProjectionInvalidPreviewStyleObserver;
+fn styleObserver(cx: *ui.Cx, id: Graph.NodeId) !bool {
+    const graph = &cx.owner.graph;
+    if (!graph.isPreviewStyleInfrastructure(id)) return false;
+    if (graph.nodeKind(id) != .effect or graph.nodeSourceCount(id) == 0) return error.ProjectionInvalidPreviewStyleObserver;
     var watches_generation = false;
-    for (node.sources.items) |source| {
+    var sources = graph.nodeSources(id);
+    while (sources.next()) |source| {
         const raw: u32 = @bitCast(source);
         if (generation(cx, raw)) {
             watches_generation = true;
@@ -44,9 +46,10 @@ fn styleObserver(cx: *ui.Cx, node: Graph.GraphNode) !bool {
 
 fn add(cx: *ui.Cx, entries: *std.ArrayList(Entry), raw: u32, scope: usize, kind: Graph.NodeKind) !bool {
     if (service(cx, raw) != null) return false;
-    const node = cx.owner.graph.getNode(@bitCast(raw)) orelse return error.ProjectionDeadOwnedGraphNode;
-    if (node.kind != kind) return error.ProjectionOwnedGraphKindMismatch;
-    if (try styleObserver(cx, node.*)) return false;
+    const id: Graph.NodeId = @bitCast(raw);
+    const actual_kind = cx.owner.graph.nodeKind(id) orelse return error.ProjectionDeadOwnedGraphNode;
+    if (actual_kind != kind) return error.ProjectionOwnedGraphKindMismatch;
+    if (try styleObserver(cx, id)) return false;
     for (entries.items) |entry| if (entry.raw == raw) return error.ProjectionGraphNodeOwnedTwice;
     try entries.append(t.allocator, .{ .raw = raw, .scope = scope });
     return true;
@@ -142,14 +145,15 @@ fn logical(cx: *ui.Cx, entries: []const Entry, raw: u32) !u64 {
     return error.ProjectionUnownedGraphNode;
 }
 
-fn edges(comptime Hash: type, cx: *ui.Cx, entries: []const Entry, ids: []const Graph.NodeId, hash: *Hash) !void {
+fn edges(comptime Hash: type, cx: *ui.Cx, entries: []const Entry, ids: Graph.ReactiveGraph.EdgeIterator, hash: *Hash) !void {
     var mapped: std.ArrayList(u64) = .empty;
     defer mapped.deinit(t.allocator);
-    for (ids) |id| {
+    var iter = ids;
+    while (iter.next()) |id| {
         const raw: u32 = @bitCast(id);
         if (generation(cx, raw)) continue;
-        const node = cx.owner.graph.getNode(id) orelse return error.ProjectionDeadGraphEdge;
-        if (try styleObserver(cx, node.*)) continue;
+        if (!cx.owner.graph.isAlive(id)) return error.ProjectionDeadGraphEdge;
+        if (try styleObserver(cx, id)) continue;
         try mapped.append(t.allocator, try logical(cx, entries, raw));
     }
     std.mem.sort(u64, mapped.items, {}, std.sort.asc(u64));
@@ -165,17 +169,18 @@ pub fn snapshot(comptime Hash: type, cx: *ui.Cx, scope: *ui.Scope) !Projection {
     try walk(Hash, cx, scope, &entries, &scopes, &ordinal);
     // Inventory is exhaustive, including disconnected graph nodes. A leaked or
     // incorrectly owned node must not vanish just because it has no observers.
-    for (cx.owner.graph.nodes.items, 0..) |node, i| {
-        if (!node.alive or try styleObserver(cx, node)) continue;
-        const raw: u32 = @bitCast(Graph.NodeId{ .index = @intCast(i), .generation = cx.owner.graph.generations.items[i] });
-        _ = try logical(cx, entries.items, raw);
+    const graph = &cx.owner.graph;
+    var live = graph.liveNodeIds();
+    while (live.next()) |id| {
+        if (try styleObserver(cx, id)) continue;
+        _ = try logical(cx, entries.items, @bitCast(id));
     }
     for (entries.items) |entry| {
-        const node = cx.owner.graph.getNode(@bitCast(entry.raw)).?;
+        const id: Graph.NodeId = @bitCast(entry.raw);
         subscriptions.feed(entry.scope);
-        subscriptions.feed(node.kind);
-        try edges(Hash, cx, entries.items, node.sources.items, &subscriptions);
-        try edges(Hash, cx, entries.items, node.observers.items, &subscriptions);
+        subscriptions.feed(graph.nodeKind(id).?);
+        try edges(Hash, cx, entries.items, graph.nodeSources(id), &subscriptions);
+        try edges(Hash, cx, entries.items, graph.nodeObservers(id), &subscriptions);
     }
     return .{ .scopes = scopes.finish(), .subscriptions = subscriptions.finish() };
 }

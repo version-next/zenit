@@ -13,8 +13,15 @@ const Icon = extern struct { rect: [4]f32, color: [4]f32 = .{ 0.2, 0.7, 0.9, 0.6
 // retaining subrect, skew, snap, scale and every per-pixel comparison.
 // https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#PointSampleAddressing
 const Glyph = extern struct { position: [2]f32, size: [2]f32, uv: [4]f32 = .{ 0.103, 0.15, 0.933, 0.85 }, color: [4]f32 = .{ 0.2, 0.7, 0.9, 0.65 }, clip: [4]f32, skew: f32, page: f32 = 3, is_color: f32, snap: f32 };
+/// Text uniform block: the shared clip header followed by the Windows DirectWrite gamma/settings.
+const TextParams = extern struct { base: reference.Uniforms, gamma: [4]f32 = @splat(0), settings: [4]f32 = @splat(0) };
 comptime {
-    if (@sizeOf(Icon) != 64 or @sizeOf(Glyph) != 80 or @offsetOf(Glyph, "snap") != 76) @compileError("Glyph/icon ABI mismatch");
+    if (@sizeOf(Glyph) != 80 or @offsetOf(Glyph, "snap") != 76) @compileError("Glyph ABI mismatch");
+    const abi = @import("windows_gpu_contract_abi.zig");
+    const production = @import("render");
+    abi.expectSameLayout(Icon, production.IconInstance);
+    abi.expectSameLayout(reference.Uniforms, production.IconUniforms);
+    abi.expectSameLayout(TextParams, production.TextUniforms);
 }
 fn uniformsFor(scale: f32, clip_case: usize) reference.Uniforms {
     var u = reference.Uniforms{ .scale = scale, .clip_kind = @intCast(@min(clip_case, 3)), .clip_rect = .{ 1 / scale, 1 / scale, 6 / scale, 6 / scale }, .clip_radii = .{ @floatCast(reference.clip_radii_px[0] / scale), @floatCast(reference.clip_radii_px[1] / scale), @floatCast(reference.clip_radii_px[2] / scale), @floatCast(reference.clip_radii_px[3] / scale) }, .fill_rule = @intFromBool(clip_case == 4) };
@@ -45,11 +52,7 @@ fn render(context: *r.Context, pipeline: *const d12.RenderPipeline, target: *con
     pass.setPipeline(pipeline);
     pass.setVertexBuffer(1, &buffer, stride);
     pass.setFragmentBuffer(1, &buffer, stride);
-    const text_uniform = extern struct {
-        base: reference.Uniforms,
-        gamma: [4]f32 = @splat(0),
-        settings: [4]f32 = @splat(0),
-    }{ .base = uniform };
+    const text_uniform = TextParams{ .base = uniform };
     const bytes = if (stride == 80) std.mem.asBytes(&text_uniform) else std.mem.asBytes(&uniform);
     try pass.setVertexBytesChecked(0, bytes);
     try pass.setFragmentBytesChecked(0, bytes);

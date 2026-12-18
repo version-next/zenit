@@ -14,11 +14,11 @@ fn __yix_Other(__yix_props: OtherProps, scope: *ui.Scope, cx: *ui.Cx) anyerror!*
     const __yix_view = try ui.view.renderComponentView(scope, cx, .{ }, struct { fn __yix_render(__yix_view_ctx: anytype, __yix_view_scope: *ui.Scope, __yix_view_cx: *ui.Cx, __yix_sink: ui.view.Sink) anyerror!*ui.Node {
     _ = __yix_view_ctx;
     try ui.view.previewCheckSetup(__yix_view_scope, true);
-    try ui.view.emit(__yix_view_scope, __yix_view_cx, __yix_sink, ui.view.templateSite(.{ .module = "examples/template_probe/other.yix", .path = "Other", .receiver = "box", .tokens = "box testId = @static; ", .literal_text = null, .attributes = &.{ .{ .name = "test_id", .tokens = "\"other.original\" ", .kind = .property, .literal = .{ .text = "other.original" } }, }, .source = __yix_preview_source, .catalog = __YixStyleCatalog }, .{ }, ui.view.box(.{ .test_id = "other.original", }, .{
-            ui.view.templateSite(.{ .module = "examples/template_probe/other.yix", .path = "Other", .receiver = "text", .tokens = "text ", .literal_text = "OriginalOther", .attributes = &.{ } }, .{ }, ui.view.text(.{ }, ui.view.fmt("OriginalOther", .{ }))),
+    try ui.view.emit(__yix_view_scope, __yix_view_cx, __yix_sink, ui.view.templateSite(.{ .module = "examples/template_probe/other.yix", .line = 3, .col = 12, .path = "Other", .receiver = "box", .tokens = "box testId = @static; ", .literal_text = null, .attributes = &.{ .{ .name = "test_id", .tokens = "\"other.original\" ", .kind = .property, .literal = .{ .text = "other.original" } }, }, .source = __yix_preview_source, .catalog = __YixStyleCatalog }, .{ }, ui.view.box(.{ .test_id = "other.original", }, .{
+            ui.view.templateSite(.{ .module = "examples/template_probe/other.yix", .line = 3, .col = 41, .path = "Other", .receiver = "text", .tokens = "text ", .literal_text = "OriginalOther", .attributes = &.{ } }, .{ }, ui.view.text(.{ }, ui.view.fmt("OriginalOther", .{ }))),
         })));
     const __yix_root = __yix_sink.root.?.* orelse return error.ViewEmptyRoot;
-    __yix_root.meta.ownership.meta.component_name = "Other";
+    __yix_root.component_name = "Other";
     return __yix_root;
     } }.__yix_render);
     return __yix_view;

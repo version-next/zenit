@@ -5,6 +5,8 @@
 // Metal bindings and conversions
 pub const metal_bindings = @import("metal_bindings.zig");
 pub const conv = @import("conv.zig");
+/// CPU damage-patch raster of the renderer's instance batches.
+pub const cpu_flat = @import("cpu_flat.zig");
 
 // Core types
 pub const Instance = @import("instance.zig").Instance;

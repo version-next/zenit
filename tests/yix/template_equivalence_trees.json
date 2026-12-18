@@ -6029,6 +6029,5340 @@
       }
     ]
   },
+  "examples/storybook/edge_effect/edge_effect.yix:ColorRow": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      }
+    ]
+  },
+  "examples/storybook/edge_effect/edge_effect.yix:EdgeEffectStory": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 7,
+        "component": "EdgeEffectStory",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Edge effect",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "W.EdgeEffect under a glass toolbar: AppKit's title-bar scroll edge (macOS 27 NSScrollPocket ThinFilm): light blur toward the edge, lighten / darken fill, saturation 1.25, the background replayed over a 52 pt band, 0.5 pt separator.",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "Stage",
+        "test_id": "story.edgeeffect.text",
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "scroll",
+        "children": 5,
+        "component": "ScrollArea",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "EdgeEffect",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "EdgeEffect.Separator",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "GlassToolbar",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Colour blocks under the band",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "Stage",
+        "test_id": "story.edgeeffect.blocks",
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "scroll",
+        "children": 5,
+        "component": "ScrollArea",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "EdgeEffect",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "EdgeEffect.Separator",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "GlassToolbar",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Without the separator (separator = false)",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "Stage",
+        "test_id": "story.edgeeffect.noseparator",
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "scroll",
+        "children": 5,
+        "component": "ScrollArea",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "EdgeEffect",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "GlassToolbar",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 7,
+        "component": "EdgeEffectStory",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Edge effect",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "W.EdgeEffect under a glass toolbar: AppKit's title-bar scroll edge (macOS 27 NSScrollPocket ThinFilm): light blur toward the edge, lighten / darken fill, saturation 1.25, the background replayed over a 52 pt band, 0.5 pt separator.",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "Stage",
+        "test_id": "story.edgeeffect.text",
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "scroll",
+        "children": 5,
+        "component": "ScrollArea",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "EdgeEffect",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "EdgeEffect.Separator",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "GlassToolbar",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Colour blocks under the band",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "Stage",
+        "test_id": "story.edgeeffect.blocks",
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "scroll",
+        "children": 5,
+        "component": "ScrollArea",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "EdgeEffect",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "EdgeEffect.Separator",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "GlassToolbar",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Without the separator (separator = false)",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "Stage",
+        "test_id": "story.edgeeffect.noseparator",
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "scroll",
+        "children": 5,
+        "component": "ScrollArea",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "EdgeEffect",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "GlassToolbar",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ]
+  },
+  "examples/storybook/edge_effect/edge_effect.yix:Line": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "",
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "alternate",
+        "focusable": false
+      }
+    ]
+  },
+  "examples/storybook/edge_effect/edge_effect.yix:Page": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      }
+    ]
+  },
+  "examples/storybook/edge_effect/edge_effect.yix:Stage": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "Stage",
+        "test_id": "",
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "scroll",
+        "children": 5,
+        "component": "ScrollArea",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "EdgeEffect",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "EdgeEffect.Separator",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "GlassToolbar",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "Stage",
+        "test_id": "alternate",
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "scroll",
+        "children": 5,
+        "component": "ScrollArea",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 20,
+        "component": "Page",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 4,
+        "component": "ColorRow",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Red block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Blue block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Green block",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "Amber block",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The editor scrolls under the header; the band above blurs it progressively.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Blur radius grows continuously toward the top edge, no stacked layers.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "A veil of the window background fades in over the same band.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "The lower edge of the band has no line: both profiles leave it flat.",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Sphinx of black quartz, judge my vow. 0123456789",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": "Line",
+        "test_id": null,
+        "text": "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "EdgeEffect",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 3,
+        "component": "GlassToolbar",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "GlassBox",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ]
+  },
   "src/ui/components/alert/alert.yix:Alert": {
     "0": [
       {
@@ -6403,7 +11737,7 @@
       },
       {
         "tag": "button",
-        "children": 2,
+        "children": 3,
         "component": "Button",
         "test_id": null,
         "text": null,
@@ -6455,6 +11789,22 @@
         "component": null,
         "test_id": null,
         "text": "alternate",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
         "focusable": false
       }
     ]
@@ -6905,6 +12255,124 @@
       }
     ]
   },
+  "src/ui/components/chip/attachment.yix:AttachmentChip": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "AttachmentChip",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "button",
+        "children": 2,
+        "component": "Button",
+        "test_id": null,
+        "text": null,
+        "focusable": true
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "",
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "AttachmentChip",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ]
+  },
   "src/ui/components/chip/chip.yix:Chip": {
     "0": [
       {
@@ -7034,6 +12502,172 @@
         "test_id": null,
         "text": null,
         "focusable": true
+      }
+    ]
+  },
+  "src/ui/components/disclosure/disclosure.yix:Disclosure": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "Disclosure",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "button",
+        "children": 5,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": true
+      },
+      {
+        "tag": "anchor",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "anchor",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "Disclosure",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "button",
+        "children": 7,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "anchor",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "anchor",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "alternate",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "alternate",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "alternate",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
       }
     ]
   },
@@ -8099,7 +13733,7 @@
       }
     ]
   },
-  "src/ui/components/menu/menu.yix:MenuEntry": {
+  "src/ui/components/empty/empty.yix:Empty": {
     "0": [
       {
         "tag": "box",
@@ -8112,6 +13746,194 @@
       {
         "tag": "box",
         "children": 1,
+        "component": "Empty",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "",
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "Empty",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "alternate",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "alternate",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "button",
+        "children": 2,
+        "component": "Button",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "alternate",
+        "focusable": false
+      }
+    ]
+  },
+  "src/ui/components/grabber/grabber.yix:Grabber": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "Grabber",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "Grabber",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ]
+  },
+  "src/ui/components/menu/menu.yix:MenuEntry": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
         "component": "MenuEntry",
         "test_id": null,
         "text": null,
@@ -8121,6 +13943,100 @@
         "tag": "box",
         "children": 1,
         "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "fixture",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "MenuEntry",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "alternate",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ]
+  },
+  "src/ui/components/menu/menu.yix:MenuHeader": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "MenuHeader",
         "test_id": null,
         "text": null,
         "focusable": false
@@ -8146,15 +14062,7 @@
       {
         "tag": "box",
         "children": 1,
-        "component": "MenuEntry",
-        "test_id": null,
-        "text": null,
-        "focusable": false
-      },
-      {
-        "tag": "box",
-        "children": 1,
-        "component": null,
+        "component": "MenuHeader",
         "test_id": null,
         "text": null,
         "focusable": false
@@ -8261,7 +14169,7 @@
       },
       {
         "tag": "box",
-        "children": 2,
+        "children": 3,
         "component": "ModalPanel",
         "test_id": null,
         "text": null,
@@ -8285,18 +14193,10 @@
       },
       {
         "tag": "box",
-        "children": 1,
-        "component": null,
-        "test_id": "modal.close",
-        "text": null,
-        "focusable": false
-      },
-      {
-        "tag": "text",
         "children": 0,
         "component": null,
         "test_id": null,
-        "text": "✕",
+        "text": null,
         "focusable": false
       },
       {
@@ -8305,6 +14205,62 @@
         "component": null,
         "test_id": null,
         "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "button",
+        "children": 2,
+        "component": "Button",
+        "test_id": "modal.close",
+        "text": null,
+        "focusable": true
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "image",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "",
         "focusable": false
       }
     ]
@@ -8365,6 +14321,98 @@
         "tag": "box",
         "children": 1,
         "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ]
+  },
+  "src/ui/components/progress/ring.yix:ProgressRing": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "ProgressRing",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "ProgressRing",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ]
+  },
+  "src/ui/components/progress/segments.yix:ProgressSegments": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "ProgressSegments",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 1,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "ProgressSegments",
         "test_id": null,
         "text": null,
         "focusable": false
@@ -9851,6 +15899,108 @@
         "component": null,
         "test_id": null,
         "text": "template 8",
+        "focusable": false
+      }
+    ]
+  },
+  "tests/yix/lifecycle_split.yix:PortalOwner": {
+    "0": [
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "WindowOverlayPortal",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "Split",
+        "test_id": null,
+        "text": null,
+        "focusable": true
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "count 7; doubled 14",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "template 8",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "PortalOwner",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      }
+    ],
+    "1": [
+      {
+        "tag": "box",
+        "children": 2,
+        "component": null,
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 1,
+        "component": "WindowOverlayPortal",
+        "test_id": null,
+        "text": null,
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 2,
+        "component": "Split",
+        "test_id": null,
+        "text": null,
+        "focusable": true
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "count 7; doubled 14",
+        "focusable": false
+      },
+      {
+        "tag": "text",
+        "children": 0,
+        "component": null,
+        "test_id": null,
+        "text": "template 8",
+        "focusable": false
+      },
+      {
+        "tag": "box",
+        "children": 0,
+        "component": "PortalOwner",
+        "test_id": null,
+        "text": null,
         "focusable": false
       }
     ]
@@ -20371,108 +26521,6 @@
         "component": null,
         "test_id": null,
         "text": "code AB",
-        "focusable": false
-      }
-    ]
-  },
-  "tests/yix/lifecycle_split.yix:PortalOwner": {
-    "0": [
-      {
-        "tag": "box",
-        "children": 2,
-        "component": null,
-        "test_id": null,
-        "text": null,
-        "focusable": false
-      },
-      {
-        "tag": "box",
-        "children": 1,
-        "component": "WindowOverlayPortal",
-        "test_id": null,
-        "text": null,
-        "focusable": false
-      },
-      {
-        "tag": "box",
-        "children": 2,
-        "component": "Split",
-        "test_id": null,
-        "text": null,
-        "focusable": true
-      },
-      {
-        "tag": "text",
-        "children": 0,
-        "component": null,
-        "test_id": null,
-        "text": "count 7; doubled 14",
-        "focusable": false
-      },
-      {
-        "tag": "text",
-        "children": 0,
-        "component": null,
-        "test_id": null,
-        "text": "template 8",
-        "focusable": false
-      },
-      {
-        "tag": "box",
-        "children": 0,
-        "component": "PortalOwner",
-        "test_id": null,
-        "text": null,
-        "focusable": false
-      }
-    ],
-    "1": [
-      {
-        "tag": "box",
-        "children": 2,
-        "component": null,
-        "test_id": null,
-        "text": null,
-        "focusable": false
-      },
-      {
-        "tag": "box",
-        "children": 1,
-        "component": "WindowOverlayPortal",
-        "test_id": null,
-        "text": null,
-        "focusable": false
-      },
-      {
-        "tag": "box",
-        "children": 2,
-        "component": "Split",
-        "test_id": null,
-        "text": null,
-        "focusable": true
-      },
-      {
-        "tag": "text",
-        "children": 0,
-        "component": null,
-        "test_id": null,
-        "text": "count 7; doubled 14",
-        "focusable": false
-      },
-      {
-        "tag": "text",
-        "children": 0,
-        "component": null,
-        "test_id": null,
-        "text": "template 8",
-        "focusable": false
-      },
-      {
-        "tag": "box",
-        "children": 0,
-        "component": "PortalOwner",
-        "test_id": null,
-        "text": null,
         "focusable": false
       }
     ]

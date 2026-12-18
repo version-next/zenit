@@ -134,15 +134,30 @@ if [[ "$PHASE" == "P3" || "$PHASE" == "all" ]]; then
     # These are per-node identity/lifecycle/callbacks that SoA cannot hold, not convenience
     # fields. A permanently red ratchet has no teeth and breaks the CONTRIBUTING gate.
     #
+    # 2026-12-13 rebaseline 18 -> 21. Three fields landed without a rationale line, so the
+    # gate was red from 2026-10-19 on; each one audited:
+    #   host_id (2026-10-19, diagnostic renderer host seam)   identity of the node in the
+    #       mirrored host tree, written at create and read on every create/destroy/dirty
+    #       publication and parent/order check. It is `void` (zero-sized) unless the host
+    #       seam is compiled in, so ordinary builds pay nothing; a World column would need
+    #       the same per-node lifetime and an extra lookup on each publication.
+    #   component_name /                                       moved up from the nested
+    #   test_id_storage (2026-11-22, Node TestId migration)    identity metadata
+    #       (meta.ownership.meta). test_id became a TestId that owns or borrows its bytes and is
+    #       freed with the node, and component_name is written directly by generated Yix code
+    #       (`__yix_root.component_name = ...`) and read by DevTools, the test harness and the
+    #       inspector (~300 sites). Folding them back into a sub-struct changes nothing about
+    #       Node's size or lifetime and would break that public, generated-code surface.
+    #
     # Still 'prohibit growth': new fields first try SoA in World (see node.zig header field
     # disposition contract); if they must live on Node, add a rationale line here before
     # raising the limit.
     fc=$(awk '/^pub const Node = struct/,/^};/' src/ui/core/node.zig | grep -E "^    [a-z_]+: " | wc -l | tr -d ' ')
-    if [[ "$fc" -gt 18 ]]; then
-        echo "  [FAIL P3] Node fields grew: $fc > 18 (2026-09-22 重基线，禁再增长)"
+    if [[ "$fc" -gt 21 ]]; then
+        echo "  [FAIL P3] Node fields grew: $fc > 21 (2026-12-13 重基线 18→21，host_id / component_name / test_id_storage 已逐条审计；禁再增长)"
         fail=1
     else
-        echo "  [ok   P3] Node has $fc fields ≤ 18 (ratchet 上限)"
+        echo "  [ok   P3] Node has $fc fields ≤ 21 (ratchet 上限，2026-12-13 重基线)"
     fi
 
     # v0.5-P3 N-2 ratchet (2026-05-03): frame_state.rect semantics downgrade to 'internal scratch +
@@ -233,10 +248,11 @@ if [[ "$PHASE" == "P4" || "$PHASE" == "all" ]]; then
     fi
 
     # The split is structural: tests stay in their own module and are explicitly
-    # collected. Adding more coverage must not break the gate.
+    # collected. Adding more coverage must not break the gate. Since the UI package
+    # split, UI tests are collected by the UI test root rather than by ui.zig.
     hooks_tests=$(rg -c '^test "' src/ui/hooks_test.zig 2>/dev/null || true)
-    if [[ -z "$hooks_tests" || "$hooks_tests" -lt 20 ]] || ! rg -q '@import\("hooks_test\.zig"\)' src/ui/ui.zig; then
-        echo "  [FAIL P4] hooks test split lost coverage: expected at least 20 tests and explicit ui.zig import"
+    if [[ -z "$hooks_tests" || "$hooks_tests" -lt 20 ]] || ! rg -q '@import\("hooks_test\.zig"\)' src/ui/ui_test_root.zig; then
+        echo "  [FAIL P4] hooks test split lost coverage: expected at least 20 tests and explicit ui_test_root.zig import"
         fail=1
     else
         echo "  [ok   P4] hooks test split preserves $hooks_tests explicitly collected tests"

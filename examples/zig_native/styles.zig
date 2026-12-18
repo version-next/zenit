@@ -49,7 +49,7 @@ pub const TaskRow = ui.sva(.{
 
 /// Progress bar: track + fill by completion ratio (continuous value uses styleBy:
 /// plain Zig function, parameter is source current value)
-pub const progress_track = ui.css(.{ .width = .fill, .height = 6, .corner_radius = 3, .background = .bg_tertiary, .overflow_hidden = true });
+pub const progress_track = ui.css(.{ .width = .fill, .height = 6, .corner_radius = 3, .background = .bg_tertiary, .overflow = .hidden });
 pub fn progressFill(ratio: f32, t: *const ui.theme.Values) ui.BoxStyle {
     return .{ .width = .{ .percent = ratio * 100 }, .height = ui.Sizing.fill(), .background = t.tokens.color.accent };
 }

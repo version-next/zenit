@@ -5,6 +5,7 @@
 // Disabled, every hook is one cached flag test.
 #pragma once
 #include <windows.h>
+#include "../automation_environment.h"
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <stdio.h>
@@ -38,7 +39,7 @@ static bool d12_ledger_enabled() {
     LONG s = InterlockedCompareExchange(&state, 0, 0);
     if (!s) {
         char v[8] = {};
-        s = (GetEnvironmentVariableA("ZENIT_GPU_LEDGER", v, sizeof(v)) && (v[0] == '1' || v[0] == '2')) ? 2 : 1;
+        s = (zenitAutomationEnvironmentA("ZENIT_GPU_LEDGER", v, sizeof(v)) && (v[0] == '1' || v[0] == '2')) ? 2 : 1;
         InterlockedExchange(&state, s);
     }
     return s == 2;
@@ -264,7 +265,7 @@ static DWORD WINAPI d12_ledger_main(void *) {
         }
     }
     char level[4] = {};
-    GetEnvironmentVariableA("ZENIT_GPU_LEDGER", level, sizeof(level));
+    zenitAutomationEnvironmentA("ZENIT_GPU_LEDGER", level, sizeof(level));
     for (uint32_t tick = 1;; ++tick) {
         Sleep(2000);
         d12_ledger_dump(adapter);

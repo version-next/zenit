@@ -15,7 +15,7 @@ const types = @import("../types.zig");
 const shaping_cache_mod = @import("../shaping_cache.zig");
 const paint_table_mod = @import("../paint_table.zig");
 const text_module = @import("text");
-const text_coordinates = @import("text_core").text_coordinates;
+const text_coordinates = @import("text_primitives").text_coordinates;
 
 pub const ContentStateEntry = struct {
     valid: bool = false,
@@ -29,6 +29,10 @@ pub const RenderContext = struct {
     capture_lowered: ?*std.ArrayList(display_list_mod.DisplayItem) = null,
     /// Records where compositor-sprite nodes' items land in the paint list.
     sprite_probe: ?*@import("../compositor_sprite.zig").Registry = null,
+    /// Web DOM host: owner Node.id of each lowered paint item, 1:1 with
+    /// lowering_buffer_paint (control tokens carry maxInt). Lets the web host
+    /// carve a node subtree's items out for a WebGPU canvas island.
+    lowered_nodes: ?*std.ArrayListUnmanaged(u32) = null,
     /// Lowering output buffer (DisplayItem world-space slice). Lowering paths write here; encoder
     /// gets slice via cx.lowerForEncoder().
     lowering_buffer: *std.ArrayList(display_list_mod.DisplayItem),
@@ -69,6 +73,10 @@ pub const RenderContext = struct {
     /// Depth of undeclared before_render hooks enclosing the node being painted (their subtree
     /// is hook-owned: no cross-frame own-content reuse either, see beforeRenderHookTaintsSubtree).
     hook_owned_depth: u32 = 0,
+    /// Ancestors (in the paint pass) whose before_render hooks are not cache-trusted this frame
+    /// (raw_shadow.hookTrustedThisFrame), unlike hook_owned_depth without the overlay-root case:
+    /// below such a hook no promoted / legacy overflow cache may replay or survive.
+    untrusted_hook_depth: u32 = 0,
     /// Escape hatch ZENIT_DISABLE_OWN_PAYLOAD_CACHE=1 clears it (read once per renderNode).
     own_payload_cache_enabled: bool = true,
     /// Escape hatches ZENIT_DISABLE_SUBTREE_SPLICE / ZENIT_DISABLE_SUBTREE_PAYLOAD_REPLAY, read

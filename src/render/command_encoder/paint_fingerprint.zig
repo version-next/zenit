@@ -191,17 +191,13 @@ pub fn damageItemBounds(it: anytype) [4]f32 {
             it.text_font_size;
         const n: f32 = @floatFromInt(it.text_content.len);
         w = @max(w, n * per_byte);
-        // WARNING: text's geom.y is the **baseline** (text_item_render fills baseline_y in all
-        // .text_run
-        // branches); glyphs draw **above** it (glyph_y = cursor_y - bearing_y). A [y, y+2fs] range
-        // misses
-        // ascenders entirely: at fs>=14 the retained layer keeps stale pixels at the text top / new
-        // glyphs
-        // get clipped. Use 1.3em above (covers CJK/emoji/accented capitals ascent), 0.6em below
-        // (descenders + inline decoration).
+        // Text's geom.y is the baseline. Allow 1.5 em above it for stacked combining
+        // marks. Add the extra ascent to the height to preserve the lower edge,
+        // including when geom.h exceeds the nominal text height.
         const fs = @max(it.text_font_size, 0);
-        y -= fs * 1.3;
-        h = @max(h, fs * 1.9);
+        const extra_ascent = fs * 0.2;
+        y -= fs * 1.3 + extra_ascent;
+        h = @max(h, fs * 1.9) + extra_ascent;
     }
     // Rotation (image/icon rotates around center, see rotate param in addImage/addIcon):
     // axis-aligned
@@ -305,8 +301,23 @@ pub fn nestedCompositeBounds(it: anytype) ?[4]f32 {
         max_x = @max(max_x, it.draw_x + it.draw_w);
         max_y = @max(max_y, it.draw_y + it.draw_h);
     }
+    // A genie (mesh) composite writes anywhere in its envelope, not just the affine rect.
+    if (comptime hasGenie(@TypeOf(it))) {
+        if (it.genie.isActive() and !std.math.isNan(it.draw_x) and it.draw_w > 0 and it.draw_h > 0) {
+            min_x = @min(min_x, it.draw_x);
+            min_y = @min(min_y, it.draw_y);
+            max_x = @max(max_x, it.draw_x + it.draw_w);
+            max_y = @max(max_y, it.draw_y + it.draw_h);
+        }
+    }
     const pad: f32 = 4;
     return .{ min_x - pad, min_y - pad, (max_x - min_x) + pad * 2, (max_y - min_y) + pad * 2 };
+}
+
+/// A begin token whose composite is a genie mesh (its pixels are not a translated copy).
+pub fn genieActive(it: anytype) bool {
+    if (comptime !hasGenie(@TypeOf(it))) return false;
+    return it.genie.isActive();
 }
 
 /// Strictly increasing across every encoded frame of every window (not a
@@ -320,9 +331,27 @@ pub fn nextFrameSalt() void {
     frame_salt +%= 1;
 }
 
+/// Within-frame identity of one paint item (frame damage): glass and icon payloads by address,
+/// a group begin token's composite parameters left out.
 pub fn hashPaintItemInto(hasher: *std.hash.Wyhash, it: anytype) void {
-    hashPaintItem(hasher, it, true, null);
+    hashPaintItem(hasher, it, .{ .address_identity = true, .composite = false }, null);
 }
+
+/// Retained surface content fingerprint (retained_plan): everything hashPaintItemInto feeds
+/// plus the composite parameters (draw rect, warp, genie, icon snap). A layer never feeds its own
+/// begin token, so its own composite stays out of its key; a **nested** group's composite is
+/// part of the outer texture's pixels. Without it a nested surface that moved, resized or
+/// warped left the outer fingerprint unchanged and the outer layer hit its stale texture.
+pub fn hashRetainedPaintItemInto(hasher: *std.hash.Wyhash, it: anytype) void {
+    hashPaintItem(hasher, it, .{ .address_identity = true, .composite = true }, null);
+}
+
+const HashOptions = struct {
+    /// Glass and icon payloads by address (valid within one frame's arena), not by content.
+    address_identity: bool,
+    /// Feed a group's / glass's draw rect, composite warp, genie and an icon's pixel snapping.
+    composite: bool,
+};
 
 /// Synchronous caret preparation compares separate lowered frames. Glass
 /// and icon payloads are arena copies, so their addresses are not content.
@@ -352,17 +381,33 @@ pub fn fullItemDigest(it: anytype) u64 {
 }
 
 pub fn hashCaretPaintItemInto(hasher: *std.hash.Wyhash, it: anytype) void {
-    hashPaintItem(hasher, it, false, null);
+    hashPaintItem(hasher, it, .{ .address_identity = false, .composite = true }, null);
 }
 
 /// hashCaretPaintItemInto of `it` with its geometry replaced by `geom`
 /// (equal to hashing a copy whose geom was set), without copying the item.
 /// `it` may be a pointer to the item.
 pub fn hashCaretPaintItemWithGeomInto(hasher: *std.hash.Wyhash, it: anytype, geom: anytype) void {
-    hashPaintItem(hasher, it, false, geom);
+    hashPaintItem(hasher, it, .{ .address_identity = false, .composite = true }, geom);
 }
 
-fn hashPaintItem(hasher: *std.hash.Wyhash, it: anytype, comptime glass_address: bool, geom: ?@TypeOf(it.geom)) void {
+fn hasGenie(comptime T: type) bool {
+    const Item = switch (@typeInfo(T)) {
+        .pointer => |ptr| ptr.child,
+        else => T,
+    };
+    return @typeInfo(Item) == .@"struct" and @hasField(Item, "genie");
+}
+
+fn hasEdgeFade(comptime T: type) bool {
+    const Item = switch (@typeInfo(T)) {
+        .pointer => |ptr| ptr.child,
+        else => T,
+    };
+    return @typeInfo(Item) == .@"struct" and @hasField(Item, "edge_fade") and @hasField(Item, "edge_fade_rect");
+}
+
+fn hashPaintItem(hasher: *std.hash.Wyhash, it: anytype, comptime opts: HashOptions, geom: ?@TypeOf(it.geom)) void {
     // Fields are packed and fed in large chunks: Wyhash streaming is chunking-invariant (same
     // value as one update per field), and ~70 tiny updates per item dominated whole-list scans.
     var p: Packer = .{ .hasher = hasher };
@@ -370,16 +415,17 @@ fn hashPaintItem(hasher: *std.hash.Wyhash, it: anytype, comptime glass_address: 
     p.add(std.mem.asBytes(&it.kind));
     p.add(std.mem.asBytes(&it.control_kind));
     if (geom) |g| p.add(std.mem.asBytes(&g)) else p.add(std.mem.asBytes(&it.geom));
-    if (!glass_address) {
+    if (opts.composite) {
         // A group's or glass's window draw rect, a group's composite warp and an
         // icon's pixel snapping all change pixels without touching the fields
-        // below. (The retained-surface fold keeps its own contract: a surface
-        // re-composited at a new place is reused.)
+        // below. (A retained layer never feeds its own begin token, so a surface
+        // re-composited at a new place still reuses its own texture.)
         p.add(std.mem.asBytes(&it.draw_x));
         p.add(std.mem.asBytes(&it.draw_y));
         p.add(std.mem.asBytes(&it.draw_w));
         p.add(std.mem.asBytes(&it.draw_h));
         p.add(std.mem.asBytes(&it.warp));
+        if (comptime hasGenie(@TypeOf(it))) p.add(std.mem.asBytes(&it.genie));
         p.add(std.mem.asBytes(&it.icon_snap));
     }
     p.add(std.mem.asBytes(&it.color));
@@ -387,6 +433,10 @@ fn hashPaintItem(hasher: *std.hash.Wyhash, it: anytype, comptime glass_address: 
     p.add(std.mem.asBytes(&it.opacity));
     p.add(std.mem.asBytes(&it.rotate));
     p.add(std.mem.asBytes(&it.blend_mode));
+    if (comptime hasEdgeFade(@TypeOf(it))) {
+        p.add(std.mem.asBytes(&it.edge_fade));
+        p.add(std.mem.asBytes(&it.edge_fade_rect));
+    }
     p.add(std.mem.asBytes(&it.use_draw_transform));
     p.add(std.mem.asBytes(&it.draw_transform));
     p.add(std.mem.asBytes(&it.stroke_width));
@@ -432,7 +482,7 @@ fn hashPaintItem(hasher: *std.hash.Wyhash, it: anytype, comptime glass_address: 
             inline for (@import("zenit_reflection").fields(@TypeOf(g))) |f| {
                 p.add(std.mem.asBytes(&@field(g, f.name)));
             }
-            if (!glass_address and @hasField(@TypeOf(g), "group")) {
+            if (!opts.address_identity and @hasField(@TypeOf(g), "group")) {
                 // The group itself has scope lifetime and stable identity, but
                 // its table can mutate in place between the two snapshots.
                 if (g.group) |group| p.add(std.mem.asBytes(&group.version));
@@ -538,13 +588,11 @@ fn hashPaintItem(hasher: *std.hash.Wyhash, it: anytype, comptime glass_address: 
     // fed
     // field by field above; icon_rep is generated statically from icon_id and never mutated in
     // place;
-    // the pointer value distinguishes within a frame only. WARNING: implicit contract:
-    // resource_handle's
-    // GPU texture content must be immutable (an animated/video in-place texture-update path would
-    // need
-    // a version number fed into the fingerprint).
-    if (glass_address) p.add(std.mem.asBytes(&@intFromPtr(it.glass_ptr)));
-    if (glass_address) {
+    // the pointer value distinguishes within a frame only. Image texture pixels are not part of
+    // the item: retained surface planning additionally hashes the texture's content revision
+    // (retained_plan.scan), and textures without a known revision disable reuse.
+    if (opts.address_identity) p.add(std.mem.asBytes(&@intFromPtr(it.glass_ptr)));
+    if (opts.address_identity) {
         p.add(std.mem.asBytes(&@intFromPtr(it.icon_rep_ptr)));
     } else if (it.icon_rep_ptr) |rep| {
         p.add("icon");

@@ -10,16 +10,16 @@
 /// Member drop shadows stay on the member root (drawn only outside the shape).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const Padding = core.Padding;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const glass_box = @import("../glass_box/mod.zig");
-const types = @import("../../core/types.zig");
+const types = @import("core").internal.types;
 
 pub const GlassBoxShape = glass_box.GlassBoxShape;
 pub const GlassEffectStyle = glass_box.GlassEffectStyle;
@@ -312,7 +312,7 @@ pub const GlassGroupBuilder = struct {
             .padding = p.padding orelse Padding.all(0),
             .position = .relative,
         }, .{});
-        container.meta.ownership.meta.component_name = "GlassGroup";
+        container.component_name = "GlassGroup";
         errdefer cx.freeNode(container);
         try core.bindScopeToNode(my_scope, container);
 
@@ -324,12 +324,16 @@ pub const GlassGroupBuilder = struct {
             .width = .{ .grow = .{} },
             .height = .{ .grow = .{} },
         }, .{}));
-        surface.meta.ownership.meta.component_name = "GlassGroupSurface";
+        surface.component_name = "GlassGroupSurface";
 
         const state = try allocator.create(GlassGroupState);
-        errdefer allocator.destroy(state);
-        const link = try allocator.create(glass_box.GlassGroupLink);
-        errdefer allocator.destroy(link);
+        // state and link have one owner once adoptResource is called: on failure it has already
+        // run cleanup (link released, state freed), on success the scope frees them, also when
+        // a later step fails. No errdefer on either may stay armed across the adoption.
+        const link = allocator.create(glass_box.GlassGroupLink) catch |err| {
+            allocator.destroy(state);
+            return err;
+        };
         state.* = .{
             .allocator = allocator,
             .container = container,
@@ -423,7 +427,7 @@ test "GlassGroup: shapes register with shared spacing and scroll-edge" {
     try std.testing.expectEqual(@as(f32, 16), group.state.spacing);
     try std.testing.expect(group.state.find("b").?.node == b.node);
     try std.testing.expect(group.state.find("zzz") == null);
-    try std.testing.expectEqualStrings("GlassGroup", group.container.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("GlassGroup", group.container.component_name.?);
     // M2: member doesn't paint glass itself, geometry/material goes to container shape table;
     // container surface holds table pointer.
     try std.testing.expect(a.node.children.items[0].style.glass_params() == null);
@@ -497,6 +501,125 @@ test "GlassGroup: container teardown before member cleanup leaves no dangling li
     // member cleanup just releases link, last one frees it (testing allocator catches leak/UAF).
     root.removeChild(group.container);
     ctx.freeNode(group.container);
+}
+
+test "GlassGroup: the displayed frame keeps its own shape table (a snapshot outlives the group)" {
+    // The container surface's glass names the group's shape table. The frame that displayed it
+    // and anything frozen from that frame hold the table as it was shown: the group may be
+    // destroyed before the next paint (content replaced under a transition) and its picture is
+    // still drawn for the length of the flight.
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(800, 300);
+    const card = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 200 } }, .{});
+    const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 300 } }, .{card});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const group = try GlassGroup(.{ .spacing = 16, .width = 300, .height = 60 }).mountWithState(scope, ctx);
+    try card.appendChild(std.testing.allocator, group.container);
+    // Two shapes written the way members write them (no member nodes: nothing else in the
+    // subtree, so the card's displayed items are exactly the surface's).
+    group.state.table.count = 2;
+    group.state.table.shapes[0] = .{ .node_id = 71, .x = 0, .y = 0, .w = 120, .h = 44, .radius = 22 };
+    group.state.table.shapes[1] = .{ .node_id = 72, .x = 132, .y = 0, .w = 44, .h = 44, .radius = 22 };
+    group.state.table.version += 1;
+    group.state.surface.markRenderDirty();
+    ctx.layout();
+    _ = ctx.render();
+    const shown = group.state.table;
+
+    const expectShown = struct {
+        fn f(expected: *const types.GlassGroupShapes, live: *const types.GlassGroupShapes, table: *const types.GlassGroupShapes) !void {
+            try std.testing.expect(table != live);
+            try std.testing.expectEqual(expected.count, table.count);
+            try std.testing.expectEqual(expected.version, table.version);
+            for (expected.shapes[0..expected.count], table.shapes[0..expected.count]) |want, got| {
+                try std.testing.expectEqual(want.node_id, got.node_id);
+                try std.testing.expectEqual([4]f32{ want.x, want.y, want.w, want.h }, [4]f32{ got.x, got.y, got.w, got.h });
+                try std.testing.expectEqual(want.radius, got.radius);
+            }
+        }
+    }.f;
+    const live = &group.state.table;
+
+    card.removeChild(group.container);
+    ctx.freeNode(group.container);
+    ctx.layout();
+
+    // The displayed frame's layer plan.
+    var planned: usize = 0;
+    for (0..ctx.layer_tree.frame_layer_ids.items.len) |plan_id| {
+        const layer = ctx.layer_tree.planCompositedAt(@intCast(plan_id)).?;
+        if (layer.effect_kind != .backdrop_blur) continue;
+        try expectShown(&shown, live, layer.glass.group.?);
+        planned += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), planned);
+
+    // What a capture of that frame freezes, and keeps after the frame is gone.
+    const snap = (try core.Snapshot.captureDisplayed(ctx, card)).?;
+    defer snap.deinit();
+    _ = ctx.render();
+    var layers: usize = 0;
+    for (snap.commands.commands) |item| {
+        if (item != .begin_blur_layer) continue;
+        try expectShown(&shown, live, item.begin_blur_layer.glass.group.?);
+        layers += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), layers);
+}
+
+fn expectSamePicture(want: []const core.display_list.DisplayItem, got: []const core.display_list.DisplayItem) !void {
+    errdefer {
+        std.debug.print("want ({d}):", .{want.len});
+        for (want) |item| std.debug.print(" {s}", .{@tagName(item)});
+        std.debug.print("\ngot  ({d}):", .{got.len});
+        for (got) |item| std.debug.print(" {s}", .{@tagName(item)});
+        std.debug.print("\n", .{});
+    }
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |a, b| {
+        try std.testing.expectEqual(std.meta.activeTag(a), std.meta.activeTag(b));
+        // Content, not frame-local ids: the fingerprint follows payloads and skips headers.
+        try std.testing.expectEqual(core.display_list.contentFingerprint(&a), core.display_list.contentFingerprint(&b));
+    }
+}
+
+test "GlassGroup: a capture of the displayed frame holds the whole card, glass surface included" {
+    // The members' before_render hooks end the prebuild prefix after the group's surface: the
+    // card's displayed items are the surface (in the prefix) and the members (appended by the
+    // paint pass). What is frozen from the displayed frame is all of it, in paint order, the
+    // same picture a fresh capture of the unchanged card records.
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(800, 300);
+    const card = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 200 }, .background = Color.rgb(20, 30, 40) }, .{});
+    const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 300 } }, .{card});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const group = try GlassGroup(.{ .spacing = 16 }).mountWithState(scope, ctx);
+    try card.appendChild(std.testing.allocator, group.container);
+    const a = try GlassShape(.{ .width = 120, .height = 44, .id = "a" }).mountIn(group, scope, ctx);
+    const b = try GlassShape(.{ .width = 44, .height = 44, .shape = .circle, .id = "b" }).mountIn(group, scope, ctx);
+    ctx.layout();
+    glass_box.runBeforeRenderHooks(a.node);
+    glass_box.runBeforeRenderHooks(b.node);
+    _ = ctx.render();
+    _ = ctx.render();
+
+    const displayed = (try core.Snapshot.captureDisplayed(ctx, card)).?;
+    defer displayed.deinit();
+    var blur_layers: usize = 0;
+    for (displayed.commands.commands) |item| {
+        if (item == .begin_blur_layer and item.begin_blur_layer.glass.group != null) blur_layers += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), blur_layers);
+
+    const fresh = (try core.Snapshot.capture(ctx, card)).?;
+    defer fresh.deinit();
+    try expectSamePicture(fresh.commands.commands, displayed.commands.commands);
 }
 
 test "GlassGroup: a member dissolves to identity and materializes back (container surface regains its blur)" {
@@ -1028,4 +1151,12 @@ test "GlassGroup: absent / inserted / removed members take their content with th
     try std.testing.expectApproxEqAbs(@as(f32, 0), near.state.content.getOpacity(), 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 0), far.state.content.getOpacity(), 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 1), a.state.content.getOpacity(), 1e-3);
+}
+
+test "GlassGroup: mount OOM sweep" {
+    try @import("../oom_sweep.zig").sweepMount("glass_group", struct {
+        fn mount(scope: *Scope, cx: *Cx) anyerror!?*Node {
+            return try GlassGroup(.{ .spacing = 16 }).mount(scope, cx);
+        }
+    }.mount);
 }

@@ -169,11 +169,23 @@ pub fn setReservedKeyChords(self: *Cx, chords: []const @import("../events.zig").
 }
 
 pub fn setImeCursorRect(self: *Cx, x: f32, y: f32, width: f32, height: f32) bool {
+    if (comptime @import("zenit_environment").web_host) {
+        // The browser reads this geometry through zw_caret to position its IME
+        // bridge, including during the invisible phase of the painted caret.
+        self.addBlinkCaretRect(.{ x, y, width, height });
+        return true;
+    }
     const sdk = self.system_sdk orelse return false;
     sdk.setImeCursorRect(self.window_id, x, y, width, height) catch return false;
     return true;
 }
 
+/// Same as `measureTextWidthCallback` in the monospace face (Textarea `monospace` wrapping).
+pub fn measureMonoTextWidthCallback(context: *anyopaque, text_ptr: [*]const u8, text_len: usize, font_size: f32, font_weight: u16, italic: bool) f32 {
+    const self: *Cx = @ptrCast(@alignCast(context));
+    const line = self.text.visualLine(.{ .text = text_ptr[0..text_len], .font_family = "system", .font_size = font_size, .font_weight = font_weight, .use_italic = italic, .use_monospace = true }) catch return 0;
+    return line.width;
+}
 pub fn measureTextWidthCallback(context: *anyopaque, text_ptr: [*]const u8, text_len: usize, font_size: f32, font_weight: u16, italic: bool) f32 {
     const self: *Cx = @ptrCast(@alignCast(context));
     return self.text.measureTextWidth(text_ptr[0..text_len], font_size, font_weight, italic);

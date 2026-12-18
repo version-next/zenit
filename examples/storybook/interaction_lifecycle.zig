@@ -53,7 +53,7 @@ const State = struct {
     fn tick(node: *ui.Node) void {
         const self: *State = @ptrCast(@alignCast(node.meta.per_frame.hooks.slots.anim_state.?));
         const actual = self.cx.focus_manager.getFocused();
-        const focus_name: []const u8 = if (actual) |n| n.meta.ownership.meta.test_id orelse "other" else "none";
+        const focus_name: []const u8 = if (actual) |n| n.testId() orelse "other" else "none";
         var buf: [256]u8 = undefined;
         const value = std.fmt.bufPrint(&buf, "removed={d} followups={d} blurs={d} path={d} oom={} cache={} focus={s}", .{
             self.removed,                   self.followups, self.blurs, self.path_clicks, self.oom,

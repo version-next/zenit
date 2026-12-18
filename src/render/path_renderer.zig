@@ -50,7 +50,7 @@ const path_shader_source: []const u8 = @import("shader_sources.zig").path;
 // Uniforms: align with path.metal PathUniforms
 // ============================================================================
 
-const PathUniforms = extern struct {
+pub const PathUniforms = extern struct {
     viewport_size: [2]f32,
     scale_factor: f32,
     draw_mode: u32 = 0,

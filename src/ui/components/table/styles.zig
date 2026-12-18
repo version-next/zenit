@@ -1,6 +1,6 @@
 //! Table style layer, all visual decisions here, mod.zig's mount/render only consume.
 //! Direct render and virtual scroll paths share same style functions.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Color = core.Color;
 const Padding = core.Padding;
 const mod = @import("mod.zig");
@@ -32,7 +32,7 @@ pub fn tableInnerStyle(t: *const core.ThemeTokens) core.BoxStyle {
         .height = .{ .grow = .{} },
         .direction = .column,
         .background = t.tokens.color.bg_primary,
-        .overflow_hidden = true,
+        .overflow = .hidden,
     };
 }
 
@@ -101,8 +101,8 @@ pub fn tableRowStyle(row_bg: Color, row_height: f32) core.BoxStyle {
 
 /// Hoverable row: bg_active under the pointer, eased like every control (150ms ease-out). The
 /// fill replaces the row's own, and bg_hover over the page matches a striped row's bg_secondary.
-pub const rowHover = @import("../../css.zig").css(.{ .background = .bg_active });
-pub const rowFade = @import("../../css.zig").css(.{ .transition = @import("../../recipe.zig").transition("background 150ms ease-out") });
+pub const rowHover = @import("core").internal.css.css(.{ .background = .bg_active });
+pub const rowFade = @import("core").internal.css.css(.{ .transition = @import("core").internal.recipe.transition("background 150ms ease-out") });
 
 pub fn tableCellStyle(col: ColumnDef) core.BoxStyle {
     return .{

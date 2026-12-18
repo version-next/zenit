@@ -11,10 +11,16 @@ pub const State = extern struct {
     source_alpha: u32 = 1,
     destination_alpha: u32 = 5,
     alpha_operation: u32 = 0,
+    /// 0 or `Format.d32_float`; see the native header.
+    depth_format: u32 = 0,
+    depth_compare: u32 = 0,
+    depth_write: u32 = 0,
 };
 pub const DrawRegion = extern struct {
     viewport: [6]f32,
     scissor: [4]u32,
+    /// Native texture handle of the depth attachment.
+    depth: ?*anyopaque = null,
 };
 const ShaderCode = extern struct { code: [*]const u32, length: usize, entry: [*:0]const u8 };
 extern fn zenit_vk_pipeline_create(*vk.Handle, *const ShaderCode, *const ShaderCode, [*]const Binding, u32, u32, *?*Handle, *vk.Diagnostic) c_int;

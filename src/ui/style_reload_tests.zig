@@ -1,7 +1,14 @@
 //! Independent runtime-vs-compiled oracles, transaction and real-Cx regressions.
 const std = @import("std");
 const t = std.testing;
-const ui = @import("ui.zig");
+
+/// Edits a token-file fixture in place; fails when `needle` is not there exactly once, so a
+/// token value change cannot turn the edit into a silent no-op.
+fn replaceOnce(a: std.mem.Allocator, source: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {
+    if (std.mem.count(u8, source, needle) != 1) return error.TokenFixtureDrift;
+    return std.mem.replaceOwned(u8, a, source, needle, replacement);
+}
+const ui = @import("ui");
 const css = @import("css.zig");
 const core = @import("core.zig");
 const theme = @import("theme.zig");
@@ -79,9 +86,35 @@ fn frozenDeclaration(d: *const reload.ir.Declaration) bool {
     for (d.compounds) |c| if (frozenLayer(c.layer)) return true;
     return false;
 }
+// A recipe whose layers all name box fields resolves as a box style; any text field makes it
+// a text recipe (resolveText), the way components apply it to <text>.
+fn recipeIsBox(comptime R: type) bool {
+    const config = R.zenit_recipe_config;
+    const C = @TypeOf(config);
+    if (@hasField(C, "base") and !boxValid(@TypeOf(css.specOf(config.base)))) return false;
+    if (@hasField(C, "variants")) for (refl.fields(@TypeOf(config.variants))) |dim| {
+        const options = @field(config.variants, dim.name);
+        for (refl.fields(@TypeOf(options))) |o| if (!boxValid(@TypeOf(css.specOf(@field(options, o.name))))) return false;
+    };
+    if (@hasField(C, "compound")) for (config.compound) |c| if (!boxValid(@TypeOf(css.specOf(c.style)))) return false;
+    return true;
+}
 fn recipeCases(comptime R: type, d: *const reload.ir.Declaration, vs: R.Variants, comptime index: usize, tokens: *const theme.Values, counts: *Counts) !void {
     const fields = refl.fields(R.Variants);
     if (index == fields.len) {
+        if (comptime !recipeIsBox(R)) {
+            const base: core.TextStyle = .{};
+            const actual = reload.evaluateRecipeText(d, vs, base, tokens) catch |err| {
+                if (err == error.UnsupportedValue and frozenDeclaration(d)) {
+                    counts.frozen += 1;
+                    return;
+                }
+                return err;
+            };
+            try t.expect(eq(R.preview_compiled.resolveText(vs, base, tokens), actual));
+            counts.evaluations += 1;
+            return;
+        }
         const oracle = R.preview_compiled.resolve(vs, tokens);
         const actual = reload.evaluateRecipe(d, vs, tokens) catch |err| {
             if (err == error.UnsupportedValue and frozenDeclaration(d)) {
@@ -173,10 +206,10 @@ pub fn finish(counts: Counts, files: usize) !void {
     std.debug.print("LP2 differential files={d}, supported={d}, frozen_checks={d}, evaluations={d}, box_projections={d}, text_hovers={d}\n", .{ counts.files, counts.supported, counts.frozen, counts.evaluations, counts.box_projections, counts.text_hovers });
     try t.expectEqual(files, counts.files);
     // Exact inventory catches silently omitted declarations and oracle paths.
-    try t.expectEqual(@as(usize, 159), counts.supported);
-    try t.expectEqual(@as(usize, 79), counts.frozen);
-    try t.expectEqual(@as(usize, 121892), counts.evaluations);
-    try t.expectEqual(@as(usize, 156), counts.box_projections);
+    try t.expectEqual(@as(usize, 219), counts.supported);
+    try t.expectEqual(@as(usize, 94), counts.frozen);
+    try t.expectEqual(@as(usize, 186960), counts.evaluations);
+    try t.expectEqual(@as(usize, 228), counts.box_projections);
     try t.expectEqual(@as(usize, 2), counts.text_hovers);
 }
 
@@ -195,13 +228,6 @@ fn apply(source: []const u8, cx: *core.Cx) !void {
     try cx.reserveStyleNotification();
     cx.publishStyleGeneration(p.commit());
     reload.collect();
-}
-fn edgeCount(cx: *core.Cx) usize {
-    var count: usize = 0;
-    for (cx.owner.graph.nodes.items) |node| if (node.alive) {
-        count += node.sources.items.len + node.observers.items.len;
-    };
-    return count;
 }
 test "LP2 real Cx A B A deletion dynamic recipe text and subscriptions" {
     defer reload.deinit();
@@ -224,8 +250,8 @@ test "LP2 real Cx A B A deletion dynamic recipe text and subscriptions" {
     const initial_dynamic = dynamic_text.getText().?;
     try t.expectEqual(@as(f32, 14), initial_static.font_size);
     try t.expectEqual(@as(u16, 700), initial_dynamic.font_weight);
-    const nodes = cx.owner.graph.nodes.items.len;
-    const subscriptions = edgeCount(cx);
+    const nodes = cx.owner.graph.slotCount();
+    const subscriptions = cx.owner.graph.directedEdgeEndpointCount();
     for (0..12) |_| {
         try apply(source_b, cx);
         try t.expectEqual(@as(f32, 8), root.style.padding.top);
@@ -240,8 +266,8 @@ test "LP2 real Cx A B A deletion dynamic recipe text and subscriptions" {
         try t.expectEqual(@as(f32, 6), root.children.items[0].style.gap);
         try t.expectEqualDeep(initial_static, static_text.getText().?);
         try t.expectEqualDeep(initial_dynamic, dynamic_text.getText().?);
-        try t.expectEqual(nodes, cx.owner.graph.nodes.items.len);
-        try t.expectEqual(subscriptions, edgeCount(cx));
+        try t.expectEqual(nodes, cx.owner.graph.slotCount());
+        try t.expectEqual(subscriptions, cx.owner.graph.directedEdgeEndpointCount());
         try t.expectEqual(@as(usize, 1), reload.retainedGenerationCount());
     }
 }
@@ -361,19 +387,19 @@ test "LP2 token adapter values modes shape diagnostics and allocation failure" {
         const oracle = tokens.compiledMode(value.name);
         try t.expect(eq(value.tokens, oracle.tokens));
     }
-    const altered = try std.mem.replaceOwned(u8, t.allocator, source, "\"panel\": 8", "\"panel\": 11");
+    const altered = try replaceOnce(t.allocator, source, "\"panel\": 10", "\"panel\": 11");
     defer t.allocator.free(altered);
     const updated = try tokens.prepare(t.allocator, altered);
     defer updated.deinit();
     try t.expect(updated.result == .ready);
     for (updated.values) |value| try t.expectEqual(@as(f32, 11), value.tokens.radius.panel);
-    const duration_source = try std.mem.replaceOwned(u8, t.allocator, source, "\"fast\": 0.1", "\"fast\": 0.2");
+    const duration_source = try replaceOnce(t.allocator, source, "\"fast\": 0.1", "\"fast\": 0.2");
     defer t.allocator.free(duration_source);
     const duration = try tokens.prepare(t.allocator, duration_source);
     defer duration.deinit();
     try t.expect(duration.result == .fallback);
     try t.expectEqualStrings("token_duration", duration.result.fallback);
-    const renamed = try std.mem.replaceOwned(u8, t.allocator, source, "\"panel\": 8", "\"new_panel\": 8");
+    const renamed = try replaceOnce(t.allocator, source, "\"panel\": 10", "\"new_panel\": 10");
     defer t.allocator.free(renamed);
     const rejected = try tokens.prepare(t.allocator, renamed);
     defer rejected.deinit();
@@ -589,7 +615,7 @@ test "LP2 borrowed token pointers survive later commits and collection" {
     const borrowed = &first.values[0];
     const original = borrowed.tokens;
     cx.setTheme(borrowed);
-    const altered = try std.mem.replaceOwned(u8, t.allocator, source, "\"panel\": 8", "\"panel\": 11");
+    const altered = try replaceOnce(t.allocator, source, "\"panel\": 10", "\"panel\": 11");
     defer t.allocator.free(altered);
     const second = try tokens.prepare(t.allocator, altered);
     defer if (!second.committed) second.deinit();
@@ -604,7 +630,7 @@ test "LP2 borrowed token pointers survive later commits and collection" {
     // A previously supplied theme pointer remains a valid setTheme argument.
     cx.setTheme(borrowed);
     try t.expect(cx.tokens == borrowed);
-    try t.expectEqual(@as(f32, 8), cx.tokens.tokens.radius.panel);
+    try t.expectEqual(original.radius.panel, cx.tokens.tokens.radius.panel);
     try t.expectEqual(@as(f32, 11), second.values[0].tokens.radius.panel);
 }
 test "LP2 retained token versions survive reentry and window recreation" {
@@ -613,6 +639,7 @@ test "LP2 retained token versions survive reentry and window recreation" {
     const first = try tokens.prepare(t.allocator, @import("zenit_environment").preview.fixtures.theme_source);
     first.commit();
     const borrowed = &first.values[0];
+    const borrowed_panel = borrowed.tokens.radius.panel;
     const second_window = try core.Cx.init(t.allocator, t.io);
     defer second_window.deinit();
     second_window.setTheme(borrowed);
@@ -652,7 +679,7 @@ test "LP2 retained token versions survive reentry and window recreation" {
     defer recreated.deinit();
     recreated.setTheme(borrowed);
     try t.expectEqual(@as(usize, 11), tokens.retainedVersionCount());
-    try t.expectEqual(@as(f32, 8), recreated.tokens.tokens.radius.panel);
+    try t.expectEqual(borrowed_panel, recreated.tokens.tokens.radius.panel);
 }
 test "LP2 preview CSS remains live inside recipe base variant compound and slot layers" {
     defer reload.deinit();

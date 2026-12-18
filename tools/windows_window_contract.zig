@@ -8,9 +8,9 @@ extern "user32" fn ClientToScreen(*anyopaque, *Point) callconv(.winapi) c_int;
 extern "user32" fn SendMessageW(*anyopaque, u32, usize, isize) callconv(.winapi) isize;
 extern "user32" fn GetForegroundWindow() callconv(.winapi) ?*anyopaque;
 extern "user32" fn GetWindowRect(*anyopaque, *Rect) callconv(.winapi) c_int;
-extern fn zenit_win_titlebar_region(*anyopaque, f32, f32) c_int;
+extern fn zenit_win_chrome_hit(*anyopaque, ?*const fn (?*anyopaque, f32, f32) callconv(.c) c_int, ?*anyopaque) void;
 extern fn zenit_win_window_drag(*anyopaque) c_int;
-extern fn zenit_win_custom_frame(*anyopaque, c_int, f32, f32) c_int;
+extern fn zenit_win_custom_frame(*anyopaque, c_int, f32) c_int;
 extern "dwmapi" fn DwmFlush() callconv(.winapi) i32;
 extern "dwmapi" fn DwmGetWindowAttribute(*anyopaque, u32, *anyopaque, u32) callconv(.winapi) i32;
 extern "user32" fn ScreenToClient(*anyopaque, *Point) callconv(.winapi) c_int;
@@ -29,7 +29,7 @@ fn hit(app: *App, x: f32, y: f32) !isize {
     return SendMessageW(hwnd, 0x84, 0, @as(isize, @as(i32, @bitCast(packed_point))));
 }
 const HitContext = struct {
-    blocked: bool = true,
+    region: c_int = 1,
     calls: usize = 0,
     x: f32 = 0,
     y: f32 = 0,
@@ -38,50 +38,28 @@ const HitContext = struct {
         self.calls += 1;
         self.x = x;
         self.y = y;
-        return @intFromBool(self.blocked);
+        return self.region;
     }
 };
 pub fn run(app: *App) !void {
     const foreground = GetForegroundWindow();
-    defer {
-        app.win.setTitlebarHitCallback(null, null);
-        app.win.setTitlebarDragHeight(0);
-        app.win.setTitlebarDragRightInset(0);
-    }
+    const hwnd = app.win.getNativeSurfaceHandle();
+    defer zenit_win_chrome_hit(hwnd, null, null);
     try require(try hit(app, 40, 10) == 1, @src()); // HTCLIENT by default.
-    app.win.setTitlebarDragHeight(32);
-    try require(try hit(app, 40, 10) == 2, @src()); // HTCAPTION only inside the declared band.
-    try require(try hit(app, 40, 40) == 1, @src());
-    app.win.setTitlebarDragRightInset(64);
-    const size = app.win.getSize();
-    try require(try hit(app, @as(f32, @floatFromInt(size[0])) - 10, 10) == 1, @src());
-    var context = HitContext{};
-    app.win.setTitlebarHitCallback(HitContext.callback, &context);
+    var context = HitContext{ .region = 1 };
+    zenit_win_chrome_hit(hwnd, HitContext.callback, &context);
     try require(try hit(app, 40, 10) == 1, @src());
     try require(context.calls == 1 and @abs(context.x - 40) < 1 and @abs(context.y - 10) < 1, @src());
-    context.blocked = false;
+    context.region = 2; // Region.drag -> HTCAPTION
     try require(try hit(app, 40, 10) == 2, @src());
-    app.win.setTitlebarHitCallback(null, null);
-    try require(zenit_win_titlebar_region(app.win.getNativeSurfaceHandle(), std.math.nan(f32), 0) == 0, @src());
-    try require(zenit_win_titlebar_region(app.win.getNativeSurfaceHandle(), -1, 0) == 0, @src());
-    try require(try hit(app, 40, 10) == 2, @src()); // Rejection preserves the old band.
-    const ForeignThread = struct {
-        fn check(hwnd: *anyopaque, result: *c_int) void {
-            result.* = zenit_win_titlebar_region(hwnd, 1, 0);
-        }
-    };
-    var foreign_result: c_int = -1;
-    const thread = try std.Thread.spawn(.{}, ForeignThread.check, .{ app.win.getNativeSurfaceHandle(), &foreign_result });
-    thread.join();
-    try require(foreign_result == 0 and try hit(app, 40, 10) == 2, @src());
-    app.win.setTitlebarDragHeight(0);
+    zenit_win_chrome_hit(hwnd, null, null);
     try require(try hit(app, 40, 10) == 1, @src());
-    if (foreground != app.win.getNativeSurfaceHandle()) {
+    if (foreground != hwnd) {
         var before: Rect = undefined;
         var after: Rect = undefined;
-        try require(GetWindowRect(app.win.getNativeSurfaceHandle(), &before) != 0, @src());
-        try require(zenit_win_window_drag(app.win.getNativeSurfaceHandle()) == 0, @src());
-        try require(GetWindowRect(app.win.getNativeSurfaceHandle(), &after) != 0, @src());
+        try require(GetWindowRect(hwnd, &before) != 0, @src());
+        try require(zenit_win_window_drag(hwnd) == 0, @src());
+        try require(GetWindowRect(hwnd, &after) != 0, @src());
         try require(std.meta.eql(before, after), @src());
     }
     try require(GetForegroundWindow() == foreground, @src());
@@ -92,7 +70,7 @@ pub fn runCustom(io: std.Io) !void {
     const foreground = GetForegroundWindow();
     const before = @FieldType(App, "win").liveWindowCount();
     {
-        const app = try App.init(std.heap.page_allocator, .{ .io = io, .window = .{ .width = 401, .height = 301, .title = "Zenit custom caption contract", .titlebar = .custom_inset, .titlebar_height = 52, .titlebar_drag_right_inset = 160 } });
+        const app = try App.init(std.heap.page_allocator, .{ .io = io, .window = .{ .width = 401, .height = 301, .title = "Zenit custom caption contract", .chrome = .{ .custom = .{ .height = 52 } } } });
         defer app.deinit();
         const hwnd = app.win.getNativeSurfaceHandle();
         try require(app.win.getTitlebarHeight() == 52, @src());
@@ -112,11 +90,16 @@ pub fn runCustom(io: std.Io) !void {
                 count.* += 1;
             }
         }.clicked, &clicks);
-        app.cx.root = try ui.box(app.cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} } }, .{button});
+        const right_client = try ui.box(app.cx, .{ .width = .{ .px = 160 }, .height = .{ .px = 52 }, .position = .absolute }, .{});
+        (try right_client.style.ensureExtFallible(app.allocator)).inset = .{ .left = .{ .px = 241 }, .top = .{ .px = 0 } };
+        right_client.behavior.interaction.window_region = .client;
+        const header = try ui.box(app.cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 52 } }, .{ button, right_client });
+        header.behavior.interaction.window_region = .drag;
+        app.cx.root = try ui.box(app.cx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} } }, .{header});
         try app.frame();
         try require(try hit(app, 40, 20) == 2, @src());
         try require(try hit(app, 120, 20) == 1, @src()); // App callback excludes interactive UI.
-        try require(try hit(app, 245, 20) == 1, @src()); // Declared right-hand exclusion.
+        try require(try hit(app, 245, 20) == 1, @src()); // Declared client exclusion region.
         try require(try hit(app, 40, 60) == 1, @src());
         try require(try hit(app, 40, 1) == 12, @src()); // HTTOP retained over the custom caption.
         var controls: Rect = undefined;
@@ -138,8 +121,8 @@ pub fn runCustom(io: std.Io) !void {
             if (actual != expected) std.log.err("custom caption control {d}: hit={d}, expected={d}, bounds={any}", .{ index, actual, expected, controls });
             try require(actual == expected, @src());
         }
-        try require(zenit_win_custom_frame(hwnd, 1, std.math.nan(f32), 0) == 0, @src());
-        try require(zenit_win_custom_frame(hwnd, 1, -1, 0) == 0, @src());
+        try require(zenit_win_custom_frame(hwnd, 1, std.math.nan(f32)) == 0, @src());
+        try require(zenit_win_custom_frame(hwnd, 1, -1) == 0, @src());
         try require(app.win.getTitlebarHeight() == 52 and GetForegroundWindow() == foreground and clicks == 0, @src());
         _ = ShowWindow(hwnd, 7); // SW_SHOWMINNOACTIVE, owned contract App only.
         try require(IsIconic(hwnd) != 0 and zenit_win_caption_button_rect(hwnd, &reserved) == 0, @src());
@@ -150,7 +133,7 @@ pub fn runCustom(io: std.Io) !void {
         try require(app.win.setSizeChecked(503, 307), @src());
         try app.frame();
         try require(std.meta.eql(app.win.getSize(), [2]u32{ 503, 307 }), @src());
-        try require(zenit_win_custom_frame(hwnd, 0, 52, 0) != 0, @src());
+        try require(zenit_win_custom_frame(hwnd, 0, 52) != 0, @src());
         try require(app.win.setSizeChecked(401, 301), @src());
         try require(app.win.getTitlebarHeight() == 0, @src());
         try require(zenit_win_caption_button_rect(hwnd, &reserved) == 0, @src());
@@ -288,7 +271,7 @@ pub fn runInitialGeometry() !void {
         var frame: Rect = undefined;
         try require(GetMonitorInfoW(MonitorFromWindow(hwnd, 2).?, &info) != 0 and GetWindowRect(hwnd, &frame) != 0, @src());
         try require(frame.left >= info.work.left and frame.top >= info.work.top and frame.right <= info.work.right and frame.bottom <= info.work.bottom, @src());
-        try window.setCustomTitlebar(52, 0);
+        try require(zenit_win_custom_frame(hwnd, 1, 52) != 0, @src());
         const fitting_height: u32 = @intFromFloat(@floor(window.getLogicalSize()[1]) - 1);
         try require(window.setSizeChecked(401, fitting_height), @src());
         std.log.info("Windows custom frame fit requested=401x{d} actual={any} logical={any}", .{ fitting_height, window.getSize(), window.getLogicalSize() });
@@ -434,7 +417,7 @@ pub fn runInitialGeometry() !void {
         var window = try Window.initHidden(401, 301, "Production initial extent contract");
         defer window.deinit();
         for ([_]bool{ false, true }) |custom| {
-            if (custom) try window.setCustomTitlebar(52, 0);
+            if (custom) try require(zenit_win_custom_frame(window.getNativeSurfaceHandle(), 1, 52) != 0, @src());
             try require(zenit_windows_contract_initial_geometry(window.native, 401, 301) != 0, @src());
             var actual_client: Rect = undefined;
             try require(GetClientRect(window.getNativeSurfaceHandle(), &actual_client) != 0, @src());

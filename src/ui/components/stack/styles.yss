@@ -1,6 +1,6 @@
 //! Stack styles: layout entirely from props (gap, alignment, size, padding, background, wrap). View
 //! in stack.yix.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 
 /// Stack: shrinks to content when size not given; background default transparent. VStack / HStack
 /// shared, direction from view (includes reverse).

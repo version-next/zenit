@@ -15,13 +15,13 @@ layout(location = 0) out vec4 _entryPointOutput;
 
 void main()
 {
-    vec2 _252 = _39.kawase_texel_size * 0.5;
-    vec2 _261 = mix(_39.kawase_valid_uv.xy - _252, _39.kawase_valid_uv.zw + _252, input_uv);
-    vec2 _267 = _39.kawase_texel_size * (0.64999997615814208984375 * _39.kawase_offset_scale);
-    float _270 = _267.x;
-    float _293 = _267.y;
-    float _319 = -_270;
-    float _322 = -_293;
-    _entryPointOutput = (((((((textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_261 + vec2(_270 * (-2.0), 0.0), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_261 + vec2(_270 * 2.0, 0.0), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_261 + vec2(0.0, _293 * (-2.0)), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_261 + vec2(0.0, _293 * 2.0), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + (textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_261 + vec2(_319, _322), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 2.0)) + (textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_261 + vec2(_270, _322), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 2.0)) + (textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_261 + vec2(_319, _293), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 2.0)) + (textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_261 + _267, _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 2.0)) * vec4(0.083333335816860198974609375);
+    vec2 _255 = _39.kawase_texel_size * 0.5;
+    vec2 _264 = mix(_39.kawase_valid_uv.xy - _255, _39.kawase_valid_uv.zw + _255, input_uv);
+    vec2 _270 = _39.kawase_texel_size * (0.64999997615814208984375 * _39.kawase_offset_scale);
+    float _273 = _270.x;
+    float _296 = _270.y;
+    float _322 = -_273;
+    float _325 = -_296;
+    _entryPointOutput = (((((((textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_264 + vec2(_273 * (-2.0), 0.0), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_264 + vec2(_273 * 2.0, 0.0), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_264 + vec2(0.0, _296 * (-2.0)), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_264 + vec2(0.0, _296 * 2.0), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0)) + (textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_264 + vec2(_322, _325), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 2.0)) + (textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_264 + vec2(_273, _325), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 2.0)) + (textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_264 + vec2(_322, _296), _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 2.0)) + (textureLod(SPIRV_Cross_Combinedsource_texturesource_sampler, clamp(_264 + _270, _39.kawase_valid_uv.xy, _39.kawase_valid_uv.zw), 0.0) * 2.0)) * vec4(0.083333335816860198974609375);
 }
 

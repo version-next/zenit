@@ -1,4 +1,4 @@
-// GPU-populated opaque scene patches. Every function runs on the owning UI thread.
+// GPU-populated caret patches. Every function runs on the owning UI thread.
 #import <IOSurface/IOSurface.h>
 #import <objc/runtime.h>
 #import <ImageIO/ImageIO.h>
@@ -30,7 +30,7 @@ void macos_caret_patch_clear(void *layer_ptr) {
 }
 
 int macos_caret_patch_encode(void *layer_ptr, void *texture_ptr, void *command_ptr,
-                            const float (*rects)[4], size_t count, float scale) {
+                            const float (*rects)[4], size_t count, float scale, int opaque) {
     @autoreleasepool {
         CAMetalLayer *host = (__bridge CAMetalLayer *)layer_ptr;
         id<MTLTexture> source = (__bridge id<MTLTexture>)texture_ptr;
@@ -58,6 +58,16 @@ int macos_caret_patch_encode(void *layer_ptr, void *texture_ptr, void *command_p
             long bottom = MIN((long)source.height, ((long)ceil((rects[i][1] + rects[i][3]) * scale) + 3) & ~1L);
             if (right <= x || bottom <= y) continue;
             size_t w = right - x, h = bottom - y;
+            NSRect pixels = NSMakeRect(x, y, w, h);
+            if (!opaque) {
+                // Each target replays all caret draws. Overlapping crops would
+                // blend the same ink twice, so fall back to an ordinary frame.
+                for (CALayer *patch in patches) {
+                    NSRect existing = [objc_getAssociatedObject(patch, &zenitCaretPixelRectKey) rectValue];
+                    if (NSIntersectsRect(pixels, existing)) { ok = NO; break; }
+                }
+                if (!ok) break;
+            }
             totalPixels += w * h;
             if (totalPixels > 1024 * 1024) { ok = NO; break; }
             size_t rowBytes = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, w * 4);
@@ -78,7 +88,7 @@ int macos_caret_patch_encode(void *layer_ptr, void *texture_ptr, void *command_p
             desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
             id<MTLTexture> patchTexture = [host.device newTextureWithDescriptor:desc iosurface:surface plane:0];
             if (!patchTexture) { CFRelease(surface); ok = NO; break; }
-            if (!metal_command_buffer_copy_texture_region_render(command_ptr, texture_ptr,
+            if (opaque && !metal_command_buffer_copy_texture_region_render(command_ptr, texture_ptr,
                     (unsigned)x, (unsigned)y, (unsigned)w, (unsigned)h,
                     (__bridge void *)patchTexture, 0, 0, 0)) {
                 CFRelease(surface); ok = NO; break;
@@ -89,14 +99,14 @@ int macos_caret_patch_encode(void *layer_ptr, void *texture_ptr, void *command_p
             patch.contentsGravity = kCAGravityResize;
             patch.magnificationFilter = kCAFilterNearest;
             patch.minificationFilter = kCAFilterNearest;
-            patch.opaque = YES;
+            patch.opaque = opaque != 0;
             patch.hidden = YES;
             patch.frame = CGRectMake(x / scale, (host.geometryFlipped ? y : (long)source.height - bottom) / scale, w / scale, h / scale);
             patch.contentsFormat = kCAContentsFormatRGBA8Uint;
             patch.zPosition = 0;
             patch.contents = (__bridge id)surface;
             objc_setAssociatedObject(patch, &zenitCaretTextureKey, patchTexture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(patch, &zenitCaretPixelRectKey, [NSValue valueWithRect:NSMakeRect(x,y,w,h)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(patch, &zenitCaretPixelRectKey, [NSValue valueWithRect:pixels], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             CFRelease(surface);
             [host insertSublayer:patch atIndex:0];
             [patches addObject:patch];
@@ -108,7 +118,7 @@ int macos_caret_patch_encode(void *layer_ptr, void *texture_ptr, void *command_p
     }
 }
 
-// Borrow the small background-initialized render target; the owning patch keeps
+// Borrow the small render target; the owning patch keeps
 // it alive until handoff/close. Geometry is in the body's actual pixel grid.
 void *macos_caret_patch_target(void *layer_ptr, unsigned index, unsigned (*rect)[4]) {
     CAMetalLayer *host = (__bridge CAMetalLayer *)layer_ptr;
@@ -169,8 +179,21 @@ int macos_caret_patch_composite(void *layer_ptr, unsigned char *bgra, unsigned w
         const unsigned char *pixels = IOSurfaceGetBaseAddress(surface);
         size_t stride = IOSurfaceGetBytesPerRow(surface);
         if (!pixels) { IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL); return 0; }
-        for (size_t row = 0; row < h; row++)
-            memcpy(bgra + ((y + row) * width + x) * 4, pixels + row * stride, w * 4);
+        for (size_t row = 0; row < h; row++) {
+            unsigned char *dst = bgra + ((y + row) * width + x) * 4;
+            const unsigned char *src = pixels + row * stride;
+            if (patch.opaque) {
+                memcpy(dst, src, w * 4);
+            } else {
+                for (size_t col = 0; col < w; col++, src += 4, dst += 4) {
+                    unsigned invAlpha = 255 - src[3];
+                    for (unsigned channel = 0; channel < 4; channel++) {
+                        unsigned value = src[channel] + (dst[channel] * invAlpha + 127) / 255;
+                        dst[channel] = MIN(255u, value);
+                    }
+                }
+            }
+        }
         IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
     }
     return 1;
@@ -213,7 +236,7 @@ int macos_caret_native_ready(void *window_ptr) {
         (zenitCaretLayerMoving(wrapper.metalView.layer) ? 32 : 0) |
         (zenitCaretLayerMoving(wrapper.fullscreenHeader.header.layer) ? 64 : 0);
     static unsigned logged = ~0u;
-    if (getenv("ZENIT_CARET_FLIP_DEBUG") && logged != reason) {
+    if (zenitAutomationEnvironment("ZENIT_CARET_FLIP_DEBUG") && logged != reason) {
         logged = reason; fprintf(stderr,"[caret-native] window=%ld blockers=0x%x\n",(long)wrapper.window.windowNumber,reason);
     }
     return reason == 0;
@@ -246,7 +269,11 @@ uint64_t macos_caret_native_signature(void *window_ptr) {
         uint64_t signature = 1469598103934665603ULL;
         for (size_t i = 0; i < sizeof(values)/sizeof(values[0]); i++) signature = (signature ^ values[i]) * 1099511628211ULL;
         // Quantize subpixel AppKit geometry exactly as the other native inputs.
-        CGFloat geometry[] = { window.frame.origin.x, window.frame.origin.y,
+        // Omit window.frame.origin: caret patches are sublayers of CAMetalLayer
+        // in window-local coordinates and move atomically with the window on
+        // the same display; display/scale/color-space/size/header changes are
+        // already hashed above and below.
+        CGFloat geometry[] = {
             layer.bounds.origin.x, layer.bounds.origin.y, layer.bounds.size.width, layer.bounds.size.height,
             layer.position.x, layer.position.y, headerScreen.origin.x, headerScreen.origin.y,
             headerScreen.size.width, headerScreen.size.height, headerVisible.origin.x, headerVisible.origin.y,

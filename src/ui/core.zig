@@ -33,11 +33,9 @@ const builtin = @import("builtin");
 const dev_preview = @import("zenit_environment").dev_preview;
 const Allocator = std.mem.Allocator;
 const system_sdk_mod = @import("system_sdk");
-const svg_assets_mod = @import("svg_assets.zig");
-pub const svg_assets = svg_assets_mod;
 
 // Import subsystems
-const reactive = @import("reactive.zig");
+pub const reactive = @import("reactive.zig");
 pub const SignalOwner = reactive.SignalOwner;
 pub const Signal = reactive.Signal;
 
@@ -78,6 +76,8 @@ const event_dispatcher_mod = @import("event_dispatcher.zig");
 pub const scroll_effect = event_dispatcher_mod.scroll_effect;
 const interaction_drag = @import("interaction/drag.zig");
 const focus_mod = @import("focus.zig");
+const focus_targets_mod = @import("focus_targets.zig");
+const anchor_transition_mod = @import("anchor_transition.zig");
 const widget_state_mod = @import("widget_state.zig");
 const actions_mod = @import("actions.zig");
 const console_mod = @import("console.zig");
@@ -182,9 +182,11 @@ pub const interaction_semantics = @import("core/interaction_semantics.zig");
 // redraw.zig global only set by node.markRenderDirty, Cx.render no longer depends on it
 // (HMR across dylib: Plugin/Host each have own global, unreliable)
 pub const layout_engine = @import("core/layout_engine.zig");
+pub const TextTruncation = layout_engine.TextTruncation;
 
 pub const render_engine = @import("core/render_engine/mod.zig");
-const inspector_mod = @import("core/inspector.zig");
+const inspector_mod = @import("core/inspection.zig");
+const ascii_sweep_mod = @import("core/ascii_sweep.zig");
 const scene_runtime_mod = @import("core/scene_runtime.zig");
 const property_tree_mod = @import("core/property_tree.zig");
 const display_list_mod = @import("core/display_list.zig");
@@ -203,7 +205,7 @@ pub const a11y_router = a11y_router_mod;
 pub const display_list = display_list_mod;
 pub const paint_invariants = @import("core/paint_invariants.zig");
 pub const text_blob = text_blob_mod;
-pub const debug_trace = inspector_mod.debug_trace;
+pub const debug_trace = @import("trace").ui_diagnostics;
 pub const text_layout = @import("core/text_layout.zig");
 
 // ========== Basic types ==========
@@ -243,9 +245,12 @@ pub const CornerRadius = core_types.CornerRadius;
 pub const GlassSurface = core_types.GlassSurface;
 pub const GlassParams = core_types.GlassParams;
 pub const BlurGradient = core_types.BlurGradient;
+pub const ThinFilm = core_types.ThinFilm;
+pub const EdgeLine = core_types.EdgeLine;
 pub const ResolvedGlassParams = core_types.ResolvedGlassParams;
 pub const Position = core_types.Position;
 pub const Display = core_types.Display;
+pub const Overflow = core_types.Overflow;
 pub const EffectKind = property_tree_mod.EffectKind;
 pub const BlendMode = core_types.BlendMode;
 pub const SceneRuntimeInvalidId = scene_runtime_mod.INVALID_ID;
@@ -260,7 +265,6 @@ pub const ShadowList = core_types.ShadowList;
 pub const InsetShadowList = core_types.InsetShadowList;
 pub const Inset = core_types.Inset;
 pub const InsetValue = core_types.InsetValue;
-pub const StyleOverride = core_types.StyleOverride;
 pub const InteractionState = core_types.InteractionState;
 pub const Outline = core_types.Outline;
 pub const CursorShape = core_types.CursorShape;
@@ -337,6 +341,7 @@ pub const HitProxySpec = core_types.HitProxySpec;
 
 // ========== UI nodes ==========
 pub const Node = core_node.Node;
+pub const TestId = core_node.TestId;
 pub const BeforeRenderScope = core_node.BeforeRenderScope;
 /// Focus strategy on left-click, see `NodeInteraction.pointer_down_focus`.
 pub const PointerDownFocus = core_node.PointerDownFocus;
@@ -390,6 +395,9 @@ const cx_cursor = @import("core/cx_cursor.zig");
 const cx_hover = @import("core/cx_hover.zig");
 const cx_render = @import("core/cx_render.zig");
 const cx_frame = @import("core/cx_frame.zig");
+const cx_inbox = @import("core/cx_inbox.zig");
+/// Frame-first delivery handle (`Cx.createInbox`, core/inbox.zig).
+pub const Inbox = cx_inbox.Inbox;
 const cx_runtime_index = @import("core/cx_runtime_index.zig");
 const cx_world_sync = @import("core/cx_world_sync.zig");
 const cx_world_hooks = @import("core/cx_world_hooks.zig");
@@ -417,10 +425,16 @@ pub const platform_services = @import("core/platform_services.zig");
 pub const LoweringBuffers = struct {
     _dead_main: std.ArrayList(display_list_mod.DisplayItem) = .empty,
     main_paint: std.ArrayList(paint_table.DisplayItem) = .empty,
+    /// Web DOM host only: owner Node.id per main_paint item (see RenderContext.lowered_nodes).
+    main_paint_nodes: std.ArrayListUnmanaged(u32) = .empty,
+    /// Web DOM host only: the lowered (window-space) union items, 1:1 with main_paint_nodes.
+    web_lowered: std.ArrayList(display_list_mod.DisplayItem) = .empty,
 
     pub fn deinit(self: *LoweringBuffers, allocator: Allocator) void {
         self._dead_main.deinit(allocator);
         self.main_paint.deinit(allocator);
+        self.main_paint_nodes.deinit(allocator);
+        self.web_lowered.deinit(allocator);
     }
 };
 
@@ -441,6 +455,19 @@ pub var a11y_context_register_failures: u64 = 0;
 /// independent of components). scroll is ancestor container with tag=.scroll; returns whether
 /// scroll position actually adjusted.
 pub var a11y_scroll_into_view_hook: ?*const fn (scroll: *Node, target: *Node) bool = null;
+
+/// A scroll container that a DOM host may let the browser scroll natively (Web DOM host:
+/// overflow:auto, scrollTop <-> ScrollState). `x`/`y` are the content's visual offset
+/// (= -content translate), i.e. what scrollLeft/scrollTop must be.
+pub const HostScroll = struct { content: *Node, x: f32, y: f32, axis_x: bool, axis_y: bool };
+/// Registered by ScrollArea: query a container / apply a browser-driven offset.
+pub var host_scroll_query_hook: ?*const fn (container: *const Node) ?HostScroll = null;
+pub var host_scroll_set_hook: ?*const fn (container: *Node, x: f32, y: f32) bool = null;
+/// Set by a host whose editable text is a native control (Web DOM host: <input>/<textarea>).
+/// The platform then scrolls the text: a single-line Input stops following its own caret and
+/// takes the native control's offset through EditableText.set_scroll, so its layout (text
+/// padding, overflow fade) mirrors what the platform shows.
+pub var host_native_text_fields: bool = false;
 
 /// Per-glass luminance sample (renderer projects from luminance slot each frame; key = glass owner
 /// node id).
@@ -495,6 +522,9 @@ pub const Cx = struct {
     pub const frame_perf_history_size: usize = frame_perf_mod.history_size;
     pub const window_portal_z_index: i16 = WINDOW_PORTAL_Z_INDEX;
 
+    /// Escape policy for text fields (`Cx.input_escape`).
+    pub const InputEscape = enum { keep, revert_to_focus_value };
+
     /// Ref-counted liveness marker for cross-window observers such as DevTools.
     /// The marker outlives `Cx` when another window still holds a reference, so
     /// callers can test liveness without dereferencing a freed `*Cx`.
@@ -502,6 +532,9 @@ pub const Cx = struct {
         allocator: Allocator,
         ref_count: usize = 1,
         alive: bool = true,
+        /// Cleared just before FocusManager teardown: scope-owned focus hooks
+        /// that outlive the Cx detach without touching the freed manager.
+        focus_manager_alive: bool = true,
 
         pub fn retain(self: *LifetimeToken) *LifetimeToken {
             std.debug.assert(self.ref_count > 0);
@@ -555,6 +588,11 @@ pub const Cx = struct {
     /// magnify gesture dispatch target locked during gesture (hit on began, cleared on
     /// ended/cancelled)
     magnify_target_handle: ?NodeHandle = null,
+    /// `overlay_stack.activationMark()` when the current trackpad gesture latched its owner: a
+    /// layer shown after that which blocks the owner ends the gesture (`cx_input.dispatchScroll`).
+    scroll_latch_mark: u64 = 0,
+    /// The same mark for the current mouse-wheel transaction (taken when a notch starts one).
+    wheel_latch_mark: u64 = 0,
     /// Current drop target in drag session. Store handle not raw pointer: resolve brings existence
     /// check, avoids use-after-free if node freed during drag (see invalidateReferencesTo comment
     /// on hovered_node).
@@ -591,6 +629,10 @@ pub const Cx = struct {
     // use ?*Node directly)
 
     mouse_x: f32 = 0,
+    tooltip_state: struct {
+        dismiss: ?Handler(void) = null,
+        last_close: ?struct { trigger_id: u32, time_ns: i128 } = null,
+    } = .{},
     mouse_y: f32 = 0,
     viewport: Size = Size.ZERO,
     /// App-defined 'safe area' insets, space occupied by title bar / tab bar / status bar. floating
@@ -634,7 +676,7 @@ pub const Cx = struct {
     /// Platform glass rendering (`UIUserInterfaceIdiom`-like): selects the measured macOS or
     /// iOS Liquid Glass profile for every GlassBox / GlassShape without an explicit `idiom`.
     /// Defaults to the build target; set `.ios` on desktop to preview the mobile rendering.
-    glass_idiom: @import("components/glass_box/profile.zig").GlassIdiom = @import("components/glass_box/profile.zig").GlassIdiom.host(),
+    glass_idiom: core_types.GlassIdiom = core_types.GlassIdiom.host(),
     /// Previous frame timestamp (for frame interval calculation)
     last_frame_instant: ?@import("zenit_time").Instant = null,
 
@@ -680,6 +722,10 @@ pub const Cx = struct {
     /// times. Self-contained, no Cx state touched, moved to independent value type; Cx methods now
     /// thin forwards, call sites unchanged.
     frame_perf: frame_perf_mod.FramePerf = .{},
+    /// Per-frame view of the process work counters (`ui.devtools.work_counters`). The host
+    /// commits it once per presented frame, next to its frame timing history (zenit_app does);
+    /// read by the harness `/stats` `work` object, cleared by `/stats/reset`.
+    work_counters: @import("trace").work_counters.Sampler = .{},
     /// Frame-level redraw flag (R4a: idle zero cost). Set on input, active animation, window
     /// resize. App checks during frame loop, skips buildUI/layout/render/GPU submit when idle.
     needs_redraw: bool = true,
@@ -714,6 +760,8 @@ pub const Cx = struct {
     /// ZENIT_VERIFY_INCREMENTAL: cumulative lowered items that differed between the cached path
     /// and the reference full path (only increases, 0 = incremental == full on every frame).
     incremental_verify_mismatch_total: u64 = 0,
+    /// render_engine/raw_shadow.zig per-Cx state (verification pass counter / generation).
+    hook_verify: @import("core/render_engine/raw_shadow.zig").CxState = .{},
     /// frame_time_ms from last render(). frame_time_ms advance means possible animation running,
     /// can't skip even if dirty clean (animation hook no chance to advance).
     last_render_frame_time_ms: f64 = 0,
@@ -722,6 +770,8 @@ pub const Cx = struct {
     /// tiers correct). Frame-level arena allocator, reset each frame, for temporary computation
     /// (avoid heap fragmentation).
     frame_arena: std.heap.ArenaAllocator,
+    /// Set by trimIdleRenderCapacity: capacity the next frame-boundary reset keeps.
+    idle_scratch_limit: ?usize = null,
     deferred_epoch: @import("zenit_time").Instant,
     deferred_scheduler: DeferredScheduler,
     /// One-shot timer (setTimer). When due, wakes frame loop and fires at render start.
@@ -733,12 +783,18 @@ pub const Cx = struct {
 
     // Inspector (DevTools)
     inspector: Inspector = .{},
+    ascii_sweep: ascii_sweep_mod.AsciiSweep = .{},
     /// Per-window diagnostic log store. It lives with the target Cx rather
     /// than with the DevTools window, so logs are captured before DevTools is
     /// opened and two windows never share output.
     console_store: console_mod.Console,
 
     node_registry: NodeRegistry,
+    /// See setHostHitTarget (Web DOM host).
+    host_hit_enabled: bool = false,
+    host_hit_fallback: bool = false,
+    host_hit_stack: [32]NodeHandle = undefined,
+    host_hit_len: u8 = 0,
     interaction_index: InteractionIndex,
     /// Window-local observation cache; global dirty generation invalidates it.
     loose_interaction_memo: struct {
@@ -776,6 +832,10 @@ pub const Cx = struct {
     /// Side table not Node field: top-level Node has SoA size discipline, this is sparse (only
     /// canvas frame members) Implementation: core/bulk_quad_layer.zig.
     external_clip_rects: std.AutoHashMapUnmanaged(u32, [4]f32) = .{},
+    /// External frame sources (custom GPU layers fed by device threads). Polled on the
+    /// UI thread from `wantsFrame`; a source returning true asks for one frame. Polls
+    /// must be O(1) (an atomic load), never per-element work. See `addFrameSource`.
+    frame_sources: std.ArrayListUnmanaged(FrameSource) = .empty,
     /// This frame batch layer content matches last frame (by version number; see
     /// core/bulk_quad_layer.zig setVersioned).
     bulk_quads_unchanged: bool = false,
@@ -805,15 +865,19 @@ pub const Cx = struct {
     accessibility_tree: a11y_tree_mod.AccessibilityTree,
     /// A11yNode stores u64 hash of label/description/value only; this table holds hash -> string
     /// reverse map, lets platform bridge (NSAccessibility / IAccessible) look up real UTF-8 string
-    /// for AT tools. Rebuilt each frame tail in syncA11yTreeFromInteractions.
+    /// for AT tools. Rebuilt by each syncA11yTreeFromInteractions.
     a11y_label_buf: @import("core/a11y_projection.zig").LabelStore = .{},
-    /// macOS: skip the per-frame a11y projection until an assistive client
-    /// queries this process (see `a11y.macos_bridge.ProjectionDemand`). App
-    /// runtimes enable it; a bare Cx (tests, tools) keeps eager projection.
-    /// Other platforms always project: their bridges read the tree directly.
+    /// Skip the frame-end a11y projection while no assistive client can read
+    /// the tree (see `cx_a11y.projectionPolicy`). macOS: until the first
+    /// NSAccessibility query (`a11y.macos_bridge.ProjectionDemand`). Windows:
+    /// the UIA publisher projects (`projectA11yIfStale`) only when it publishes
+    /// or acts. App runtimes enable it; a bare Cx (tests, tools) keeps eager
+    /// projection. Other platforms always project.
     a11y_on_demand: bool = false,
     /// A frame skipped projection, so the a11y tree lags the node tree.
     a11y_projection_stale: bool = false,
+    /// Completed projections (diagnostics and tests).
+    a11y_projection_count: u64 = 0,
     /// A render happened since World.paint / World.interaction last mirrored the
     /// node tree. Those tables have no reader in the render, hit-test or event
     /// path (only `layerizeFrame`, the layout integrity audit and tests), so the
@@ -858,6 +922,9 @@ pub const Cx = struct {
 
     // Theme tokens (runtime switchable)
     tokens: *const theme.ThemeTokens = &theme.dark,
+    /// App-registered tokens per colour scheme (`setSchemeTokens`), used by subtrees whose colour
+    /// scheme is fixed (`setColorScheme`). null = zenit's generated `theme.light` / `theme.dark`.
+    scheme_tokens: [2]?*const theme.ThemeTokens = .{ null, null },
     /// setTheme increments on each swap; before_render hook can compare to decide whether to
     /// re-read tokens (avoid syncing derived style every frame).
     theme_version: u32 = 0,
@@ -940,6 +1007,8 @@ pub const Cx = struct {
     /// Next index in runAfterLayoutHooks traversal; removeAfterLayoutHook before this index syncs
     /// back during traversal, avoids skipping successors. null = not traversing.
     after_layout_cursor: ?usize = null,
+    /// Frame-first delivery (`createInbox`): this window's slot, inboxes and delivery state.
+    inbox_hub: cx_inbox.Hub = .{},
     /// Node queued for free during tick, batched at traversal end. Path: before_render hook /
     /// animation done callback disposes component scope, scope cleanup runs detachChild + freeNode
     /// (snapshot_layer animateOpacity(done) typical), while tickBeforeRender recursion stack holds
@@ -964,6 +1033,16 @@ pub const Cx = struct {
     /// session, no business payload.
     drag_manager: interaction_drag.Manager = .{},
     focus_manager: focus_mod.FocusManager,
+    /// What Escape does in a text field (`Input`) whose text changed since it gained focus.
+    /// `.keep` (default): nothing (Escape only clears the selection and reaches the overlay stack
+    /// and the app as before). `.revert_to_focus_value`: Escape puts back the text the field had
+    /// when it gained focus (one undoable edit, `on_change` fires) and is consumed; a field with
+    /// unchanged text leaves Escape alone. An app sets it once for all its fields.
+    input_escape: InputEscape = .keep,
+    /// Declarative focus (focusId / autoFocus / focusRequest / focusRestore) for this window.
+    focus_targets: focus_targets_mod.FocusTargets,
+    /// Named anchors for anchor transitions (Yix `motionAnchor`, ui.fx.anchor_transition).
+    motion_anchors: anchor_transition_mod.AnchorRegistry,
     state_store: widget_state_mod.StateStore,
     action_dispatcher: actions_mod.ActionDispatcher = .{},
     overlay_stack: OverlayStack = .{},
@@ -971,12 +1050,6 @@ pub const Cx = struct {
     /// rationale); still needed to detect 'am I last Cx', decide when to drain process-level
     /// fallback storage, see deinit.
     var g_live_cx_count: usize = 0;
-
-    /// Deprecated no-op: multi-Cx guard dropped, no need to allow. Kept for old test calls not to
-    /// error. Don't call in new code.
-    pub fn allowMultipleContextsForTest(allow: bool) void {
-        _ = allow;
-    }
 
     pub fn console(self: *Cx) *console_mod.Console {
         return &self.console_store;
@@ -1045,6 +1118,9 @@ pub const Cx = struct {
         errdefer allocator.destroy(lifetime_token);
         lifetime_token.* = .{ .allocator = allocator };
 
+        // Sample the clock before allocating the Cx: a `try` inside the initializer below would
+        // leave the allocation with no rollback.
+        const deferred_epoch = try @import("zenit_time").Instant.now(io);
         const cx = try allocator.create(Cx);
         cx.* = .{
             .allocator = allocator,
@@ -1053,7 +1129,7 @@ pub const Cx = struct {
             .lifetime_token = lifetime_token,
             .lowering = .{},
             .frame_arena = std.heap.ArenaAllocator.init(allocator),
-            .deferred_epoch = try @import("zenit_time").Instant.now(io),
+            .deferred_epoch = deferred_epoch,
             .deferred_scheduler = DeferredScheduler.init(allocator, io),
             .node_registry = NodeRegistry.init(allocator),
             .interaction_index = InteractionIndex.init(allocator),
@@ -1068,11 +1144,18 @@ pub const Cx = struct {
             .accessibility_tree = a11y_tree_mod.AccessibilityTree.init(allocator),
             .dispatcher = event_dispatcher_mod.EventDispatcher.init(allocator, io),
             .focus_manager = focus_mod.FocusManager.init(allocator),
+            .focus_targets = focus_targets_mod.FocusTargets.init(allocator),
+            .motion_anchors = anchor_transition_mod.AnchorRegistry.init(allocator),
             .state_store = widget_state_mod.StateStore.init(allocator),
             .console_store = console_mod.Console.init(allocator, io, .{}),
             // GlyphRun pipeline cache, capacity 1024 = ShapingCache default watermark (tuning later
             // on perf data).
             .text = text_context.TextContext.init(allocator, 1024),
+            // Work before this window existed belongs to none of its frames.
+            .work_counters = @import("trace").work_counters.Sampler.init(),
+            // The process-wide version only grows. A tree built in this Cx already reads the
+            // current preferences at render, so only later changes need a full invalidation.
+            .a11y_prefs_version = a11y_preferences.version(),
         };
         // These constructors allocate lazily. Rebind before their first use;
         // Cx is heap-owned, so the ledger addresses survive all table growth.
@@ -1096,11 +1179,13 @@ pub const Cx = struct {
         cx.focus_manager.setRegistry(&cx.node_registry);
         cx.focus_manager.settled_context = cx;
         cx.focus_manager.on_focus_settled = &cx_platform.focusSettled;
+        cx.focus_manager.observer = focus_targets_mod.FocusTargets.observer(cx);
         cx.dispatcher.setRegistry(&cx.node_registry);
         cx.action_dispatcher.setRegistry(&cx.node_registry);
         cx.action_dispatcher.active_use_depth = &cx.active_use_depth;
         cx.overlay_stack.setRegistry(&cx.node_registry);
         cx.overlay_stack.allocator = allocator;
+        cx.overlay_stack.io = io;
 
         // Enable layout intrinsic cache (currently global static; v0.2-P3 dismantles Node, migrates
         // to LayoutTable per-node field). allocator = Cx.allocator, persists cross-frame.
@@ -1149,6 +1234,7 @@ pub const Cx = struct {
 
         // Count only after all succeed, any errdefer unwind shouldn't leave stale count.
         g_live_cx_count += 1;
+        inspector_mod.installContextDefaults(cx);
         return cx;
     }
 
@@ -1195,6 +1281,8 @@ pub const Cx = struct {
         // down. They can now stop without ever touching this soon-to-be-freed Cx.
         const lifetime_token = self.lifetime_token;
         lifetime_token.alive = false;
+        // Producers on other threads may keep notifying: close this window's inboxes now.
+        cx_inbox.deinit(self);
         // Stop pending callbacks now, but keep timer storage valid until scope
         // cleanup has cancelled its own timers. Deinit-before-scope made the
         // ordinary onCleanup(clearTimer) path read freed ArrayList storage.
@@ -1230,6 +1318,12 @@ pub const Cx = struct {
             hooks_mod.invalidateSubtreeHookState(r);
             clearNodeScopes(r);
         }
+        if (self.popover_portal_root) |portal| {
+            if (portal.parent == null) {
+                hooks_mod.invalidateSubtreeHookState(portal);
+                clearNodeScopes(portal);
+            }
+        }
         if (self.root_scope) |rs| {
             if (!rs.disposed) rs.dispose();
             self.root_scope = null;
@@ -1240,12 +1334,19 @@ pub const Cx = struct {
         // Clear focused pointer before freeing tree (same as unmount; downstream app SEGV path)
         self.focus_manager.current_focus = null;
         self.focus_manager.current_focus_handle = null;
+        const detached_portal = if (self.popover_portal_root) |portal|
+            if (portal != self.root and portal.parent == null) portal else null
+        else
+            null;
+        self.popover_portal_root = null;
         if (self.root) |r| {
             self.freeNode(r);
             self.root = null;
         }
+        if (detached_portal) |portal| {
+            self.freeNode(portal);
+        }
         self.content_root = null;
-        self.popover_portal_root = null;
 
         // ScrollArea cells outlive both scopes and nodes: scope cleanup clears cell.ctx, node
         // teardown may still read cell. Free via component's registered destroyFn, avoid core ->
@@ -1259,6 +1360,10 @@ pub const Cx = struct {
         self.console_store.deinit();
         self.text.deinit();
         self.state_store.deinit();
+        self.focus_manager.observer = null;
+        self.focus_targets.deinit();
+        self.motion_anchors.deinit();
+        lifetime_token.focus_manager_alive = false;
         self.focus_manager.deinit();
         self.dispatcher.deinit();
         self.svg_textures.deinit();
@@ -1269,6 +1374,7 @@ pub const Cx = struct {
         self.display_list.deinit();
         self.bulk_quads.deinit(self.allocator); // Bulk layer (implementation extracted: core/bulk_quad_layer.zig)
         self.external_clip_rects.deinit(self.allocator);
+        self.frame_sources.deinit(self.allocator);
         self.text_blob_store.deinit();
         self.layer_tree.deinit();
         a11y_macos_bridge_mod.clearActiveContextForOwner(cx_platform.a11yWindowKey(self), self);
@@ -1302,8 +1408,9 @@ pub const Cx = struct {
             self.service_scope = null;
             scope.dispose();
         }
-        self.timers.deinit(self.allocator);
         self.owner.deinit();
+        // Owner teardown may still run scope cleanups that cancel timers.
+        self.timers.deinit(self.allocator);
         // Last: root scope / node tree destroy calls component deinit (e.g. editor), unregister
         // callbacks.
         self.after_layout_hooks.deinit(self.allocator);
@@ -1330,20 +1437,36 @@ pub const Cx = struct {
         // Retire every reference while parent links and scope-owned state still
         // exist. Immediate freeNode intentionally skips callback invalidation.
         if (self.root) |r| self.invalidateReferencesToEx(r, true);
+        if (self.popover_portal_root) |portal| {
+            if (portal.parent == null) self.invalidateReferencesToEx(portal, true);
+        }
         if (self.root_scope) |rs| {
             if (self.root) |r| {
                 hooks_mod.invalidateSubtreeHookState(r);
                 clearNodeScopes(r);
             }
+            if (self.popover_portal_root) |portal| {
+                if (portal.parent == null) {
+                    hooks_mod.invalidateSubtreeHookState(portal);
+                    clearNodeScopes(portal);
+                }
+            }
             if (!rs.disposed) rs.dispose();
             self.root_scope = null;
         }
+        const detached_portal = if (self.popover_portal_root) |portal|
+            if (portal != self.root and portal.parent == null) portal else null
+        else
+            null;
+        self.popover_portal_root = null;
         if (self.root) |r| {
             self.freeNode(r);
             self.root = null;
         }
+        if (detached_portal) |portal| {
+            self.freeNode(portal);
+        }
         self.content_root = null;
-        self.popover_portal_root = null;
         self.current_scope = null;
         self.is_mounted = false;
         // Free StateStore, destroy all Welcome page component state (includes inner
@@ -1352,17 +1475,16 @@ pub const Cx = struct {
         self.state_store = widget_state_mod.StateStore.init(self.allocator);
         // Reset OverlayStack
         self.overlay_stack.clear();
+        // Activation marks compare against the stack's orders, which restart.
+        self.scroll_latch_mark = 0;
+        self.wheel_latch_mark = 0;
         // Reset EventDispatcher, clear dangling pointers to destroyed nodes
         self.dispatcher.clearPersistentState();
         // Reset FocusManager, clear dangling pointers to destroyed nodes
         self.focus_manager.current_focus = null;
         self.focus_manager.current_focus_handle = null;
         self.focus_manager.focus_order.clearRetainingCapacity();
-        self.focus_manager.scope_count = 0;
-        self.focus_manager.scope_stack = @as([64]?*Node, @splat(null));
-        self.focus_manager.scope_stack_handles = @as([64]?NodeHandle, @splat(null));
-        self.focus_manager.scope_memory = @as([64]?u32, @splat(null));
-        self.focus_manager.scope_memory_handles = @as([64]?NodeHandle, @splat(null));
+        self.focus_manager.resetScopes();
         // Reset Cx's own node state fields
         self.pressed_node = null;
         self.pressed_handle = null;
@@ -1378,43 +1500,60 @@ pub const Cx = struct {
         self.interaction_index.clear();
     }
 
-    /// Return window-level overlay portal; standalone Cx host auto-builds under root via
-    /// ensurePopoverPortalRoot() if unprepared. Popover/Tooltip no inline fallback: floating
-    /// content's containing block always viewport-level portal.
+    /// Publish the window root node and attach any overlays that were queued in the host portal
+    /// before the root existed.
+    pub fn setRoot(self: *Cx, root_node: *Node) !void {
+        self.root = root_node;
+        try self.attachPendingPortal();
+    }
+
+    /// Attach a pending host-managed overlay portal to `self.root` once a root is published.
+    pub fn attachPendingPortal(self: *Cx) !void {
+        const root_node = self.root orelse return;
+        const portal = self.popover_portal_root orelse return;
+        if (portal != root_node and portal.parent == null) {
+            try root_node.appendChild(self.allocator, portal);
+        }
+        self.checkPopoverPortalAncestry(portal);
+    }
+
+    /// Return window-level overlay portal; creates and owns a pending portal even before `cx.root`
+    /// is published, attaching it automatically when `setRoot` / `layout` publishes the root.
+    /// Popover, Modal, Sheet, Notification, and `v.portal` always mount through this host portal.
     pub fn ensurePopoverPortalRoot(self: *Cx) !*Node {
         if (self.popover_portal_root) |portal| {
+            if (self.root) |root_node| {
+                if (portal != root_node and portal.parent == null) {
+                    try root_node.appendChild(self.allocator, portal);
+                }
+            }
             self.checkPopoverPortalAncestry(portal);
             return portal;
         }
-        const root_node = self.root orelse return error.RootUnavailable;
 
         const portal = try box(self, .{
             .position = .absolute,
             .width = .{ .grow = .{} },
             .height = .{ .grow = .{} },
         }, .{});
-        // Don't use portal.destroy: Node.destroy doesn't reclaim ElementTable slot or clear Cx bare
-        // ref, each failure leaks a slot. Portal necessarily detached at this point.
         errdefer self.destroyDetached(portal);
-        portal.meta.ownership.meta.component_name = "WindowOverlayPortal";
-        // ensureExt unfailable (internal catch @panic('OOM: StyleExt')), using here in
-        // already-!*Node function = turns one propagable alloc failure into process abort. Consumer
-        // downstream editor tried OOM injection on MdEditor.mount per-allocation: signal 6, stack
-        // top = this line. Switch to fallible version, propagate.
-        (try portal.style.ensureExtFallible(self.allocator)).z_index = WINDOW_PORTAL_Z_INDEX;
-        try root_node.appendChild(self.allocator, portal);
+        portal.component_name = "WindowOverlayPortal";
+        const portal_ext = try portal.style.ensureExtFallible(self.allocator);
+        portal_ext.z_index = WINDOW_PORTAL_Z_INDEX;
+        portal_ext.hit_behavior = .children_only;
+        if (self.root) |root_node| {
+            try root_node.appendChild(self.allocator, portal);
+        }
         self.popover_portal_root = portal;
         self.checkPopoverPortalAncestry(portal);
         return portal;
     }
 
     /// Debug assertion (log.err only, no panic): portal = only mechanism to 'paint above all
-    /// containers'. If portal's ancestor chain has overflow_hidden or effect surface (opacity<1 /
-    /// composited_group / backdrop blur / will_change), floats get clipped/trapped in surface,
-    /// z_index can't escape (scheme sect 6 step 2). Each portal checks once on first
-    /// ensurePopoverPortalRoot use.
+    /// containers'. Only runs once the portal is attached to an ancestor chain.
     fn checkPopoverPortalAncestry(self: *Cx, portal: *Node) void {
         if (builtin.mode != .debug) return;
+        if (portal.parent == null) return;
         if (self.popover_portal_ancestry_checked_id == portal.id) return;
         self.popover_portal_ancestry_checked_id = portal.id;
         var current = portal.parent;
@@ -1423,7 +1562,7 @@ pub const Cx = struct {
             // viewport, not 'can't escape container'. (borderless window root has rounded clip
             // overflow_hidden; mount candidate root not yet published as cx.root, also chain head.)
             if (ancestor.parent == null) break;
-            const clips = ancestor.style.overflow_hidden;
+            const clips = ancestor.style.clipsOverflow();
             const effect_surface = ancestor.getOpacity() < 0.999 or
                 ancestor.style.composited_group() or
                 ancestor.style.backdrop_blur() >= 0.5 or
@@ -1432,7 +1571,7 @@ pub const Cx = struct {
             if (clips or effect_surface) {
                 std.log.err(
                     "popover portal (node {d}) has a clipping/effect-surface ancestor (node {d}, component={s}, overflow_hidden={}, effect_surface={}); overlays mounted in it will be clipped by that ancestor",
-                    .{ portal.id, ancestor.id, ancestor.meta.ownership.meta.component_name orelse "?", clips, effect_surface },
+                    .{ portal.id, ancestor.id, ancestor.component_name orelse "?", clips, effect_surface },
                 );
                 return;
             }
@@ -1515,6 +1654,38 @@ pub const Cx = struct {
     /// redraw, host full-revalidate every frame common, can't fire redraw each frame.
     pub fn setNodeExternalClipRect(self: *Cx, node_id: u32, rect: ?[4]f32) void {
         return cx_bulk_quads.setNodeExternalClipRect(self, node_id, rect);
+    }
+
+    /// External frame source: something outside the node tree (a custom GPU layer
+    /// fed by a device thread) that can need a frame. `poll` runs on the UI thread
+    /// inside `wantsFrame`; it returns true when new content must be presented and
+    /// may mark its own anchor node render-dirty. Data threads wake the loop with
+    /// `zenit_app.runtime.App.wakeFromAnyThread()`.
+    pub const FrameSource = struct {
+        ctx: *anyopaque,
+        poll: *const fn (ctx: *anyopaque) bool,
+    };
+
+    pub fn addFrameSource(self: *Cx, source: FrameSource) !void {
+        try self.frame_sources.append(self.allocator, source);
+        self.needs_redraw = true;
+    }
+
+    pub fn removeFrameSource(self: *Cx, ctx: *anyopaque) void {
+        for (self.frame_sources.items, 0..) |src, i| if (src.ctx == ctx) {
+            _ = self.frame_sources.orderedRemove(i);
+            return;
+        };
+    }
+
+    /// Poll every external source (all of them: each poll may latch its own state).
+    pub fn pollFrameSources(self: *Cx) bool {
+        var any = false;
+        for (self.frame_sources.items) |src| {
+            if (src.poll(src.ctx)) any = true;
+        }
+        if (any) self.needs_redraw = true;
+        return any;
     }
 
     /// Register gesture recognizer on target node. Return u32 recognizer id for
@@ -1605,6 +1776,9 @@ pub const Cx = struct {
     /// Callback adapter for text_core.WrapMap APIs taking erased context pointer.
     ///
     /// Warning: context must be *Cx (not *TextContext), all call sites pass cx.
+    pub fn measureMonoTextWidthCallback(context: *anyopaque, text_ptr: [*]const u8, text_len: usize, font_size: f32, font_weight: u16, italic: bool) f32 {
+        return cx_platform.measureMonoTextWidthCallback(context, text_ptr, text_len, font_size, font_weight, italic);
+    }
     pub fn measureTextWidthCallback(
         context: *anyopaque,
         text_ptr: [*]const u8,
@@ -1658,6 +1832,22 @@ pub const Cx = struct {
 
     pub fn detachChildRetained(self: *Cx, parent: *Node, child: *Node) void {
         return cx_node_lifetime.detachChildRetained(self, parent, child);
+    }
+
+    /// Ask the open popovers / menus / hints that hang off `subtree` (trigger or anchor inside
+    /// it, and their own children) to close; `OverlayStack.dismissLayersFrom`. For an owner about
+    /// to hide or move the subtree.
+    pub fn dismissOverlaysFrom(self: *Cx, subtree: *Node) usize {
+        const count = self.overlay_stack.dismissLayersFrom(subtree);
+        if (count != 0) self.requestRedraw();
+        return count;
+    }
+
+    /// Move a live subtree to another place in the tree as one operation: keyboard focus, the
+    /// native text-input session and node identities are kept, pointer-bound input state ends.
+    /// Full contract: `cx_node_lifetime.moveChildRetained`.
+    pub fn moveChildRetained(self: *Cx, child: *Node, new_parent: *Node, before: ?*Node) cx_node_lifetime.MoveError!void {
+        return cx_node_lifetime.moveChildRetained(self, child, new_parent, before);
     }
 
     pub fn freeNode(self: *Cx, node: *Node) void {
@@ -1876,6 +2066,11 @@ pub const Cx = struct {
     /// yet) defer until the first assistive query.
     pub fn syncOrDeferA11yProjection(self: *Cx, root: *Node) void {
         return cx_a11y.syncOrDeferA11yProjection(self, root);
+    }
+
+    /// Project now if the last frame deferred projection (on-demand mode).
+    pub fn projectA11yIfStale(self: *Cx) void {
+        return cx_a11y.projectA11yIfStale(self);
     }
 
     // Whole-tree health check: LayoutTable and Node.rect strictly consistent.
@@ -2137,7 +2332,9 @@ pub const Cx = struct {
 
     pub fn setWindowMetrics(self: *Cx, width: f32, height: f32, scale: f32) void {
         self.viewport = Size.init(width, height);
-        self.window_scale = if (scale > 0) scale else 1.0;
+        const next_scale = if (scale > 0) scale else 1.0;
+        if (self.window_scale != next_scale) text_layout.invalidateMeasureCache();
+        self.window_scale = next_scale;
         self.needs_redraw = true;
         if (self.root) |r| {
             r.markLayoutDirty();
@@ -2206,12 +2403,7 @@ pub const Cx = struct {
     /// dependencies keep their capacity, and shape validation forbids new ones.
     pub fn reserveStyleNotification(self: *Cx) !void {
         if (!dev_preview) return;
-        const g = &self.owner.graph;
-        const n = g.nodes.items.len;
-        try g.propagation_stack.ensureTotalCapacity(g.allocator, n);
-        try g.pending_effects.ensureTotalCapacity(g.allocator, n);
-        try g.drain_buffer.ensureTotalCapacity(g.allocator, n);
-        try g.tracking_stack.ensureTotalCapacity(g.allocator, n + g.tracking_stack.items.len + 1);
+        try self.owner.graph.reserveStyleNotification();
     }
 
     /// Called once per window at the same UI safe point, before any frame renders.
@@ -2226,6 +2418,10 @@ pub const Cx = struct {
         if (self.tokens == t) return;
         if (dev_preview) self.owner.beginReactiveCallback();
         defer if (dev_preview) self.owner.endReactiveCallback();
+        // Signal subscribers and the replay restyle retained nodes, starting their transitions:
+        // run them on this window's clock, not whichever window rendered last.
+        const outer_clock = self.bindThemeClock();
+        defer if (outer_clock) |outer| render_engine.restoreFrameClock(outer);
         self.tokens = t;
         self.theme_version +%= 1;
         const replay_version = self.theme_version;
@@ -2235,6 +2431,16 @@ pub const Cx = struct {
         if (dev_preview and self.theme_version != replay_version) return;
         self.replayThemeRoots(t);
         self.needs_redraw = true;
+    }
+
+    /// Theme publication outside this Cx's frame (a host or app call, possibly while another
+    /// window's clock is bound) binds this window's event clock like a host entry; returns the
+    /// clock to restore. Inside this Cx's own render tick the frame clock is already bound.
+    fn bindThemeClock(self: *const Cx) ?render_engine.SavedFrameClock {
+        if (self.tick_depth > 0) return null;
+        const outer = render_engine.saveFrameClock();
+        self.bindEventClock();
+        return outer;
     }
 
     fn replayThemeRoots(self: *Cx, t: *const theme.Values) void {
@@ -2273,7 +2479,7 @@ pub const Cx = struct {
         for (roots[0..count], handles[0..count]) |root, handle| {
             if (dev_preview and self.theme_version != replay_version) return;
             if (refs.resolveTrackedNode(&self.node_registry, handle, root)) |live|
-                if (dev_preview) self.invokePreviewThemeHooks(live, t, replay_version) else invokeThemeHookRecursive(live, t, self.allocator);
+                if (dev_preview) self.invokePreviewThemeHooks(live, t, replay_version) else self.invokeThemeHookRecursive(live, t, self.allocator);
         }
     }
 
@@ -2303,8 +2509,9 @@ pub const Cx = struct {
 
     /// Callbacks can unmount their tree. Deferred disposal keeps memory alive;
     /// pending destruction stops further callbacks, and child lists are reread.
-    fn invokePreviewThemeHooks(self: *Cx, n: *Node, t: *const theme.ThemeTokens, replay_version: u64) void {
+    fn invokePreviewThemeHooks(self: *Cx, n: *Node, inherited: *const theme.ThemeTokens, replay_version: u64) void {
         if (self.theme_version != replay_version or n.freeing or n.pending_free_cx != null) return;
+        const t = if (n.meta.ownership.color_scheme) |scheme| self.schemeTokens(scheme) else inherited;
         if (n.meta.per_frame.hooks.before_render.main) |hook| hook(n);
         if (self.theme_version != replay_version or n.freeing or n.pending_free_cx != null) return;
         var h: usize = 0;
@@ -2332,7 +2539,10 @@ pub const Cx = struct {
         }
     }
 
-    fn invokeThemeHookRecursive(n: *Node, t: *const theme.ThemeTokens, allocator: std.mem.Allocator) void {
+    fn invokeThemeHookRecursive(self: *const Cx, n: *Node, inherited: *const theme.ThemeTokens, allocator: std.mem.Allocator) void {
+        // A subtree with a fixed colour scheme replays with that scheme's tokens (all its hooks,
+        // named style functions and view-layer styles), whatever the inherited tokens are.
+        const t = if (n.meta.ownership.color_scheme) |scheme| self.schemeTokens(scheme) else inherited;
         if (n.meta.per_frame.hooks.before_render.main) |hook| {
             hook(n);
         }
@@ -2349,9 +2559,24 @@ pub const Cx = struct {
         }
         n.markRenderDirty();
         n.markCompositeDirty();
-        for (n.children.items) |c| {
-            invokeThemeHookRecursive(c, t, allocator);
+        // A hook can attach, detach or reparent nodes (an open Popover / Tooltip moving its
+        // floating content during the replay), shrinking or reallocating this list: reread it
+        // every step, never a captured slice (same rule as invokePreviewThemeHooks).
+        var i: usize = 0;
+        while (i < n.children.items.len) {
+            const child = n.children.items[i];
+            self.invokeThemeHookRecursive(child, t, allocator);
+            if (n.freeing or n.pending_free_cx != null) return;
+            if (i < n.children.items.len and n.children.items[i] == child) i += 1;
         }
+    }
+
+    /// Whether what the user is interacting with (focus, a press, pointer capture, a drag, a
+    /// scroll / magnify gesture, an open layer opened from it) lies in `node`'s subtree. Ask before
+    /// hiding a subtree outside the viewport or recycling it. Pure. See
+    /// core/cx_node_lifetime.zig `isUserRelevant`.
+    pub fn isUserRelevant(self: *Cx, node: *const Node) bool {
+        return cx_node_lifetime.isUserRelevant(self, node);
     }
 
     // ---- Pointer Capture ----
@@ -2372,6 +2597,14 @@ pub const Cx = struct {
         self.beginActiveUse();
         defer self.endActiveUse();
         self.focus_manager.setFocus(node);
+    }
+
+    /// Run pending declarative focus work (autoFocus, focusRequest, focusRestore) whose target
+    /// is now ready. Cx.render calls this at frame start; hosts and tests may call it directly.
+    pub fn settlePendingFocus(self: *Cx) void {
+        self.beginActiveUse();
+        defer self.endActiveUse();
+        self.focus_targets.settle(self);
     }
 
     pub fn clearFocus(self: *Cx) void {
@@ -2406,16 +2639,6 @@ pub const Cx = struct {
         return cx_input.handleMouseDownEx(self, x, y, button, modifiers);
     }
 
-    /// Compatibility entry point: mouse up without modifiers. Equivalent to `handleMouseUpEx(x, y,
-    /// .left, .{})`. Host wanting mouse_up with **actual modifiers at release** uses
-    /// `handleMouseUpEx`.
-    pub fn handleMouseUp(self: *Cx, x: f32, y: f32) void {
-        self.input_epoch +%= 1;
-        const host = self.enterHost();
-        defer self.exitHost(host);
-        return cx_input.handleMouseUp(self, x, y);
-    }
-
     pub fn handleMouseUpEx(self: *Cx, x: f32, y: f32, button: MouseButton, modifiers: Modifiers) void {
         self.input_epoch +%= 1;
         const host = self.enterHost();
@@ -2433,20 +2656,17 @@ pub const Cx = struct {
         return cx_input.resyncPointerAfterCaptureRelease(self, x, y, fallback_handle);
     }
 
-    /// Compatibility entry point: mouse move without modifiers. Equivalent to `handleMouseMoveEx(x,
-    /// y, .{})`.
-    pub fn handleMouseMove(self: *Cx, x: f32, y: f32) void {
-        self.input_epoch +%= 1;
-        const host = self.enterHost();
-        defer self.exitHost(host);
-        return cx_input.handleMouseMove(self, x, y);
+    pub fn handleMouseMoveEx(self: *Cx, x: f32, y: f32, modifiers: Modifiers) void {
+        self.handlePointerMove(x, y, modifiers, false);
     }
 
-    pub fn handleMouseMoveEx(self: *Cx, x: f32, y: f32, modifiers: Modifiers) void {
+    /// Compatibility mouse motion from a touch contact still drives drags,
+    /// while hover requires a hover-capable device.
+    pub fn handlePointerMove(self: *Cx, x: f32, y: f32, modifiers: Modifiers, from_touch: bool) void {
         self.input_epoch +%= 1;
         const host = self.enterHost();
         defer self.exitHost(host);
-        return cx_input.handleMouseMoveEx(self, x, y, modifiers);
+        return cx_input.handlePointerMove(self, x, y, modifiers, from_touch);
     }
 
     /// The platform reports the pointer is no longer over this window's visible content (macOS
@@ -2476,6 +2696,14 @@ pub const Cx = struct {
         const host = self.enterHost();
         defer self.exitHost(host);
         return cx_hover.reconcile(self);
+    }
+
+    /// `node` was just brought to rest under the pointer by a transition (AnchorTransition
+    /// expand landing). If the pointer is live and does not move, hover stays outside `node`'s
+    /// subtree; the first pointer event at another position resolves hover normally again.
+    /// Other scene changes under a stationary pointer are unaffected. See core/cx_hover.zig.
+    pub fn holdHoverOutsideLanded(self: *Cx, node: *Node) void {
+        cx_hover.holdLanded(self, node);
     }
 
     /// Unified cancel of in-progress pointer interactions (drag session + gesture recognizers).
@@ -2555,6 +2783,11 @@ pub const Cx = struct {
     }
 
     pub fn handleKeyDown(self: *Cx, key: KeyCode, modifiers: Modifiers) void {
+        _ = self.handleKeyDownConsumed(key, modifiers);
+    }
+
+    /// handleKeyDown that reports whether anything consumed the key.
+    pub fn handleKeyDownConsumed(self: *Cx, key: KeyCode, modifiers: Modifiers) bool {
         self.input_epoch +%= 1;
         const host = self.enterHost();
         defer self.exitHost(host);
@@ -2630,6 +2863,13 @@ pub const Cx = struct {
     }
 
     pub fn handleScroll(self: *Cx, scroll: events_mod.ScrollEvent) void {
+        _ = self.handleScrollConsumed(scroll);
+    }
+
+    /// handleScroll that reports whether the scroll was used: it moved something, or it was aimed at
+    /// an overlay layer (contained) or was the dropped rest of a gesture. A web host lets the browser
+    /// handle a scroll that was not used.
+    pub fn handleScrollConsumed(self: *Cx, scroll: events_mod.ScrollEvent) bool {
         self.input_epoch +%= 1;
         const host = self.enterHost();
         defer self.exitHost(host);
@@ -2641,7 +2881,7 @@ pub const Cx = struct {
         self.input_epoch +%= 1;
         const host = self.enterHost();
         defer self.exitHost(host);
-        return cx_input.handleScroll(self, cx_input.scrollEventFromSdk(wheel));
+        _ = cx_input.handleScroll(self, cx_input.scrollEventFromSdk(wheel));
     }
 
     /// Pinch gesture: dispatch by pointer hit to target node (bubbles). Target locked at began,
@@ -2688,6 +2928,19 @@ pub const Cx = struct {
 
     // ---- Hit testing ----
 
+    /// Web DOM host with browser layout: the browser hit-tests (CSS boxes, clip,
+    /// stacking, pointer-events) and passes the stack of mirrored elements under the
+    /// point, topmost first; a pointer/scroll query resolves to the first whose proxy
+    /// answers that query kind. `geometric_fallback` (a canvas island is in the
+    /// stack): when no DOM node answers, zenit hit-tests the coordinates.
+    pub fn setHostHitStack(self: *Cx, enabled: bool, stack: []const *Node, geometric_fallback: bool) void {
+        self.host_hit_enabled = enabled;
+        self.host_hit_fallback = geometric_fallback;
+        const n = @min(stack.len, self.host_hit_stack.len);
+        for (stack[0..n], 0..) |node, i| self.host_hit_stack[i] = self.node_registry.handleFor(node);
+        self.host_hit_len = @intCast(n);
+    }
+
     pub fn hitTestQuery(self: *Cx, query: HitQuery) ?HitResult {
         // The scene is being mutated. Reentering hooks can recurse forever,
         // and the previous index may still contain retiring nodes. The outer
@@ -2695,6 +2948,12 @@ pub const Cx = struct {
         if (self.tick_depth > 0 or self.draining_deferred_frees) return null;
         cx_render.ensureHitTestSceneFresh(self);
         self.input_perf.in_hit_queries += 1;
+        if (self.host_hit_enabled and query.capture_override == null and (query.kind == .pointer or query.kind == .scroll)) {
+            for (self.host_hit_stack[0..self.host_hit_len]) |h| {
+                if (self.interaction_index.hostTargetHit(h, query, &self.node_registry)) |hit| return hit;
+            }
+            if (!self.host_hit_fallback) return null;
+        }
         return self.interaction_index.hitTestQuery(query, &self.node_registry, &self.perf);
     }
 
@@ -2712,13 +2971,6 @@ pub const Cx = struct {
         if (self.window_chrome_signal) |signal| {
             if (signal.peek().effective_mode != .native) cx_render.ensureHitTestSceneFresh(self);
         }
-    }
-    pub fn legacyWindowControlAt(self: *Cx, x: f32, y: f32) bool {
-        if (self.tick_depth > 0 or self.draining_deferred_frees) return true;
-        inline for (.{ HitQueryKind.pointer, HitQueryKind.scroll }) |kind| {
-            if (self.interaction_index.hitTestQuery(.{ .kind = kind, .world_x = x, .world_y = y }, &self.node_registry, null) != null) return true;
-        }
-        return false;
     }
 
     /// State belongs to this Cx, subscriptions belong to the consumer Scope.
@@ -2738,6 +2990,9 @@ pub const Cx = struct {
     /// Uses the last published transformed/clipped/ordered hit scene. During a
     /// tree mutation it fails closed; stale handles are checked by the registry.
     pub fn windowRegionAt(self: *Cx, x: f32, y: f32) system_sdk_mod.window_chrome.Region {
+        // DevTools pick 期间按下要交给 Inspector.handleMouseDownEx。返回 .drag 时原生层
+        // 会直接拖窗口（双击则缩放），这次按下根本不会进 zenit 的输入链。
+        if (self.inspector.enabled and self.inspector.isPointerPicking()) return .client;
         if (self.tick_depth > 0 or self.draining_deferred_frees) return .client;
         const hit = self.interaction_index.hitTestQuery(.{ .kind = .window_chrome, .world_x = x, .world_y = y }, &self.node_registry, null) orelse return .client;
         var current = self.node_registry.resolve(hit.handle, null);
@@ -2978,6 +3233,100 @@ pub const Cx = struct {
         return cx_render.render(self);
     }
 
+    /// Call after a large view retires and the window has become idle.
+    /// Releases spare display-item capacity now and shrinks the frame arena
+    /// and display payload arena to `retain_bytes` at their next normal frame
+    /// boundary (so no encoder/paint payload can outlive its storage). Live
+    /// commands, fonts and node caches are kept. Returns the bytes released now.
+    pub fn trimIdleRenderCapacity(self: *Cx, retain_bytes: usize) usize {
+        var released = self.display_list.trimIdleCapacity(retain_bytes);
+        // The long-text line scratch keeps the longest layout's capacity between frames.
+        released += self.world.layout_output.trimLineScratch(retain_bytes);
+        self.idle_scratch_limit = retain_bytes;
+        self.scheduleRedrawAfterNs(1);
+        return released;
+    }
+
+    /// Replay the current theme on a live retained branch that missed setTheme
+    /// while detached. Does not republish theme signals or rebuild its state.
+    /// The branch replays with `tokensFor(root)`: a branch inside (or rooted at) a subtree with a
+    /// fixed colour scheme gets that scheme's tokens.
+    pub fn replaySubtreeTheme(self: *Cx, root: *Node) void {
+        const outer_clock = self.bindThemeClock();
+        defer if (outer_clock) |outer| render_engine.restoreFrameClock(outer);
+        const t = self.tokensFor(root);
+        if (dev_preview) self.invokePreviewThemeHooks(root, t, self.theme_version) else self.invokeThemeHookRecursive(root, t, self.allocator);
+        self.requestRedraw();
+    }
+
+    // ---- Fixed colour scheme for a subtree ----
+    //
+    // `setColorScheme(node, .dark)` makes a subtree resolve against the dark scheme's tokens
+    // regardless of the app theme (a panel floating over remote video, a preview of the other
+    // scheme). Theme replay (setTheme, setSchemeTokens, replaySubtreeTheme) hands the subtree the
+    // scheme's tokens: on_theme hooks, named style functions (boxStyled / textStyled) and
+    // view-layer styles all resolve against them. Known limits: nodes built while detached resolve
+    // against `cx.tokens` until the next replay of their branch (call `replaySubtreeTheme` after
+    // appending; Popover does it when it opens). View-layer styles (`ui.view` / Yix style, text style,
+    // tint) and Select resolve with `tokensFor` both in their effects and in replays, so native
+    // controls follow the scheme, hover included. Effects that read `themeSignal()` directly and
+    // paint from it still see the app theme (Tooltip / TooltipSurface / ComboBox / InlineHint
+    // internals, app Effects): read `tokensFor(node)` there. A Popover opened from inside a fixed
+    // subtree inherits its scheme (its content is portaled, not under the fixed node).
+
+    /// Register the app's tokens for `scheme` (null restores zenit's generated scheme tokens), then
+    /// replay every tree so subtrees fixed to that scheme pick them up. Like `setTheme`, a change
+    /// is detected by address: publish changed tokens at a new address (double buffer), not by
+    /// rewriting the registered ones in place. Order against `setTheme` does not matter: effects
+    /// and replays resolve each node with `tokensFor`, whichever call comes last repaints.
+    pub fn setSchemeTokens(self: *Cx, scheme: theme.ColorScheme, tokens: ?*const theme.ThemeTokens) void {
+        const slot = &self.scheme_tokens[@backingInt(scheme)];
+        if (slot.* == tokens) return;
+        slot.* = tokens;
+        if (dev_preview) self.owner.beginReactiveCallback();
+        defer if (dev_preview) self.owner.endReactiveCallback();
+        const outer_clock = self.bindThemeClock();
+        defer if (outer_clock) |outer| render_engine.restoreFrameClock(outer);
+        self.replayThemeRoots(self.tokens);
+        self.needs_redraw = true;
+    }
+
+    /// The tokens a subtree fixed to `scheme` resolves against.
+    pub fn schemeTokens(self: *const Cx, scheme: theme.ColorScheme) *const theme.ThemeTokens {
+        return self.scheme_tokens[@backingInt(scheme)] orelse switch (scheme) {
+            .light => &theme.light,
+            .dark => &theme.dark,
+        };
+    }
+
+    /// The tokens `node` resolves against: the nearest fixed ancestor's (or its own) scheme
+    /// tokens, else the app theme.
+    pub fn tokensFor(self: *const Cx, node: *const Node) *const theme.ThemeTokens {
+        var current: ?*const Node = node;
+        while (current) |n| : (current = n.parent) {
+            if (n.meta.ownership.color_scheme) |scheme| return self.schemeTokens(scheme);
+        }
+        return self.tokens;
+    }
+
+    /// The colour scheme `node` resolves against: its own or its nearest fixed ancestor's, null
+    /// when it follows the app theme.
+    pub fn colorSchemeOf(self: *const Cx, node: *const Node) ?theme.ColorScheme {
+        _ = self;
+        var current: ?*const Node = node;
+        while (current) |n| : (current = n.parent) {
+            if (n.meta.ownership.color_scheme) |scheme| return scheme;
+        }
+        return null;
+    }
+
+    /// Fix (or with null, release) the colour scheme of `node`'s subtree and replay it at once.
+    pub fn setColorScheme(self: *Cx, node: *Node, scheme: ?theme.ColorScheme) void {
+        if (node.meta.ownership.color_scheme == scheme) return;
+        node.meta.ownership.color_scheme = scheme;
+        self.replaySubtreeTheme(node);
+    }
+
     /// Encoder consumes paint_table.DisplayItem. Lowering phase already double-writes to
     /// self.lowering.main_paint; this fn only returns slice, no re-translate (saves per-frame
     /// frame_arena alloc + 17 lowerDisplayItem calls).
@@ -3034,6 +3383,53 @@ pub const Cx = struct {
         return cx_render.processScheduledRedraw(self);
     }
 
+    /// How a laid-out text node falls short of showing all of its content (ellipsized / clipped
+    /// single line, `max_lines` clamp, overflowing wrapped line); null when it cannot be told yet.
+    /// See `layout_engine.textTruncation`.
+    pub fn textTruncation(self: *Cx, node: *const Node) ?layout_engine.TextTruncation {
+        return layout_engine.textTruncation(&self.text, node);
+    }
+
+    /// Frame-first delivery (core/inbox.zig). Main thread. While `scope` lives,
+    /// `on_notify` runs on the main thread after `Inbox.notify()` (from any thread): in this
+    /// window's next frame **before its first layout** (`deliverInboxes`), as a host entry inside
+    /// one owner batch, so it may write signals (`set` / `append`) and change the tree and that
+    /// frame lays it out. Notifications before the call coalesce; a notify during the call is
+    /// delivered next time. Only this window is asked to render. Disposing `scope` (or destroying
+    /// the window) closes the inbox: later notifies do nothing. A window that renders no frames
+    /// (occluded, minimized) still delivers, at most once per display period.
+    pub fn createInbox(self: *Cx, scope: *Scope, on_notify: HandlerRef) !Inbox {
+        return cx_inbox.createInbox(self, scope, on_notify);
+    }
+
+    /// Host frame phase: run the notified inboxes' callbacks. A host calls it in its ordinary
+    /// frame path before `advanceFrameClock` / `layout` (where it also drains deferred work),
+    /// never from a native paint callback that must not run application work. Returns the
+    /// callbacks run.
+    pub fn deliverInboxes(self: *Cx) usize {
+        return cx_inbox.deliver(self);
+    }
+
+    /// Host integration: the function `Inbox.notify` calls to wake this window's event loop.
+    /// Must be callable from any thread for the life of the process (a global function such as
+    /// `platform.Window.postEmptyEvent`). null: notifications only show up when the host next
+    /// asks `wantsFrame`.
+    pub fn setWakeHandler(self: *Cx, wake: ?*const fn () void) void {
+        cx_inbox.setWakeHandler(self, wake);
+    }
+
+    /// Some inbox of this window was notified and not yet delivered (part of `wantsFrame`).
+    pub fn inboxPending(self: *const Cx) bool {
+        return cx_inbox.pending(self);
+    }
+
+    /// For a host whose window renders no frames (occluded): null = no inbox pending, 0 = call
+    /// `deliverInboxes` now, else wake after this many ns (deliveries are paced at the display
+    /// period, as frames would be).
+    pub fn inboxDelayWhileUnrenderedNs(self: *const Cx) ?u64 {
+        return cx_inbox.delayWhileUnrenderedNs(self);
+    }
+
     /// Register post-layout callback (same ctx, single entry only).
     pub fn addAfterLayoutHook(self: *Cx, ctx: *anyopaque, run: AfterLayoutFn) !void {
         return cx_render.addAfterLayoutHook(self, ctx, run);
@@ -3045,6 +3441,12 @@ pub const Cx = struct {
 
     /// Test-only: expose rebuildRuntimeIndexes fallibility to lock 'OOM returns error (so caller
     /// @panic is not dead code)' premise. Not public API.
+    /// Bench / test switch for the translate-only hit-index path (node_dirty.markTranslationDirty).
+    /// false: translate writes mark interaction dirty and rebuild, as before that path existed.
+    pub fn setHitTranslationPathForTest(enabled: bool) void {
+        @import("core/node_dirty.zig").translation_hit_path_enabled = enabled;
+    }
+
     pub fn rebuildRuntimeIndexesForTest(self: *Cx) !void {
         return cx_runtime_index.rebuildRuntimeIndexesForTest(self);
     }
@@ -3052,6 +3454,8 @@ pub const Cx = struct {
 
 // ========== Inspector (DevTools) ==========
 pub const Inspector = inspector_mod.Inspector;
+pub const AsciiSweep = ascii_sweep_mod.AsciiSweep;
+pub const AsciiSweepDirection = ascii_sweep_mod.Direction;
 
 // ========== Declarative API: inline children ==========
 //
@@ -3064,26 +3468,30 @@ pub const box = builders.box;
 pub const hstack = builders.hstack;
 pub const vstack = builders.vstack;
 pub const text = builders.text;
-pub const boxStyled = builders.boxStyled;
-pub const hstackStyled = builders.hstackStyled;
-pub const vstackStyled = builders.vstackStyled;
-pub const textStyled = builders.textStyled;
+pub const boxThemed = builders.boxThemed;
+pub const hstackThemed = builders.hstackThemed;
+pub const vstackThemed = builders.vstackThemed;
+pub const textThemed = builders.textThemed;
 pub const TextStyle = builders.TextStyle;
 pub const image = builders.image;
+pub const imageThemed = builders.imageThemed;
 pub const imageSvgHit = builders.imageSvgHit;
 pub const imageTint = builders.imageTint;
+pub const imageTintThemed = builders.imageTintThemed;
 pub const imageTintSvgHit = builders.imageTintSvgHit;
 pub const icon = builders.icon;
+pub const iconThemed = builders.iconThemed;
 pub const iconTint = builders.iconTint;
-pub const iconStyled = builders.iconStyled;
-pub const iconTintStyled = builders.iconTintStyled;
-pub const imageTintStyled = builders.imageTintStyled;
+pub const iconTintThemed = builders.iconTintThemed;
 pub const svg = builders.svg;
+pub const svgThemed = builders.svgThemed;
 pub const svgTint = builders.svgTint;
+pub const svgTintThemed = builders.svgTintThemed;
 pub const spacer = builders.spacer;
 pub const anchorNode = builders.anchor;
-/// Component protocol type for `ui.view` (see view_parts.zig).
+/// Component protocol types for `ui.view` (see view_parts.zig).
 pub const ViewParts = @import("view_parts.zig").ViewParts;
+pub const PartAccess = @import("view_parts.zig").PartAccess;
 pub const grid = builders.grid;
 pub const GridStyle = builders.GridStyle;
 pub const clickable = builders.clickable;
@@ -3216,6 +3624,43 @@ pub const DisplayItem = display_list_mod.DisplayItem;
 
 test {
     _ = @import("core/cx_tests.zig");
-    _ = @import("core/window_chrome_tests.zig");
+    _ = @import("core/ime_key_routing_tests.zig");
+    _ = @import("core/cx_node_lifetime.zig");
+    _ = @import("core/inbox.zig");
+    _ = @import("core/cx_inbox_tests.zig");
     _ = @import("core/presentation_clock.zig");
+}
+
+/// Shared runtime identity for the UI layers and their integration test roots.
+pub const ui_core = @This();
+pub const internal = @import("core_exports.zig");
+/// Intentional off-token values (`arb.px(18)`, `arb.hex(0x316FF6)`); see docs/STYLING.md.
+pub const arb = internal.arbitrary_values;
+pub const text_primitives = @import("text_primitives");
+pub const i18n = @import("i18n");
+pub const types = core_types;
+pub const view = @import("view.zig");
+pub const on = @import("on.zig");
+pub const control_flow = @import("control_flow.zig");
+pub const web = if (builtin.cpu.arch.isWasm()) @import("web/runtime.zig") else struct {};
+
+pub const web_atoms = struct {
+    pub const atoms = @import("web/style_atoms.zig");
+    pub const forEach = @import("web/atom_set.zig").forEach;
+    pub const writeRule = @import("web/atom_set.zig").writeRule;
+};
+
+pub const events = events_mod;
+pub const focus = focus_mod;
+pub const fx = @import("fx.zig");
+pub const GlassIdiom = core_types.GlassIdiom;
+pub const SvgAsset = @import("icon_ir").Asset;
+
+// The macOS window bridge calls these accessibility and display preference
+// entry points even when an executable only uses build-time core utilities.
+comptime {
+    if (builtin.os.tag == .macos) {
+        _ = a11y_macos_bridge;
+        _ = a11y_preferences;
+    }
 }

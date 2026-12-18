@@ -8,13 +8,13 @@
 /// - Outline mode
 /// - Two sizes.
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const theme = core.theme;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 
 /// Tag color.
@@ -158,13 +158,13 @@ test "Tag: 静态 props 不建 effect；关闭按钮调 on_close" {
     const plain = try Tag(.{ .label = "Beta", .color = .accent, .variant = .outline }).mount(scope, ctx);
     defer ctx.freeNode(plain);
     try std.testing.expectEqual(before.get(.effect), ctx.owner.graph.countByKind().get(.effect));
-    const t = try Tag(.{ .label = "Beta", .color = .accent, .closable = true, .on_close = @import("../../on.zig").set(closed, true) }).mount(scope, ctx);
+    const t = try Tag(.{ .label = "Beta", .color = .accent, .closable = true, .on_close = @import("core").internal.on.set(closed, true) }).mount(scope, ctx);
     defer ctx.freeNode(t);
     const after = ctx.owner.graph.countByKind();
     // Only effect is close button _hover (hover is real interaction state).
     try std.testing.expectEqual(before.get(.effect) + 1, after.get(.effect));
     try std.testing.expectEqual(before.get(.memo), after.get(.memo));
-    try std.testing.expectEqualStrings("Tag", t.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("Tag", t.component_name.?);
     const close = t.children.items[1];
     const h = close.behavior.events.on_click.?;
     h.callback(h.context);

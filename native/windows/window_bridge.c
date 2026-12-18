@@ -1,4 +1,5 @@
 #include "../window_chrome.h"
+#include "../automation_environment.h"
 #define WIN32_LEAN_AND_MEAN
 #ifndef WINVER
 #define WINVER 0x0A00
@@ -203,7 +204,6 @@ typedef struct ZenitWindow {
     void *drag_source;
     void *accessibility;
     ZenitDragPacket source_result;
-    float titlebar_drag_height, titlebar_drag_right_inset;
     int custom_frame;
     int chrome_hide_controls, chrome_fullscreen;
     unsigned chrome_hover, chrome_pressed;
@@ -214,11 +214,10 @@ typedef struct ZenitWindow {
     int (*chrome_hit)(void *, float, float);
     void *chrome_context;
     float custom_titlebar_height;
-    int (*titlebar_hit_callback)(void *, float, float);
-    void *titlebar_hit_context;
     uint32_t id;
     int close_requested;
     int alive;
+    struct ZenitWindow *live_next; /* live_head list; guarded by live_lock */
     int redraw_requested;
     uint64_t text_settings_generation;
     /* Runtime windows stay DWM-cloaked from creation until their first GPU
@@ -246,7 +245,7 @@ typedef struct ZenitWindow {
     struct { int code, down, x, y; uint32_t modifiers; uint64_t serial; } buttons[128];
     unsigned button_read, button_write;
     /* left: WM_MOUSELEAVE marker (pointer left the client area), never coalesced. */
-    struct { int x, y, dx, dy; uint32_t modifiers; uint64_t serial; int left; } moves[128];
+    struct { int x, y, dx, dy; uint32_t modifiers; uint64_t serial; int left, from_touch; } moves[128];
     unsigned move_read, move_write;
     int leave_tracked; /* TrackMouseEvent(TME_LEAVE) armed for the client area */
     struct { float x, y, dx, dy; uint32_t modifiers; uint64_t serial; } wheels[128];
@@ -299,6 +298,27 @@ static const wchar_t class_name[] = L"ZenitWindow";
 static ATOM window_class;
 static uint32_t next_id = 1;
 static uint32_t live_windows;
+/* Live windows of this module, so window_owner validates an HWND without a
+   per-call GetClassNameW (a win32k transition on every frame). */
+static SRWLOCK live_lock = SRWLOCK_INIT;
+static ZenitWindow *live_head;
+/* SPI_GETHIGHCONTRAST, cached: -1 unknown. Invalidated by WM_SETTINGCHANGE,
+   WM_SYSCOLORCHANGE and WM_THEMECHANGED (high contrast toggles send all of
+   them) and by window creation, so a change while no window existed is seen. */
+static volatile LONG high_contrast_state = -1;
+static int high_contrast_on(void) {
+    LONG state = high_contrast_state;
+    if (state < 0) {
+        HIGHCONTRASTW contrast = {sizeof(contrast), 0, NULL};
+        state = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+            (contrast.dwFlags & HCF_HIGHCONTRASTON) ? 1 : 0;
+        InterlockedCompareExchange(&high_contrast_state, state, -1);
+    }
+    return state != 0;
+}
+static void high_contrast_invalidate(void) { InterlockedExchange(&high_contrast_state, -1); }
+/* dwrite_bridge.cpp: process-wide text settings epoch read by raster contexts. */
+void zenit_dwrite_text_settings_changed(void);
 static int app_quit_requested;
 static uint64_t mouse_move_coalesced;
 
@@ -340,7 +360,7 @@ static void push_key(ZenitWindow *win, uint16_t code, uint32_t mods, int down) {
     win->keys[win->key_write].down = down;
     win->keys[win->key_write].serial = ++win->next_input_serial;
     win->key_write = next;
-    if (getenv("ZENIT_WINDOWS_INPUT_TRACE"))
+    if (zenitAutomationEnvironment("ZENIT_WINDOWS_INPUT_TRACE"))
         fprintf(stderr, "[windows-key] hwnd=%p vk=0x%02x mods=0x%x down=%d serial=%llu\n", (void *)win->hwnd, code, mods, down, (unsigned long long)win->next_input_serial);
 }
 
@@ -357,13 +377,14 @@ static void push_button(ZenitWindow *win, int code, int down, int x, int y) {
 }
 
 /* Only adjacent moves may coalesce: buttons/keys/text/drop are boundaries. */
-static void push_move(ZenitWindow *win, int x, int y, WPARAM flags) {
+static void push_move(ZenitWindow *win, int x, int y, WPARAM flags, int from_touch) {
     uint32_t mods = (modifiers() & ~3u) | ((flags & MK_SHIFT) ? 1u : 0u) | ((flags & MK_CONTROL) ? 2u : 0u);
     int dx = x - win->mouse_x, dy = y - win->mouse_y;
     win->mouse_x = x;
     win->mouse_y = y;
     unsigned previous = (win->move_write + 127) % 128;
     if (win->move_read != win->move_write && !win->moves[previous].left &&
+        win->moves[previous].from_touch == from_touch &&
         win->moves[previous].serial == win->next_input_serial && win->moves[previous].modifiers == mods) {
         win->moves[previous].x = x;
         win->moves[previous].y = y;
@@ -383,6 +404,7 @@ static void push_move(ZenitWindow *win, int x, int y, WPARAM flags) {
     win->moves[win->move_write].modifiers = mods;
     win->moves[win->move_write].serial = ++win->next_input_serial;
     win->moves[win->move_write].left = 0;
+    win->moves[win->move_write].from_touch = from_touch;
     win->move_write = next;
 }
 
@@ -397,6 +419,7 @@ static void push_leave(ZenitWindow *win) {
     win->moves[win->move_write].modifiers = modifiers();
     win->moves[win->move_write].serial = ++win->next_input_serial;
     win->moves[win->move_write].left = 1;
+    win->moves[win->move_write].from_touch = 0;
     win->move_write = next;
 }
 
@@ -464,7 +487,7 @@ static void push_ime(ZenitWindow *win, int kind, const wchar_t *wide, int length
     win->ime[win->ime_write].kind = kind;
     win->ime[win->ime_write].serial = ++win->next_input_serial;
     win->ime_write = next;
-    if (getenv("ZENIT_WINDOWS_INPUT_TRACE"))
+    if (zenitAutomationEnvironment("ZENIT_WINDOWS_INPUT_TRACE"))
         fprintf(stderr, "[windows-ime] kind=%d serial=%llu cursor=%d text=%s\n", kind, (unsigned long long)win->next_input_serial, cursor, copy);
 }
 
@@ -499,11 +522,26 @@ static void clear_menu(ZenitWindow *win) {
     win->menu_read=win->menu_write=0;
 }
 static ZenitWindow *window_owner(HWND hwnd) {
-    wchar_t name[64];DWORD pid=0;
-    if(!IsWindow(hwnd)||!GetClassNameW(hwnd,name,64)||wcscmp(name,class_name))return NULL;
-    DWORD thread=GetWindowThreadProcessId(hwnd,&pid);if(pid!=GetCurrentProcessId()||thread!=GetCurrentThreadId())return NULL;
-    ZenitWindow *win=(ZenitWindow *)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
-    return win&&win->alive&&win->hwnd==hwnd?win:NULL;
+    DWORD pid=0;
+    if(!hwnd)return NULL;
+    /* Invalid HWNDs yield thread 0. Only this thread's windows qualify. */
+    DWORD thread=GetWindowThreadProcessId(hwnd,&pid);if(!thread||pid!=GetCurrentProcessId()||thread!=GetCurrentThreadId())return NULL;
+    ZenitWindow *found=NULL;
+    AcquireSRWLockShared(&live_lock);
+    for(ZenitWindow *w=live_head;w;w=w->live_next) if(w->hwnd==hwnd&&w->alive){found=w;break;}
+    ReleaseSRWLockShared(&live_lock);
+    return found;
+}
+static void live_window_add(ZenitWindow *win) {
+    AcquireSRWLockExclusive(&live_lock);
+    win->live_next=live_head;live_head=win;
+    ReleaseSRWLockExclusive(&live_lock);
+}
+static void live_window_remove(ZenitWindow *win) {
+    AcquireSRWLockExclusive(&live_lock);
+    for(ZenitWindow **link=&live_head;*link;link=&(*link)->live_next) if(*link==win){*link=win->live_next;break;}
+    win->live_next=NULL;
+    ReleaseSRWLockExclusive(&live_lock);
 }
 /* File-open intents: process FIFO, shared by every Window, as on macOS.
    WM_COPYDATA payload v1: dwData=0x5a4e4f50 (ZNOP), cbData includes one NUL,
@@ -770,13 +808,6 @@ int zenit_win_cursor_shape(void *owner, unsigned shape) {
     if (shape != 20 && (GetForegroundWindow() == win->hwnd || GetCapture() == win->hwnd) && cursor_owned_here(win)) SetCursor(cursor);
     return 1;
 }
-int zenit_win_titlebar_region(void *owner, float height, float right_inset) {
-    ZenitWindow *win = window_owner((HWND)owner);
-    if (!win || !isfinite(height) || !isfinite(right_inset) || height < 0 || right_inset < 0) return 0;
-    win->titlebar_drag_height = height;
-    win->titlebar_drag_right_inset = right_inset;
-    return 1;
-}
 static HRESULT custom_frame_margins(ZenitWindow *win) {
     UINT dpi=GetDpiForWindow(win->hwnd); if (!dpi) dpi=96;
     double top=ceil((double)win->custom_titlebar_height*dpi/96.0);
@@ -792,24 +823,21 @@ static void sync_dwm_caption_prop(ZenitWindow *win) {
     if (win->custom_frame && !win->chrome_hide_controls && !win->chrome_fullscreen) SetPropW(win->hwnd,L"Zenit.DwmCaption",(HANDLE)1);
     else RemovePropW(win->hwnd,L"Zenit.DwmCaption");
 }
-int zenit_win_custom_frame(void *owner, int enabled, float height, float right_inset) {
+int zenit_win_custom_frame(void *owner, int enabled, float height) {
     ZenitWindow *win=window_owner((HWND)owner);
-    if (!win || !isfinite(height) || !isfinite(right_inset) || height<=0 || right_inset<0) return 0;
+    if (!win || !isfinite(height) || height<=0) return 0;
     UINT dpi=GetDpiForWindow(win->hwnd); if (!dpi) dpi=96;
     if ((double)height*dpi/96.0>INT_MAX) return 0;
     int old_frame=win->custom_frame;
     float old_custom_height=win->custom_titlebar_height;
-    float old_height=win->titlebar_drag_height,old_inset=win->titlebar_drag_right_inset;
     if (enabled && !SetPropW(win->hwnd,L"Zenit.CustomFrame",(HANDLE)1)) return 0;
     win->custom_frame=enabled!=0;
     win->custom_titlebar_height=enabled?height:0;
-    win->titlebar_drag_height=enabled?height:0;
-    win->titlebar_drag_right_inset=enabled?right_inset:0;
     sync_dwm_caption_prop(win);
     if (FAILED(custom_frame_margins(win)) || !SetWindowPos(win->hwnd,NULL,0,0,0,0,
         SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED)) {
         if (!old_frame) RemovePropW(win->hwnd,L"Zenit.CustomFrame");
-        win->custom_frame=old_frame; win->custom_titlebar_height=old_custom_height; win->titlebar_drag_height=old_height; win->titlebar_drag_right_inset=old_inset;
+        win->custom_frame=old_frame; win->custom_titlebar_height=old_custom_height;
         sync_dwm_caption_prop(win);
         custom_frame_margins(win);
         SetWindowPos(win->hwnd,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
@@ -832,11 +860,6 @@ int zenit_win_caption_button_rect(HWND hwnd, RECT *out) {
     OffsetRect(&buttons,outer.left-origin.x,outer.top-origin.y);
     if (buttons.right<=buttons.left || buttons.bottom<=buttons.top) return -1;
     *out=buttons;
-    return 1;
-}
-int zenit_win_titlebar_hit_callback(void *owner, int (*callback)(void *,float,float), void *context) {
-    ZenitWindow *win = window_owner((HWND)owner); if (!win) return 0;
-    win->titlebar_hit_callback = callback; win->titlebar_hit_context = callback ? context : NULL;
     return 1;
 }
 int zenit_win_window_drag(void *owner) {
@@ -1174,18 +1197,12 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
                 if (region>=3 && region<=10 && !IsZoomed(hwnd)) return edges[region-3];
                 return HTCLIENT;
             }
-            if (standard != HTCLIENT || win->titlebar_drag_height <= 0) return standard;
-            POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}; RECT client;
-            if (!ScreenToClient(hwnd, &point) || !GetClientRect(hwnd, &client)) return standard;
-            float scale = (float)GetDpiForWindow(hwnd) / 96.0f;
-            float x = point.x / scale, y = point.y / scale;
-            float width = (client.right-client.left) / scale;
-            if (x < 0 || y < 0 || y >= win->titlebar_drag_height || point.y >= client.bottom || x >= width-win->titlebar_drag_right_inset) return standard;
-            if (win->titlebar_hit_callback && win->titlebar_hit_callback(win->titlebar_hit_context, x, y)) return standard;
-            return HTCAPTION;
+            return standard;
         }
         case WM_GETOBJECT:
             return zenit_uia_get_object(win->accessibility, wparam, lparam);
+        case ZENIT_UIA_REFRESH_MESSAGE:
+            return zenit_uia_refresh(win->accessibility, wparam);
         case ZENIT_UIA_WAKE_MESSAGE:
             // Wake the App loop; mutations are drained outside WndProc/paint.
             return 0;
@@ -1193,15 +1210,22 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             // Refresh screen-space accessibility bounds even with an idle UI.
             if (win->render_callback) InvalidateRect(hwnd, NULL, FALSE);
             break;
+        case WM_SYSCOLORCHANGE:
+        case WM_THEMECHANGED:
+            high_contrast_invalidate();
+            break;
         case WM_SETTINGCHANGE:
+            high_contrast_invalidate();
             win->text_settings_generation++;
             SetPropW(hwnd, L"Zenit.TextSettingsGeneration", (HANDLE)(uintptr_t)win->text_settings_generation);
+            zenit_dwrite_text_settings_changed();
             win->redraw_requested = 1;
             InvalidateRect(hwnd, NULL, FALSE);
             break;
         case WM_DISPLAYCHANGE:
             win->text_settings_generation++;
             SetPropW(hwnd, L"Zenit.TextSettingsGeneration", (HANDLE)(uintptr_t)win->text_settings_generation);
+            zenit_dwrite_text_settings_changed();
             win->refresh_monitor = NULL;
             if (win->render_callback) InvalidateRect(hwnd, NULL, FALSE);
             break;
@@ -1225,8 +1249,6 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
             KillTimer(hwnd, ZENIT_RESIZE_TIMER);
             win->live_resize = 0;
             win->chrome_hit = NULL; win->chrome_context = NULL;
-            win->titlebar_hit_callback = NULL;
-            win->titlebar_hit_context = NULL;
             clear_menu(win);
             zenit_uia_destroy(win->accessibility);
             win->accessibility = NULL;
@@ -1241,6 +1263,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
                 win->detached_ime_context = NULL;
             }
             if (win->alive && live_windows > 0) --live_windows;
+            if (win->alive) live_window_remove(win);
             win->alive = 0;
             win->hwnd = NULL;
             return 0;
@@ -1258,15 +1281,20 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
                 win->ime_active = 0;
             }
             return DefWindowProcW(hwnd, message, wparam, lparam);
-        case WM_MOUSEMOVE:
+        case WM_MOUSEMOVE: {
             /* Client-area leave notification (moving onto the app-drawn caption, another
                window or off the window), so the runtime stops trusting the last position. */
             if (!win->leave_tracked) {
                 TRACKMOUSEEVENT track={sizeof(track),TME_LEAVE,hwnd,0};
                 if (TrackMouseEvent(&track)) win->leave_tracked=1;
             }
-            push_move(win, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), wparam);
+            INPUT_MESSAGE_SOURCE source;
+            /* Touch promotes its primary contact to compatibility mouse messages. */
+            const int from_touch = (GetCurrentInputMessageSource(&source) && source.deviceType == IMDT_TOUCH) ||
+                (((ULONG_PTR)GetMessageExtraInfo() & 0xFFFFFF80u) == 0xFF515780u);
+            push_move(win, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), wparam, from_touch);
             return 0;
+        }
         case WM_MOUSELEAVE:
             win->leave_tracked=0;
             push_leave(win);
@@ -1520,7 +1548,7 @@ int zenit_windows_contract_initial_geometry(ZenitWindow *win, uint32_t width, ui
 /* Background e2e runs (and window contracts) never take the foreground. */
 static int show_without_activation(void) {
     char background[2] = {0};
-    int no_activate = GetEnvironmentVariableA("ZENIT_E2E_BACKGROUND", background, sizeof(background)) == 1 && background[0] == '1';
+    int no_activate = zenitAutomationEnvironmentA("ZENIT_E2E_BACKGROUND", background, sizeof(background)) == 1 && background[0] == '1';
 #ifdef ZENIT_WINDOW_CONTRACT
     if (contract_background_windows >= 0) no_activate = contract_background_windows;
 #endif
@@ -1565,7 +1593,9 @@ ZenitWindow *zenit_windows_create_ex(uint32_t width, uint32_t height, const char
         DestroyWindow(hwnd); free(win); return NULL;
     }
     if(!live_windows)app_quit_requested=0;
+    high_contrast_invalidate();
     win->alive = 1;
+    live_window_add(win);
     win->accessibility = zenit_uia_create(hwnd);
     win->drop_target = zenit_drop_create(hwnd, next_drag_serial, win);
     ++live_windows;
@@ -1630,6 +1660,7 @@ void zenit_windows_destroy(ZenitWindow *win) {
         free(win->ime[win->ime_read].bytes);
         win->ime_read = queue_next(win->ime_read);
     }
+    live_window_remove(win); /* Never leave a freed window listed, even if DestroyWindow failed. */
     free(win);
 }
 int zenit_windows_publish_accessibility(ZenitWindow *win, const ZenitA11yNode *nodes, size_t count) {
@@ -1637,6 +1668,12 @@ int zenit_windows_publish_accessibility(ZenitWindow *win, const ZenitA11yNode *n
 }
 int zenit_windows_set_accessibility_action(ZenitWindow *win, void *context, ZenitA11yActionCallback callback) {
     return win && win->alive && zenit_uia_set_action_handler(win->accessibility, context, callback);
+}
+int zenit_windows_set_accessibility_demand(ZenitWindow *win, void *context, void *window, ZenitA11yDemandCallback callback) {
+    return win && win->alive && zenit_uia_set_demand_handler(win->accessibility, context, window, callback);
+}
+int zenit_windows_accessibility_should_publish(ZenitWindow *win) {
+    return win && win->alive && zenit_uia_should_publish(win->accessibility);
 }
 int zenit_windows_drain_accessibility(ZenitWindow *win) {
     return win && win->alive ? zenit_uia_drain(win->accessibility) : 0;
@@ -1965,9 +2002,10 @@ void zenit_windows_mouse(ZenitWindow *win, float *x, float *y) {
     *x = win ? (float)win->mouse_x / scale : 0;
     *y = win ? (float)win->mouse_y / scale : 0;
 }
-int zenit_windows_move(ZenitWindow *win, float *x, float *y, float *dx, float *dy, uint32_t *mods, uint64_t *serial, int *left) {
+int zenit_windows_move(ZenitWindow *win, float *x, float *y, float *dx, float *dy, uint32_t *mods, uint64_t *serial, int *left, int *from_touch) {
     if (!win || win->move_read == win->move_write) return 0;
     *left = win->moves[win->move_read].left;
+    *from_touch = win->moves[win->move_read].from_touch;
     float scale = window_scale(win);
     unsigned index = win->move_read;
     *x = (float)win->moves[index].x / scale;
@@ -2163,7 +2201,7 @@ int zenit_windows_contract_move(HWND hwnd, uintptr_t flags, intptr_t point) {
     if (!win || GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) return 0;
     /* Use the same queue/coalescer as WM_MOUSEMOVE without arming OS hover
        tracking for an injected position unrelated to the real desktop cursor. */
-    push_move(win, GET_X_LPARAM(point), GET_Y_LPARAM(point), (WPARAM)flags);
+    push_move(win, GET_X_LPARAM(point), GET_Y_LPARAM(point), (WPARAM)flags, 0);
     return 1;
 }
 int zenit_windows_contract_press(HWND hwnd, int button, int x, int y) {
@@ -2381,10 +2419,9 @@ int zenit_win_alert_contract_end(void) {
 int zenit_win_chrome_configure(void *owner, int mode, int automatic, float height) {
     ZenitWindow *w=window_owner((HWND)owner); if (!w) return 0;
     if (!mode) return 1;
-    HIGHCONTRASTW contrast={sizeof(contrast),0,NULL};
-    if(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0)&&(contrast.dwFlags&HCF_HIGHCONTRASTON))return 2;
+    if(high_contrast_on())return 2;
     int previous_hide=w->chrome_hide_controls;w->chrome_hide_controls=mode==2 || !automatic;
-    if (!zenit_win_custom_frame(owner,1,mode==2?1:height,0)){w->chrome_hide_controls=previous_hide;sync_dwm_caption_prop(w);return 0;}
+    if (!zenit_win_custom_frame(owner,1,mode==2?1:height)){w->chrome_hide_controls=previous_hide;sync_dwm_caption_prop(w);return 0;}
     int corner=2;DwmSetWindowAttribute(w->hwnd,33,&corner,sizeof(corner));
     if (w->chrome_hide_controls) {
         LONG_PTR style=GetWindowLongPtrW(w->hwnd,GWL_STYLE);
@@ -2412,7 +2449,7 @@ void zenit_win_chrome_state(void *owner, ZenitChromeState *out) {
     out->flags |= 16;
     out->appearance=2;out->button_layout[3]=1;out->button_layout[4]=2;out->button_layout[5]=3;
     out->caption_hover=w->chrome_hover;out->caption_pressed=w->chrome_pressed;
-    HIGHCONTRASTW contrast={sizeof(contrast),0,NULL};if(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0)&&(contrast.dwFlags&HCF_HIGHCONTRASTON))out->flags|=64;
+    if(high_contrast_on())out->flags|=64;
     out->capabilities=127;
     if (w->custom_frame && !w->chrome_hide_controls && !w->chrome_fullscreen) {
         RECT r; int got=zenit_win_caption_button_rect(w->hwnd,&r);

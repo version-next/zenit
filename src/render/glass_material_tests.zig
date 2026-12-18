@@ -915,10 +915,8 @@ test "metal native fine grid: four pixel gamma box and bilinear reconstruction p
     }
 }
 
-extern fn metal_texture_read_bgra8(texture: *anyopaque, out: [*]u8, bytes_per_row: c_uint, width: c_uint, height: c_uint) c_int;
-
 fn readRaw(texture: *const gpu.Backend.Texture, width: u32, height: u32, out: []u8) !void {
-    if (metal_texture_read_bgra8(@ptrCast(texture.raw), out.ptr, width * 8, width, height) == 0) return error.TextureReadFailed;
+    try texture.readRegionBytes(width, height, out, width * 8);
 }
 
 test "metal bank batch matches the render passes bit for bit" {

@@ -53,7 +53,8 @@ pub const Nav = ui.sva(.{
     } },
     .defaults = .{ .selected = false },
 });
-pub const sidebarFooter = ui.css(.{ .padding = .{ .x = TOKENS.space.space400, .y = TOKENS.space.space300 } });
+/// x: the nav rows' text edge (list padding 10 + row padding 8).
+pub const sidebarFooter = ui.css(.{ .padding = .{ .x = 18, .y = TOKENS.space.space300 } });
 pub const sidebarFooterText = ui.css(.{ .font_size = TOKENS.font_size.xs, .color = TOKENS.color.fg_tertiary });
 // The workspace fills only the space after the sidebar. Its stories may have
 // long unbreakable sample lines; those must not become the row's automatic min.
@@ -80,7 +81,8 @@ pub const content_bg: ui.Color = if (backend == .win32) ui.Color.hex(0xf9f9f9) e
 
 // -- macOS 26 Finder: a floating Regular glass sidebar inset from the window edges, content
 // to its right, and a toolbar of glass capsules floating over the content in a 52 pt title
-// bar (items 36 pt, 8 pt from the top). Traffic lights sit in the sidebar's top row.
+// bar (items 36 pt, 8 pt from the top). Traffic lights sit in the sidebar's top row. The window
+// uses toolbar metrics (corner radius 26), so sidebar_radius + sidebar_inset is concentric.
 pub const sidebar_inset: f32 = 8;
 pub const sidebar_width: f32 = 200;
 pub const sidebar_radius: f32 = 18;
@@ -153,7 +155,7 @@ pub const win = struct {
         // Borders take no layout space: inset the children by the stroke, or the story
         // area's opaque background paints over it.
         .padding = .{ .top = 1, .left = 1 },
-        .overflow_hidden = true,
+        .overflow = .hidden,
     };
     pub const pageHeader = ui.css(.{ .width = .fill, .direction = .row, .align_items = .center, .gap = 12, .padding = .{ .left = 36, .right = 36, .top = 28, .bottom = 4 } });
     pub const pageParent = ui.css(.{ .font_size = ui.arb.px(28), .font_weight = 600, .color = ui.Color.hex(0x5f5f5f), .wrap = .none });
@@ -234,3 +236,44 @@ pub const storyLabel = ui.css(.{ .font_size = 13, .color = TOKENS.color.fg_secon
 
 /// Story body text (13-14px primary color)
 pub const storyBody = ui.css(.{ .font_size = 14, .color = TOKENS.color.fg_primary });
+
+/// Textarea story: the compound field's footer tools fill the row (spacer pushes model + send).
+pub const composerTools = ui.css(.{ .direction = .row, .width = .fill, .align_items = .center, .gap = ui.arb.px(2) });
+
+/// Disclosure story: step groups 2 apart; step rows (24, 0 6, 6 apart) inside the rail.
+pub const disclosureStack = ui.css(.{ .direction = .column, .width = .fill, .gap = ui.arb.px(2) });
+pub const stepRow = ui.css(.{ .direction = .row, .width = .fill, .height = ui.arb.px(24), .align_items = .center, .gap = ui.arb.px(6), .padding = .{ .x = ui.arb.px(6) } });
+pub const stepIcon = ui.css(.{ .width = ui.arb.px(12), .height = ui.arb.px(12) });
+pub fn stepIconTint(failed: bool, t: *const ui.ThemeTokens) ui.Color {
+    return if (failed) t.tokens.color.danger else t.tokens.color.fg_tertiary;
+}
+pub fn stepTitle(failed: bool, t: *const ui.ThemeTokens) ui.TextStyle {
+    return .{ .font_size = t.tokens.font_size.sm, .font_weight = 500, .color = if (failed) t.tokens.color.danger else t.tokens.color.fg_primary, .line_height = 1.5 };
+}
+pub fn stepArgs(t: *const ui.ThemeTokens) ui.TextStyle {
+    return .{ .font_size = t.tokens.font_size.xs, .color = t.tokens.color.fg_tertiary, .line_height = 1.5 };
+}
+
+/// Alert story: the folded error body (xs, secondary ink, keeps its lines).
+pub fn alertDetails(t: *const ui.ThemeTokens) ui.TextStyle {
+    return .{ .font_size = t.tokens.font_size.xs, .color = t.tokens.color.fg_secondary, .line_height = 1.5, .wrap = .newline_only, .use_monospace_font = true };
+}
+
+/// Chip story: attachment bar (tiles, then file rows), 6 apart; rows 4 apart.
+pub const attachmentBar = ui.css(.{ .direction = .row, .width = .fill, .align_items = .start, .gap = ui.arb.px(6) });
+pub const attachmentFiles = ui.css(.{ .direction = .column, .min_width = ui.arb.px(0), .gap = ui.arb.px(4), .no_cross_stretch = true });
+
+/// Card story: the bubble sits at the right of the conversation column.
+pub const bubbleRow = ui.css(.{ .direction = .row, .width = .fill, .justify = .end });
+pub fn bubbleText(t: *const ui.ThemeTokens) ui.TextStyle {
+    return .{ .font_size = t.tokens.font_size.md, .line_height = 1.5, .color = t.tokens.color.fg_primary, .wrap = .word_break };
+}
+
+// -- JoinedSurface story --
+/// The folder card: tabs over a panel, the joined surface under both.
+pub const joinedCard = ui.css(.{ .width = ui.arb.px(560), .height = ui.arb.px(220), .position = .relative, .direction = .column, .background = TOKENS.color.bg_tertiary, .corner_radius = ui.arb.px(16), .padding = .{ .x = 6, .top = 6, .bottom = 6 } });
+/// Joined surface plate: fills the card (it must cover all members), under the content.
+pub const joinedPlate = ui.css(.{ .position = .absolute, .inset = ui.Inset{ .left = .{ .px = 0 }, .top = .{ .px = 0 } }, .width = .fill, .height = .fill, .background = TOKENS.color.bg_primary, .border = .{ .width = .thin, .color = TOKENS.color.border } });
+pub const joinedPanel = ui.css(.{ .width = .fill, .height = .fill, .padding = .{ .x = 14, .top = 12 }, .direction = .column, .gap = TOKENS.space.space100 });
+pub const joinedSelection = ui.css(.{ .position = .absolute, .inset = ui.Inset{ .left = .{ .px = 0 }, .top = .{ .px = 0 } }, .width = .fill, .height = .fill, .background = TOKENS.color.accent_subtle });
+pub const joinedSelectionStage = ui.css(.{ .width = ui.arb.px(560), .height = ui.arb.px(120), .position = .relative });

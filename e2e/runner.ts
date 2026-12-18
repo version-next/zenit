@@ -7,6 +7,9 @@
 /// - `serial` (a reason string) marks tests whose assertions measure real time or contention
 ///   (GPU frame-time budgets, frame cadence). The parallel runner gives them a lane of their own
 ///   that runs while no other instance is alive; the sequential runner runs them in place.
+/// - `beforeEach` hooks restore state that tests share through the app instance (the animation
+///   clock, say) before every test, so no test depends on which test ran before it: the parallel
+///   runner and ZENIT_E2E_SHUFFLE_SEED change that order.
 ///
 /// Environment:
 /// - ZENIT_E2E_FILTER="a|b": substring filter (fatal/final tests are always kept).
@@ -44,6 +47,7 @@ export interface ListedTest {
 }
 
 const tests: TestCase[] = [];
+const beforeEachHooks: TestFn[] = [];
 let passed = 0;
 let failed = 0;
 const failures: { name: string; error: string }[] = [];
@@ -97,6 +101,16 @@ export function test(name: string, fn: TestFn, options: TestOptions = {}) {
     final: options.final ?? false,
     serial: options.serial ?? null,
   });
+}
+
+/// Runs `fn` before every test, inside that test's time limit; a failing hook fails the test.
+export function beforeEach(fn: TestFn) {
+  beforeEachHooks.push(fn);
+}
+
+async function runTest(t: TestCase): Promise<void> {
+  for (const hook of beforeEachHooks) await hook();
+  await t.fn();
 }
 
 export function assert(condition: boolean, msg = "assertion failed") {
@@ -233,7 +247,7 @@ export async function run() {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
-          t.fn(),
+          runTest(t),
           new Promise<never>((_, reject) => {
             timer = setTimeout(
               () => reject(new Error(`suite deadline exceeded after ${suiteTimeoutMs}ms`)),

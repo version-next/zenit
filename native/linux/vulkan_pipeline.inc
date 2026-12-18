@@ -8,7 +8,7 @@ struct ZenitVkPipeline {
     VkDescriptorSetLayout groups[4];
     VkDescriptorSetLayoutBinding bindings[4][64];
     uint32_t counts[4], group_count, binding_count;
-    VkFormat format;
+    VkFormat format, depth_format; /* VK_FORMAT_UNDEFINED: no depth attachment */
 };
 void zenit_vk_pipeline_destroy(ZenitVkPipeline *p) {
     if (!p) return;
@@ -25,6 +25,28 @@ static int shader_code_valid(const ZenitVkShaderCode *shader) {
         shader->length >= 20 && !(shader->length % 4) &&
         !((uintptr_t)shader->code % 4) && shader->code[0] == 0x07230203;
 }
+/* One color attachment plus an optional depth attachment. Every draw stores
+ * both, so later draws of the same renderer pass load what earlier ones wrote. */
+static VkResult create_draw_pass(ZenitVkDevice *d, VkFormat color, VkFormat depth, int clear, VkRenderPass *out) {
+    VkAttachmentDescription attachments[2] = {
+        { .format = color, .samples = VK_SAMPLE_COUNT_1_BIT,
+          .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+          .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+        { .format = depth, .samples = VK_SAMPLE_COUNT_1_BIT,
+          .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+          .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL } };
+    VkAttachmentReference color_reference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkAttachmentReference depth_reference = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+    const int has_depth = depth != VK_FORMAT_UNDEFINED;
+    VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1, .pColorAttachments = &color_reference,
+        .pDepthStencilAttachment = has_depth ? &depth_reference : NULL };
+    VkRenderPassCreateInfo info = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .attachmentCount = has_depth ? 2 : 1, .pAttachments = attachments, .subpassCount = 1, .pSubpasses = &subpass };
+    return d->CreateRenderPass(d->device, &info, NULL, out);
+}
 int zenit_vk_pipeline_create_configured(ZenitVkDevice *d, const ZenitVkShaderCode *vertex,
                              const ZenitVkShaderCode *fragment,
                              const ZenitVkPipelineBinding *bindings, uint32_t count,
@@ -34,7 +56,8 @@ int zenit_vk_pipeline_create_configured(ZenitVkDevice *d, const ZenitVkShaderCod
     if (!d || !out || !shader_code_valid(vertex) || !shader_code_valid(fragment) ||
         format < 1 || format > 4 || state->blend_enabled > 1 ||
         state->source_rgb > 14 || state->destination_rgb > 14 || state->source_alpha > 14 ||
-        state->destination_alpha > 14 || state->rgb_operation > 4 || state->alpha_operation > 4 || count > 64 || (count && !bindings))
+        state->destination_alpha > 14 || state->rgb_operation > 4 || state->alpha_operation > 4 || (state->depth_format && state->depth_format != 5) ||
+        state->depth_compare > 7 || state->depth_write > 1 || count > 64 || (count && !bindings))
         return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "pipeline descriptor", VK_SUCCESS);
     *out = NULL;
     VkDescriptorSetLayoutBinding entries[4][64] = {0};
@@ -84,16 +107,8 @@ int zenit_vk_pipeline_create_configured(ZenitVkDevice *d, const ZenitVkShaderCod
     PIPE_CHECK("vkCreatePipelineLayout", d->CreatePipelineLayout(d->device, &layout, NULL, &p->layout));
     VkFormat target = format == 1 ? VK_FORMAT_R8_UNORM : format == 2 ? VK_FORMAT_R8G8B8A8_UNORM : format == 4 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM;
     p->format = target;
-    VkAttachmentDescription attachment = { .format = target, .samples = VK_SAMPLE_COUNT_1_BIT,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-    VkAttachmentReference reference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-    VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .colorAttachmentCount = 1, .pColorAttachments = &reference };
-    VkRenderPassCreateInfo pass = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-        .attachmentCount = 1, .pAttachments = &attachment, .subpassCount = 1, .pSubpasses = &subpass };
-    PIPE_CHECK("vkCreateRenderPass(pipeline)", d->CreateRenderPass(d->device, &pass, NULL, &p->pass));
+    p->depth_format = state->depth_format ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED;
+    PIPE_CHECK("vkCreateRenderPass(pipeline)", create_draw_pass(d, target, p->depth_format, 0, &p->pass));
     const ZenitVkShaderCode *codes[2] = {vertex, fragment};
     for (uint32_t i = 0; i < 2; ++i) {
         VkShaderModuleCreateInfo shader = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -130,9 +145,13 @@ int zenit_vk_pipeline_create_configured(ZenitVkDevice *d, const ZenitVkShaderCod
         .dstAlphaBlendFactor = factors[state->destination_alpha], .alphaBlendOp = operations[state->alpha_operation], .colorWriteMask = 15 };
     VkPipelineColorBlendStateCreateInfo blend = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = 1, .pAttachments = &blend_attachment };
+    /* VkCompareOp uses the descriptor's order. */
+    VkPipelineDepthStencilStateCreateInfo depth = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_TRUE, .depthWriteEnable = state->depth_write, .depthCompareOp = (VkCompareOp)state->depth_compare };
     VkGraphicsPipelineCreateInfo pipeline = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .stageCount = 2, .pStages = stages, .pVertexInputState = &input, .pInputAssemblyState = &assembly,
         .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &multisample,
+        .pDepthStencilState = state->depth_format ? &depth : NULL,
         .pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = p->layout, .renderPass = p->pass };
     PIPE_CHECK("vkCreateGraphicsPipelines(UI)", d->CreateGraphicsPipelines(d->device, VK_NULL_HANDLE, 1, &pipeline, NULL, &p->pipeline));
     *out = p;
@@ -184,11 +203,13 @@ int zenit_vk_sampler_create(ZenitVkDevice *d, int linear, int repeat,
 static void draw_image_barrier(ZenitVkTexture *t, VkCommandBuffer command, VkImageLayout next) {
     VkImageMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = t->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-        .dstAccessMask = next == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ?
+        .dstAccessMask = next == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ?
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT :
+            next == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ?
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT,
         .oldLayout = t->layout, .newLayout = next,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = t->image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        .image = t->image, .subresourceRange = { t->aspect, 0, 1, 0, 1 } };
     t->device->CmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
 }
@@ -203,6 +224,11 @@ int zenit_vk_pipeline_draw_region(ZenitVkPipeline *p, ZenitVkTexture *target,
         (count && !bindings) || (!clear && target->layout == VK_IMAGE_LAYOUT_UNDEFINED))
         return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "draw descriptor/target", VK_SUCCESS);
     ZenitVkDevice *d = p->device;
+    ZenitVkTexture *depth = region ? region->depth : NULL;
+    if ((p->depth_format != VK_FORMAT_UNDEFINED) != (depth != NULL) ||
+        (depth && (depth->device != d || depth->format != p->depth_format || depth->width != target->width ||
+                   depth->height != target->height || depth->layout == VK_IMAGE_LAYOUT_UNDEFINED)))
+        return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "draw depth attachment", VK_SUCCESS);
     if (region) {
         const float *v = region->viewport;
         const uint32_t *s = region->scissor;
@@ -249,7 +275,8 @@ int zenit_vk_pipeline_draw_region(ZenitVkPipeline *p, ZenitVkTexture *target,
             writes[i].pBufferInfo = &buffers[i];
         } else if (b->kind == 1) {
             ZenitVkTexture *texture = b->resource;
-            if (texture->device != d || texture == target || texture->layout == VK_IMAGE_LAYOUT_UNDEFINED)
+            if (texture->device != d || texture == target || texture->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+                texture->layout == VK_IMAGE_LAYOUT_UNDEFINED)
                 return diagnostic(diag, ZENIT_VK_INVALID_ARGUMENT, "draw sampled texture", VK_SUCCESS);
             images[i] = (VkDescriptorImageInfo){ .imageView = texture->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
             writes[i].pImageInfo = &images[i];
@@ -280,19 +307,10 @@ int zenit_vk_pipeline_draw_region(ZenitVkPipeline *p, ZenitVkTexture *target,
         for (uint32_t i = 0; i < count; ++i) writes[i].dstSet = sets[bindings[i].group];
         d->UpdateDescriptorSets(d->device, count, writes, 0, NULL);
     }
-    VkAttachmentDescription attachment = { .format = p->format, .samples = VK_SAMPLE_COUNT_1_BIT,
-        .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-    VkAttachmentReference reference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
-    VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-        .colorAttachmentCount = 1, .pColorAttachments = &reference };
-    VkRenderPassCreateInfo pass_info = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-        .attachmentCount = 1, .pAttachments = &attachment, .subpassCount = 1, .pSubpasses = &subpass };
-    DRAW_CHECK("vkCreateRenderPass(draw)", d->CreateRenderPass(d->device, &pass_info, NULL, &pass));
+    DRAW_CHECK("vkCreateRenderPass(draw)", create_draw_pass(d, p->format, p->depth_format, clear != NULL, &pass));
+    const VkImageView views[2] = { target->view, depth ? depth->view : VK_NULL_HANDLE };
     VkFramebufferCreateInfo fb = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-        .renderPass = pass, .attachmentCount = 1, .pAttachments = &target->view,
+        .renderPass = pass, .attachmentCount = depth ? 2 : 1, .pAttachments = views,
         .width = target->width, .height = target->height, .layers = 1 };
     DRAW_CHECK("vkCreateFramebuffer(draw)", d->CreateFramebuffer(d->device, &fb, NULL, &framebuffer));
     status = transfer_begin(d, &command, diag);
@@ -309,6 +327,7 @@ int zenit_vk_pipeline_draw_region(ZenitVkPipeline *p, ZenitVkTexture *target,
         if (!duplicate) draw_image_barrier(bindings[i].resource, command, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     draw_image_barrier(target, command, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (depth) draw_image_barrier(depth, command, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     VkClearValue value = {0};
     if (clear) memcpy(value.color.float32, clear, 4 * sizeof(float));
     VkRenderPassBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -330,6 +349,7 @@ int zenit_vk_pipeline_draw_region(ZenitVkPipeline *p, ZenitVkTexture *target,
     status = transfer_finish(d, command, diag); command = VK_NULL_HANDLE;
     if (!status) {
         target->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        if (depth) depth->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         for (uint32_t i = 0; i < count; ++i) if (bindings[i].kind == 1)
             ((ZenitVkTexture *)bindings[i].resource)->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }

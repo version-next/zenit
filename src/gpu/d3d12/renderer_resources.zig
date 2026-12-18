@@ -147,6 +147,9 @@ pub const Context = struct {
             // enables synchronous staging, not a CPU-mappable texture heap.
             native_desc.memory = .device_local;
             native_desc.usage.copy_dst = true;
+        } else if (desc.memory == .transient) {
+            // No memoryless heap on D3D12: an ordinary default-heap attachment.
+            native_desc.memory = .device_local;
         } else if (desc.memory != .device_local) return error.UnsupportedTextureMemory;
         const inner = try self.device.createTexture(allocator, native_desc);
         self.resources += 1;

@@ -3,10 +3,12 @@
 //! loading ring) and content slot (label), and merges its root style into the tone. Label, glyph
 //! and ring inherit the shell's foreground (currentColor), so hover / pressed / disabled recolor
 //! them with the frame. Styles in styles.yss, tests in mod.zig.
-const ui = @import("../../ui.zig");
-const core = @import("../../core.zig");
+const ui = @import("../component_ui.zig");
+const core = @import("core").ui_core;
 const S = @import("styles.yss");
 const ControlShell = @import("../control_shell/mod.zig").ControlShell;
+const icons = @import("zenit_system_icons");
+const Progress = @import("../progress/ring.yix");
 
 /// Button semantics: name taken from a11yLabel, else label (falls back to child text if neither),
 /// disabled, loading (busy)
@@ -22,9 +24,24 @@ fn a11yOf(name: []const u8, text: []const u8, disabled: bool, loading: bool) ui.
 /// Hover / pressed (held with pointer still inside) / focus resolve on the shell's node.
 /// baseStyle / hoverStyle / pressedStyle merge into the tone per state (style is reserved for the
 /// root node attrs, an overlay that wins over every state).
+/// look: the same per-state merge for a YSS style / recipe (`look={S.glass}` with `:hover` / `:active`
+/// / `:disabled` blocks and token colors), resolved against the theme, so it follows theme switches;
+/// it merges after baseStyle / hoverStyle / pressedStyle (a look's base still sits under the tone's
+/// :disabled unless the look writes its own :disabled).
 /// iconTint overrides the glyph's current color; iconSize its box.
+/// iconPosition: .leading (default) puts the glyph before the label, .trailing after it (external
+/// link "GitHub ↗"); the frame's narrow icon-side padding follows the glyph.
+/// chevron: a dropdown indicator (chevron-down, fg-tertiary, sized per tier: S.chevronSize) after
+/// the label and after a trailing glyph, so it is always last; decorative (not in the a11y name).
+/// It sits in the shell's append slot (with a trailing glyph beside a label: after the glyph in the
+/// icon slot, the shell's row being reversed there). The append slot is structure, built when
+/// `chevron` holds at mount (like Chip's `closable`): a static false adds no node, a source true at
+/// mount shows / hides it through appendVisible later; a source false at mount builds no slot.
 /// onEvent is low-level generic event callback (not called when disabled, called when loading);
 /// eventContext is its context.
+/// progress: a native ProgressRing (0–100) as the glyph, iconSize across (default 16), e.g. a usage
+/// chip "◔ 12%"; null (default) = no ring. Takes the glyph's place (iconAsset / icon are not drawn
+/// with it); decorative (the a11y name stays the label / a11yLabel).
 /// a11yLabel names the button for assistive tech without rendering text (icon-only buttons).
 pub fn Button(
     label: Text = "",
@@ -41,17 +58,25 @@ pub fn Button(
     iconAsset: ?ui.SvgAsset = null,
     iconSize: ?f32 = null,
     iconTint: ?ui.Color = null,
+    iconPosition: S.IconPosition = .leading,
+    chevron: bool = false,
     onEvent: ?core.GenericEventCallback = null,
     eventContext: ?*anyopaque = null,
-    baseStyle: core.StyleOverride = .{},
-    hoverStyle: ?core.StyleOverride = null,
-    pressedStyle: ?core.StyleOverride = null,
+    baseStyle: core.BoxStyle = .{},
+    hoverStyle: ?core.BoxStyle = null,
+    pressedStyle: ?core.BoxStyle = null,
+    look: ui.view.Look = .{},
+    progress: ?f32 = null,
     a11yLabel: []const u8 = "",
 ) View {
-    const has_svg = computed(iconAsset != null);
-    const has_texture = computed(iconAsset == null and icon != null);
-    const has_glyph = computed(iconAsset != null or icon != null or loading);
+    const has_ring = computed(progress != null);
+    const has_svg = computed(progress == null and iconAsset != null);
+    const has_texture = computed(progress == null and iconAsset == null and icon != null);
+    const has_glyph = computed(progress != null or iconAsset != null or icon != null or loading);
     const leading = computed(!iconOnly and has_glyph and label.len != 0);
+    // Chevron after a trailing glyph beside a label: in the icon slot (the shell reverses the row,
+    // so its append slot would lead). `chevron and …` first: a static false reads nothing else.
+    const chevron_in_stack = computed(chevron and iconPosition == .trailing and leading);
     const shows_label = computed(label.len != 0 or !has_glyph);
     const root = computed(S.rootStyle(.{ .block = block, .icon_only = iconOnly, .base = baseStyle, .hover = hoverStyle, .pressed = pressedStyle }));
     const tier = computed(S.Label{ .size = size, .font_size = baseStyle.font_size });
@@ -65,6 +90,7 @@ pub fn Button(
             pill={pill}
             iconOnly={iconOnly}
             leadingIcon={leading}
+            iconTrailing={iconPosition == .trailing and (!chevron or leading)}
             iconFit={.glyph}
             disabled={disabled}
             focusable={!disabled}
@@ -73,18 +99,23 @@ pub fn Button(
             onEvent={onEvent}
             eventContext={eventContext}
             rootStyle={root}
+            rootLook={look}
             contentStyle={.{ .width = .{ .fit = .{} } }}
             iconVisible={has_glyph}
             contentVisible={shows_label}
+            appendVisible={chevron and !chevron_in_stack}
             a11y={semantics}
             icon={
                 <box style={S.glyph_stack}>
-                    {if (has_svg) <icon style={S.glyph.of(.{ .size = iconSize, .tier = size })} tint={ui.view.tintBy(iconTint, S.glyphTint)} visible={!loading} src={iconAsset} />}
-                    {if (has_texture) <image style={S.glyph.of(.{ .size = iconSize, .tier = size })} tint={ui.view.tintBy(iconTint, S.glyphTint)} visible={!loading} src={icon} />}
+                    {if (has_ring) <Progress.ProgressRing value={progress orelse 0} size={iconSize orelse 16} />}
+                    {if (has_svg) <icon style={S.glyph.of(.{ .size = iconSize, .tier = size, .icon_only = iconOnly })} tint={ui.view.tintBy(iconTint, S.glyphTint)} visible={!loading} src={iconAsset} />}
+                    {if (has_texture) <image style={S.glyph.of(.{ .size = iconSize, .tier = size, .icon_only = iconOnly })} tint={ui.view.tintBy(iconTint, S.glyphTint)} visible={!loading} src={icon} />}
                     {if (loading) <box style={S.ring_box}><canvas style={S.ring_canvas} draw={S.drawRing} data={size} animate={ui.view.LoopPeriod{ .period_ms = S.ring_loop_ms }} /></box>}
+                    {if (chevron_in_stack) <icon style={.{ S.chevron.of(.{ .tier = size }), S.chevron_after_glyph.of(.{ .tier = size }) }} src={icons.chevron_down} />}
                 </box>
             }
             content={<text style={ui.view.styleBy(tier, S.label)}>{label}</text>}
+            append={if (chevron) <icon style={S.chevron.of(.{ .tier = size })} src={icons.chevron_down} />}
         />
     );
 }

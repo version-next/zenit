@@ -1,0 +1,208 @@
+/* zenit Web DOM host reset.
+ *
+ * Purpose: remove every browser default that zenit's layout/paint model does not
+ * have, so DOM output can be compared against the native renderer (screenshots,
+ * rect conformance) without UA-stylesheet "gaps". Scoped to the host subtree
+ * ([data-zenit-host]); the surrounding page is untouched.
+ *
+ * Model: every mirrored node is an absolutely positioned border-box at the rect
+ * zenit computed; no margins, no UA padding, no line-box slop, no font synthesis,
+ * no text autosizing, no default focus/selection/tap decorations. Text metrics
+ * controls match tools/layout_css_conformance (LC3B text controls).
+ */
+/* :where() keeps every reset rule at zero specificity: the host's atomic classes
+   (zenit-atoms.css + runtime rules, one class each) always win. */
+:where([data-zenit-host]),
+:where([data-zenit-host] *),
+:where([data-zenit-host] *)::before,
+:where([data-zenit-host] *)::after {
+  margin: 0;
+  padding: 0;
+  border: 0 solid transparent;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  max-width: none;
+  max-height: none;
+  background: none;
+  outline: none;
+  font: inherit;
+  line-height: inherit;
+  color: inherit;
+  text-decoration: none;
+  vertical-align: baseline;
+  list-style: none;
+  quotes: none;
+  appearance: none;
+  -webkit-appearance: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+[data-zenit-host] {
+  /* zenit text has no UA inheritance: neutral starting point for every run. */
+  font-family: "zenit-cjk", system-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+  font-size: 14px;
+  font-weight: 400;
+  font-style: normal;
+  line-height: normal;
+  /* Text metric controls (identical to the LC conformance harness). */
+  font-kerning: normal;
+  font-feature-settings: normal;
+  font-variant-ligatures: common-ligatures contextual no-discretionary-ligatures no-historical-ligatures;
+  font-variant: normal;
+  font-synthesis: none;
+  /* SF and other variable system fonts: match CoreText, which picks the optical
+     size from the point size (and canvas measureText, which defaults to auto). */
+  font-optical-sizing: auto;
+  letter-spacing: 0px;
+  word-spacing: 0px;
+  text-rendering: optimizeLegibility;
+  text-transform: none;
+  text-indent: 0;
+  text-align: start;
+  hyphens: none;
+  tab-size: 4;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* zenit TextProps.font_smoothing defaults to true = macOS stem darkening. */
+  -webkit-font-smoothing: auto;
+  -moz-osx-font-smoothing: auto;
+  /* Hosts own their surface: no rubber-band / overscroll chaining into the page. */
+  overscroll-behavior: contain;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  isolation: isolate;
+}
+
+/* Every mirrored node. Layout domains (WEB_HOST_DESIGN §3): the runtime's layout op
+   writes CSS flex/grid declarations for in-flow nodes and the zenit box for domain
+   boundaries; these are only the pre-layout defaults. */
+:where([data-zenit-host] [data-zid]) {
+  /* Baseline every mirrored node starts from. The host omits declarations equal
+     to it (dom_host.zig `baseline`), so this rule and that list must match. */
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  align-content: normal;
+  justify-content: flex-start;
+  gap: 0px;
+  flex-wrap: nowrap;
+  flex-grow: 0;
+  flex-shrink: 1;
+  flex-basis: auto;
+  align-self: auto;
+  width: auto;
+  height: auto;
+  min-width: auto;
+  min-height: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+  pointer-events: none;
+  white-space: pre;
+  text-align: start;
+  overflow-wrap: normal;
+  word-break: normal;
+  transform-origin: 0 0;
+}
+
+/* Control-flow anchors are comment nodes (zenit-dom.mjs OP.create): nothing to style. */
+[data-zenit-host] [data-z-hidden] { display: none !important; }
+
+/* macOS: zenit text defaults to CoreText font smoothing (stem darkening, ~23-46 %
+   more ink than unsmoothed glyphs). Browsers on macOS do not darken stems, so
+   approximate it with a hairline stroke in the text colour. */
+[data-zenit-host][data-platform="mac"] [data-zid] { -webkit-text-stroke: 0.25px currentColor; }
+/* macOS: CJK punctuation at half width ("halt" on the zenit-cjk face, see zenit-dom.mjs). */
+[data-zenit-host][data-platform="mac"] { font-feature-settings: "halt"; }
+
+/* Text runs: one block line box per zenit line, no extra leading. */
+:where([data-zenit-host] .z-text) {
+  white-space: pre;
+  font-variant-numeric: normal;
+}
+
+/* Icon SVGs fill their box exactly. */
+/* Icons: 1em square in currentColor; the icon element's font-size is its size and
+   its (inherited) color its tint. */
+[data-zenit-host] svg.z-icon {
+  display: block;
+  width: 1em;
+  height: 1em;
+  overflow: visible;
+  fill: none;
+}
+
+[data-zenit-host] ::selection { background: transparent; }
+
+/* WebGPU canvas island: the subtree is painted into the canvas, not mirrored. */
+[data-zenit-host] .z-island > :not(canvas) { display: none !important; }
+[data-zenit-host] .z-island > canvas.z-island-canvas,
+[data-zenit-host] .z-island-paint > canvas.z-island-canvas { position: absolute; left: 0; top: 0; display: block; pointer-events: none; }
+[data-z-canvas-surface] > .z-island { position: absolute; inset: 0; overflow: hidden; }
+/* Glass paint island (docs/WEB_GLASS_DESIGN.md §5): the glass layer is a canvas right
+   before its element (a positioned sibling), so the element's own background, border
+   and children paint over the material, as on native; the CSS tier retires. */
+[data-zenit-host] .z-glass-gpu { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; --zgv: var(--zgb, transparent) !important; --zgi: none !important; --zgo: transparent !important; clip-path: none !important; }
+[data-zenit-host] canvas.z-glass-canvas { position: absolute; display: block; pointer-events: none; }
+
+/* zenit caret mirror (Cx.caret_rects). */
+@keyframes z-caret-blink { 0%, 55% { opacity: 1 } 56%, 100% { opacity: 0 } }
+
+/* overflow_fade overlay (dom_host syncFade): above the node's children, inside its
+   padding box, never hit. */
+/* Above the node's content (native <input>/<textarea> included), below an overlay border:
+   natively the frame is painted last, so a fade never washes it out. */
+[data-zenit-host] .z-fade { position: absolute; inset: 0; pointer-events: none; z-index: 2147483646; }
+
+/* Native form control for zenit Input/Textarea (dom_host syncField): fills the node,
+   covers the edit area only; zenit's own text/caret/selection there stay for layout but
+   are not painted (adornments outside the edit area remain). */
+[data-zenit-host] [data-z-edit-area] { visibility: hidden !important; }
+/* A single-line field lives in the control's clipping surface (zenit structure: shell ->
+   content slot -> surface -> text), under the surface's overflow-fade layer: both stay
+   visible inside the hidden edit area; the surface is their containing block. */
+[data-zenit-host] [data-z-field-host] { position: relative; }
+[data-zenit-host] [data-z-edit-area] .z-field,
+[data-zenit-host] [data-z-edit-area] .z-fade { visibility: visible !important; }
+[data-zenit-host] .z-field {
+  position: absolute; box-sizing: border-box;
+  margin: 0; border: 0; outline: none; background: transparent; resize: none;
+  font-synthesis: none; letter-spacing: 0; white-space: pre-wrap; overflow: hidden;
+  pointer-events: auto; user-select: text; -webkit-user-select: text; caret-color: #2F5BFF;
+  -webkit-text-stroke: 0;
+}
+[data-zenit-host] input.z-field { white-space: pre; }
+/* A textarea scrolls its own text (wheel, caret, selection drag); zenit draws the overlay
+   scrollbar (its list's rail thumbs, kept visible below), so the browser's is hidden. */
+[data-zenit-host] textarea.z-field { overflow-x: hidden; overflow-y: auto; scrollbar-width: none; }
+[data-zenit-host] [data-z-edit-area] .z-scroll-rail > * { visibility: visible !important; }
+[data-zenit-host] .z-field::placeholder { color: var(--z-ph); opacity: 1; }
+[data-zenit-host] .z-field::selection { background: rgba(47, 91, 255, 0.24); }
+
+/* Non-scrolling overlay of a native scroller (scrollbar thumbs/tracks), laid over the
+   scroller's padding box by zenit-dom.mjs. */
+.z-scroll-rail { position: absolute; pointer-events: none; overflow: hidden; }
+
+/* Border.overlay: a frame painted over the node's content, children included, taking no
+   layout space (dom_host writes --zob widths / --zob-c colour on the node; its ::after
+   inherits them). Only nodes carrying a --zob class draw the frame. */
+/* The frame's stacking stays inside its control (isolation): over the control's own
+   content and overflow fade, never over floating panels or later siblings. */
+[data-zid][class*="--zob_"] { isolation: isolate; }
+[data-zid][class*="--zob_"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-style: solid;
+  border-width: var(--zob);
+  border-color: var(--zob-c);
+  border-radius: inherit;
+  z-index: 2147483647; /* painted last, over content and overflow fades (.z-fade) */
+}

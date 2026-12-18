@@ -21,7 +21,10 @@ pub const ContentFlags = packed struct(u8) {
     has_border: bool = false,
     has_shadow: bool = false,
     has_custom_draw: bool = false,
-    _padding: u1 = 0,
+    /// Not the node's own content: buildRetainedSubtree culled some node of this subtree this
+    /// frame (placement-dependent, see render_engine trySpliceSubtreePayloadCache). Kept in this
+    /// byte so the record does not grow.
+    subtree_has_culled: bool = false,
 };
 
 pub const DisplayPayloadSubtreeStrategy = enum(u8) {
@@ -45,6 +48,21 @@ pub fn displayPayloadSubtreeStrategyUsesSelfEffectSpace(strategy: DisplayPayload
     };
 }
 
+/// A range of the frame's display list.
+pub const DisplayItemRange = struct {
+    start: u32 = 0,
+    count: u32 = 0,
+
+    pub fn end(self: DisplayItemRange) u32 {
+        return self.start + self.count;
+    }
+
+    pub fn slice(self: DisplayItemRange, comptime T: type, items: []const T) []const T {
+        const from = @min(@as(usize, self.start), items.len);
+        return items[from..@min(@as(usize, self.start) + self.count, items.len)];
+    }
+};
+
 pub const SceneNodeRuntime = struct {
     node_id: u32,
     /// node.rect (local rect relative to parent)
@@ -54,9 +72,16 @@ pub const SceneNodeRuntime = struct {
     /// Content-space transform without scale/rotation, for surface transform offscreen source
     /// bounds
     content_transform: Transform2D = .{},
-    /// Transient part of the node's translate (StyleExt.motion_offset, parent-local units): excluded
-    /// from the rest origin a surface anchors its pixel grid to.
+    /// Transient part of the node's translate (parent-local units): StyleExt.motion_offset plus a
+    /// single-run translate animation's distance from its rest value
+    /// (retained_metadata.contentMotion). Excluded from the rest origin a surface anchors its
+    /// pixel grid to.
     content_motion: [2]f32 = .{ 0, 0 },
+    /// The node's own scale where its scale animations come to rest (animation_checks.restScale;
+    /// its current scale when none runs); null when one repeats (rest unknown).
+    content_rest_scale: ?[2]f32 = .{ 1, 1 },
+    /// The node's resolved transform origin (local units): the pivot its own scale applies about.
+    transform_origin: [2]f32 = .{ 0, 0 },
     /// Content-space rect (content_transform.transformRect(local_rect))
     content_bounds: ComputedRect = ComputedRect.init(0, 0, 0, 0),
     /// PropertyTree.transforms index
@@ -80,10 +105,15 @@ pub const SceneNodeRuntime = struct {
     display_payload_subtree_prebuilt: bool = false,
     display_payload_subtree_strategy: DisplayPayloadSubtreeStrategy = .none,
     display_payload_subtree_prebuilt_epoch: u64 = 0,
-    /// The subtree's items are not one range this frame: part of it sits in the prebuild prefix,
-    /// part was appended by the paint pass. Its subtree range covers only the appended part, so no
-    /// ancestor may assemble a cross-frame cache from it.
-    subtree_display_split: bool = false,
+    /// A subtree whose items are not one range this frame: the prebuild pass put the first part
+    /// of it (in paint order) in the display list prefix and stopped inside it, the paint pass
+    /// appended the rest. The prefix part is this range, the appended part is
+    /// `subtree_display_item_start/count`; items between the two (clip tokens of ancestors that
+    /// close in the prefix and open again in the tail) are not the subtree's. Count 0: the
+    /// subtree is the one range. Read the subtree through `subtreeDisplaySegments`.
+    subtree_prefix_display_item_start: u32 = 0,
+    subtree_prefix_display_item_count: u32 = 0,
+
     /// The prebuild pass (or a paint-cursor resume) already processed this node this frame:
     /// any content it prebuilt is in the display list, so the paint pass must not prebuild it
     /// again. Records are rebuilt every frame, so this needs no epoch.
@@ -113,6 +143,16 @@ pub const SceneNodeRuntime = struct {
     /// `layer_tree.LayerFrameFlags` (kept inline here to avoid a cyclic
     /// import, `layer_tree` already imports `scene_runtime`).
     promoted_surface_flags: PromotedSurfaceFrameFlags = .{},
+
+    /// The subtree's display items this frame, in paint order: the prefix part (empty unless the
+    /// subtree is split), then the rest. Everything the frame displayed for the subtree is in
+    /// these two ranges and nothing else is.
+    pub fn subtreeDisplaySegments(self: *const SceneNodeRuntime) [2]DisplayItemRange {
+        return .{
+            .{ .start = self.subtree_prefix_display_item_start, .count = self.subtree_prefix_display_item_count },
+            .{ .start = self.subtree_display_item_start, .count = self.subtree_display_item_count },
+        };
+    }
 };
 
 /// Mirrors `layer_tree.LayerFrameFlags` shape; inlined here to avoid the
@@ -181,16 +221,18 @@ pub const NodeTable = struct {
 
     pub fn put(self: *NodeTable, id: u32, value: SceneNodeRuntime) !void {
         try self.ensureUnusedCapacity(1);
-        self.putAssumeCapacity(id, value);
+        self.putAssumeCapacity(id, &value);
     }
 
-    pub fn putAssumeCapacity(self: *NodeTable, id: u32, value: SceneNodeRuntime) void {
+    /// `value` by pointer (the memo replay passes its record): one copy, into the table. It must
+    /// not point into this table.
+    pub fn putAssumeCapacity(self: *NodeTable, id: u32, value: *const SceneNodeRuntime) void {
         const gop = self.index.getOrPutAssumeCapacity(id);
         if (gop.found_existing) {
-            self.values.items[gop.value_ptr.*] = value;
+            self.values.items[gop.value_ptr.*] = value.*;
         } else {
             gop.value_ptr.* = @intCast(self.values.items.len);
-            self.values.appendAssumeCapacity(value);
+            self.values.appendAssumeCapacity(value.*);
         }
     }
 

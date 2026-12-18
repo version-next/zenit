@@ -113,7 +113,8 @@ def storage_layouts(binary):
     # Match the renderer's existing CPU structs, not a compiler-specific ABI.
     expected = {'PathVertexIn': 28, 'ImageInstanceData': 128,
                 'GlyphInstance': 80, 'IconInstanceData': 64,
-                'InstanceData': 176, 'ShadowParam': 32, 'GradientStop': 32}
+                'InstanceData': 176, 'ShadowParam': 32, 'GradientStop': 32,
+                'PlPoint': 16}
     words = struct.unpack('<%dI' % (len(binary) // 4), binary)
     names, arrays, strides, types = {}, {}, {}, {}
     i = 5
@@ -186,6 +187,8 @@ def main():
     parser.add_argument('--glslc', required=True)
     parser.add_argument('--spirv-val', required=True)
     parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--prelude', type=Path, help='text ahead of every source with a `// zenit-prelude:` line')
+    parser.add_argument('--material', action='store_true', help='application materials: the prelude goes ahead of every source')
     parser.add_argument('sources', nargs='+', type=Path)
     opts = parser.parse_args()
     opts.out.mkdir(parents=True, exist_ok=True)
@@ -196,6 +199,13 @@ def main():
            'pub const Entry = struct { program: []const u8, name: [:0]const u8, stage: Stage, code: []align(4) const u8, bindings: []const Binding };']
     for path in opts.sources:
         original = path.read_text()
+        prelude = re.search(r'^// zenit-prelude:\s*(\S+)\s*$', original, re.M)
+        if opts.material:
+            original = opts.prelude.read_text() + original
+        elif prelude:
+            if opts.prelude is None or opts.prelude.name != prelude[1]:
+                raise ValueError('%s needs --prelude %s' % (path, prelude[1]))
+            original = opts.prelude.read_text() + original
         entries = re.findall(r'^// zenit-entry:\s*(vertex|fragment|compute)\s+(\w+)\s*$', original, re.M)
         if not entries:
             raise ValueError('missing entry manifest: %s' % path)
@@ -218,7 +228,7 @@ def main():
             bindings = descriptor_bindings(binary)
             layouts = storage_layouts(binary)
             record = dict(program=path.stem, name=entry, stage=stage, bindings=bindings, storage_layouts=layouts,
-                          source_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                          source_sha256=hashlib.sha256(original.encode()).hexdigest(),
                           compiler_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
             records.append(record)
             zig.append('const %s align(4) = @embedFile("%s.spv").*;' % (entry, entry))

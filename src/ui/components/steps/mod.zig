@@ -9,14 +9,14 @@
 ///   string address); current only changes state appearance
 /// - each step reports to AT: selected (current) / checked (completed) / disabled (not reached)
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 const styles = @import("_styles.yss.zig");
-const svg_assets = @import("../../svg_assets.zig");
+const svg_assets = @import("icons").assets;
 
 /// step item
 pub const StepItem = struct {

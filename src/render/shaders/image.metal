@@ -23,6 +23,12 @@ struct Uniforms {
     uint clip_pad; // keeps the polygon arrays 16-byte aligned (cbuffer register)
     uint clip_polygon_end_points[8];
     float2 clip_polygon_points[32];
+    // Scoped per-flush edge-fade mask (logical px in composite-quad-local space; w/h <= 0 = disabled).
+    float4 edge_fade_rect;
+    float4 edge_fade_width;
+    float4 edge_fade_clear;
+    float4 edge_fade_strength;
+    float4 edge_fade_uv_map;
     // Second shape clip (shape_clip_pair.zig): kind 0 none, 1 rounded rect, 2 ellipse;
     // logical px like clip_rect. Coverage multiplies the primary shape clip's.
     float4 clip2_rect;
@@ -215,6 +221,32 @@ float clip_alpha(float2 screen_pos, float4 rect_clip, constant Uniforms& uniform
     return rect_clip_alpha(screen_pos, rect_clip, uniforms.scale_factor) * shape_clip_alpha(screen_pos, uniforms);
 }
 
+float edge_fade_ramp(float d, float clear_px, float fade_px, float strength) {
+    if (strength <= 0.0 || (fade_px <= 0.0 && clear_px <= 0.0)) return 1.0;
+    float ramp;
+    if (d <= clear_px) {
+        ramp = 0.0;
+    } else if (fade_px <= 0.0) {
+        ramp = 1.0;
+    } else {
+        float t = clamp((d - clear_px) / max(fade_px, 1e-4), 0.0, 1.0);
+        ramp = t * t * (3.0 - 2.0 * t);
+    }
+    return 1.0 - strength * (1.0 - ramp);
+}
+
+float edge_fade_coverage(float2 quad_local_pos, constant Uniforms& uniforms) {
+    if (uniforms.edge_fade_rect.z <= 0.0 || uniforms.edge_fade_rect.w <= 0.0) return 1.0;
+    float d_top    = quad_local_pos.y - uniforms.edge_fade_rect.y;
+    float d_right  = (uniforms.edge_fade_rect.x + uniforms.edge_fade_rect.z) - quad_local_pos.x;
+    float d_bottom = (uniforms.edge_fade_rect.y + uniforms.edge_fade_rect.w) - quad_local_pos.y;
+    float d_left   = quad_local_pos.x - uniforms.edge_fade_rect.x;
+    return edge_fade_ramp(d_top,    uniforms.edge_fade_clear.x, uniforms.edge_fade_width.x, uniforms.edge_fade_strength.x)
+         * edge_fade_ramp(d_right,  uniforms.edge_fade_clear.y, uniforms.edge_fade_width.y, uniforms.edge_fade_strength.y)
+         * edge_fade_ramp(d_bottom, uniforms.edge_fade_clear.z, uniforms.edge_fade_width.z, uniforms.edge_fade_strength.z)
+         * edge_fade_ramp(d_left,   uniforms.edge_fade_clear.w, uniforms.edge_fade_width.w, uniforms.edge_fade_strength.w);
+}
+
 // ============================================================================
 // Vertex shader
 // ============================================================================
@@ -246,6 +278,13 @@ vertex ImageVertexOutput image_vertex_main(
         inst.transform_linear.x * local_pos.x + inst.transform_linear.z * local_pos.y + inst.transform_translation.x,
         inst.transform_linear.y * local_pos.x + inst.transform_linear.w * local_pos.y + inst.transform_translation.y
     );
+    if (inst.sampling_padding1 > 0.5) {
+        // Mesh cell (genie composite): the four corners TL, TR, BL, BR are given directly
+        // (rect = TL.xy TR.xy, transform_linear = BL.xy BR.xy); no rounded mask.
+        float2 cell[4] = { inst.rect.xy, inst.rect.zw, inst.transform_linear.xy, inst.transform_linear.zw };
+        logical_pos = cell[corner_index];
+        local_pos = float2(0.0);
+    }
     float2 pixel_pos = logical_pos * s;
     float2 center_local = inst.rect.xy + inst.rect.zw * 0.5;
 
@@ -302,6 +341,12 @@ fragment float4 image_fragment_main(
     }
 
     coverage *= clip_alpha(in.screen_pos, in.rect_clip, uniforms);
+    if (uniforms.edge_fade_rect.z > 0.0 && uniforms.edge_fade_rect.w > 0.0) {
+        float2 quad_local_pos = (inst.sampling_padding1 > 0.5)
+            ? (in.uv - uniforms.edge_fade_uv_map.xy) * uniforms.edge_fade_uv_map.zw
+            : (in.local_pos + in.size) / max(uniforms.scale_factor, 1e-4);
+        coverage *= edge_fade_coverage(quad_local_pos, uniforms);
+    }
     coverage *= inst.opacity;
 
     if (inst.source_premultiplied > 0.5) {

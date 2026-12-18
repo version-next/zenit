@@ -2,7 +2,7 @@
 //! color override) from component params; default color from `border-strong` token, label
 //! text from `fg-secondary`, follows theme. View in divider.yix; public types like
 //! DividerOrientation in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const mod = @import("mod.zig");
 
 /// Divider styles: solid / dashed dotted (fixed segments in row, container clips excess)
@@ -22,7 +22,7 @@ style root(
   when $kind in (solid, patterned) & $orientation = horizontal { width: grow; height: $thickness; margin: {$spacing.value()} 0; }
   when $kind in (solid, patterned) & $orientation = vertical { width: $thickness; height: grow; align-self: stretch; margin: 0 {$spacing.value()}; }
   when $kind = solid { background: $color ?? border-strong; }
-  when $kind = patterned { align-items: center; gap: $dash_gap; overflow-hidden: true; }
+  when $kind = patterned { align-items: center; gap: $dash_gap; overflow: hidden; }
   when $kind = patterned & $orientation = horizontal { direction: row; }
   when $kind = patterned & $orientation = vertical { direction: column; }
   when $kind in (label_left, label_center, label_right) { width: grow; direction: row; align-items: center; gap: space300; padding: {$spacing.value()} 0; }

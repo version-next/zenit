@@ -1,12 +1,12 @@
 //! Accordion style layer, AccordionItemRecipe(variant) and header/body geometry contract
 //! (zenit-styling-revamp).
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const Padding = core.Padding;
 const Border = core.Border;
 const ConditionalStyle = core.ConditionalStyle;
-const recipe_mod = @import("../../recipe.zig");
+const recipe_mod = @import("core").internal.recipe;
 const AccordionVariant = @import("mod.zig").AccordionVariant;
 
 pub const AccordionItemRecipe = recipe_mod.recipe(struct {

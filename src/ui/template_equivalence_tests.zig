@@ -2,7 +2,7 @@
 //! signal identities by their logical preorder paths. No pointer bytes or struct
 //! padding participate. The paint projection is the actual encoder command list.
 const std = @import("std");
-const ui = @import("ui.zig");
+const ui = @import("ui");
 const v = ui.view;
 const core = @import("core.zig");
 const template = @import("template.zig");
@@ -140,8 +140,8 @@ const Env = struct {
         for (nodes.items) |node| {
             tree.feed(node.tag);
             tree.feed(node.children.items.len);
-            tree.feed(node.meta.ownership.meta.component_name);
-            tree.feed(node.meta.ownership.meta.test_id);
+            tree.feed(node.component_name);
+            tree.feed(node.testId());
             tree.feed(node.behavior.interaction.focusable);
             tree.feed(self.cx.isFocused(node));
             tree.feed(node.behavior.interaction.tab_index);
@@ -218,7 +218,7 @@ fn sample(comptime T: type) T {
         .optional => null,
         .error_union => |e| sample(e.payload),
         .@"enum" => @fromBackingInt(@intCast(refl.fields(T)[0].value)),
-        .pointer => |p| if (p.size == .slice and p.child == u8) "fixture" else if (p.size == .slice) &.{} else @compileError("provide fixture input for " ++ @typeName(T)),
+        .pointer => |p| if (p.size == .slice and p.child == u8) "fixture" else if (p.size == .slice) &.{} else if (comptime p.size == .one and @typeInfo(p.child) == .@"struct" and @hasDecl(p.child, "view_preview_ref")) refSample(p.child) else @compileError("provide fixture input for " ++ @typeName(T)),
         .@"struct" => blk: {
             var out: T = undefined;
             inline for (refl.fields(T)) |f| @field(out, f.name) = if (f.default_value_ptr) |ptr| @as(*const f.type, @ptrCast(@alignCast(ptr))).* else sample(f.type);
@@ -228,6 +228,18 @@ fn sample(comptime T: type) T {
     };
 }
 var dummy: u8 = 0;
+
+/// The scope of the fixture being mounted: a component parameter that is a caller-owned
+/// `ui.view.Ref` (a handle the template binds with `ref={param}`) gets one owned by it.
+var fixture_scope: ?*ui.Scope = null;
+
+fn refSample(comptime R: type) *R {
+    const Holder = struct {
+        var ref: R = undefined;
+    };
+    Holder.ref = .{ .owner = fixture_scope.? };
+    return &Holder.ref;
+}
 
 fn props(comptime T: type) T {
     var out = sample(T);
@@ -303,8 +315,8 @@ fn golden(env: *Env, case: []const u8, profile: usize) !void {
     for (nodes.items) |node| try rows.append(t.allocator, .{
         .tag = @tagName(node.tag),
         .children = node.children.items.len,
-        .component = node.meta.ownership.meta.component_name,
-        .test_id = node.meta.ownership.meta.test_id,
+        .component = node.component_name,
+        .test_id = node.testId(),
         .text = if (node.getText()) |text| text.content else null,
         .focusable = node.behavior.interaction.focusable,
     });
@@ -345,6 +357,8 @@ pub fn check(comptime module: type, comptime name: []const u8, comptime case: []
             var scope_alive = true;
             defer if (scope_alive) scope.dispose();
             var env = Env{ .cx = cx, .scope = scope, .errors_start = ui.on.handler_error_count };
+            fixture_scope = scope;
+            defer fixture_scope = null;
             const was_suppressed = ui.on.suppress_error_log;
             if (comptime std.mem.eql(u8, name, "TryEvent")) ui.on.suppress_error_log = true;
             defer ui.on.suppress_error_log = was_suppressed;
@@ -438,7 +452,7 @@ pub fn check(comptime module: type, comptime name: []const u8, comptime case: []
                 defer t.allocator.free(signals);
                 const versions = try t.allocator.alloc(u64, signals.len);
                 defer t.allocator.free(versions);
-                for (signals, versions) |signal, *version| version.* = cx.owner.graph.getNode(@bitCast(signal.graph_node_raw)).?.version;
+                for (signals, versions) |signal, *version| version.* = cx.owner.graph.nodeVersion(@bitCast(signal.graph_node_raw)).?;
                 const ref = module.lp3_ref orelse return error.MissingSequenceRef;
                 const Plateau = struct { bytes: usize, nodes: usize, graph: usize, subscriptions: u64, scopes: u64 };
                 var plateau: ?Plateau = null;
@@ -448,7 +462,7 @@ pub fn check(comptime module: type, comptime name: []const u8, comptime case: []
                     _ = try instance.rebuild();
                     try t.expectEqual(setup, instance.setup);
                     try t.expectEqualSlices(*SignalBase, signals, setup.signals.items);
-                    for (signals, versions) |signal, version| try t.expectEqual(version, cx.owner.graph.getNode(@bitCast(signal.graph_node_raw)).?.version);
+                    for (signals, versions) |signal, version| try t.expectEqual(version, cx.owner.graph.nodeVersion(@bitCast(signal.graph_node_raw)).?);
                     try t.expectEqual(ref, module.lp3_ref.?);
                     try t.expect(ref.get() != null and ref.generation > generation);
                     try t.expect(descendant(instance.parts.root.?, ref.get().?));
@@ -520,7 +534,7 @@ fn scrollable(node: *ui.Node) ?*ui.Node {
     return null;
 }
 fn findId(node: *ui.Node, id: []const u8) ?*ui.Node {
-    if (node.meta.ownership.meta.test_id) |actual| if (std.mem.eql(u8, actual, id)) return node;
+    if (node.testId()) |actual| if (std.mem.eql(u8, actual, id)) return node;
     for (node.children.items) |child| if (findId(child, id)) |n| return n;
     return null;
 }
@@ -563,7 +577,7 @@ test "LP3 template graph projection refuses infrastructure business capture" {
         }
     }.run);
     const raw = scope.effects.items[0].graph_node_raw;
-    cx.owner.graph.getNode(@bitCast(raw)).?.test_preview_style_infrastructure = true;
+    cx.owner.graph.setPreviewStyleInfrastructure(@bitCast(raw), true);
     try t.expectError(error.ProjectionPreviewStyleCapturedBusinessSignal, @import("template_equivalence_graph.zig").snapshot(Hash, cx, scope));
 }
 
@@ -613,6 +627,8 @@ fn candidateMatrix(comptime module: type, comptime name: []const u8, comptime ca
     if (@hasDecl(module, "batch_updates")) module.batch_updates = 0;
     if (@hasDecl(module, "toggles")) module.toggles = 0;
     if (@hasDecl(module, "task_store")) module.task_store = .{ .{ .id = 1, .title = "a", .done = false }, .{ .id = 2, .title = "b", .done = true } };
+    fixture_scope = scope;
+    defer fixture_scope = null;
     var args = props(@field(module, name ++ "Props"));
     if (@hasDecl(module, "LP3State")) args.state = .{ .value = try scope.createState(module.LP3State, .{}) };
     const host = try v.render(scope, cx, v.box(.{}, .{}));

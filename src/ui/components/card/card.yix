@@ -1,5 +1,5 @@
 //! Card view. Styles in styles.yss, shared types and tests in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const mod = @import("mod.zig");
 const S = @import("styles.yss");
 const CardVariant = mod.CardVariant;
@@ -12,7 +12,9 @@ fn semanticsOf(interactive: bool, title: []const u8, selected: bool) ?ui.A11yPro
 }
 
 /// Card: title / subtitle + content area (children). Pass on_click to make interactive: enter Tab
-/// order, report button to AT.
+/// order, report button to AT. `fill` stretches the card over its container (width / height fill,
+/// min size 0) and lets the content area take the remaining height, so a card can host a
+/// full-height layout (e.g. a list beside a detail pane).
 /// ui.view.with(W.Card(.{ .title = "Plan", .selected = is_current, .on_click = pick }), .{ children
 /// })
 pub fn Card(
@@ -25,6 +27,7 @@ pub fn Card(
     padded: bool = true,
     width: ?f32 = null,
     height: ?f32 = null,
+    fill: bool = false,
     onClick: ?Handler(void) = null,
     children: View,
 ) View {
@@ -32,10 +35,11 @@ pub fn Card(
     const is_interactive = computed(interactive or clickable);
     const lights_up = computed(hoverable or interactive or clickable);
     const has_header = computed(title.len != 0 or subtitle.len != 0);
+    const is_bubble = computed(variant == .bubble);
     const semantics = computed(semanticsOf(interactive or clickable, title, selected));
     return (
         <box
-            style={.{ S.Card.of(.{ .kind = variant, .selected = selected, .hoverable = lights_up }), ui.view.styleBy(variant, S.elevation), S.size.of(.{ .width = width, .height = height }) }}
+            style={.{ S.Card.of(.{ .kind = variant, .selected = selected, .hoverable = lights_up }), ui.view.styleBy(variant, S.elevation), S.size.of(.{ .width = width, .height = height, .fill = fill }) }}
             focusable={is_interactive}
             a11y={semantics}
             onClick={onClick}
@@ -46,7 +50,7 @@ pub fn Card(
                     {if (subtitle.len != 0) <text style={S.subtitle} box={S.subtitle_row}>{subtitle}</text>}
                 </box>
             }
-            <box style={S.Body.of(.{ .padded = padded, .headed = has_header })}>{children}</box>
+            <box style={S.Body.of(.{ .padded = padded, .headed = has_header, .fill = fill, .bubble = is_bubble })}>{children}</box>
         </box>
     );
 }

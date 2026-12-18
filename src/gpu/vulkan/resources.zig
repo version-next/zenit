@@ -4,22 +4,41 @@
 const vk = @import("device.zig");
 const BufferHandle = opaque {};
 const TextureHandle = opaque {};
-pub const Format = enum(u32) { r8_unorm = 1, rgba8_unorm = 2, bgra8_unorm = 3, rgba16_float = 4 };
+pub const Format = enum(u32) { r8_unorm = 1, rgba8_unorm = 2, bgra8_unorm = 3, rgba16_float = 4, d32_float = 5 };
 
 extern fn zenit_vk_buffer_create(*vk.Handle, u64, u32, *?*BufferHandle, *vk.Diagnostic) c_int;
 extern fn zenit_vk_buffer_destroy(?*BufferHandle) void;
 extern fn zenit_vk_buffer_write(*BufferHandle, u64, [*]const u8, usize, *vk.Diagnostic) c_int;
 extern fn zenit_vk_buffer_read(*BufferHandle, u64, [*]u8, usize, *vk.Diagnostic) c_int;
 extern fn zenit_vk_buffer_copy(*BufferHandle, u64, *BufferHandle, u64, u64, *vk.Diagnostic) c_int;
+extern fn zenit_vk_buffer_mapping(*BufferHandle) ?[*]u8;
+extern fn zenit_vk_buffer_flush(*BufferHandle, *vk.Diagnostic) c_int;
+extern fn zenit_vk_storage_limit(*vk.Handle) u64;
 extern fn zenit_vk_texture_create(*vk.Handle, u32, u32, u32, *?*TextureHandle, *vk.Diagnostic) c_int;
 extern fn zenit_vk_texture_clear(*TextureHandle, *const [4]f32, *vk.Diagnostic) c_int;
 extern fn zenit_vk_texture_copy(*TextureHandle, u32, u32, *TextureHandle, u32, u32, u32, u32, *vk.Diagnostic) c_int;
 extern fn zenit_vk_texture_destroy(?*TextureHandle) void;
 extern fn zenit_vk_texture_transfer(*TextureHandle, u32, u32, u32, u32, [*]u8, usize, u32, c_int, *vk.Diagnostic) c_int;
 
+/// Largest storage range one draw may bind.
+pub fn storageLimit(device: *vk.Device, _: *vk.Diagnostic) vk.Error!u64 {
+    return zenit_vk_storage_limit(device.handle orelse return error.InvalidDescriptor);
+}
+
 pub const Buffer = struct {
     handle: ?*BufferHandle,
     size: u64,
+
+    /// The whole buffer's persistent host mapping.
+    pub fn mapping(self: *Buffer) vk.Error![]u8 {
+        const bytes = zenit_vk_buffer_mapping(self.handle orelse return error.InvalidDescriptor) orelse return error.InvalidDescriptor;
+        return bytes[0..@intCast(self.size)];
+    }
+
+    /// Make CPU writes to `mapping()` visible to later draws.
+    pub fn flush(self: *Buffer, diagnostic: *vk.Diagnostic) vk.Error!void {
+        try vk.check(zenit_vk_buffer_flush(self.handle orelse return error.InvalidDescriptor, diagnostic));
+    }
 
     pub fn init(device: *vk.Device, size: u64, usage: u32, diagnostic: *vk.Diagnostic) vk.Error!Buffer {
         var handle: ?*BufferHandle = null;

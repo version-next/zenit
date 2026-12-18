@@ -12,7 +12,7 @@ static char zenitSpriteContainerKey;
 // each put instead of animating (pixel comparisons against the GPU path).
 static BOOL zenitSpriteFreeze(void) {
     static int freeze = -1;
-    if (freeze < 0) freeze = getenv("ZENIT_DEBUG_SPRITE_FREEZE") != NULL;
+    if (freeze < 0) freeze = zenitAutomationEnvironment("ZENIT_DEBUG_SPRITE_FREEZE") != NULL;
     return freeze == 1;
 }
 static char zenitSpriteSeenKey;

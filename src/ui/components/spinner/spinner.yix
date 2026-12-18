@@ -1,5 +1,5 @@
 //! Spinner view. Drawing and keyframes in styles.yss, tests in mod.zig.
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const S = @import("styles.yss");
 
 /// Rotating loading animation (Material Design circular progress style): self-drawn arc, redrawn

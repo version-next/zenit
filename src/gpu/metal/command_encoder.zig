@@ -12,6 +12,8 @@ const Queue = @import("queue.zig").Queue;
 /// CommandEncoder - command encoder.
 ///
 /// Records GPU commands, can create RenderPass and ComputePass.
+const glass_trace = @import("glass_trace.zig");
+
 pub const CommandEncoder = struct {
     raw: *mtl.MTLCommandBuffer,
     state: State = .initial,
@@ -153,25 +155,31 @@ pub const CommandEncoder = struct {
                 mtl.metal_depth_attachment_set_clear_depth(depth_attachment, ds_attachment.depth_clear_value);
             }
 
-            // Stencil
-            const stencil_attachment = mtl.metal_render_pass_get_stencil_attachment(pass_desc);
-            mtl.metal_stencil_attachment_set_texture(stencil_attachment, ds_attachment.view.raw);
+            // Stencil: only formats that actually carry a stencil aspect. Binding a
+            // depth-only texture (depth32_float) as the stencil attachment is a
+            // Metal validation error.
+            const ds_format = mtl.metal_texture_pixel_format(ds_attachment.view.raw);
+            const has_stencil = ds_format == @backingInt(mtl.MTLPixelFormat.Depth32Float_Stencil8) or ds_format == @backingInt(mtl.MTLPixelFormat.Stencil8);
+            if (has_stencil) {
+                const stencil_attachment = mtl.metal_render_pass_get_stencil_attachment(pass_desc);
+                mtl.metal_stencil_attachment_set_texture(stencil_attachment, ds_attachment.view.raw);
 
-            const stencil_load: mtl.MTLLoadAction = switch (ds_attachment.stencil_load_op) {
-                .load => .Load,
-                .clear => .Clear,
-                .dont_care => .DontCare,
-            };
-            mtl.metal_stencil_attachment_set_load_action(stencil_attachment, @backingInt(stencil_load));
+                const stencil_load: mtl.MTLLoadAction = switch (ds_attachment.stencil_load_op) {
+                    .load => .Load,
+                    .clear => .Clear,
+                    .dont_care => .DontCare,
+                };
+                mtl.metal_stencil_attachment_set_load_action(stencil_attachment, @backingInt(stencil_load));
 
-            const stencil_store: mtl.MTLStoreAction = switch (ds_attachment.stencil_store_op) {
-                .store => .Store,
-                .discard => .DontCare,
-            };
-            mtl.metal_stencil_attachment_set_store_action(stencil_attachment, @backingInt(stencil_store));
+                const stencil_store: mtl.MTLStoreAction = switch (ds_attachment.stencil_store_op) {
+                    .store => .Store,
+                    .discard => .DontCare,
+                };
+                mtl.metal_stencil_attachment_set_store_action(stencil_attachment, @backingInt(stencil_store));
 
-            if (ds_attachment.stencil_load_op == .clear) {
-                mtl.metal_stencil_attachment_set_clear_stencil(stencil_attachment, ds_attachment.stencil_clear_value);
+                if (ds_attachment.stencil_load_op == .clear) {
+                    mtl.metal_stencil_attachment_set_clear_stencil(stencil_attachment, ds_attachment.stencil_clear_value);
+                }
             }
         }
 
@@ -193,6 +201,7 @@ pub const CommandEncoder = struct {
             .encoder = encoder,
             .command_encoder = self,
             .generation = generation,
+            .trace_id = glass_trace.onBeginPass(self.raw, desc),
         };
     }
 
@@ -227,6 +236,7 @@ pub const CommandEncoder = struct {
             dx > destination.width or width > destination.width - dx or dy > destination.height or height > destination.height - dy)
             return error.InvalidTextureRegion;
         if (mtl.metal_command_buffer_copy_texture_region_render(self.raw, source.raw, sx, sy, width, height, destination.raw, dx, dy, @intFromBool(clear)) == 0) return error.RenderCopyFailed;
+        glass_trace.onCopy(self.raw, source, sx, sy, width, height, destination, dx, dy, clear, true);
     }
 
     /// Finish encoding, return CommandBuffer.
@@ -266,6 +276,10 @@ pub const BlitPass = struct {
     encoder: *mtl.MTLBlitCommandEncoder,
     command_encoder: *CommandEncoder,
     generation: u64,
+    /// Copies recorded by the glass trace once the blit encoder has ended.
+    trace_copies: [4]?TraceCopy = @splat(null),
+
+    const TraceCopy = struct { src: resources.TextureBinding, sx: u32, sy: u32, w: u32, h: u32, dst: resources.TextureBinding, dx: u32, dy: u32 };
 
     fn assertActive(self: *const BlitPass) void {
         self.command_encoder.assertActivePass(.blit, self.generation);
@@ -295,6 +309,10 @@ pub const BlitPass = struct {
         {
             return error.InvalidTextureRegion;
         }
+        for (&self.trace_copies) |*slot| if (slot.* == null) {
+            slot.* = .{ .src = source, .sx = source_x, .sy = source_y, .w = width, .h = height, .dst = destination, .dx = destination_x, .dy = destination_y };
+            break;
+        };
         mtl.metal_blit_encoder_copy_texture_region(
             self.encoder,
             source.raw,
@@ -313,6 +331,8 @@ pub const BlitPass = struct {
         mtl.metal_blit_encoder_end_encoding(self.encoder);
         mtl.release(self.encoder);
         self.command_encoder.closePass(.blit, self.generation);
+        for (self.trace_copies) |c| if (c) |t|
+            glass_trace.onCopy(self.command_encoder.raw, t.src, t.sx, t.sy, t.w, t.h, t.dst, t.dx, t.dy, false, false);
     }
 };
 
@@ -329,6 +349,8 @@ pub const RenderPass = struct {
     /// Where the crop lands in the attachment (atlas cells); zero for a
     /// target that is exactly the crop.
     root_offset: [2]u32 = .{ 0, 0 },
+    /// Glass pass trace id (glass_trace.zig); 0 = not traced.
+    trace_id: u32 = 0,
 
     fn assertActive(self: *const RenderPass) void {
         self.command_encoder.assertActivePass(.render_pass, self.generation);
@@ -341,7 +363,9 @@ pub const RenderPass = struct {
     /// Set render pipeline.
     pub fn setPipeline(self: *RenderPass, pipeline: *const RenderPipeline) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onPipeline(pipeline);
         mtl.metal_render_encoder_set_render_pipeline_state(self.encoder, pipeline.raw);
+        if (pipeline.depth_state) |state| mtl.metal_render_encoder_set_depth_stencil_state(self.encoder, state);
     }
 
     /// Set viewport.
@@ -355,6 +379,7 @@ pub const RenderPass = struct {
         max_depth: f32,
     ) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onViewport(x, y, width, height);
         mtl.metal_render_encoder_set_viewport(
             self.encoder,
             x - if (self.root_crop) |r| @as(f32, @floatFromInt(r[0])) - @as(f32, @floatFromInt(self.root_offset[0])) else @as(f32, 0),
@@ -369,6 +394,7 @@ pub const RenderPass = struct {
     /// Set scissor rectangle.
     pub fn setScissorRect(self: *RenderPass, x: u32, y: u32, width: u32, height: u32) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onScissor(x, y, width, height);
         if (self.root_crop) |r| {
             const left = @min(@max(x, r[0]), r[0] + r[2]);
             const top = @min(@max(y, r[1]), r[1] + r[3]);
@@ -383,41 +409,48 @@ pub const RenderPass = struct {
     /// Set vertex buffer.
     pub fn setVertexBuffer(self: *RenderPass, slot: u32, buffer: *const resources.Buffer, offset: u64) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onUnsupported("setVertexBuffer");
         mtl.metal_render_encoder_set_vertex_buffer(self.encoder, buffer.raw, offset, slot);
     }
 
     /// Set fragment buffer.
     pub fn setFragmentBuffer(self: *RenderPass, slot: u32, buffer: *const resources.Buffer, offset: u64) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onBuffer(slot, buffer, offset);
         mtl.metal_render_encoder_set_fragment_buffer(self.encoder, buffer.raw, offset, slot);
     }
 
     /// Set fragment texture.
     pub fn setFragmentTexture(self: *RenderPass, slot: u32, texture: *const resources.Texture) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onTexture(slot, texture.raw);
         mtl.metal_render_encoder_set_fragment_texture(self.encoder, texture.raw, slot);
     }
 
     pub fn setFragmentTextureBinding(self: *RenderPass, slot: u32, texture: resources.TextureBinding) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onTexture(slot, texture.raw);
         mtl.metal_render_encoder_set_fragment_texture(self.encoder, texture.raw, slot);
     }
 
     /// Set fragment texture (raw MTLTexture pointer).
     pub fn setFragmentTextureRaw(self: *RenderPass, slot: u32, texture: ?*mtl.MTLTexture) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onTexture(slot, texture);
         mtl.metal_render_encoder_set_fragment_texture(self.encoder, texture, slot);
     }
 
     /// Set fragment sampler (raw MTLSamplerState pointer).
     pub fn setFragmentSamplerRaw(self: *RenderPass, slot: u32, sampler: ?*mtl.MTLSamplerState) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onRawSampler(slot);
         mtl.metal_render_encoder_set_fragment_sampler(self.encoder, sampler, slot);
     }
 
     /// Set a sampler through the backend-neutral resource wrapper.
     pub fn setFragmentSampler(self: *RenderPass, slot: u32, sampler: ?*const resources.Sampler) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onSampler(slot, sampler);
         mtl.metal_render_encoder_set_fragment_sampler(
             self.encoder,
             if (sampler) |value| value.raw else null,
@@ -428,12 +461,14 @@ pub const RenderPass = struct {
     /// Set vertex bytes (push constants).
     pub fn setVertexBytes(self: *RenderPass, slot: u32, data: []const u8) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onUnsupported("setVertexBytes");
         mtl.metal_render_encoder_set_vertex_bytes(self.encoder, data.ptr, data.len, slot);
     }
 
     /// Set fragment bytes (push constants).
     pub fn setFragmentBytes(self: *RenderPass, slot: u32, data: []const u8) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onBytes(slot, data);
         mtl.metal_render_encoder_set_fragment_bytes(self.encoder, data.ptr, data.len, slot);
     }
 
@@ -447,6 +482,7 @@ pub const RenderPass = struct {
         first_instance: u32,
     ) void {
         self.assertActive();
+        if (glass_trace.live(self.trace_id)) glass_trace.onDraw(vertex_count, instance_count, first_vertex, first_instance, primitive == .TriangleStrip);
         // Count must cover **both** draw paths. Previously only drawIndexed counted, but UI main
         // path (SDF/text/image/icon instancing) uses non-indexed draw here, so draw call stats
         // long under-estimated (review report §4).
@@ -498,6 +534,13 @@ pub const RenderPass = struct {
         first_instance: u32,
     ) void {
         self.drawPrimitive(.TriangleStrip, vertex_count, instance_count, first_vertex, first_instance);
+    }
+
+    /// Draw point primitives (point sprites; size from the vertex shader's
+    /// [[point_size]]). One vertex per point: 4x fewer vertex invocations than
+    /// quad expansion for large point clouds.
+    pub fn drawPoints(self: *RenderPass, vertex_count: u32, first_vertex: u32) void {
+        self.drawPrimitive(.Point, vertex_count, 1, first_vertex, 0);
     }
 
     /// Global frame draw call counter (matrix #5 < 400). Reset at FrameSync.beginFrame; +1
@@ -579,6 +622,7 @@ pub const RenderPass = struct {
         mtl.metal_render_encoder_end_encoding(self.encoder);
         mtl.release(self.encoder);
         self.command_encoder.closePass(.render_pass, self.generation);
+        if (glass_trace.live(self.trace_id)) glass_trace.onEnd(self.command_encoder.raw);
     }
 };
 
@@ -648,6 +692,7 @@ pub const CommandBuffer = struct {
     pub fn submit(self: *CommandBuffer) void {
         mtl.metal_command_buffer_notify_error(self.raw, null, &onCommandBufferError);
         mtl.metal_command_buffer_commit(self.raw);
+        glass_trace.onSubmit(self.raw);
     }
 
     /// Retained copy for cross-frame completion/timestamp observation.
@@ -663,6 +708,10 @@ pub const CommandBuffer = struct {
     /// reads of 'data only readable after completion', no main thread block.
     pub fn isCompleted(self: *const CommandBuffer) bool {
         return mtl.metal_command_buffer_is_completed(self.raw);
+    }
+
+    pub fn completedSuccessfully(self: *const CommandBuffer) bool {
+        return mtl.metal_command_buffer_completed_successfully(self.raw);
     }
 
     /// Available after completion. Null means the backend did not publish a

@@ -3,12 +3,20 @@
 const gl = @import("device.zig");
 const BufferHandle = opaque {};
 const TextureHandle = opaque {};
-pub const Format = enum(u32) { r8_unorm = 1, rgba8_unorm = 2, bgra8_unorm = 3, rgba16_float = 4 };
+pub const Format = enum(u32) { r8_unorm = 1, rgba8_unorm = 2, bgra8_unorm = 3, rgba16_float = 4, d32_float = 5 };
 extern fn zenit_gl_buffer_create(*gl.Handle, u64, u32, *?*BufferHandle, *gl.Diagnostic) c_int;
 extern fn zenit_gl_buffer_destroy(?*BufferHandle, *gl.Diagnostic) c_int;
 extern fn zenit_gl_buffer_write(*BufferHandle, u64, [*]const u8, usize, *gl.Diagnostic) c_int;
 extern fn zenit_gl_buffer_read(*BufferHandle, u64, [*]u8, usize, *gl.Diagnostic) c_int;
 extern fn zenit_gl_buffer_copy(*BufferHandle, u64, *BufferHandle, u64, u64, *gl.Diagnostic) c_int;
+extern fn zenit_gl_storage_limit(*gl.Handle, *u64, *gl.Diagnostic) c_int;
+/// Largest storage range one draw may bind.
+pub fn storageLimit(device: *gl.Device, diag: *gl.Diagnostic) gl.Error!u64 {
+    var limit: u64 = 0;
+    try gl.check(zenit_gl_storage_limit(device.handle orelse return error.InvalidDescriptor, &limit, diag));
+    return limit;
+}
+
 pub const Buffer = struct {
     handle: ?*BufferHandle,
     size: u64,

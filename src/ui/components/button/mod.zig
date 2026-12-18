@@ -12,17 +12,17 @@
 /// - hover / press (held, pointer still inside) / focus resolve on the shell's node; label, glyph
 ///   and ring follow its foreground (currentColor)
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const Scope = core.Scope;
-const reactive = @import("../../reactive.zig");
-const svg_assets = @import("../../svg_assets.zig");
-const events = @import("../../events.zig");
+const reactive = @import("core").internal.reactive;
+const svg_assets = @import("icons").assets;
+const events = @import("core").internal.events;
 const control_shell = @import("../control_shell/mod.zig");
-const text_render = @import("../../core/render_engine/text_render.zig");
+const text_render = @import("core").internal.text_render;
 const shell_styles = @import("../control_shell/_styles.yss.zig");
 
 /// Button variant, alias to ControlVariant (compatible)
@@ -31,14 +31,28 @@ pub const ButtonVariant = control_shell.ControlVariant;
 /// Button size, alias to ControlSize (compatible)
 pub const ButtonSize = control_shell.ControlSize;
 
+/// Glyph side of the label (`icon_position`, Yix `iconPosition`).
+pub const ButtonIconPosition = @import("_styles.yss.zig").IconPosition;
+
 /// Create button: `W.Button(.{ .label = "Save", .disabled = ui.not(dirty), .on_click = cx.on(S, s,
 /// S.save) })` (button.yix, composed on ControlShell).
-const ui = @import("../../ui.zig");
+const ui = @import("../component_ui.zig");
 const button_view = @import("_button.yix.zig");
 pub const Button = button_view.Button;
 pub const ButtonProps = button_view.ButtonProps;
 /// `Button(...)` return type (independent of arguments), for call sites that name element type
 pub const ButtonBuilder = @TypeOf(Button(.{}));
+
+/// The text style a Button's label is laid out and painted with at rest: the size tier's font size
+/// and line height (`control_shell.metrics`) and the tone's weight. For a caller that has to measure
+/// a label it has not rendered (whether a longer label would still fit its row) instead of reading
+/// the label node out of the Button. A `base_style` / `hover_style` font override is the caller's
+/// own and is not reflected here.
+pub fn labelText(t: *const core.theme.ThemeTokens, size: ButtonSize, variant: ButtonVariant) core.TextStyle {
+    const m = control_shell.metrics(t, size);
+    const tone = shell_styles.Tone.resolve(.{ .kind = variant }, t).resolve(.{});
+    return .{ .font_size = m.font_size, .line_height = m.line_height, .font_weight = tone.font_weight orelse 400 };
+}
 
 // ===== Tests =====
 
@@ -100,10 +114,38 @@ test "Button: basic creation" {
     try std.testing.expect(btn.children.items[0].style.display == .none);
     const content_slot = btn.children.items[1];
     try std.testing.expectEqualStrings("Click Me", content_slot.children.items[0].getText().?.content);
-    try std.testing.expectEqualStrings("Button", btn.meta.ownership.meta.component_name.?);
+    try std.testing.expectEqualStrings("Button", btn.component_name.?);
     try std.testing.expectEqual(core.ElementTag.button, btn.tag);
     try std.testing.expectEqual(core.A11yRole.button, btn.behavior.interaction.a11y.?.role);
     try std.testing.expectEqualStrings("Click Me", btn.behavior.interaction.a11y.?.label.?);
+}
+
+test "Button: parent Scope disposal detaches focus hooks before node teardown" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+
+    const root = try box(ctx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } }, .{});
+    ctx.root = root;
+
+    var parent: ?*Scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer if (parent) |scope| scope.dispose();
+    const btn = try Button(.{ .label = "Save" }).mount(parent.?, ctx);
+    try root.appendChild(std.testing.allocator, btn);
+    try std.testing.expect(btn.behavior.events.on_focus != null);
+    try std.testing.expect(btn.behavior.events.on_blur != null);
+
+    // The component owns a child render scope and an outer node binding.
+    // Disposing the parent releases the former before the latter; the node
+    // must not keep callbacks into the released scope.
+    parent.?.dispose();
+    parent = null;
+    try std.testing.expect(btn.behavior.events.on_focus == null);
+    try std.testing.expect(btn.behavior.events.on_blur == null);
+    try std.testing.expect(btn.meta.per_frame.hooks.slots.focus_ring_anim == null);
+    try std.testing.expect(btn.meta.ownership.scope.scope == null);
+
+    ctx.detachChild(root, btn);
+    ctx.destroyDetached(btn);
 }
 
 test "Button: variants" {
@@ -173,8 +215,49 @@ test "Button: ghost icon-only stays bare (no forced chrome)" {
     try std.testing.expect(btn.style.border.width == 0);
 }
 
+fn findComponent(n: *Node, name: []const u8) ?*Node {
+    if (n.component_name) |v| if (std.mem.eql(u8, v, name)) return n;
+    for (n.children.items) |c| if (findComponent(c, name)) |r| return r;
+    return null;
+}
+fn findLabel(n: *Node, text: []const u8) ?*Node {
+    if (n.getText()) |t| if (std.mem.eql(u8, t.content, text)) return n;
+    for (n.children.items) |c| if (findLabel(c, text)) |r| return r;
+    return null;
+}
+
+test "Button: progress shows a native ProgressRing as the glyph before the label; none by default" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(300, 100);
+    const root = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .px = 100 }, .direction = .column }, .{});
+    ctx.root = root;
+    const scope_val = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope_val.dispose();
+    const value = try scope_val.createSignal(?f32, 12);
+    const ringed = try Button(.{ .label = "12%", .variant = .ghost, .size = .sm, .progress = value, .icon_size = 12 }).mount(scope_val, ctx);
+    const iconed = try Button(.{ .label = "12%", .variant = .ghost, .size = .sm, .icon_asset = svg_assets.common.star, .icon_size = 12 }).mount(scope_val, ctx);
+    const plain = try Button(.{ .label = "12%", .variant = .ghost, .size = .sm }).mount(scope_val, ctx);
+    try root.appendChild(std.testing.allocator, ringed);
+    try root.appendChild(std.testing.allocator, iconed);
+    try root.appendChild(std.testing.allocator, plain);
+    ctx.layout();
+    _ = ctx.render();
+    const ring = findComponent(ringed, "ProgressRing") orelse return error.NoRing;
+    try std.testing.expect(ring.isDescendantOf(ringed));
+    try std.testing.expectApproxEqAbs(@as(f32, 12), ring.globalRect().w, 0.5);
+    const label = findLabel(ringed, "12%").?;
+    try std.testing.expect(ring.globalRect().x + ring.globalRect().w <= label.globalRect().x + 0.5);
+    // The ring sits where a 12 glyph would: the label lands at the same place, the chip the same width.
+    try std.testing.expectApproxEqAbs(findLabel(iconed, "12%").?.globalRect().x - iconed.globalRect().x, label.globalRect().x - ringed.globalRect().x, 0.5);
+    try std.testing.expectApproxEqAbs(iconed.globalRect().w, ringed.globalRect().w, 0.5);
+    // Default: no ring.
+    try std.testing.expect(findComponent(plain, "ProgressRing") == null);
+    try std.testing.expect(findComponent(iconed, "ProgressRing") == null);
+}
+
 /// The shell's tone at a state (control_shell/styles.yss Tone: the single color source).
-fn toneAt(t: *const core.theme.ThemeTokens, variant: ButtonVariant, state: core.InteractionState) core.StyleOverride {
+fn toneAt(t: *const core.theme.ThemeTokens, variant: ButtonVariant, state: core.InteractionState) core.BoxStyle {
     return shell_styles.Tone.resolve(.{ .kind = variant }, t).resolve(state);
 }
 
@@ -396,7 +479,7 @@ test "button(states+overlay): mount 成功即外观完整，任意分配点失�
     const sw = @import("../oom_sweep.zig");
     try sw.sweepMountVerified("button(states+overlay)", struct {
         fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
-            const view = @import("../../view.zig");
+            const view = @import("core").internal.view;
             const disabled = try scope.createSignal(bool, true);
             const primary = try scope.createSignal(bool, true);
             const variant = reactive.map(primary, struct {
@@ -597,6 +680,23 @@ test "Button: static gating installs the caller's handler and context directly" 
     try std.testing.expectEqual(@as(u32, 1), f.clicks);
 }
 
+test "Button: labelText is the style every variant × size renders its label with" {
+    var f = try ButtonFixture.init();
+    defer f.deinit();
+    inline for (@import("zenit_reflection").fields(ButtonVariant)) |vf| {
+        const variant: ButtonVariant = @field(ButtonVariant, vf.name);
+        inline for (.{ .xs, .sm, .md, .lg }) |size| {
+            const btn = try f.mount(Button(.{ .label = "Measured", .size = size, .variant = variant }));
+            f.cx.layout();
+            const rendered = text_render.resolveNodeLogicalTextProps(findText(btn, "Measured").?).?;
+            const expected = labelText(f.cx.tokens, size, variant);
+            try std.testing.expectEqual(expected.font_size, rendered.font_size);
+            try std.testing.expectEqual(expected.font_weight, rendered.font_weight);
+            try std.testing.expectEqual(expected.line_height, rendered.line_height);
+        }
+    }
+}
+
 test "Button: LKxqO size matrix and interaction foregrounds" {
     var f = try ButtonFixture.init();
     defer f.deinit();
@@ -741,4 +841,357 @@ test "Button: loading 显示环（当前色）并隐藏图标，环与图标都�
     try std.testing.expectEqual(t.tokens.color.accent, paintedTint(findTag(tinted, .image).?));
     const current = try f.mount(Button(.{ .label = "Star", .variant = .danger, .icon_asset = svg_assets.common.star }));
     try std.testing.expectEqual(t.tokens.color.fg_inverse, paintedTint(findTag(current, .image).?));
+}
+
+test "Button: icon_position .trailing puts the glyph after the label and mirrors the icon-side padding" {
+    var f = try ButtonFixture.init();
+    defer f.deinit();
+    const leading = try f.mount(Button(.{ .label = "GitHub", .variant = .link, .icon_asset = svg_assets.common.star }));
+    const trailing = try f.mount(Button(.{ .label = "GitHub", .variant = .link, .icon_asset = svg_assets.common.star, .icon_position = .trailing }));
+    f.cx.layout();
+    const lp = leading.style.padding;
+    const tp = trailing.style.padding;
+    try std.testing.expect(lp.left < lp.right);
+    try std.testing.expectEqual(lp.left, tp.right);
+    try std.testing.expectEqual(lp.right, tp.left);
+    try std.testing.expectEqual(lp.top, tp.top);
+    // Same size; glyph right of the label.
+    try std.testing.expectApproxEqAbs(leading.rectFromWorldOrFallback().w, trailing.rectFromWorldOrFallback().w, 0.01);
+    const glyph = findTag(trailing, .image).?.globalRect();
+    const label = firstText(trailing).?.globalRect();
+    try std.testing.expect(glyph.x > label.x + label.w - 0.01);
+    // Inside the frame: the narrow padding on the glyph's side.
+    const frame = trailing.globalRect();
+    try std.testing.expectApproxEqAbs(frame.x + frame.w - tp.right, glyph.x + glyph.w, 0.01);
+    try std.testing.expectApproxEqAbs(frame.x + tp.left, label.x, 0.01);
+    const lead_glyph = findTag(leading, .image).?.globalRect();
+    const lead_label = firstText(leading).?.globalRect();
+    try std.testing.expect(lead_glyph.x + lead_glyph.w < lead_label.x + 0.01);
+    // A source switches the side.
+    const side = try f.scope.createSignal(ButtonIconPosition, .leading);
+    const flip = try f.mount(Button(.{ .label = "Open", .icon_asset = svg_assets.common.star, .icon_position = side }));
+    f.cx.layout();
+    try std.testing.expectEqual(lp.left, flip.style.padding.left);
+    side.set(.trailing);
+    f.cx.layout();
+    try std.testing.expectEqual(lp.left, flip.style.padding.right);
+    try std.testing.expect(findTag(flip, .image).?.globalRect().x > firstText(flip).?.globalRect().x);
+}
+
+test "Button: primary / secondary / danger tones read the button_* role tokens (defaults = semantic aliases)" {
+    // Default theme: every role equals the semantic token the tone read before the role existed.
+    inline for (.{ &core.theme.light, &core.theme.dark, &core.theme.high_contrast }) |t| {
+        const c = t.tokens.color;
+        try std.testing.expectEqual(c.accent_hover, toneAt(t, .primary, .{ .is_hovered = true }).background.?);
+        try std.testing.expectEqual(c.accent_pressed, toneAt(t, .primary, .{ .is_hovered = true, .is_pressed = true }).background.?);
+        try std.testing.expectEqual(c.bg_primary, toneAt(t, .secondary, .{}).background.?);
+        try std.testing.expectEqual(c.fg_primary, toneAt(t, .secondary, .{}).text_color.?);
+        try std.testing.expectEqual(c.danger, toneAt(t, .danger, .{}).background.?);
+        try std.testing.expectEqual(c.fg_inverse, toneAt(t, .danger, .{}).text_color.?);
+        try std.testing.expectEqual(c.danger_hover, toneAt(t, .danger, .{ .is_hovered = true }).background.?);
+        try std.testing.expectEqual(c.danger_pressed, toneAt(t, .danger, .{ .is_hovered = true, .is_pressed = true }).background.?);
+    }
+    // A runtime theme copy that only changes the roles recolors the mounted buttons.
+    var custom = core.theme.light;
+    const c = &custom.tokens.color;
+    c.button_primary_hover = Color.hex(0x101010);
+    c.button_primary_pressed = Color.hex(0x202020);
+    c.button_secondary_bg = Color.hex(0x303030);
+    c.button_secondary_fg = Color.hex(0x404040);
+    c.button_danger_bg = Color.hex(0x505050);
+    c.button_danger_fg = Color.hex(0x606060);
+    c.button_danger_hover = Color.hex(0x707070);
+    c.button_danger_pressed = Color.hex(0x808080);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setTheme(&custom);
+    const scope_val = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope_val.dispose();
+    const danger = try Button(.{ .label = "Delete", .variant = .danger }).mount(scope_val, ctx);
+    defer ctx.freeNode(danger);
+    try std.testing.expect(Color.eql(Color.hex(0x505050), backgroundTarget(danger)));
+    danger.behavior.events.on_hover.?.invoke();
+    try std.testing.expect(Color.eql(Color.hex(0x707070), backgroundTarget(danger)));
+    pressAt(ctx, danger);
+    try std.testing.expect(Color.eql(Color.hex(0x808080), backgroundTarget(danger)));
+    pressAt(ctx, null);
+    const secondary = try Button(.{ .label = "Cancel", .variant = .secondary }).mount(scope_val, ctx);
+    defer ctx.freeNode(secondary);
+    try std.testing.expect(Color.eql(Color.hex(0x303030), backgroundTarget(secondary)));
+    const primary = try Button(.{ .label = "Go", .variant = .primary }).mount(scope_val, ctx);
+    defer ctx.freeNode(primary);
+    primary.behavior.events.on_hover.?.invoke();
+    try std.testing.expect(Color.eql(Color.hex(0x101010), backgroundTarget(primary)));
+    pressAt(ctx, primary);
+    try std.testing.expect(Color.eql(Color.hex(0x202020), backgroundTarget(primary)));
+    pressAt(ctx, null);
+    try std.testing.expectEqual(Color.hex(0x606060), toneAt(&custom, .danger, .{}).text_color.?);
+    try std.testing.expectEqual(Color.hex(0x404040), toneAt(&custom, .secondary, .{}).text_color.?);
+}
+
+var theme_driven_paint_alpha: u8 = 58;
+fn renderFrames(cx: *Cx, count: usize) void {
+    for (0..count) |_| {
+        cx.advanceFrameClock();
+        cx.requestRedraw();
+        _ = cx.render();
+    }
+}
+test "Button: a theme-driven base_style signal settles on the first theme publication after another window rendered" {
+    // Regression: setTheme ran outside this Cx's animation clock, so the first publication's
+    // background transition started at whichever window rendered last. A later clock (another
+    // window, or an earlier test) put the start in this window's future: the button stayed on the
+    // old fill until a second publication restarted the transition on the right clock.
+    const saved_clock = core.render_engine.saveFrameClock();
+    defer core.render_engine.restoreFrameClock(saved_clock);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    try ctx.setTestFrameStep(100);
+    ctx.setViewport(400, 300);
+    const scope_val = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope_val.dispose();
+    const paint = struct {
+        fn of() core.BoxStyle {
+            return .{ .background = Color.rgba(10, 20, 30, theme_driven_paint_alpha) };
+        }
+    };
+    theme_driven_paint_alpha = 58;
+    defer theme_driven_paint_alpha = 58;
+    // The application's palette feeds the button from the same theme publication.
+    const base = try scope_val.createSignal(core.BoxStyle, paint.of());
+    try scope_val.createEffect(.{ .value = base, .publication = try ctx.themeSignal() }, struct {
+        fn apply(c: anytype) void {
+            _ = c.publication.get();
+            c.value.set(paint.of());
+        }
+    }.apply);
+    const btn = try Button(.{ .label = "Ghost", .variant = .ghost, .base_style = base }).mount(scope_val, ctx);
+    ctx.root = btn;
+    defer ctx.root = null;
+    defer ctx.freeNode(btn);
+    renderFrames(ctx, 2);
+    try std.testing.expect(Color.eql(Color.rgba(10, 20, 30, 58), btn.getBackground()));
+
+    var first = core.theme.dark;
+    var second = core.theme.dark;
+    var third = core.theme.light;
+    inline for (.{ .{ &first, 54 }, .{ &second, 41 }, .{ &third, 77 } }) |step| {
+        // Another window rendered last: the process-wide animation clock is far ahead of this
+        // window's frame clock.
+        core.render_engine.current_frame_time_ms = ctx.frame_time_ms + 10_000;
+        theme_driven_paint_alpha = step[1];
+        ctx.setTheme(step[0]);
+        try std.testing.expect(Color.eql(Color.rgba(10, 20, 30, step[1]), backgroundTarget(btn)));
+        renderFrames(ctx, 3);
+        try std.testing.expect(Color.eql(Color.rgba(10, 20, 30, step[1]), btn.getBackground()));
+    }
+}
+
+// ── chevron (dropdown indicator after the label) ──
+
+const button_styles = @import("_styles.yss.zig");
+const system_icons = @import("zenit_system_icons");
+
+fn countNodes(n: *Node) usize {
+    var total: usize = 1;
+    for (n.children.items) |c| total += countNodes(c);
+    return total;
+}
+
+/// The chevron node: an icon with the chevron-down asset anywhere under `n`.
+fn findChevron(n: *Node) ?*Node {
+    for (n.children.items) |c| {
+        if (c.getIcon()) |ic| if (ic.icon_id == system_icons.chevron_down.icon_id.?) return c;
+        if (findChevron(c)) |r| return r;
+    }
+    return null;
+}
+
+test "Button: chevron sits in the append slot after the label, sized per tier, fg-tertiary, not in the a11y name" {
+    var f = try ButtonFixture.init();
+    defer f.deinit();
+    const t = f.cx.tokens;
+    inline for (.{ .xs, .sm, .md, .lg }, .{ 10, 12, 12, 14 }) |size, edge| {
+        const btn = try f.mount(Button(.{ .label = "Model", .variant = .ghost, .size = size, .icon_asset = svg_assets.common.star, .chevron = true }));
+        f.cx.layout();
+        // ControlShell slots: icon, content, append (the chevron).
+        try std.testing.expectEqual(@as(usize, 3), btn.children.items.len);
+        const append = btn.children.items[2];
+        try std.testing.expect(append.style.display != .none);
+        const chevron = findChevron(append).?;
+        try std.testing.expectEqual(@as(f32, edge), button_styles.chevronSize(t, size));
+        const r = chevron.globalRect();
+        try std.testing.expectApproxEqAbs(@as(f32, edge), r.w, 0.01);
+        try std.testing.expectApproxEqAbs(@as(f32, edge), r.h, 0.01);
+        try std.testing.expectEqual(t.tokens.color.fg_tertiary, paintedTint(chevron));
+        // Order: glyph, label, chevron; the chevron inside the frame's right padding.
+        const glyph = findTag(btn.children.items[0], .image).?.globalRect();
+        const label = firstText(btn).?.globalRect();
+        try std.testing.expect(glyph.x + glyph.w <= label.x + 0.01);
+        try std.testing.expect(r.x >= label.x + label.w - 0.01);
+        const frame = btn.globalRect();
+        try std.testing.expectApproxEqAbs(frame.x + frame.w - btn.style.padding.right, r.x + r.w, 0.01);
+        // Same height as the chevron-less button of the tier.
+        const plain = try f.mount(Button(.{ .label = "Model", .variant = .ghost, .size = size, .icon_asset = svg_assets.common.star }));
+        f.cx.layout();
+        try std.testing.expectApproxEqAbs(plain.rectFromWorldOrFallback().h, btn.rectFromWorldOrFallback().h, 0.01);
+        try std.testing.expect(btn.rectFromWorldOrFallback().w > plain.rectFromWorldOrFallback().w + edge - 0.01);
+        // Decorative: role and name unchanged, the chevron carries no semantics.
+        try std.testing.expectEqual(core.A11yRole.button, btn.behavior.interaction.a11y.?.role);
+        try std.testing.expectEqualStrings("Model", btn.behavior.interaction.a11y.?.label.?);
+        try std.testing.expect(chevron.behavior.interaction.a11y == null);
+    }
+    // Every state keeps fg-tertiary (hover, disabled): the tone colors the label, not the chevron.
+    const off = try f.mount(Button(.{ .label = "Model", .variant = .ghost, .size = .sm, .chevron = true, .disabled = true }));
+    try std.testing.expectEqual(t.tokens.color.fg_tertiary, paintedTint(findChevron(off).?));
+}
+
+test "Button: without chevron (default or static false) the tree is the old one" {
+    var f = try ButtonFixture.init();
+    defer f.deinit();
+    const Case = struct { label: []const u8, icon: bool, icon_only: bool, trailing: bool };
+    const cases = [_]Case{
+        .{ .label = "Save", .icon = false, .icon_only = false, .trailing = false },
+        .{ .label = "Add", .icon = true, .icon_only = false, .trailing = false },
+        .{ .label = "GitHub", .icon = true, .icon_only = false, .trailing = true },
+        .{ .label = "", .icon = true, .icon_only = true, .trailing = false },
+    };
+    for (cases) |c| {
+        const asset: ?@import("../component_ui.zig").SvgAsset = if (c.icon) svg_assets.common.star else null;
+        const pos: ButtonIconPosition = if (c.trailing) .trailing else .leading;
+        const e0 = f.effects();
+        const default = try f.mount(Button(.{ .label = c.label, .icon_asset = asset, .icon_only = c.icon_only, .icon_position = pos }));
+        const default_effects = f.effects() - e0;
+        const e1 = f.effects();
+        const off = try f.mount(Button(.{ .label = c.label, .icon_asset = asset, .icon_only = c.icon_only, .icon_position = pos, .chevron = false }));
+        try std.testing.expectEqual(default_effects, f.effects() - e1);
+        inline for (.{ default, off }) |btn| {
+            // icon slot (glyph stack: one glyph or nothing) + content slot; no append, no chevron.
+            try std.testing.expectEqual(@as(usize, 2), btn.children.items.len);
+            const stack = btn.children.items[0].children.items[0];
+            try std.testing.expectEqual(@as(usize, if (c.icon) 1 else 0), stack.children.items.len);
+            try std.testing.expect(findChevron(btn) == null);
+            try std.testing.expectEqual(if (c.trailing) core.Direction.row_reverse else core.Direction.row, btn.style.direction);
+        }
+        try std.testing.expectEqual(countNodes(default), countNodes(off));
+        // The chevron adds exactly its slot and icon.
+        const on = try f.mount(Button(.{ .label = c.label, .icon_asset = asset, .icon_only = c.icon_only, .icon_position = pos, .chevron = true }));
+        try std.testing.expectEqual(countNodes(default) + @as(usize, if (c.trailing and c.icon) 3 else 2), countNodes(on));
+    }
+}
+
+test "Button: icon_only + chevron shows the glyph then the chevron" {
+    var f = try ButtonFixture.init();
+    defer f.deinit();
+    const t = f.cx.tokens;
+    const btn = try f.mount(Button(.{ .variant = .ghost, .size = .sm, .icon_only = true, .icon_asset = svg_assets.common.star, .a11y_label = "Run mode", .chevron = true }));
+    const square = try f.mount(Button(.{ .variant = .ghost, .size = .sm, .icon_only = true, .icon_asset = svg_assets.common.star, .a11y_label = "Run mode" }));
+    f.cx.layout();
+    try std.testing.expectEqual(@as(usize, 3), btn.children.items.len);
+    try std.testing.expect(btn.children.items[1].style.display == .none); // no label
+    const glyph = findTag(btn.children.items[0], .image).?.globalRect();
+    const chevron = findChevron(btn.children.items[2]).?;
+    try std.testing.expect(chevron.globalRect().x >= glyph.x + glyph.w - 0.01);
+    try std.testing.expectApproxEqAbs(button_styles.chevronSize(t, .sm), chevron.globalRect().w, 0.01);
+    try std.testing.expectApproxEqAbs(square.rectFromWorldOrFallback().h, btn.rectFromWorldOrFallback().h, 0.01);
+    try std.testing.expect(btn.rectFromWorldOrFallback().w > square.rectFromWorldOrFallback().w);
+    try std.testing.expectEqualStrings("Run mode", btn.behavior.interaction.a11y.?.label.?);
+    // Trailing makes no difference without a label: glyph, then chevron.
+    const trailing = try f.mount(Button(.{ .variant = .ghost, .size = .sm, .icon_only = true, .icon_asset = svg_assets.common.star, .icon_position = .trailing, .chevron = true }));
+    f.cx.layout();
+    const tg = findTag(trailing.children.items[0], .image).?.globalRect();
+    try std.testing.expect(findChevron(trailing).?.globalRect().x >= tg.x + tg.w - 0.01);
+}
+
+test "Button: chevron stays last with icon_position .trailing" {
+    var f = try ButtonFixture.init();
+    defer f.deinit();
+    const t = f.cx.tokens;
+    const btn = try f.mount(Button(.{ .label = "Open", .variant = .ghost, .size = .sm, .icon_asset = svg_assets.common.star, .icon_position = .trailing, .chevron = true }));
+    f.cx.layout();
+    // The append chevron is hidden; the shown one follows the glyph in the icon slot.
+    try std.testing.expect(btn.children.items[2].style.display == .none);
+    const label = firstText(btn).?.globalRect();
+    const glyph = findTag(btn.children.items[0], .image).?.globalRect();
+    const chevron = findChevron(btn.children.items[0]).?;
+    const r = chevron.globalRect();
+    try std.testing.expect(glyph.x >= label.x + label.w - 0.01);
+    try std.testing.expectApproxEqAbs(glyph.x + glyph.w + shell_styles.geometryGap(t, .sm, true, .glyph), r.x, 0.01);
+    const frame = btn.globalRect();
+    try std.testing.expectApproxEqAbs(frame.x + frame.w - btn.style.padding.right, r.x + r.w, 0.01);
+    try std.testing.expectEqual(t.tokens.color.fg_tertiary, paintedTint(chevron));
+    // No glyph: label then chevron (the append slot, row not reversed).
+    const bare = try f.mount(Button(.{ .label = "Open", .variant = .ghost, .size = .sm, .icon_position = .trailing, .chevron = true }));
+    f.cx.layout();
+    try std.testing.expect(findChevron(bare).?.globalRect().x >= firstText(bare).?.globalRect().x + firstText(bare).?.globalRect().w - 0.01);
+    // A position source moves the chevron between the slots and keeps it last.
+    const side = try f.scope.createSignal(ButtonIconPosition, .leading);
+    const flip = try f.mount(Button(.{ .label = "Open", .variant = .ghost, .size = .sm, .icon_asset = svg_assets.common.star, .icon_position = side, .chevron = true }));
+    f.cx.layout();
+    const last = struct {
+        fn x(b: *Node) f32 {
+            var best: f32 = -1;
+            for (b.children.items) |slot| if (slot.style.display != .none) {
+                if (findChevron(slot)) |c| best = @max(best, c.globalRect().x);
+            };
+            return best;
+        }
+    }.x;
+    try std.testing.expect(last(flip) > findTag(flip.children.items[0], .image).?.globalRect().x);
+    try std.testing.expect(last(flip) > firstText(flip).?.globalRect().x);
+    side.set(.trailing);
+    f.cx.layout();
+    try std.testing.expect(flip.children.items[2].style.display == .none);
+    try std.testing.expect(last(flip) > findTag(flip.children.items[0], .image).?.globalRect().x);
+    try std.testing.expect(last(flip) > firstText(flip).?.globalRect().x);
+}
+
+test "Button: a chevron source shows and hides the append slot" {
+    var f = try ButtonFixture.init();
+    defer f.deinit();
+    const on = try f.scope.createSignal(bool, true);
+    const btn = try f.mount(Button(.{ .label = "Model", .variant = .ghost, .size = .sm, .icon_asset = svg_assets.common.star, .chevron = on }));
+    f.cx.layout();
+    const with_w = btn.rectFromWorldOrFallback().w;
+    const append = btn.children.items[2];
+    try std.testing.expect(append.style.display != .none);
+    on.set(false);
+    f.cx.layout();
+    try std.testing.expect(append.style.display == .none);
+    try std.testing.expect(btn.rectFromWorldOrFallback().w < with_w);
+    on.set(true);
+    f.cx.layout();
+    try std.testing.expect(append.style.display != .none);
+    try std.testing.expectApproxEqAbs(with_w, btn.rectFromWorldOrFallback().w, 0.01);
+}
+
+test "button(chevron): mount 在任意分配点失败时不泄漏（sweep）" {
+    try @import("../oom_sweep.zig").sweepMount("button(chevron)", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
+            const on = try scope.createSignal(bool, true);
+            const side = try scope.createSignal(ButtonIconPosition, .trailing);
+            return try Button(.{ .label = "Model", .variant = .ghost, .size = .sm, .icon_asset = svg_assets.common.star, .icon_position = side, .chevron = on }).mount(scope, cx);
+        }
+    }.m);
+}
+
+test "Button: icon_only enlarges glyph and trims padding while preserving tier outer size" {
+    var f = try ButtonFixture.init();
+    defer f.deinit();
+    inline for (
+        .{ ButtonSize.xs, ButtonSize.sm, ButtonSize.md, ButtonSize.lg },
+        .{ 20.0, 24.0, 32.0, 40.0 },
+        .{ 14.0, 16.0, 20.0, 24.0 },
+        .{ 3.0, 4.0, 6.0, 8.0 },
+    ) |size, want_outer, want_glyph, want_pad| {
+        const btn = try f.mount(Button(.{ .icon_only = true, .size = size, .variant = .ghost, .icon_asset = svg_assets.common.star }));
+        f.cx.layout();
+        const r = btn.rectFromWorldOrFallback();
+        try std.testing.expectApproxEqAbs(@as(f32, want_outer), r.w, 0.01);
+        try std.testing.expectApproxEqAbs(@as(f32, want_outer), r.h, 0.01);
+        try std.testing.expectEqual(core.Padding.all(want_pad), btn.style.padding);
+        const glyph = findTag(btn, .image).?.rectFromWorldOrFallback();
+        try std.testing.expectApproxEqAbs(@as(f32, want_glyph), glyph.w, 0.01);
+        try std.testing.expectApproxEqAbs(@as(f32, want_glyph), glyph.h, 0.01);
+    }
 }

@@ -31,7 +31,7 @@ fn draw(ctx: ui.DrawContext, context: ?*anyopaque) anyerror!void {
 }
 fn shape(cx: *ui.Cx, parent: *ui.Node, id: []const u8, index: usize) !void {
     const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0 }, .{});
-    node.meta.ownership.meta.test_id = id;
+    node.setTestId(id);
     node.setCustomDraw(draw, &specs[index]);
     try parent.appendChild(cx.allocator, node);
 }
@@ -116,7 +116,7 @@ pub fn mount(cx: *ui.Cx) !*ui.Node {
     try shape(cx, top, "path.nonzero", 1);
     try shape(cx, top, "path.quad", 2);
     try shape(cx, top, "path.cubic", 3);
-    const clip = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .overflow_hidden = true }, .{});
+    const clip = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .overflow = .hidden }, .{});
     try top.appendChild(cx.allocator, clip);
     try shape(cx, clip, "path.clipped", 1);
     try shape(cx, bottom, "path.miter", 4);
@@ -135,9 +135,9 @@ pub fn mount(cx: *ui.Cx) !*ui.Node {
             .border = .{ .width = if (index == 1) 6 else if (index == 4) 60 else 0, .color = ui.Color.WHITE },
             .opacity = if (index == 5) 0.5 else 1,
             .rotate = if (index == 5) std.math.pi / 2.0 else 0,
-            .overflow_hidden = index == 5,
+            .overflow = if (index == 5) .hidden else .visible,
         }, .{});
-        node.meta.ownership.meta.test_id = id;
+        node.setTestId(id);
         const ext = try node.style.ensureExtFallible(cx.allocator);
         ext.corner_radius = if (index == 5) .{ .all = 30 } else .{ .each = if (index == 3) .{ 1000, 0, 0, 0 } else .{ 40, 0, 20, 10 } };
         if (index == 2) ext.gradient = .{ .from = ui.Color.WHITE, .to = ui.Color.WHITE };
@@ -148,7 +148,7 @@ pub fn mount(cx: *ui.Cx) !*ui.Node {
         try rounded.appendChild(cx.allocator, node);
     }
     const legacy = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0 }, .{});
-    legacy.meta.ownership.meta.test_id = "layer.legacy";
+    legacy.setTestId("layer.legacy");
     legacy.setCustomDraw(legacyLayer, null);
     const gradients = try ui.box(cx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 100 }, .direction = .row, .gap = 12 }, .{});
     try root.appendChild(cx.allocator, gradients);
@@ -159,12 +159,12 @@ pub fn mount(cx: *ui.Cx) !*ui.Node {
     for (gradient_ids, 0..) |id, i| {
         gradient_geometry[i] = .{ .commands = if (gradient_specs[i].curve) &quad else &squares, .fill_rule = if (gradient_specs[i].hole) .evenodd else .nonzero };
         const parent = if (i == 6) blk: {
-            const gradient_clip = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .flex_shrink = 0, .overflow_hidden = true }, .{});
+            const gradient_clip = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .flex_shrink = 0, .overflow = .hidden }, .{});
             try gradients.appendChild(cx.allocator, gradient_clip);
             break :blk gradient_clip;
         } else if (i >= 8) conic_row else gradients;
         const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0 }, .{});
-        node.meta.ownership.meta.test_id = id;
+        node.setTestId(id);
         node.setCustomDraw(gradientPath, &gradient_indices[i]);
         try parent.appendChild(cx.allocator, node);
     }
@@ -172,15 +172,15 @@ pub fn mount(cx: *ui.Cx) !*ui.Node {
     try root.appendChild(cx.allocator, polygon_row);
     const polygon_ids = [_][]const u8{ "clip.triangle", "clip.evenodd", "clip.nonzero", "clip.opacity", "clip.nested" };
     for (polygon_ids, 0..) |id, i| {
-        const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .overflow_hidden = true, .opacity = if (i == 3) 0.5 else 1 }, .{});
-        node.meta.ownership.meta.test_id = id;
+        const node = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .overflow = .hidden, .opacity = if (i == 3) 0.5 else 1 }, .{});
+        node.setTestId(id);
         const rule: ui.path.PathFillRule = if (i == 1 or i == 3) .evenodd else .nonzero;
         (try node.style.ensureExtFallible(cx.allocator)).clip_shape = .{ .path = .{ .fill_rule = rule } };
         try node.setSvgPathHitGeometry(cx.allocator, if (i == 0 or i == 4)
             "M20 20 L80 20 L50 80 Z"
         else
             "M10 10 L90 10 L90 90 L10 90 Z M30 30 L70 30 L70 70 L30 70 Z", rule);
-        const content = try ui.box(cx, .{ .width = .{ .px = if (i == 4) 50 else 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .overflow_hidden = i == 4 }, .{});
+        const content = try ui.box(cx, .{ .width = .{ .px = if (i == 4) 50 else 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .overflow = if (i == 4) .hidden else .visible }, .{});
         const fill = try ui.box(cx, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .flex_shrink = 0, .background = ui.Color.WHITE }, .{});
         try content.appendChild(cx.allocator, fill);
         try node.appendChild(cx.allocator, content);
@@ -194,11 +194,11 @@ pub fn mountIcons(cx: *ui.Cx) !*ui.Node {
     const icon_ids = [_][]const u8{ "icon.square", "icon.rounded", "icon.rotated", "icon.opacity", "icon.tint-alpha", "icon.nested" };
     for (icon_ids, 0..) |id, index| {
         const parent = if (index == 5) blk: {
-            const clipped = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .overflow_hidden = true, .flex_shrink = 0, .opacity = 0.5 }, .{});
+            const clipped = try ui.box(cx, .{ .width = .{ .px = 50 }, .height = .{ .px = 100 }, .overflow = .hidden, .flex_shrink = 0, .opacity = 0.5 }, .{});
             try icons.appendChild(cx.allocator, clipped);
             break :blk clipped;
         } else icons;
-        const node = try ui.iconTintStyled(cx, solid_icon, if (index == 4) ui.Color.rgba(255, 255, 255, 128) else ui.Color.WHITE, .{
+        const node = try ui.iconTint(cx, solid_icon, if (index == 4) ui.Color.rgba(255, 255, 255, 128) else ui.Color.WHITE, .{
             .width = .{ .px = 80 },
             .height = .{ .px = 100 },
             .flex_shrink = 0,
@@ -206,7 +206,7 @@ pub fn mountIcons(cx: *ui.Cx) !*ui.Node {
             .rotate = if (index == 2) std.math.pi / 6.0 else 0,
             .opacity = if (index == 3 or index == 4 or index == 5) 0.5 else 1,
         });
-        node.meta.ownership.meta.test_id = id;
+        node.setTestId(id);
         try parent.appendChild(cx.allocator, node);
     }
     return icons;

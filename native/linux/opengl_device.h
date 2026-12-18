@@ -45,6 +45,10 @@ int zenit_gl_buffer_write(ZenitGlBuffer *, uint64_t offset, const uint8_t *, siz
 int zenit_gl_buffer_read(ZenitGlBuffer *, uint64_t offset, uint8_t *, size_t, ZenitGlDiagnostic *);
 int zenit_gl_buffer_copy(ZenitGlBuffer *src, uint64_t src_offset, ZenitGlBuffer *dst, uint64_t dst_offset, uint64_t size, ZenitGlDiagnostic *);
 typedef struct ZenitGlTexture ZenitGlTexture;
+/* Largest storage-buffer range one draw binding may cover. */
+int zenit_gl_storage_limit(ZenitGlDevice *, uint64_t *limit, ZenitGlDiagnostic *);
+/* Formats: 1 R8, 2 RGBA8, 3 BGRA8, 4 RGBA16F, 5 D32F (attachment only: no
+ * transfers, copies or sampling; a clear reads the depth from rgba[0]). */
 int zenit_gl_texture_create(ZenitGlDevice *, uint32_t width, uint32_t height, uint32_t format, ZenitGlTexture **out, ZenitGlDiagnostic *);
 int zenit_gl_texture_destroy(ZenitGlTexture *, ZenitGlDiagnostic *);
 int zenit_gl_texture_clear(ZenitGlTexture *, const float rgba[4], ZenitGlDiagnostic *);
@@ -73,9 +77,15 @@ typedef struct {
 typedef struct {
     uint32_t format, blend_enabled, source_rgb, destination_rgb, rgb_operation;
     uint32_t source_alpha, destination_alpha, alpha_operation;
+    /* Depth attachment: 0 (none) or the D32 texture format. Compare order:
+     * never, less, equal, less_equal, greater, not_equal, greater_equal, always. */
+    uint32_t depth_format, depth_compare, depth_write;
 } ZenitGlPipelineState;
 typedef struct { uint32_t group, binding, kind; void *resource; uint64_t offset, size; } ZenitGlDrawBinding;
-typedef struct { float viewport[6]; uint32_t scissor[4]; } ZenitGlDrawRegion;
+typedef struct {
+    float viewport[6]; uint32_t scissor[4];
+    ZenitGlTexture *depth; /* required iff the pipeline has a depth format; target-sized */
+} ZenitGlDrawRegion;
 int zenit_gl_pipeline_create_configured(ZenitGlDevice *, const ZenitGlShaderCode *vertex,
     const ZenitGlShaderCode *fragment, const ZenitGlPipelineBinding *, uint32_t count,
     const ZenitGlTextureUnit *, uint32_t unit_count, const ZenitGlPipelineState *,

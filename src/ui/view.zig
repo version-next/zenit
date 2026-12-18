@@ -58,6 +58,7 @@ const control_flow = @import("control_flow.zig");
 const hooks = @import("hooks.zig");
 const events = @import("events.zig");
 const bind_mod = @import("bind.zig");
+const anchor_transition = @import("anchor_transition.zig");
 const theme_mod = @import("theme.zig");
 const render_engine = @import("core/render_engine/mod.zig");
 
@@ -78,11 +79,10 @@ const Color = core.Color;
 const Direction = core.Direction;
 const ThemeTokens = theme_mod.ThemeTokens;
 pub const Sink = control_flow.Sink;
-const SvgAsset = @import("svg_assets.zig").Asset;
+const SvgAsset = @import("icon_ir").Asset;
 /// public API layer (icon default resource size logic here). ui.zig also import this file, Zig
 /// allows
 /// file-level cycle.
-const ui_api = @import("ui.zig");
 /// object-style styles (`ui.css` / `ui.cva`): parse + token lookup here, view layer just
 /// integrates.
 const css_mod = @import("css.zig");
@@ -453,7 +453,7 @@ pub const ComponentInstance = struct {
             }
             unreachable;
         } else null;
-        const component_name = old.meta.ownership.meta.component_name;
+        const component_name = old.component_name;
         // Retire outer binding first, then clear every externally observed root.
         // Outer view scopes stay alive: they contain the refreshed setup instance.
         for (promotion) |instance| {
@@ -510,7 +510,7 @@ pub const ComponentInstance = struct {
             instance.binding.attach(root);
             for (instance.attachments.items) |a| try a.apply(instance);
         }
-        root.meta.ownership.meta.component_name = component_name;
+        root.component_name = component_name;
         if (self.setup.willBeDisposedAfterReactiveCallback() or nodePendingFree(root) or nodePendingFree(parent))
             return error.ViewMountCancelled;
         if (parent) |p| try p.insertChildBefore(cx.allocator, root, before);
@@ -674,7 +674,7 @@ pub const PreparedView = struct {
         const root = self.parts.root.?;
         const parent = old.parent;
         const was_root = cx.root == old;
-        const name = old.meta.ownership.meta.component_name;
+        const name = old.component_name;
         const before: ?*Node = if (parent) |p| blk: {
             for (p.children.items, 0..) |child, index| if (child == old) {
                 break :blk if (index + 1 < p.children.items.len) p.children.items[index + 1] else null;
@@ -710,7 +710,7 @@ pub const PreparedView = struct {
             outer.replaceRoot(root);
             outer.binding.attach(root);
         }
-        root.meta.ownership.meta.component_name = name;
+        root.component_name = name;
         if (was_root) cx.root = root;
         cx.needs_redraw = true;
         self.consumed = true;
@@ -808,6 +808,7 @@ pub const TemplateChildMove = struct {
             _ = old_caller.children.orderedRemove(index);
             self.destination.children.appendAssumeCapacity(scope);
             scope.parent = self.destination;
+            scope.refreshDepth();
         }
         for (instance.attachments.items) |attachment| {
             if (attachment.caller == old_caller) attachment.caller = self.destination;
@@ -978,6 +979,7 @@ pub const AttachmentReplay = struct {
         _ = from.children.orderedRemove(index);
         caller.children.appendAssumeCapacity(self.scope);
         self.scope.parent = caller;
+        self.scope.refreshDepth();
         attachment.live_scope = self.scope;
         self.published = true;
         for (instance.setup.resources.items) |resource| if (resource.destroyFn == TemplateChild.destroy) {
@@ -1197,20 +1199,29 @@ fn buildComponentView(instance: *ComponentInstance, ctx: anytype, comptime build
     return result;
 }
 
-/// append children to existing node (mix with imperative code, gradual migrate). fail this round's
-/// nodes all reclaim, parent's existing children untouched.
-pub fn mount(scope: *Scope, cx: *Cx, parent: *Node, children: anytype) !void {
+/// Mount children into an existing parent node under a **caller-managed** child scope
+/// (`scope.childScope()`): the mounted effects and refs live until the caller disposes `scope`.
+/// On failure, only this round's inserted nodes and child scope roll back; existing parent
+/// children are untouched.
+pub fn mountScoped(scope: *Scope, cx: *Cx, parent: *Node, children: anytype) !void {
     cx.owner.beginReactiveCallback();
     defer cx.owner.endReactiveCallback();
     const ms = try scope.childScope();
     const before_len = parent.children.items.len;
     var stray: ?*Node = null;
     emit(ms, cx, .{ .parent = parent, .stray = &stray }, children) catch |err| {
-        for (parent.children.items[before_len..]) |n| hooks.invalidateSubtreeHookState(n);
+        const portal_node = cx.popover_portal_root;
+        for (parent.children.items[before_len..]) |n| {
+            if (n == portal_node) continue;
+            hooks.invalidateSubtreeHookState(n);
+        }
         if (stray) |n| hooks.invalidateSubtreeHookState(n);
         ms.dispose();
-        while (parent.children.items.len > before_len) {
-            const n = parent.children.items[parent.children.items.len - 1];
+        var i = parent.children.items.len;
+        while (i > before_len) {
+            i -= 1;
+            const n = parent.children.items[i];
+            if (n == cx.popover_portal_root) continue;
             cx.detachChild(parent, n);
             cx.freeNode(n);
         }
@@ -1221,13 +1232,13 @@ pub fn mount(scope: *Scope, cx: *Cx, parent: *Node, children: anytype) !void {
     };
 }
 
-/// append single-node element to existing node end, return it: element scope bound to root node;
-/// component freeNode'ing it destroys scope. component internal "clear then rebuild" loop (option
-/// row,
-/// calendar cell); repeated calls don't accumulate scope; `mount` scope only releases with caller
-/// scope.
-pub fn append(scope: *Scope, cx: *Cx, parent: *Node, element: anytype) !*Node {
-    comptime requireSingle(@TypeOf(element), "ui.view.append");
+/// Mount a single-root element into an existing parent node under a **node-owned** scope
+/// (`bindScopeToNode`): freeing the returned root node disposes its scope, effects, and `v.ref`
+/// bindings automatically (ideal for imperatively rebuilt rows/cells). On failure, only this
+/// insertion is rolled back.
+pub fn mountOwned(scope: *Scope, cx: *Cx, parent: *Node, element: anytype) !*Node {
+    comptime requireSingle(@TypeOf(element), "ui.view.mountOwned");
+    const caller_addr = @returnAddress();
     cx.owner.beginReactiveCallback();
     defer cx.owner.endReactiveCallback();
     const rs = try scope.childScope();
@@ -1241,6 +1252,12 @@ pub fn append(scope: *Scope, cx: *Cx, parent: *Node, element: anytype) !*Node {
         control_flow.discardCaptured(cx, rs, null, stray);
         return error.ViewEmptyRoot;
     };
+    if (n.sourceSite() == null) {
+        const cur = n.styleOrigin(null);
+        if (cur == null or cur.?.kind == .inline_builder) {
+            n.replaceStyleBaseOrigin(caller_addr, .inline_builder);
+        }
+    }
     Cx.bindScopeToNode(rs, n) catch |err| {
         control_flow.discardCaptured(cx, rs, n, null);
         return err;
@@ -1284,15 +1301,15 @@ pub fn emit(scope: *Scope, cx: *Cx, sink: Sink, child: anytype) anyerror!void {
 /// emit single-node child, return its actual mounted node (sink position or capture slot). null if
 /// component root null (portal went).
 fn emitSingle(scope: *Scope, cx: *Cx, sink: Sink, child: anytype) !?*Node {
-    if (sink.parent) |p| {
-        const before_len = p.children.items.len;
-        try emit(scope, cx, sink, child);
-        if (p.children.items.len == before_len) return null;
-        if (sink.before) |b| {
-            const i = std.mem.indexOfScalar(*Node, p.children.items, b).?;
-            return p.children.items[i - 1];
-        }
-        return p.children.items[p.children.items.len - 1];
+    if (sink.parent != null) {
+        var inserted: ?*Node = null;
+        var sub = sink;
+        sub.root = &inserted;
+        try emit(scope, cx, sub, child);
+        if (sink.root) |outer| if (inserted) |n| {
+            outer.* = n;
+        };
+        return inserted;
     }
     try emit(scope, cx, sink, child);
     return sink.root.?.*;
@@ -1300,7 +1317,7 @@ fn emitSingle(scope: *Scope, cx: *Cx, sink: Sink, child: anytype) !?*Node {
 
 // Elements: containers and text
 
-const box_props = [_][]const u8{ "window_region", "style", "test_id", "a11y", "on_click", "visible", "focusable", "focus_ring", "hit_test", "on_focus", "on_blur", "on_hover", "on_leave", "tag", "on_event", "event_context", "state", "on_key_down", "on_key_up", "on_pointer_down", "on_pointer_move", "on_pointer_up", "on_scroll" };
+const box_props = [_][]const u8{ "window_region", "style", "test_id", "a11y", "on_click", "visible", "focusable", "focus_ring", "inert", "hit_test", "on_focus", "on_blur", "on_focus_within", "on_blur_within", "on_hover", "on_leave", "tag", "on_event", "event_context", "state", "on_key_down", "on_key_up", "on_pointer_down", "on_pointer_move", "on_pointer_up", "on_scroll", "on_key_down_capture", "on_key_up_capture", "focus_id", "auto_focus", "focus_request", "focus_restore", "motion_anchor", "anchor_collapsed", "anchor_to", "anchor_rect", "anchor_motion" };
 const text_props = [_][]const u8{ "style", "box", "test_id", "a11y", "on_click", "visible", "hit_test" };
 
 /// container (direction from style, default column).
@@ -1337,12 +1354,15 @@ pub fn Box(comptime Props: type, comptime Children: type, comptime dir: ?Directi
         pub fn viewShallow(self: @This(), scope: *Scope, cx: *Cx, sink: Sink) anyerror!*Node {
             const node = try core.box(cx, Plan.initial(self.props, cx.tokens), .{});
             try sink.insert(cx, node);
-            applyAttrs(node, self.props);
+            try applyAttrs(cx, node, self.props);
             try bindTypedEvents(scope, node, self.props);
+            try bindKeyCapture(scope, node, self.props);
             try bindVisible(scope, node, self.props);
             try bindA11y(scope, node, self.props);
             try Plan.attach(self.props, scope, cx, node);
             try bindFocus(scope, cx, node, self.props);
+            try bindDeclarativeFocus(scope, cx, node, self.props);
+            try bindAnchorTransition(scope, cx, node, self.props);
             return node;
         }
     };
@@ -1396,11 +1416,14 @@ pub fn GridBox(comptime Props: type, comptime Children: type) type {
             };
             ext.grid = gc;
             node.markLayoutDirty();
-            applyAttrs(node, self.props);
+            try applyAttrs(cx, node, self.props);
             try bindTypedEvents(scope, node, self.props);
+            try bindKeyCapture(scope, node, self.props);
             try bindVisible(scope, node, self.props);
             try bindA11y(scope, node, self.props);
             try Plan.attach(self.props, scope, cx, node);
+            try bindDeclarativeFocus(scope, cx, node, self.props);
+            try bindAnchorTransition(scope, cx, node, self.props);
             return node;
         }
 
@@ -1497,7 +1520,7 @@ pub fn Text(comptime Props: type, comptime Content: type) type {
                 try core.text(cx, sourceOf([]const u8, "ui.view.text content", self.content).peek(), initial);
             try sink.insert(cx, node);
             applyTextStyle(node, initial);
-            applyAttrs(node, self.props);
+            try applyAttrs(cx, node, self.props);
             try bindVisible(scope, node, self.props);
             try bindA11y(scope, node, self.props);
             try Plan.attach(self.props, scope, cx, node);
@@ -1629,13 +1652,22 @@ fn Media(comptime Props: type, comptime Res: type, comptime kind: enum { icon, i
             src: @FieldType(Tint, "src"),
             theme: *Signal(*const ThemeTokens),
             link: ThemeLink = undefined,
+            /// Tokens of the last application (effect path): a replay with the same tokens is a
+            /// no-op; a replay with other ones (the node now sits in a subtree whose colour scheme
+            /// is fixed) re-resolves against them.
+            last_tokens: ?*const ThemeTokens = null,
             fn run(st: *@This()) void {
-                const t = st.theme.get();
+                // Subscribe to the app theme; resolve against the node's (scheme-aware) tokens.
+                _ = st.theme.get();
+                const t = st.cx.tokensFor(st.node);
+                st.last_tokens = t;
                 applyTint(st.node, Tint.f(readSource(Tint.Arg, st.src, true), t), t);
             }
             fn replay(r: *ViewThemeReplay, t: *const ThemeTokens) void {
                 const link: *ThemeLink = @fieldParentPtr("replay", r);
                 const st: *@This() = @fieldParentPtr("link", link);
+                if (st.last_tokens == t) return;
+                st.last_tokens = t;
                 applyTint(st.node, Tint.f(readSource(Tint.Arg, st.src, false), t), t);
             }
             fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
@@ -1648,7 +1680,8 @@ fn Media(comptime Props: type, comptime Res: type, comptime kind: enum { icon, i
                 const st = try scope.allocator.create(@This());
                 st.* = .{ .node = node, .cx = cx, .src = props.tint.src, .theme = theme_sig };
                 try scope.adoptResource(@ptrCast(st), destroy);
-                if (sourceStaticNow(props.tint.src)) return st.link.attach(scope, cx, node, replay);
+                try st.link.attach(scope, cx, node, replay);
+                if (sourceStaticNow(props.tint.src)) return;
                 try scope.createEffect(st, run);
             }
         } else void;
@@ -1681,9 +1714,9 @@ fn Media(comptime Props: type, comptime Res: type, comptime kind: enum { icon, i
             const tint = tintFor(self.props, cx.tokens);
             const style = Plan.initial(self.props, cx.tokens);
             const node = if (kind == .icon)
-                try ui_api.iconTintStyled(cx, try resourceNow(SvgAsset, who, self.res), tint orelse currentColorFallback(cx.tokens), style)
+                try core.iconTint(cx, try resourceNow(SvgAsset, who, self.res), tint orelse currentColorFallback(cx.tokens), style)
             else
-                try core.imageTintStyled(cx, try resourceNow(u32, who, self.res), tint orelse currentColorFallback(cx.tokens), style);
+                try core.imageTint(cx, try resourceNow(u32, who, self.res), tint orelse currentColorFallback(cx.tokens), style);
             if (tint == null) writeElementTint(node, .currentColor(currentColorFallback(cx.tokens)));
             try sink.insert(cx, node);
             // icon_color from static style now lands on the node (dynamic style followed by
@@ -1691,7 +1724,7 @@ fn Media(comptime Props: type, comptime Res: type, comptime kind: enum { icon, i
             if (Plan.plan_mode != .dynamic) if (style.icon_color) |c| {
                 _ = node.setTint(c);
             };
-            applyAttrs(node, self.props);
+            try applyAttrs(cx, node, self.props);
             try bindVisible(scope, node, self.props);
             try bindA11y(scope, node, self.props);
             if (tint_fn) {
@@ -1847,6 +1880,11 @@ pub fn WithChildren(comptime B: type, comptime Children: type) type {
 }
 
 pub fn With(comptime B: type, comptime Children: type, comptime Trigger: type, comptime PartIds: type, comptime RefDest: type, comptime Named: type) type {
+    // A component that mounts a single node (`ui.view.component`, a Yix component without a
+    // `children: View` parameter: W.Button) has no slot to put children in (Yix `<W.Button>…
+    // elements …</W.Button>`). Name the alternatives instead of the generic message below.
+    comptime if (@typeInfo(B) == .@"struct" and @hasDecl(B, "zenit_view_element") and @hasDecl(B, "mount") and !@hasDecl(B, "viewMount") and @hasField(B, "props"))
+        @compileError("ui.view.with: " ++ @typeName(B) ++ " mounts a single node and has no children slot; pass its content through its parameters (W.Button: label / iconAsset), or use a slotted component (W.Pressable: a look-less clickable row whose children are its content)");
     comptime if (!isComponent(B)) @compileError("ui.view.with: first argument must be a component builder, got " ++ @typeName(B));
     return struct {
         builder: B,
@@ -1877,9 +1915,9 @@ pub fn With(comptime B: type, comptime Children: type, comptime Trigger: type, c
         }
 
         /// After mount, write component mount result to dest (see v.ref).
-        pub fn ref(self: @This(), dest: anytype) With(B, Children, Trigger, PartIds, @TypeOf(dest), Named) {
-            comptime checkRefDest(@TypeOf(dest), MountResult(B), @typeName(B));
-            return .{ .builder = self.builder, .children = self.children, .trigger_children = self.trigger_children, .part_ids = self.part_ids, .ref_dest = dest, .named = self.named };
+        pub fn ref(self: @This(), dest: anytype) With(B, Children, Trigger, PartIds, RefTarget(@TypeOf(dest)), Named) {
+            comptime checkRefDest(RefTarget(@TypeOf(dest)), MountResult(B), @typeName(B));
+            return .{ .builder = self.builder, .children = self.children, .trigger_children = self.trigger_children, .part_ids = self.part_ids, .ref_dest = refTarget(dest), .named = self.named };
         }
 
         pub fn capture(self: @This(), dest: anytype) With(B, Children, Trigger, PartIds, CaptureDest(@TypeOf(dest)), Named) {
@@ -1930,13 +1968,21 @@ pub fn With(comptime B: type, comptime Children: type, comptime Trigger: type, c
             }
             if (Named != void) inline for (@import("zenit_reflection").fields(Named)) |f| {
                 if (slotValue(@field(self.named, f.name))) |content| {
-                    const point = namedSlot(vp, f.name) orelse return error.ViewComponentHasNoSlot;
-                    var at = sink.child(point.parent);
-                    at.before = point.before;
-                    if (comptime dev_preview) {
-                        try template.emitSlot(vp.slot_scope orelse scope, cx, at, content);
+                    // `trigger={<…/>}` on a component whose trigger point is not a named slot
+                    // (Popover / Tooltip / Menu): the same as `.trigger(…)`, in the caller's scope.
+                    const as_trigger = comptime std.mem.eql(u8, f.name, "trigger");
+                    if (as_trigger and namedSlot(vp, f.name) == null) {
+                        const t = vp.trigger orelse return error.ViewComponentHasNoSlot;
+                        try emit(scope, cx, sink.child(t), content);
                     } else {
-                        try emit(vp.slot_scope orelse scope, cx, at, content);
+                        const point = namedSlot(vp, f.name) orelse return error.ViewComponentHasNoSlot;
+                        var at = sink.child(point.parent);
+                        at.before = point.before;
+                        if (comptime dev_preview) {
+                            try template.emitSlot(vp.slot_scope orelse scope, cx, at, content);
+                        } else {
+                            try emit(vp.slot_scope orelse scope, cx, at, content);
+                        }
                     }
                 }
             };
@@ -2058,6 +2104,11 @@ pub fn yixValue(comptime T: type) type {
 /// Yix call expressions may probe actual reads only when their value is storable
 /// at runtime. Sources keep their identity; comptime-only results pass through.
 pub fn yixCallMayDerive(comptime T: type) bool {
+    // The field walk visits every field of every nested type; a style struct (BoxStyle: dozens of
+    // optional unions and structs) alone needs a few thousand backward branches, and the generated
+    // call site (`hoverStyle={hover()}`) runs at the caller's default quota of 1000. The walk is
+    // finite (visited set), so the quota only bounds its size.
+    @setEvalBranchQuota(200_000);
     return yixValue(T) == T and T != void and T != noreturn and !yixRequiresComptime(T, .{});
 }
 
@@ -2100,6 +2151,12 @@ pub fn yixItem(comptime T: type) type {
 /// Yix codegen: format specifier for interpolation {x} / {x:.2}.
 pub fn yixFormat(comptime T: type, comptime suffix: []const u8) []const u8 {
     const V = yixValue(T);
+    // `{vm.title}` where `vm` is a parameter: the derive unwraps the parameter, the field is still
+    // a `*Signal(T)` / `*Memo(T)` / `Source(T)`, and `{any}` would print the signal's struct dump
+    // without tracking it. Every other position (condition, loop, attribute) already fails to
+    // compile; make interpolation fail too instead of rendering a dump.
+    if (comptime isReactiveSource(V)) @compileError("Yix {…}: the interpolated value is a reactive source (" ++ @typeName(V) ++
+        "), e.g. a signal field read through a parameter ({vm.title}); write {vm.title.get()} (tracked) or use a selector function");
     const kind = switch (@typeInfo(V)) {
         .int, .comptime_int, .float, .comptime_float => "d",
         .pointer => |p| if (p.child == u8 or (@typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8)) "s" else "any",
@@ -2126,7 +2183,8 @@ pub fn attrType(comptime f: anytype, comptime field: []const u8) ?type {
     if (@typeInfo(P) != .@"struct" or !@hasField(P, field)) return null;
     const F = @FieldType(P, field);
     if (@typeInfo(F) != .@"union" and @typeInfo(F) != .@"struct") return null;
-    if (@hasDecl(F, "zenit_source")) return F.Value;
+    // A Look parameter takes a style part as written (the part type, not Look, types the derive).
+    if (@hasDecl(F, "zenit_source")) return if (F.Value == Look) null else F.Value;
     if (@hasDecl(F, "zenit_model")) return F.Value;
     return null;
 }
@@ -2468,33 +2526,83 @@ fn storeRef(scope: *Scope, dest: anytype, value: anytype) !void {
     dest.value = value;
 }
 
-/// .parts value: string = test_id; or attrs properties (.style uses mount snapshot, can't override
+/// .parts value: string = test_id (or a string source: a component parameter / signal, read at mount); a style part / recipe / tuple of them (= .{ .style = … }); or attrs properties (.style uses mount snapshot, can't override
 /// part's own effect/animation fields).
 const part_props = [_][]const u8{ "window_region", "style", "test_id", "a11y", "on_click", "visible", "focusable", "hit_test", "on_focus", "on_blur", "on_hover", "on_leave" };
 
-/// Part attributes: each field in parts must be *Node / ?*Node field in component Result (or
-/// ViewParts), compile-time checked;
-/// after mount succeeds (root inserted at insertion point) write to corresponding part.
+/// Part attributes: each requested part must be explicitly declared in `R.public_parts` with a
+/// `view_parts.PartAccess` grant permitting every property supplied by the caller.
 fn applyParts(scope: *Scope, cx: *Cx, result: anytype, parts: anytype) !void {
     if (@TypeOf(parts) == void) return;
     const R = @TypeOf(result);
+    if (comptime !@hasDecl(R, "public_parts")) {
+        @compileError(@typeName(R) ++ " exposes no public parts for ui.view .parts (declare `pub const public_parts = .{ ... }`)");
+    }
+    const PublicParts = @TypeOf(R.public_parts);
     inline for (@import("zenit_reflection").fields(@TypeOf(parts))) |f| {
-        if (!@hasField(R, f.name)) @compileError(@typeName(R) ++ " has no part ." ++ f.name ++ " (parts are its *Node fields)");
+        if (comptime !@hasField(PublicParts, f.name)) {
+            @compileError("ui.view .parts." ++ f.name ++ ": " ++ @typeName(R) ++ " does not expose public part ." ++ f.name);
+        }
+        if (comptime !@hasField(R, f.name)) {
+            @compileError("ui.view .parts." ++ f.name ++ ": " ++ @typeName(R) ++ " declares public part ." ++ f.name ++ " without a matching *Node/?*Node field");
+        }
+        const access: view_parts.PartAccess = comptime @field(R.public_parts, f.name);
         const part: ?*Node = @field(result, f.name);
         const spec = @field(parts, f.name);
         const Spec = @TypeOf(spec);
+        // Validate permissions at comptime even if the runtime optional part happens to be null.
+        if (comptime isStringLike(Spec) or Spec == @TypeOf(null) or Spec == ?[]const u8) {
+            comptime if (!access.test_id) @compileError("ui.view .parts." ++ f.name ++ ": property .test_id is not permitted on part ." ++ f.name ++ " of " ++ @typeName(R));
+        } else if (comptime isReactiveSource(Spec)) {
+            comptime if (!access.test_id) @compileError("ui.view .parts." ++ f.name ++ ": property .test_id is not permitted on part ." ++ f.name ++ " of " ++ @typeName(R));
+            const V = reactive.SourceValueOf(Spec);
+            if (comptime !isStringLike(V) and V != ?[]const u8)
+                @compileError("ui.view .parts." ++ f.name ++ ": expected a source of []const u8, got " ++ @typeName(Spec));
+        } else if (comptime isStylePartValue(Spec)) {
+            comptime if (!access.style) @compileError("ui.view .parts." ++ f.name ++ ": property .style is not permitted on part ." ++ f.name ++ " of " ++ @typeName(R));
+        } else {
+            comptime {
+                checkProps(Spec, &part_props, "ui.view .parts." ++ f.name);
+                for (@import("zenit_reflection").fields(Spec)) |pf| {
+                    if (!@field(access, pf.name)) {
+                        @compileError("ui.view .parts." ++ f.name ++ ": property ." ++ pf.name ++ " is not permitted on part ." ++ f.name ++ " of " ++ @typeName(R));
+                    }
+                }
+            }
+        }
         if (part) |n| {
             if (comptime isStringLike(Spec)) {
-                n.meta.ownership.meta.test_id = spec;
+                n.setTestId(spec);
+            } else if (comptime Spec == @TypeOf(null) or Spec == ?[]const u8) {
+                n.setTestId(spec);
+            } else if (comptime isReactiveSource(Spec)) {
+                // A test_id from a component parameter or a signal (Yix `parts={.{ .x = fieldId }}`):
+                // read at mount; dynamic sources are copied into node-owned TestId storage.
+                try applyTestId(cx, n, spec);
+            } else if (comptime isStylePartValue(Spec)) {
+                // A style / recipe given as the part's value (Yix `parts={.{ .content = S.R.of(…) }}`):
+                // the same as `.{ .style = … }`.
+                const as_attrs: struct { style: Spec } = .{ .style = spec };
+                try BoxPlan(@TypeOf(as_attrs), null, true).attach(as_attrs, scope, cx, n);
             } else {
-                comptime checkProps(Spec, &part_props, "ui.view .parts." ++ f.name);
-                applyAttrs(n, spec);
+                try applyAttrs(cx, n, spec);
                 try bindVisible(scope, n, spec);
                 try bindA11y(scope, n, spec);
+                try bindFocus(scope, cx, n, spec);
                 try BoxPlan(Spec, null, true).attach(spec, scope, cx, n);
             }
         }
     }
+}
+
+/// A style part (css / recipe / parameterized style / styleBy …) or a tuple of them.
+fn isStylePartValue(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    if (isTuple(T)) {
+        for (@import("zenit_reflection").fields(T)) |f| if (!isStylePartValue(f.type)) return false;
+        return @import("zenit_reflection").fields(T).len != 0;
+    }
+    return @hasDecl(T, "zenit_style_part");
 }
 
 /// Mount component, insert root at insertion point, then write ref and part attributes.
@@ -2550,7 +2658,7 @@ fn mountComponentWith(scope: *Scope, cx: *Cx, sink: Sink, builder: anytype, part
 
 /// `state` on attrs feeds the overlay layer's own style conditions (`_invalid`, `_selected` ...):
 /// the caller's layer reads the caller's sources, never the component's private ones.
-const attrs_props = [_][]const u8{ "window_region", "style", "test_id", "a11y", "on_click", "visible", "parts", "focusable", "hit_test", "on_focus", "on_blur", "on_hover", "on_leave", "tag", "state", "on_key_down", "on_key_up", "on_pointer_down", "on_pointer_move", "on_pointer_up", "on_scroll" };
+const attrs_props = [_][]const u8{ "window_region", "style", "component_name", "test_id", "a11y", "on_click", "visible", "parts", "focusable", "inert", "hit_test", "on_focus", "on_blur", "on_focus_within", "on_blur_within", "on_hover", "on_leave", "tag", "state", "on_key_down", "on_key_up", "on_pointer_down", "on_pointer_move", "on_pointer_up", "on_scroll", "focus_id", "auto_focus", "motion_anchor", "anchor_collapsed", "anchor_to", "anchor_rect", "anchor_motion" };
 
 /// Yix: <X>text</X>. Component declares param as Text (generated props has pub const text_child =
 /// "name"), text is that param
@@ -2609,11 +2717,11 @@ fn WithText(comptime P: type, comptime field: []const u8, comptime words: []cons
     return @import("zenit_reflection").Struct(&out);
 }
 
-/// In Yix template, style / parts / testId / visible / a11y on component element: attrs add to
-/// component root.
+/// In Yix template, style / parts / testId / visible / a11y on a component element always apply to
+/// the component's public root node (identical to hand-written `ui.view.attrs`). To target an
+/// internal part (such as Slider `.track`, Modal `.dialog`, Popover `.content`), specify `.parts`.
 /// Compile error when the component also declares a same-name param: `<X style={...}>` in a
 /// template is ambiguous, and that param can never be passed from the template.
-/// (Hand-written Zig explicit attrs call is author's choice, no check.)
 pub fn templateAttrs(props: anytype, child: anytype) Attrs(@TypeOf(props), @TypeOf(child)) {
     comptime checkAttrsShadowing(@TypeOf(props), @TypeOf(child));
     return attrs(props, child);
@@ -2625,6 +2733,7 @@ fn checkAttrsShadowing(comptime Props: type, comptime Child: type) void {
     if (@typeInfo(ChildProps) != .@"struct") return;
     for (@import("zenit_reflection").fields(Props)) |f| {
         if (std.mem.eql(u8, f.name, "parts")) continue;
+        if (std.mem.eql(u8, f.name, "test_id")) continue;
         if (@hasField(ChildProps, f.name)) @compileError("Yix template: the component also declares a parameter ." ++ f.name ++
             ", but `" ++ f.name ++ "` on a component element is applied to its root node, so the parameter can never be set from a template. Rename the component parameter");
     }
@@ -2674,11 +2783,13 @@ pub fn Attrs(comptime Props: type, comptime Child: type) type {
             } else try applyRootAttrs(self.props, scope, cx, node);
         }
         fn applyRootAttrs(props: Props, scope: *Scope, cx: *Cx, node: *Node) !void {
-            applyAttrs(node, props);
+            try applyAttrs(cx, node, props);
             try bindVisible(scope, node, props);
             try bindA11y(scope, node, props);
             try bindTypedEventsAt(.capture, scope, node, props);
             try Plan.attach(props, scope, cx, node);
+            try bindDeclarativeFocus(scope, cx, node, props);
+            try bindAnchorTransition(scope, cx, node, props);
         }
     };
 }
@@ -2686,11 +2797,23 @@ pub fn Attrs(comptime Props: type, comptime Child: type) type {
 /// Bind a scope-owned Ref(T). Unmount and mount rollback clear it to null.
 /// `const r = try v.createRef(scope, *Node); v.ref(r, child); r.get()`.
 /// A later mount supersedes the old binding; old cleanup cannot clear the new value.
-pub fn ref(dest: anytype, child: anytype) RefOf(@TypeOf(dest), @TypeOf(child)) {
+pub fn ref(dest: anytype, child: anytype) RefOf(RefTarget(@TypeOf(dest)), @TypeOf(child)) {
     const C = @TypeOf(child);
-    if (comptime isComponent(C)) return with(child, .{}).ref(dest);
-    if (comptime @hasDecl(C, "ref")) return child.ref(dest);
-    return .{ .dest = dest, .child = child };
+    const target = refTarget(dest);
+    if (comptime isComponent(C)) return with(child, .{}).ref(target);
+    if (comptime @hasDecl(C, "ref")) return child.ref(target);
+    return .{ .dest = target, .child = child };
+}
+
+/// A handle the caller owns, handed to a template component as a parameter: parameters arrive
+/// as sources, so `ref={param}` reads the handle once, when the element mounts (as a builder's
+/// plain prop does, G25). The handle keeps its contract: unmount clears it.
+fn RefTarget(comptime D: type) type {
+    return if (isSourceUnion(D)) D.Value else D;
+}
+
+fn refTarget(dest: anytype) RefTarget(@TypeOf(dest)) {
+    return if (comptime isSourceUnion(@TypeOf(dest))) dest.peek() else dest;
 }
 
 /// Capture mount output once. `dest` is only borrowed during synchronous mount;
@@ -2997,7 +3120,7 @@ pub fn Canvas(comptime Props: type, comptime P: type) type {
 
             fn drawThunk(ctx: core.DrawContext, context: ?*anyopaque) anyerror!void {
                 const st: *State = @ptrCast(@alignCast(context orelse return));
-                try P.draw(ctx, st.data, .{ .now_ms = st.frame_ms, .tokens = st.cx.tokens });
+                try P.draw(ctx, st.data, .{ .now_ms = st.frame_ms, .tokens = st.cx.tokensFor(st.node) });
             }
 
             fn drawAt(ctx: core.DrawContext, context: ?*anyopaque, now_ms: f64) anyerror!void {
@@ -3005,10 +3128,11 @@ pub fn Canvas(comptime Props: type, comptime P: type) type {
                 // Flipbook frames are drawn outside the paint walk: resolve
                 // currentColor from the node as paint does.
                 var at = ctx;
-                if (at.current_color == null) if (node_refs.resolveTrackedNode(&st.cx.node_registry, st.handle, st.node)) |node| {
+                const live = node_refs.resolveTrackedNode(&st.cx.node_registry, st.handle, st.node);
+                if (at.current_color == null) if (live) |node| {
                     at.current_color = node.resolveTextColor();
                 };
-                try P.draw(at, st.data, .{ .now_ms = now_ms, .tokens = st.cx.tokens });
+                try P.draw(at, st.data, .{ .now_ms = now_ms, .tokens = if (live) |node| st.cx.tokensFor(node) else st.cx.tokens });
             }
 
             fn repaint(context: ?*anyopaque) void {
@@ -3018,6 +3142,12 @@ pub fn Canvas(comptime Props: type, comptime P: type) type {
             }
 
             fn tick(node: *Node) void {
+                // Retained loading indicators keep their hook after hiding. A
+                // zero-sized hidden canvas is not classified off-screen by the
+                // tick traversal, so check ancestors before dirtying it;
+                // otherwise finished operations keep repainting forever. The
+                // hook stays installed so showing it resumes the animation.
+                if (!node.isDisplayedInTree()) return;
                 const d = node.meta.per_frame.custom_hooks.draw orelse return;
                 if (d.callback != &drawThunk) return;
                 const st: *State = @ptrCast(@alignCast(d.context orelse return));
@@ -4314,7 +4444,168 @@ const all_state_conditions: css_mod.StateConditions = .{ .focus = true, .focus_v
 fn cvaResolve(comptime T: type, spec: T, t: *const ThemeTokens, comptime tracked: bool) recipe_entry.ConditionalStyle {
     const cs = T.R.resolve(readVariants(T, spec, tracked), t);
     if (comptime !cvaHasLayers(T)) return cs;
-    return cs.merge(readSource(recipe_entry.ConditionalStyle, spec.layers, tracked));
+    return mergeLayers(cs, spec.layers, t, tracked);
+}
+
+/// `.merge(layers)`: a ConditionalStyle (or a source of one), a `Look` (or a source of one), or a
+/// tuple of those merged in order.
+fn mergeLayers(cs: recipe_entry.ConditionalStyle, layers: anytype, t: *const ThemeTokens, comptime tracked: bool) recipe_entry.ConditionalStyle {
+    const L = @TypeOf(layers);
+    if (comptime isTuple(L)) {
+        var out = cs;
+        inline for (@import("zenit_reflection").fields(L)) |f| out = mergeLayers(out, @field(layers, f.name), t, tracked);
+        return out;
+    }
+    if (comptime SourceValue(L) == Look) return cs.merge(readSource(Look, layers, tracked).resolve(t, tracked));
+    return cs.merge(readSource(recipe_entry.ConditionalStyle, layers, tracked));
+}
+
+fn layersStaticNow(layers: anytype) bool {
+    const L = @TypeOf(layers);
+    if (comptime isTuple(L)) {
+        inline for (@import("zenit_reflection").fields(L)) |f| if (!layersStaticNow(@field(layers, f.name))) return false;
+        return true;
+    }
+    if (!sourceStaticNow(layers)) return false;
+    if (comptime SourceValue(L) == Look) return readSource(Look, layers, false).staticNow();
+    return true;
+}
+
+/// A style part carried as a value, for a component parameter that merges a caller's look per
+/// state into its own (W.Button / ControlShell `look`): a YSS `style` (with `:hover` / `:active` /
+/// `:disabled` … blocks), a recipe or slot-recipe part (`S.R.of(.{ .on = src })`), a parameterized
+/// style part, a tuple of those, or a reactive source of one. It is resolved against the current
+/// theme whenever the node restyles, so token colors follow a theme switch, and the part's own
+/// sources are read like any style part's. Component props convert a part to it (`.look =
+/// S.glass`); `Look.from(part)` does the same by hand. Transitions are not carried (put them in
+/// the element's style); a plain ConditionalStyle value is too large to carry (use the
+/// component's concrete per-state parameters, e.g. Button's baseStyle / hoverStyle /
+/// pressedStyle).
+pub const Look = struct {
+    /// Room for the part value (its dimension sources) or for the source of a part.
+    pub const capacity = 64;
+    pub const zenit_look = true;
+
+    bytes: [capacity]u8 align(@alignOf(usize)) = @splat(0),
+    impl: ?*const Impl = null,
+
+    const Impl = struct {
+        resolve_tracked: *const fn (*const anyopaque, *const ThemeTokens) recipe_entry.ConditionalStyle,
+        resolve_untracked: *const fn (*const anyopaque, *const ThemeTokens) recipe_entry.ConditionalStyle,
+        static_now: *const fn (*const anyopaque) bool,
+    };
+
+    /// Whether `from` takes a value of type X (props conversion asks before converting). A
+    /// ConditionalStyle is taken too, so the conversion reports why it cannot be carried.
+    pub fn accepts(comptime X: type) bool {
+        if (X == Look) return false;
+        const P = if (isReactiveSource(X)) reactive.SourceValueOf(X) else X;
+        return isLookPart(P) or P == recipe_entry.ConditionalStyle;
+    }
+
+    pub fn from(x: anytype) Look {
+        const X = @TypeOf(x);
+        if (X == Look) return x;
+        comptime checkLookValue(X);
+        var out: Look = .{ .impl = &LookImpl(X).impl };
+        if (@sizeOf(X) != 0) @as(*X, @ptrCast(@alignCast(&out.bytes))).* = x;
+        return out;
+    }
+
+    /// The look's per-state layers at theme `t` (empty when none was given).
+    pub fn resolve(self: *const Look, t: *const ThemeTokens, comptime tracked: bool) recipe_entry.ConditionalStyle {
+        const impl = self.impl orelse return .{};
+        return if (tracked) impl.resolve_tracked(&self.bytes, t) else impl.resolve_untracked(&self.bytes, t);
+    }
+
+    /// Whether every source in the look holds a static value now.
+    pub fn staticNow(self: *const Look) bool {
+        const impl = self.impl orelse return true;
+        return impl.static_now(&self.bytes);
+    }
+};
+
+fn isLookPart(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    if (isTuple(T)) {
+        for (@import("zenit_reflection").fields(T)) |f| if (!isLookPart(f.type)) return false;
+        return @import("zenit_reflection").fields(T).len != 0;
+    }
+    if (!@hasDecl(T, "zenit_style_part")) return false;
+    return switch (T.zenit_style_part) {
+        .css, .cva, .param => true,
+        else => false,
+    };
+}
+
+fn lookTransitions(comptime T: type) usize {
+    if (isTuple(T)) {
+        var n: usize = 0;
+        for (@import("zenit_reflection").fields(T)) |f| n += lookTransitions(f.type);
+        return n;
+    }
+    return switch (T.zenit_style_part) {
+        .css => T.transitions.len,
+        .cva => if (@hasDecl(T.R, "transitions")) T.R.transitions.len else 0,
+        else => 0,
+    };
+}
+
+fn checkLookValue(comptime X: type) void {
+    const P = if (isReactiveSource(X)) reactive.SourceValueOf(X) else X;
+    if (P == recipe_entry.ConditionalStyle)
+        @compileError("ui.view.Look: a ConditionalStyle is too large to carry as a look; give the per-state values through the component's concrete style parameters (W.Button: baseStyle / hoverStyle / pressedStyle), or write the look as a YSS style or recipe");
+    if (!isLookPart(P))
+        @compileError("ui.view.Look: expected a YSS style, a recipe / slot / parameterized-style part, a tuple of those or a source of one, got " ++ @typeName(X));
+    if (lookTransitions(P) != 0)
+        @compileError("ui.view.Look: " ++ @typeName(P) ++ " declares a transition, which a look does not carry; put the transition in a style on the element (W.Button style=…)");
+    if (@sizeOf(X) > Look.capacity or @alignOf(X) > @alignOf(usize))
+        @compileError(std.fmt.comptimePrint("ui.view.Look: {s} takes {d} bytes (a look carries at most {d}); pass fewer reactive dimensions, or a computed part", .{ @typeName(X), @sizeOf(X), Look.capacity }));
+}
+
+fn LookImpl(comptime X: type) type {
+    return struct {
+        const impl: Look.Impl = .{ .resolve_tracked = resolveTracked, .resolve_untracked = resolveUntracked, .static_now = staticNow };
+        fn get(p: *const anyopaque) X {
+            return @as(*const X, @ptrCast(@alignCast(p))).*;
+        }
+        fn resolveWith(p: *const anyopaque, t: *const ThemeTokens, comptime tracked: bool) recipe_entry.ConditionalStyle {
+            const x = get(p);
+            if (comptime isReactiveSource(X)) return lookPart(readSource(reactive.SourceValueOf(X), x, tracked), t, tracked);
+            return lookPart(x, t, tracked);
+        }
+        fn resolveTracked(p: *const anyopaque, t: *const ThemeTokens) recipe_entry.ConditionalStyle {
+            return resolveWith(p, t, true);
+        }
+        fn resolveUntracked(p: *const anyopaque, t: *const ThemeTokens) recipe_entry.ConditionalStyle {
+            return resolveWith(p, t, false);
+        }
+        fn staticNow(p: *const anyopaque) bool {
+            const x = get(p);
+            if (comptime isReactiveSource(X)) {
+                if (!sourceStaticNow(x)) return false;
+                return specSourcesStaticNow(readSource(reactive.SourceValueOf(X), x, false));
+            }
+            return specSourcesStaticNow(x);
+        }
+    };
+}
+
+/// A look part's per-state layers: a style's conditions, a recipe's resolved layers, a
+/// parameterized style's base; a tuple merges in order.
+fn lookPart(spec: anytype, t: *const ThemeTokens, comptime tracked: bool) recipe_entry.ConditionalStyle {
+    const T = @TypeOf(spec);
+    if (comptime isTuple(T)) {
+        var out: recipe_entry.ConditionalStyle = .{};
+        inline for (@import("zenit_reflection").fields(T)) |f| out = out.merge(lookPart(@field(spec, f.name), t, tracked));
+        return out;
+    }
+    return switch (comptime T.zenit_style_part) {
+        .css => T.conditional(t),
+        .cva => cvaResolve(T, spec, t, tracked),
+        .param => .{ .base = T.R.resolve(readParams(T, spec, tracked), t) },
+        else => unreachable,
+    };
 }
 
 /// cva part variant value: unspecified dimensions take default, specified read source (tracked:
@@ -4349,6 +4640,19 @@ fn readParams(comptime T: type, part: T, comptime tracked: bool) T.R.Args {
         }
     }
     return out;
+}
+
+fn specYssSource(comptime Spec: type) ?css_mod.YssSourceMeta {
+    if (comptime isTuple(Spec)) {
+        inline for (@import("zenit_reflection").fields(Spec)) |f| {
+            if (comptime specYssSource(f.type)) |meta| return meta;
+        }
+        return null;
+    }
+    if (comptime @typeInfo(Spec) == .@"struct" and @hasDecl(Spec, "yss_source")) {
+        return Spec.yss_source;
+    }
+    return null;
 }
 
 /// Box style plan: compile-time pick path. overlay: stack style onto existing node (v.attrs add
@@ -4417,16 +4721,19 @@ fn BoxPlan(comptime Props: type, comptime dir: ?Direction, comptime overlay: boo
         /// interpolates via transition setter; initial already set at create, doesn't trigger null
         /// transition.
         const transitions = if (has_style) specTransitions(Spec) else &[_]recipe_entry.TransitionEntry{};
+        const yss_source = if (has_style) specYssSource(Spec) else null;
 
         fn attach(props: Props, scope: *Scope, cx: *Cx, node: *Node) !void {
+            if (comptime yss_source) |src| node.recordStyleSource(src.file, src.name, src.line);
             if (comptime transitions.len > 0) try node.applyTransition(cx.allocator, transitions);
             if (overlay) {
                 if (!has_style) return;
                 switch (mode) {
                     .plain => {
-                        // A component root whose own style is layered: the caller's overlay is a
-                        // layer too, or the root's next cascade (theme, state) would erase it.
-                        if (node.meta.per_frame.hooks.style_host != null)
+                        // A component root whose own style is layered or theme-replayed: the
+                        // caller's overlay is a layer too, or the root's next cascade / theme
+                        // replay would erase it.
+                        if (node.meta.per_frame.hooks.style_host != null or node.meta.per_frame.hooks.theme_decl != null or node.meta.per_frame.hooks.on_theme != null)
                             return BoxRuntime(Spec, dir, true, staticSpec()).start(props.style, scope, cx, node, conditionSources(Spec, props));
                         const s = initial(props, cx.tokens);
                         // ext allocate first, can fail: OOM takes error path, not applyTo silent
@@ -4516,7 +4823,7 @@ fn specSourcesStaticNow(spec: anytype) bool {
         .loop => return false,
         .cva, .param => {
             inline for (@import("zenit_reflection").fields(@FieldType(T, "args"))) |f| if (!sourceStaticNow(@field(spec.args, f.name))) return false;
-            if (comptime cvaHasLayers(T)) return sourceStaticNow(spec.layers);
+            if (comptime cvaHasLayers(T)) return layersStaticNow(spec.layers);
             return true;
         },
         else => unreachable,
@@ -4632,6 +4939,63 @@ pub const captureInlineStyleForTest = captureInlineStyle;
 pub fn styleConflictReportedForTest(node: *Node) bool {
     return if (StyleHost.of(node)) |h| h.conflict_reported else false;
 }
+/// Test: false turns the in-place inline translation write off (StyleHost.writeTranslationInPlace),
+/// so the full path it replaces can serve as its reference. Read only in test builds.
+pub var inline_translation_in_place_for_test: bool = true;
+/// Test: in-place inline translation writes taken (test builds only).
+pub var inline_translation_in_place_count_for_test: u64 = 0;
+/// Test: a node's style host state the in-place translation write must keep equal to the full
+/// path's (declarations decoded; null without a host).
+pub const StyleHostStateForTest = struct {
+    computed: BoxStyle,
+    inline_decl: BoxStyle,
+    inline_mask: u128,
+    computed_mask: u128,
+    stale: bool,
+    applied_once: [8]bool,
+    layer_count: usize,
+};
+pub fn styleHostStateForTest(node: *Node) ?StyleHostStateForTest {
+    const h = StyleHost.of(node) orelse return null;
+    var out: StyleHostStateForTest = .{
+        .computed = h.computed.decode(),
+        .inline_decl = h.inline_layer.decl.decode(),
+        .inline_mask = h.inline_layer.decl.mask,
+        .computed_mask = h.computed.mask,
+        .stale = h.stale,
+        .applied_once = @splat(false),
+        .layer_count = h.layers.items.len,
+    };
+    for (h.layers.items, 0..) |l, i| if (i < out.applied_once.len) {
+        out.applied_once[i] = l.applied_once;
+    };
+    return out;
+}
+
+/// First field of the node box storage (Style without its ext pointer, the StyleExt values) in
+/// which `a` and `b` differ; null when they hold the same box style. Pointer fields of StyleExt
+/// (grid configuration ...) are outside BoxStyle and not compared.
+fn differingBoxStorage(a: *const types.Style, b: *const types.Style) ?[]const u8 {
+    @setEvalBranchQuota(20000);
+    inline for (@import("zenit_reflection").fields(types.Style)) |f| {
+        if (comptime !std.mem.eql(u8, f.name, "ext")) {
+            if (!style_decl.valueEql(@field(a.*, f.name), @field(b.*, f.name))) return f.name;
+        }
+    }
+    const def: types.StyleExt = .{};
+    const ea = if (a.ext) |e| e else &def;
+    const eb = if (b.ext) |e| e else &def;
+    inline for (@import("zenit_reflection").fields(types.StyleExt)) |f| {
+        const is_ptr = comptime switch (@typeInfo(f.type)) {
+            .pointer => true,
+            .optional => |o| @typeInfo(o.child) == .pointer,
+            else => false,
+        };
+        if (comptime !is_ptr) if (!style_decl.valueEql(@field(ea.*, f.name), @field(eb.*, f.name))) return f.name;
+    }
+    return null;
+}
+pub const differingBoxStorageForTest = differingBoxStorage;
 
 /// Style layer order: low -> high. High layer overrides low; when layer stops declaring property,
 /// fall back to lower layer,
@@ -4962,6 +5326,10 @@ const StyleHost = struct {
     revision: u64 = 0,
     /// Fallible inline write between stage and commit / abort (`Node.stageStyleInline`).
     staged: ?StagedInline = null,
+    /// `revision` when `computed` was last made (or confirmed) the cascade of the layers as they
+    /// are; null until then. Equal to `revision`: no layer moved since, so the target is still
+    /// that cascade (what an in-place translation write relies on).
+    synced_revision: ?u64 = null,
 
     const StagedInline = struct {
         /// the inline layer's declaration after the write
@@ -5081,8 +5449,180 @@ const StyleHost = struct {
     fn writeInline(ptr: *anyopaque, partial: *const BoxStyle) bool {
         const h: *StyleHost = @ptrCast(@alignCast(ptr));
         if (h.applying) return false;
+        if (!h.stale and (partial.rotate != null or partial.transform_origin != null)) {
+            // These fields have no merge side effects. Compare the inline declaration so
+            // a value currently supplied by another layer can still become an override.
+            const transform_fields = BoxDecl.fieldBit(.rotate) | BoxDecl.fieldBit(.transform_origin);
+            const given = BoxDecl.maskOf(partial);
+            const inline_decl = &h.inline_layer.decl;
+            if (given & ~(transform_fields & inline_decl.mask) == 0 and inline_decl.eqlFields(partial, given)) return true;
+        }
+        if (h.writeTranslationInPlace(partial)) return true;
         h.inline_layer.set(h.inline_layer.decl.decode().merge(partial.*));
         return true;
+    }
+
+    const translate_x_bit = BoxDecl.fieldBit(.translate_x);
+    const translate_y_bit = BoxDecl.fieldBit(.translate_y);
+    /// Fields applyTo stores in the node's StyleExt block (BoxStyle.needsExt).
+    const ext_field_mask: BoxDecl.Mask = blk: {
+        @setEvalBranchQuota(20000);
+        var m: BoxDecl.Mask = 0;
+        for (@import("zenit_reflection").fields(BoxStyle), 0..) |f, i| {
+            if (BoxStyle.fieldNeedsExt(f.name)) m |= @as(BoxDecl.Mask, 1) << i;
+        }
+        break :blk m;
+    };
+
+    /// A write that only moves translates the inline layer already declares (an imperative
+    /// per-frame motion: every other field it gives repeats the inline value), applied in place:
+    /// the outcome of the full path (merge, replace, cascade, changeTo, reserveTarget, applyTarget)
+    /// without decoding, encoding or allocating. The declarations keep their field set, so only
+    /// the two translate values in the inline layer and the target change, then the node's
+    /// translate and the invalidation restyleBox / markStyleChanges would make.
+    ///
+    /// False with nothing touched when the write could do anything else (the full path runs):
+    /// it declares a field the inline layer doesn't, a different value, the `border` shorthand
+    /// or a shadow form resetting the other; the host is stale or has a write staged; the inline
+    /// layer's storage is a shared constant (dev preview); the target doesn't hold the inline
+    /// value; a transition could pick the change up (a translate slot, or any slot in flight,
+    /// whose value restyleBox's full re-apply would also overwrite); the ext block the target
+    /// needs is gone.
+    ///
+    /// Not identical in one case, by contract: the full path re-applies the whole target to
+    /// `node.style`, undoing a host-managed field written around the host; this does not. Debug
+    /// builds report it (checkSkippedRestyle) as checkConflicts reports such writes.
+    fn writeTranslationInPlace(h: *StyleHost, partial: *const BoxStyle) bool {
+        if (comptime dev_preview) return false;
+        if (comptime @import("builtin").is_test) if (!inline_translation_in_place_for_test) return false;
+        if (partial.translate_x == null and partial.translate_y == null) return false;
+        if (partial.border != null) return false;
+        if (h.stale or h.staged != null or h.synced_revision != h.revision) return false;
+        const inl = &h.inline_layer;
+        if (!inl.applied_once) return false;
+        const given = BoxDecl.maskOf(partial);
+        if (given & ~inl.decl.mask != 0) return false;
+        // BoxStyle.merge: a shadow form drops the other one from the inline declaration.
+        if (partial.shadows != null) {
+            if (inl.decl.has(.shadow)) return false;
+        } else if (partial.shadow != null and inl.decl.has(.shadows)) return false;
+        if (!inl.decl.eqlFields(partial, given & ~(translate_x_bit | translate_y_bit))) return false;
+
+        // The translate values' storage, located once (null: not declared or a shared constant,
+        // i.e. not canPatch); get / patchInPlace are reads / writes through them.
+        const inl_x = inl.decl.fieldPtr(.translate_x);
+        const inl_y = inl.decl.fieldPtr(.translate_y);
+        const cmp_x = h.computed.fieldPtr(.translate_x);
+        const cmp_y = h.computed.fieldPtr(.translate_y);
+
+        // Inline translate values this write changes (StyleLayer.replace's equality).
+        var moved: BoxDecl.Mask = 0;
+        if (partial.translate_x) |x| if (!style_decl.valueEql(if (inl_x) |p| p.* else inl.decl.get(.translate_x).?, x)) {
+            moved |= translate_x_bit;
+        };
+        if (partial.translate_y) |y| if (!style_decl.valueEql(if (inl_y) |p| p.* else inl.decl.get(.translate_y).?, y)) {
+            moved |= translate_y_bit;
+        };
+        // Declaration unchanged, host not stale: the full path does nothing either.
+        if (moved == 0) return true;
+        if (moved & translate_x_bit != 0 and inl_x == null) return false;
+        if (moved & translate_y_bit != 0 and inl_y == null) return false;
+
+        // The target takes a moved value unless a layer above the inline one declares it.
+        var above: BoxDecl.Mask = 0;
+        var past_inline = false;
+        for (h.layers.items) |l| {
+            if (past_inline) above |= l.decl.mask else if (l == inl) past_inline = true;
+        }
+        std.debug.assert(past_inline);
+        const shown = moved & ~above;
+        var change: BoxDecl.Mask = 0;
+        if (shown & translate_x_bit != 0) {
+            const p = cmp_x orelse return false;
+            if (!styleEql(p.*, partial.translate_x.?)) change |= translate_x_bit;
+        }
+        if (shown & translate_y_bit != 0) {
+            const p = cmp_y orelse return false;
+            if (!styleEql(p.*, partial.translate_y.?)) change |= translate_y_bit;
+        }
+        const node = h.node;
+        if (change != 0) {
+            if (node.frame_state.frame_local.runtime.transitions) |slots| {
+                if (slots.find(.translate_x) != null or slots.find(.translate_y) != null) return false;
+                for (slots.slots[0..slots.count]) |slot| if (slot.active) return false;
+            }
+            // reserveTarget would recreate it
+            if (h.computed.mask & ext_field_mask != 0 and node.style.ext == null) return false;
+        }
+
+        // StyleLayer.replace
+        if (moved & translate_x_bit != 0) inl_x.?.* = partial.translate_x.?;
+        if (moved & translate_y_bit != 0) inl_y.?.* = partial.translate_y.?;
+        h.revision +%= 1;
+        // recompute -> changeTo
+        if (std.debug.runtime_safety) h.checkConflicts(h.computed.decode());
+        for (h.layers.items) |l| l.applied_once = true;
+        if (comptime @import("builtin").is_test) inline_translation_in_place_count_for_test += 1;
+        if (change == 0) {
+            h.synced_revision = h.revision;
+            return true;
+        }
+
+        // applyTarget: the target with the new translate values ...
+        if (change & translate_x_bit != 0) cmp_x.?.* = partial.translate_x.?;
+        if (change & translate_y_bit != 0) cmp_y.?.* = partial.translate_y.?;
+        // ... and restyleBox: every other target field already shows; translate_x through
+        // setTranslateX (no slot: plain write, invalidated when it moves), translate_y by applyTo.
+        if (change & translate_x_bit != 0) {
+            const x = partial.translate_x.?;
+            if (node.style.translate_x != x) {
+                node.style.translate_x = x;
+                node.markOwnTranslationDirty();
+            }
+        }
+        if (if (cmp_y) |p| p.* else h.computed.get(.translate_y)) |y| node.style.translate_y = y;
+        // markStyleChanges: no inherited text field changed, a composite one did.
+        node.markInheritedTextDirty(.{});
+        node.markOwnTranslationDirty();
+        h.revision +%= 1;
+        h.synced_revision = h.revision;
+        if (std.debug.runtime_safety) h.checkSkippedRestyle();
+        return true;
+    }
+
+    /// Debug, after an in-place translation write: the full path would have re-applied the whole
+    /// target to the node (restyleBox with last == next but translate), undoing any host-managed
+    /// field written around the host. Report such a field as checkConflicts does, so skipping
+    /// that re-apply never hides one.
+    fn checkSkippedRestyle(h: *StyleHost) void {
+        if (h.conflict_reported) return;
+        const node = h.node;
+        const next = h.computed.decode();
+        var probe = node.style;
+        var probe_ext: types.StyleExt = undefined;
+        if (node.style.ext) |e| {
+            probe_ext = e.*;
+            probe.ext = &probe_ext;
+        }
+        var touches_border = false;
+        inline for (@import("zenit_reflection").fields(BoxStyle)) |f| {
+            if (comptime std.mem.startsWith(u8, f.name, "border")) {
+                if (@field(next, f.name) != null) touches_border = true;
+            }
+        }
+        if (touches_border) {
+            probe.border = Baseline.defaults.style.border;
+            if (probe.ext) |e| e.border_side_colors = Baseline.defaults.ext.border_side_colors;
+        }
+        var rest = next;
+        rest.background = null;
+        rest.opacity = null;
+        rest.translate_x = null;
+        // The ext block is there when the target needs it: nothing to allocate.
+        rest.applyTo(&probe, std.mem.Allocator.failing);
+        const field = differingBoxStorage(&probe, &node.style) orelse return;
+        h.conflict_reported = true;
+        std.log.warn("ui.view: style field `{s}` of node {d} ({s}) was written directly while style layers own it (an in-place translate write keeps it; the full path would undo it); use node.setStyleInline so the layers can cascade it", .{ field, node.id, node.component_name orelse "-" });
     }
 
     /// Fallible component inline write, staged: encode the new inline declaration and the new
@@ -5180,7 +5720,7 @@ const StyleHost = struct {
                 if (@field(last, name)) |want| {
                     if (!styleEql(@as(@TypeOf(want), @field(h.node.style, name)), want)) {
                         h.conflict_reported = true;
-                        std.log.warn("ui.view: style field `{s}` of node {d} ({s}) was written directly while style layers own it; use node.setStyleInline so the layers can cascade it", .{ name, h.node.id, h.node.meta.ownership.meta.component_name orelse "-" });
+                        std.log.warn("ui.view: style field `{s}` of node {d} ({s}) was written directly while style layers own it; use node.setStyleInline so the layers can cascade it", .{ name, h.node.id, h.node.component_name orelse "-" });
                         return;
                     }
                 }
@@ -5201,7 +5741,11 @@ const StyleHost = struct {
     /// Cascade: merge all layers per order.
     fn cascade(h: *const StyleHost) BoxStyle {
         var out: BoxStyle = .{};
-        for (h.layers.items) |l| out = out.merge(l.decl.decode());
+        if (comptime @import("builtin").os.tag == .windows) {
+            for (h.layers.items) |l| l.decl.mergeInto(&out);
+        } else {
+            for (h.layers.items) |l| out = out.merge(l.decl.decode());
+        }
         return out;
     }
 
@@ -5242,6 +5786,7 @@ const StyleHost = struct {
             // No change to apply: first apply done (else later when other layer changes these
             // fields, misidentify immediate).
             for (h.layers.items) |l| l.applied_once = true;
+            h.synced_revision = h.revision;
             return null;
         }
         return change;
@@ -5293,6 +5838,7 @@ const StyleHost = struct {
             if (d.store.dense == &h.preview_targets[1]) h.preview_target_index = 1;
         }
         h.revision +%= 1;
+        h.synced_revision = h.revision;
     }
 };
 
@@ -5303,7 +5849,7 @@ fn createStyleEffect(scope: *Scope, context: anytype, comptime effect_fn: anytyp
     if (comptime @import("builtin").is_test) {
         const Effect = @import("reactive/effect.zig").Effect(@TypeOf(context), effect_fn);
         const effect = try Effect.createInScope(scope, context);
-        scope.owner.graph.getNode(@bitCast(effect.base.graph_node_raw)).?.test_preview_style_infrastructure = dev_preview and preview_only;
+        scope.owner.graph.setPreviewStyleInfrastructure(@bitCast(effect.base.graph_node_raw), dev_preview and preview_only);
     } else try scope.createEffect(context, effect_fn);
 }
 
@@ -5331,6 +5877,10 @@ fn BoxRuntime(comptime Spec: type, comptime dir: ?Direction, comptime capture_ba
         loop_on: bool = false,
         /// The effect's first run (part of the mount) completed.
         effect_started: bool = false,
+        /// Tokens the effect last resolved against: a theme replay with the same tokens is a
+        /// no-op (the effect already ran for this theme), other tokens (the node now sits in a
+        /// subtree whose colour scheme is fixed) re-resolve.
+        last_tokens: ?*const ThemeTokens = null,
 
         fn start(spec: Spec, scope: *Scope, cx: *Cx, node: *Node, sources: ConditionSources) !void {
             // Include inactive branches and every recipe variant before entering the void effect.
@@ -5408,6 +5958,9 @@ fn BoxRuntime(comptime Spec: type, comptime dir: ?Direction, comptime capture_ba
             // and its error fails createEffect (see `run`).
             const was_applied = st.layer.applied_once;
             st.layer.applied_once = false;
+            // The replay link reaches the effect-driven style too: a branch replayed into a
+            // subtree with a fixed colour scheme (Popover color_scheme opening) re-resolves.
+            if (comptime specThemed(Spec)) try st.link.attach(scope, cx, node, replay);
             try createStyleEffect(scope, st, run, hovered == null and pressed == null and !has_state and specSourcesStaticNow(spec));
             st.layer.applied_once = was_applied or st.layer.applied_once;
             try st.checkInitialStyle(host);
@@ -5425,9 +5978,11 @@ fn BoxRuntime(comptime Spec: type, comptime dir: ?Direction, comptime capture_ba
             // appeared (e.g. statesBy f
             // by theme decide hover layer): build signal and switch to effect follow, not leave
             // condition layer forever dead.
+            if (self.effect_started and self.last_tokens == t) return;
             if (comptime specHover(Spec)) {
                 if (self.ix.hovered == null and specHoverNow(self.specNow(), t)) self.upgrade(t);
             }
+            self.last_tokens = t;
             self.apply(t, false);
         }
 
@@ -5475,7 +6030,11 @@ fn BoxRuntime(comptime Spec: type, comptime dir: ?Direction, comptime capture_ba
         fn run(self: *Self) error{OutOfMemory}!void {
             // Dev preview: every run tracks the style generation so a hot reload re-runs it.
             if (dev_preview) _ = self.style_generation.get();
-            const t = if (self.theme) |sig| sig.get() else self.cx.tokens;
+            // Subscribe to the app theme; resolve against the node's tokens (a subtree whose
+            // colour scheme is fixed resolves against the scheme's).
+            if (self.theme) |sig| _ = sig.get();
+            const t = self.cx.tokensFor(self.node);
+            self.last_tokens = t;
             if (!self.effect_started) {
                 try self.applyFallible(t, true);
                 self.effect_started = true;
@@ -5534,7 +6093,7 @@ fn BoxRuntime(comptime Spec: type, comptime dir: ?Direction, comptime capture_ba
         fn tick(node: *Node) void {
             const self: *Self = @ptrCast(@alignCast(node.meta.per_frame.hooks.slots.view_loop orelse return));
             if (node.frame_state.state_bits.flags.out_of_viewport) return;
-            self.apply(self.cx.tokens, false);
+            self.apply(self.cx.tokensFor(node), false);
             node.markRenderDirty();
         }
 
@@ -5672,7 +6231,7 @@ fn restyleBox(node: *Node, base: *const Baseline, last: BoxStyle, next: BoxStyle
             if (animated.has("translate_x")) node.setTranslateX(x) else {
                 cancelTransition(node, .translate_x);
                 node.style.translate_x = x;
-                node.markCompositePropDirty();
+                node.markOwnTranslationDirty();
             }
         }
     }
@@ -5729,19 +6288,25 @@ fn markStyleChanges(node: *Node, change: StyleChange) void {
     var layout = false;
     var repaint = false;
     var composite = false;
+    var moved = false;
     var interaction = false;
     inline for (@import("zenit_reflection").fields(BoxStyle)) |f| {
         if (change.has(f.name)) {
             const name = f.name;
             if (comptime std.mem.eql(u8, name, "background") or std.mem.eql(u8, name, "opacity")) {
                 // Transition-aware setters already invalidate these properties.
-            } else if (comptime inNames(name, &.{ "translate_x", "translate_y", "scale_x", "scale_y", "rotate", "transform_origin", "z_index" })) {
+            } else if (comptime inNames(name, &.{ "translate_x", "translate_y" })) {
+                moved = true;
+            } else if (comptime inNames(name, &.{ "scale_x", "scale_y", "rotate", "transform_origin", "z_index", "edge_fade" })) {
                 composite = true;
             } else if (comptime inNames(name, &.{ "cursor", "hit_behavior", "hit_roles", "hit_shape", "tab_index" })) {
                 interaction = true;
                 if (comptime std.mem.eql(u8, name, "tab_index")) node.markRuntimeIndexDirty();
             } else if (comptime inNames(name, &.{ "corner_radius", "corner_radii", "clip_shape", "shape" })) {
                 repaint = true;
+                interaction = true;
+            } else if (comptime std.mem.eql(u8, name, "overflow")) {
+                layout = true;
                 interaction = true;
             } else if (comptime inNames(name, &.{ "border_color", "border_top_color", "border_right_color", "border_bottom_color", "border_left_color", "shadow", "shadows", "inset_shadow", "inset_shadows", "outline", "gradient", "multi_gradient", "noise", "text_color", "overflow_fade", "icon_color" })) {
                 repaint = true;
@@ -5752,11 +6317,16 @@ fn markStyleChanges(node: *Node, change: StyleChange) void {
         }
     }
     if (layout) node.markSizingDirty() else if (repaint) node.markRenderDirty();
+    if (change.has("display")) {
+        node.markRenderDirty();
+        node.markHitStructureDirty();
+    }
     // Text color / size / weight on a box are inherited (size / weight by layout too): texts and
     // descendants reading them are otherwise clean and would reuse cached measurements / commands.
     node.markInheritedTextDirty(.{ .color = change.has("text_color"), .metrics = change.has("font_size") or change.has("font_weight") });
     // This also discards baked display-list caches; layout invalidation alone does not.
-    if (composite) node.markCompositePropDirty() else if (interaction) node.markInteractionDirty();
+    // A translate-only change moves the node's hit geometry in place (markOwnTranslationDirty).
+    if (composite or (moved and (interaction or layout))) node.markCompositePropDirty() else if (moved) node.markOwnTranslationDirty() else if (interaction) node.markInteractionDirty();
     if (change.has("z_index")) node.markOrderDirty();
 }
 
@@ -5882,8 +6452,10 @@ fn TextPlan(comptime Props: type) type {
         }
 
         const transitions = if (has_style) specTransitions(Spec) else &[_]recipe_entry.TransitionEntry{};
+        const yss_source = if (has_style) specYssSource(Spec) else null;
 
         fn attach(props: Props, scope: *Scope, cx: *Cx, node: *Node) !void {
+            if (comptime yss_source) |src| node.recordStyleSource(src.file, src.name, src.line);
             if (comptime transitions.len > 0) try node.applyTransition(cx.allocator, transitions);
             switch (mode) {
                 .plain => {},
@@ -5891,11 +6463,13 @@ fn TextPlan(comptime Props: type) type {
                     if (dev_preview) {
                         const State = struct {
                             node: *Node,
+                            cx: *Cx,
                             theme: *Signal(*const ThemeTokens),
                             generation: *Signal(u64),
                             fn run(st: *@This()) void {
                                 _ = st.generation.get();
-                                const t = st.theme.get();
+                                _ = st.theme.get();
+                                const t = st.cx.tokensFor(st.node);
                                 if (!has_style) return applyTextStyle(st.node, defaultText(t));
                                 const spec = comptime spec_field.?.defaultValue().?;
                                 applyTextStyle(st.node, resolveText(spec, t, true, null));
@@ -5907,7 +6481,7 @@ fn TextPlan(comptime Props: type) type {
                         const theme_sig = try cx.themeSignal();
                         const generation = try cx.styleGenerationSignal();
                         const st = try scope.allocator.create(State);
-                        st.* = .{ .node = node, .theme = theme_sig, .generation = generation };
+                        st.* = .{ .node = node, .cx = cx, .theme = theme_sig, .generation = generation };
                         try scope.adoptResource(@ptrCast(st), State.destroy);
                         return createStyleEffect(scope, st, State.run, true);
                     }
@@ -5928,13 +6502,22 @@ fn TextPlan(comptime Props: type) type {
                         style_generation: if (dev_preview) *Signal(u64) else void,
                         hovered: ?*Signal(bool) = null,
                         link: ThemeLink = undefined,
+                        /// Effect path: tokens last resolved against (see BoxRuntime.last_tokens).
+                        last_tokens: ?*const ThemeTokens = null,
+                        effect_started: bool = false,
                         fn run(st: *@This()) void {
                             if (dev_preview) _ = st.style_generation.get();
-                            applyTextStyle(st.node, resolveText(st.spec, st.theme.get(), true, st.hovered));
+                            _ = st.theme.get();
+                            const t = st.cx.tokensFor(st.node);
+                            st.last_tokens = t;
+                            st.effect_started = true;
+                            applyTextStyle(st.node, resolveText(st.spec, t, true, st.hovered));
                         }
                         fn replay(r: *ViewThemeReplay, t: *const ThemeTokens) void {
                             const link: *ThemeLink = @fieldParentPtr("replay", r);
                             const st: *@This() = @fieldParentPtr("link", link);
+                            if (st.effect_started and st.last_tokens == t) return;
+                            st.last_tokens = t;
                             applyTextStyle(st.node, resolveText(st.spec, t, false, st.hovered));
                         }
                         fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
@@ -5949,7 +6532,8 @@ fn TextPlan(comptime Props: type) type {
                     try scope.adoptResource(@ptrCast(st), State.destroy);
                     // Data source all static now & no hover: only changes with theme, hang theme
                     // replay, no effect.
-                    if (!dev_preview and hovered == null and specStaticNow(props.style, cx.tokens)) return st.link.attach(scope, cx, node, State.replay);
+                    try st.link.attach(scope, cx, node, State.replay);
+                    if (!dev_preview and hovered == null and specStaticNow(props.style, cx.tokens)) return;
                     try createStyleEffect(scope, st, State.run, hovered == null and specStaticNow(props.style, cx.tokens));
                 },
             }
@@ -5997,12 +6581,19 @@ fn coerceLiteral(comptime Target: type, value: anytype) Target {
         // .{} (empty tuple) = struct all defaults.
         .@"struct" => if (@typeInfo(V) == .@"struct" and (!@typeInfo(V).@"struct".is_tuple or @import("zenit_reflection").fields(V).len == 0)) {
             inline for (@import("zenit_reflection").fields(V)) |f| {
-                if (!@hasField(Target, f.name)) @compileError(@typeName(Target) ++ " has no field ." ++ f.name);
+                if (!@hasField(Target, f.name)) {
+                    // Yix maps a camelCase tag attribute (`fieldId`) to the snake_case field
+                    // (`.field_id`); a hand-written Props struct with a camelCase field never matches.
+                    const camel = comptime camelCaseOf(f.name);
+                    if (!std.mem.eql(u8, camel, f.name) and @hasField(Target, camel)) @compileError(@typeName(Target) ++ " has no field ." ++ f.name ++ " (it has ." ++ camel ++
+                        "): a Yix attribute `" ++ camel ++ "` arrives as the snake_case field ." ++ f.name ++ "; name the Props field ." ++ f.name);
+                    @compileError(@typeName(Target) ++ " has no field ." ++ f.name);
+                }
             }
             var out: Target = undefined;
             inline for (@import("zenit_reflection").fields(Target)) |tf| {
                 if (@hasField(V, tf.name)) {
-                    @field(out, tf.name) = coerceLiteral(tf.type, @field(value, tf.name));
+                    @field(out, tf.name) = coerceProp(Target, tf.name, tf.type, @field(value, tf.name));
                 } else if (tf.defaultValue()) |d| {
                     @field(out, tf.name) = d;
                 } else {
@@ -6024,6 +6615,64 @@ fn coerceLiteral(comptime Target: type, value: anytype) Target {
     return out;
 }
 
+/// One field of a struct literal (props of `ui.view.component` / `slotted`, which is what a Yix
+/// template passes to a hand-written component): the shapes a template produces are converted to
+/// the declared field type, the rest goes through `coerceLiteral`.
+/// - a Yix event handler (`onChange={|v| …}`, value type still open) → the field's `Handler(T)`;
+/// - a `ui.Source(T)` field takes a plain value (constant attribute), a `*Signal(T)` / `*Memo(T)` /
+///   derived, or a `Source(T)` (an attribute that reads parameters or row variables);
+/// - a plain-value field never takes a reactive source silently: compile error naming the field.
+fn coerceProp(comptime Owner: type, comptime name: []const u8, comptime F: type, value: anytype) F {
+    const V = @TypeOf(value);
+    if (V == F) return value;
+    const where = @typeName(Owner) ++ "." ++ name ++ ": ";
+    if (comptime @typeInfo(V) == .@"struct" and @hasDecl(V, "zenit_any_handler")) {
+        const H = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+        if (comptime (@typeInfo(H) == .@"struct" or @typeInfo(H) == .@"union") and @hasDecl(H, "zenit_handler")) {
+            if (comptime @hasField(H, "callback") and @hasField(H, "context")) return value.as(void);
+            if (comptime @hasDecl(H, "Value") and @hasField(H, "call_fn")) return value.as(H.Value);
+        }
+        @compileError(where ++ "an event handler (Yix onX={…}) was passed, but the field is " ++ @typeName(F) ++ "; declare it ?ui.Handler(T) (or ui.Handler(T) when required)");
+    }
+    if (comptime F == Look and Look.accepts(V)) return Look.from(value);
+    if (comptime isSourceUnion(F)) {
+        const T = F.Value;
+        if (comptime T == Look and Look.accepts(V)) return .{ .value = Look.from(value) };
+        if (comptime isReactiveSource(V)) {
+            const X = reactive.SourceValueOf(V);
+            if (X != T) @compileError(where ++ "expected a source of " ++ @typeName(T) ++ ", got " ++ @typeName(V) ++ " (value type " ++ @typeName(X) ++ ")");
+            return reactive.toSource(value);
+        }
+        return .{ .value = coerceLiteral(T, value) };
+    }
+    // (A raw *Signal into a pointer field such as an `*anyopaque` context keeps plain pointer
+    // coercion; a Source union never coerces to anything else.)
+    const Plain = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+    if (comptime isReactiveSource(V) and !isReactiveSource(F) and (isSourceUnion(V) or @typeInfo(Plain) != .pointer)) {
+        const X = reactive.SourceValueOf(V);
+        @compileError(where ++ "the field is a plain " ++ @typeName(F) ++ " but receives a reactive source " ++ @typeName(V) ++
+            " (a Yix attribute that reads a parameter or row variable); declare it ui.Source(" ++ @typeName(X) ++ ") and read it with .peek() at mount or .get() in an effect");
+    }
+    return coerceLiteral(F, value);
+}
+
+/// `field_id` → `fieldId` (the Yix attribute spelling of a props field).
+fn camelCaseOf(comptime snake: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        var upper = false;
+        for (snake) |c| {
+            if (c == '_' and out.len != 0) {
+                upper = true;
+                continue;
+            }
+            out = out ++ &[_]u8{if (upper) std.ascii.toUpper(c) else c};
+            upper = false;
+        }
+        return out;
+    }
+}
+
 /// .visible = bool or bool source: switch display (none no space/hit/a11y),
 /// subtree & state keep -- complement v.show unmount rebuild, fit frequent toggle, state retain.
 fn bindVisible(scope: *Scope, node: *Node, props: anytype) !void {
@@ -6035,14 +6684,47 @@ fn bindVisible(scope: *Scope, node: *Node, props: anytype) !void {
     }.apply);
 }
 
-fn applyAttrs(node: *Node, props: anytype) void {
+/// A test_id is a string, null, or a source of one (a component parameter, or a Yix `parts` test id
+/// computed from one: `.test_id = idOf(vm)`), applied at mount. Dynamic sources are copied into
+/// node-owned `TestId` storage.
+fn applyTestId(cx: *Cx, node: *Node, x: anytype) !void {
+    const X = @TypeOf(x);
+    if (comptime !isReactiveSource(X)) {
+        if (comptime X == @TypeOf(null)) {
+            node.clearTestId();
+        } else {
+            node.setTestId(x);
+        }
+        return;
+    }
+    const V = reactive.SourceValueOf(X);
+    if (comptime !isStringLike(V) and V != ?[]const u8)
+        @compileError("ui.view .test_id: expected a string or a source of []const u8, got " ++ @typeName(X));
+    const src = reactive.toSource(x);
+    const val: ?[]const u8 = src.peek();
+    if (val) |s| {
+        if (src.isStatic()) {
+            node.setTestId(s);
+        } else {
+            try node.setTestIdOwned(cx.allocator, s);
+        }
+    } else {
+        node.clearTestId();
+    }
+}
+
+fn applyAttrs(cx: *Cx, node: *Node, props: anytype) !void {
     const P = @TypeOf(props);
-    // test_id at mount (component pass prop as Source, take current value).
-    if (@hasField(P, "test_id")) node.meta.ownership.meta.test_id = if (comptime isSourceUnion(@TypeOf(props.test_id))) props.test_id.peek() else props.test_id;
+    if (@hasField(P, "component_name")) node.component_name = props.component_name;
+    // test_id at mount (static literals are borrowed; dynamic sources are copied into TestId).
+    if (@hasField(P, "test_id")) try applyTestId(cx, node, props.test_id);
     if (@hasField(P, "a11y")) node.behavior.interaction.a11y = a11yOf(props.a11y);
     if (@hasField(P, "on_click")) node.behavior.events.on_click = props.on_click;
     if (@hasField(P, "on_focus")) node.behavior.events.on_focus = props.on_focus;
     if (@hasField(P, "on_blur")) node.behavior.events.on_blur = props.on_blur;
+    // A component element's template handler arrives pending (value type open): bind it as void.
+    if (@hasField(P, "on_focus_within")) node.behavior.events.on_focus_within = voidHandler(props.on_focus_within);
+    if (@hasField(P, "on_blur_within")) node.behavior.events.on_blur_within = voidHandler(props.on_blur_within);
     if (@hasField(P, "on_hover")) hooks.setHoverHandler(node, true, props.on_hover);
     if (@hasField(P, "on_leave")) hooks.setHoverHandler(node, false, props.on_leave);
     // Semantic tag (.button / .input ...): hit, a11y & keyboard activate per tag.
@@ -6052,6 +6734,8 @@ fn applyAttrs(node: *Node, props: anytype) void {
     // bindFocus.
     if (@hasField(P, "window_region")) node.behavior.interaction.window_region = coerceLiteral(@import("system_sdk").window_chrome.Region, props.window_region);
     if (@hasField(P, "focusable")) node.setFocusable(sourceOf(bool, "ui.view .focusable", props.focusable).peek());
+    // Keyboard-inert subtree (Tab skips it, a11y hides it); bool source, see bindFocus.
+    if (@hasField(P, "inert")) node.setInert(sourceOf(bool, "ui.view .inert", props.inert).peek());
     if (@hasField(P, "hit_test")) node.setHitTestVisible(props.hit_test);
     // Low-level generic event callback (GenericEventCallback) & context; can be source (mount take
     // value, changing callback effect next).
@@ -6085,6 +6769,9 @@ pub const KeyPress = struct {
     modifiers: events.Modifiers,
     raw_keycode: u16,
     flow: EventFlow,
+    /// The focused text input is composing (IME preedit): the key belongs to it. Capture
+    /// handlers (onKeyDownCapture) are not called then; others may check this.
+    composing: bool = false,
     pub fn consume(self: KeyPress) void {
         self.flow.consume();
     }
@@ -6149,6 +6836,13 @@ fn hasTypedEvents(comptime P: type) bool {
     return false;
 }
 
+/// Void event attribute value -> HandlerRef: itself, null, or a Yix pending handler (bindAny).
+fn voidHandler(x: anytype) ?core.HandlerRef {
+    const X = @TypeOf(x);
+    if (comptime @typeInfo(X) == .@"struct" and @hasDecl(X, "zenit_any_handler")) return x.as(void);
+    return x;
+}
+
 /// Handler prop value -> Handler(T): Handler(T) itself, Yix-generated pending handler (bindAny), or
 /// null.
 fn typedHandler(comptime T: type, x: anytype) ?core.Handler(T) {
@@ -6192,6 +6886,7 @@ fn bindTypedEventsAt(comptime slot: enum { bubble, capture }, scope: *Scope, nod
             if (slot == .bubble and ev.on_event == &dispatch and ev.event_context == @as(?*anyopaque, @ptrCast(t))) {
                 ev.on_event = null;
                 ev.event_context = null;
+                if (ev.on_scroll == &scrollOwnerMarker) ev.on_scroll = null;
             }
             if (slot == .capture and ev.on_event_capture == &dispatch and ev.capture_context == @as(?*anyopaque, @ptrCast(t))) {
                 ev.on_event_capture = null;
@@ -6207,7 +6902,7 @@ fn bindTypedEventsAt(comptime slot: enum { bubble, capture }, scope: *Scope, nod
             switch (event) {
                 .key_down, .key_up => |k| {
                     const h = if (event == .key_down) t.on_key_down else t.on_key_up;
-                    if (h) |cb| cb.call(.{ .key = k.key, .modifiers = k.modifiers, .raw_keycode = k.raw_keycode, .flow = flow });
+                    if (h) |cb| cb.call(.{ .key = k.key, .modifiers = k.modifiers, .raw_keycode = k.raw_keycode, .flow = flow, .composing = k.composing });
                 },
                 .mouse_down, .mouse_up => |m| {
                     const h = if (event == .mouse_down) t.on_pointer_down else t.on_pointer_up;
@@ -6248,12 +6943,252 @@ fn bindTypedEventsAt(comptime slot: enum { bubble, capture }, scope: *Scope, nod
         .bubble => {
             node.behavior.events.on_event = Table.dispatch;
             node.behavior.events.event_context = @ptrCast(t);
+            // A typed on_scroll makes the element a wheel target. Wheel dispatch only routes to
+            // scroll owners (tag .scroll, ScrollArea, or a node with behavior.events.on_scroll),
+            // so without this marker a canvas/map element that zooms on the wheel never receives
+            // it. The marker is inert (returns .ignored): delivery stays with on_event, which
+            // runs first.
+            if (@hasField(P, "on_scroll") and t.on_scroll != null and node.behavior.events.on_scroll == null)
+                node.behavior.events.on_scroll = &scrollOwnerMarker;
         },
         .capture => {
             node.behavior.events.on_event_capture = Table.dispatch;
             node.behavior.events.capture_context = @ptrCast(t);
         },
     }
+}
+
+/// Inert on_scroll that only declares the scroll hit role (see bindTypedEventsAt).
+fn scrollOwnerMarker(_: events.ScrollEvent, _: ?*anyopaque) events.EventResult {
+    return .ignored;
+}
+
+/// Host element `.on_key_down_capture` / `.on_key_up_capture` (Yix onKeyDownCapture /
+/// onKeyUpCapture): the node's capture slot, so the handler runs whenever a key's path passes
+/// this element -- focus inside its subtree, or nothing focused and the element on the way to
+/// the content root (the window template's root element). The element need not be focusable.
+/// DOM semantics: e.stop() ends propagation (the target and bubble phases never see the key),
+/// e.consume() only prevents the default (Tab traversal, Space / Enter click synthesis) and the
+/// key still reaches the target. Not called for a key routed while the focused text input
+/// composes: that key belongs to the input method.
+fn bindKeyCapture(scope: *Scope, node: *Node, props: anytype) !void {
+    const P = @TypeOf(props);
+    if (comptime !@hasField(P, "on_key_down_capture") and !@hasField(P, "on_key_up_capture")) return;
+    if (node.behavior.events.on_event_capture != null) {
+        std.log.err("ui.view: the element already has a capture handler; onKeyDownCapture / onKeyUpCapture cannot be attached to it", .{});
+        return error.ViewCaptureSlotTaken;
+    }
+    const Table = struct {
+        node: *Node,
+        down: ?core.Handler(KeyPress) = null,
+        up: ?core.Handler(KeyPress) = null,
+
+        /// Unlink from the node at scope release (the node outlives its mount scope).
+        fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+            const t: *@This() = @ptrCast(@alignCast(ptr));
+            const ev = &t.node.behavior.events;
+            if (ev.on_event_capture == &dispatch and ev.capture_context == @as(?*anyopaque, @ptrCast(t))) {
+                ev.on_event_capture = null;
+                ev.capture_context = null;
+            }
+            allocator.destroy(t);
+        }
+
+        fn dispatch(event: events.Event, raw: ?*anyopaque) events.EventResult {
+            const t: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (event) {
+                .key_down, .key_up => |k| {
+                    if (k.composing) return .ignored;
+                    const h = (if (event == .key_down) t.down else t.up) orelse return .ignored;
+                    var result: events.EventResult = .ignored;
+                    h.call(.{ .key = k.key, .modifiers = k.modifiers, .raw_keycode = k.raw_keycode, .flow = .{ .result = &result } });
+                    return result;
+                },
+                else => return .ignored,
+            }
+        }
+    };
+    const t = try scope.allocator.create(Table);
+    t.* = .{ .node = node };
+    if (@hasField(P, "on_key_down_capture")) t.down = typedHandler(KeyPress, props.on_key_down_capture);
+    if (@hasField(P, "on_key_up_capture")) t.up = typedHandler(KeyPress, props.on_key_up_capture);
+    // No errdefer on t: nothing between create and here can fail, and a failed adoptResource
+    // has already run Table.destroy on it.
+    try scope.adoptResource(@ptrCast(t), Table.destroy);
+    node.behavior.events.on_event_capture = Table.dispatch;
+    node.behavior.events.capture_context = @ptrCast(t);
+}
+
+/// A view-model focus request (Yix `focusRequest={vm.focus}`): a request, not a state. `seq`
+/// tells two requests for the same target apart; the value a source holds when the element
+/// mounts is only the baseline and is not executed. `id` is copied when the request is taken.
+pub const FocusRequest = struct {
+    /// `focusId` to focus; null = clear focus if it is inside the requesting element.
+    id: ?[]const u8 = null,
+    seq: u32 = 0,
+
+    /// Next request: focus the target named `id` (`vm.focus.set(vm.focus.peek().to("x"))`).
+    pub fn to(self: FocusRequest, id: []const u8) FocusRequest {
+        return .{ .id = id, .seq = self.seq +% 1 };
+    }
+
+    /// Next request: clear focus if it is inside the requesting element.
+    pub fn blur(self: FocusRequest) FocusRequest {
+        return .{ .id = null, .seq = self.seq +% 1 };
+    }
+};
+
+/// Declarative focus attributes (docs/FOCUS_AND_KEY_CAPTURE_DESIGN.md), registered with the
+/// window's `cx.focus_targets` for the lifetime of the mounting scope:
+/// `.focus_id` names a focus target (string or source, read at mount, copied); `.auto_focus`
+/// focuses it once ready unless another focus transition came first (bool or source, read at
+/// mount); `.focus_request` takes FocusRequest values from a source and resolves them by
+/// focus_id inside this element; `.focus_restore` (bool, read at mount) puts focus back on the
+/// same focus_id after the focused target inside this element is torn down and remounted.
+fn bindDeclarativeFocus(scope: *Scope, cx: *Cx, node: *Node, props: anytype) !void {
+    const P = @TypeOf(props);
+    const has_target = @hasField(P, "focus_id") or @hasField(P, "auto_focus");
+    if (comptime !has_target and !@hasField(P, "focus_request") and !@hasField(P, "focus_restore")) return;
+    const Reg = struct {
+        cx: *Cx,
+        token: u32,
+        armed: bool = false,
+        seq: u32 = 0,
+
+        fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+            const r: *@This() = @ptrCast(@alignCast(ptr));
+            r.cx.focus_targets.unregister(r.token);
+            allocator.destroy(r);
+        }
+
+        fn add(s: *Scope, c: *Cx, n: *Node, kind: @import("focus_targets.zig").Kind, name: []const u8, auto: bool) !*@This() {
+            const r = try s.allocator.create(@This());
+            {
+                errdefer s.allocator.destroy(r);
+                r.* = .{ .cx = c, .token = try c.focus_targets.register(c, kind, n, name, auto) };
+            }
+            // From here r has one owner: a failed adoptResource has already run destroy
+            // (unregister + free), so no errdefer may stay armed across it.
+            try s.adoptResource(@ptrCast(r), destroy);
+            return r;
+        }
+
+        fn request(r: *@This(), value: FocusRequest) void {
+            if (!r.armed or value.seq == r.seq) {
+                r.armed = true;
+                r.seq = value.seq;
+                return;
+            }
+            r.seq = value.seq;
+            r.cx.focus_targets.requestFocus(r.cx, r.token, value.id);
+        }
+    };
+    if (has_target) {
+        const name: []const u8 = if (@hasField(P, "focus_id")) blk: {
+            const X = @TypeOf(props.focus_id);
+            break :blk if (comptime isReactiveSource(X)) sourceOf([]const u8, "ui.view .focus_id", props.focus_id).peek() else props.focus_id;
+        } else "";
+        const auto: bool = if (@hasField(P, "auto_focus")) blk: {
+            const X = @TypeOf(props.auto_focus);
+            break :blk if (comptime isReactiveSource(X)) sourceOf(bool, "ui.view .auto_focus", props.auto_focus).peek() else props.auto_focus;
+        } else false;
+        _ = try Reg.add(scope, cx, node, .target, name, auto);
+    }
+    if (@hasField(P, "focus_restore")) {
+        const X = @TypeOf(props.focus_restore);
+        const on: bool = if (comptime isReactiveSource(X)) sourceOf(bool, "ui.view .focus_restore", props.focus_restore).peek() else props.focus_restore;
+        if (on) _ = try Reg.add(scope, cx, node, .region, "", false);
+    }
+    if (@hasField(P, "focus_request")) {
+        const r = try Reg.add(scope, cx, node, .requester, "", false);
+        try bind_mod.bind(scope, sourceOf(FocusRequest, "ui.view .focus_request", props.focus_request), r, Reg.request);
+    }
+}
+
+/// Anchor transition (docs/ANCHOR_TRANSITION.md): window rect of an anchor and its motion tokens.
+pub const AnchorRect = anchor_transition.Rect;
+pub const AnchorMotion = anchor_transition.Tokens;
+
+/// Anchor transition attributes (Yix `motionAnchor` / `anchorCollapsed` / `anchorTo` /
+/// `anchorRect` / `anchorMotion`):
+/// `.motion_anchor` registers this element as a named anchor (string or source, followed);
+/// `.anchor_collapsed` (bool or source) collapses the element into its anchor when true and
+/// expands it back when false — the value at mount is the initial state, applied without a run;
+/// `.anchor_to` names the `motion_anchor` to collapse into (string or source); `.anchor_rect`
+/// gives a window rect instead (?AnchorRect or source); `.anchor_motion` (AnchorMotion or source)
+/// overrides the motion tokens — `.mode = .fade_scale` fades and shrinks in place instead of flying
+/// into the anchor; a source change applies at rest at once, during a run from the next run. The transition owns the element's display while
+/// collapsed: do not also bind `.visible` on it.
+fn bindAnchorTransition(scope: *Scope, cx: *Cx, node: *Node, props: anytype) !void {
+    const P = @TypeOf(props);
+    if (@hasField(P, "motion_anchor")) {
+        const Reg = struct {
+            cx: *Cx,
+            token: u32,
+            fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+                const r: *@This() = @ptrCast(@alignCast(ptr));
+                r.cx.motion_anchors.unregister(r.token);
+                allocator.destroy(r);
+            }
+            fn rename(r: *@This(), name: []const u8) void {
+                r.cx.motion_anchors.rename(r.token, name) catch {};
+            }
+        };
+        const src = sourceOf([]const u8, "ui.view .motion_anchor", props.motion_anchor);
+        const r = try scope.allocator.create(Reg);
+        {
+            errdefer scope.allocator.destroy(r);
+            r.* = .{ .cx = cx, .token = try cx.motion_anchors.register(cx, src.peek(), node) };
+        }
+        // From here r has one owner: a failed adoptResource has already run Reg.destroy, and
+        // once adopted the scope frees it, also when the bind below fails.
+        try scope.adoptResource(@ptrCast(r), Reg.destroy);
+        if (!src.isStatic()) try bind_mod.bind(scope, src, r, Reg.rename);
+    }
+    if (comptime !@hasField(P, "anchor_collapsed")) {
+        if (comptime @hasField(P, "anchor_to") or @hasField(P, "anchor_rect") or @hasField(P, "anchor_motion"))
+            @compileError("ui.view .anchor_to / .anchor_rect / .anchor_motion: set .anchor_collapsed on the same element (Yix anchorCollapsed)");
+        return;
+    }
+    const tokens: AnchorMotion = if (@hasField(P, "anchor_motion"))
+        sourceOf(AnchorMotion, "ui.view .anchor_motion", props.anchor_motion).peek()
+    else
+        anchor_transition.default_tokens;
+    const t = try anchor_transition.AnchorTransition.attach(scope, cx, node, .{ .tokens = tokens });
+    const Ctl = struct {
+        t: *anchor_transition.AnchorTransition,
+        armed: bool = false,
+        fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+            allocator.destroy(@as(*@This(), @ptrCast(@alignCast(ptr))));
+        }
+        fn to(c: *@This(), name: []const u8) void {
+            c.t.setAnchor(if (name.len == 0) .none else .{ .id = name });
+        }
+        fn rect(c: *@This(), r: ?AnchorRect) void {
+            if (r) |value| c.t.setAnchor(.{ .rect = value });
+        }
+        fn motion(c: *@This(), m: AnchorMotion) void {
+            c.t.setTokens(m);
+        }
+        fn collapsed(c: *@This(), on: bool) void {
+            if (!c.armed) {
+                c.armed = true;
+                c.t.snapTo(on);
+                return;
+            }
+            c.t.retarget(on);
+        }
+    };
+    const c = try scope.allocator.create(Ctl);
+    c.* = .{ .t = t };
+    try scope.adoptResource(@ptrCast(c), Ctl.destroy);
+    if (@hasField(P, "anchor_to")) try bind_mod.bind(scope, sourceOf([]const u8, "ui.view .anchor_to", props.anchor_to), c, Ctl.to);
+    if (@hasField(P, "anchor_rect")) try bind_mod.bind(scope, sourceOf(?AnchorRect, "ui.view .anchor_rect", props.anchor_rect), c, Ctl.rect);
+    if (@hasField(P, "anchor_motion")) {
+        const ms = sourceOf(AnchorMotion, "ui.view .anchor_motion", props.anchor_motion);
+        if (!ms.isStatic()) try bind_mod.bind(scope, ms, c, Ctl.motion);
+    }
+    try bind_mod.bind(scope, sourceOf(bool, "ui.view .anchor_collapsed", props.anchor_collapsed), c, Ctl.collapsed);
 }
 
 fn peekMaybeSource(x: anytype) PeekType(@TypeOf(x)) {
@@ -6311,6 +7246,14 @@ fn bindFocus(scope: *Scope, cx: *Cx, node: *Node, props: anytype) !void {
         if (!src.isStatic()) try bind_mod.bind(scope, src, node, struct {
             fn apply(n: *Node, on: bool) void {
                 n.setFocusable(on);
+            }
+        }.apply);
+    }
+    if (@hasField(P, "inert")) {
+        const src = sourceOf(bool, "ui.view .inert", props.inert);
+        if (!src.isStatic()) try bind_mod.bind(scope, src, node, struct {
+            fn apply(n: *Node, on: bool) void {
+                n.setInert(on);
             }
         }.apply);
     }
@@ -6510,7 +7453,9 @@ fn requireSingle(comptime T: type, comptime who: []const u8) void {
 }
 
 test {
-    _ = @import("view_tests.zig");
+    _ = @import("focus_capture_tests.zig");
+    _ = @import("focus_targets_tests.zig");
+    _ = @import("move_retained_tests.zig");
     _ = @import("css.zig");
 }
 

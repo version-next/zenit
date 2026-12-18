@@ -3,6 +3,12 @@
 const std = @import("std");
 const zenit_app = @import("zenit_app");
 
+// The multi-window built-in loop (tick, pumpTimeoutMs) is otherwise never analysed for Windows.
+comptime {
+    _ = &zenit_app.MultiWindowApp.run;
+    _ = &zenit_app.MultiWindowApp.pumpTimeoutMs;
+}
+
 pub fn main(init: std.process.Init) !void {
     const app = try zenit_app.App.init(std.heap.page_allocator, .{
         .io = init.io,

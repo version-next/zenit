@@ -1,7 +1,7 @@
 //! Calendar styling layer, named style functions and constants (zenit-styling-revamp).
 //! Migrated from mount/buildGrid inline styles; values kept as-is. mod.zig only
 //! consumes function returns, makes no inline style or color decisions.
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const Padding = core.Padding;

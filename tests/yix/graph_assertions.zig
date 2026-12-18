@@ -38,16 +38,20 @@ pub fn staticCounts(cx: *ui.Cx) !@TypeOf(cx.owner.graph.countByKind()) {
     counts.getPtr(.signal).* -= try services(cx);
     if (comptime @TypeOf(cx.style_signal) != void) {
         if (cx.style_signal) |generation| {
-            for (cx.owner.graph.nodes.items) |node| {
-                if (!node.alive or node.kind != .effect) continue;
+            const graph = &cx.owner.graph;
+            var live = graph.liveNodeIds();
+            while (live.next()) |id| {
+                if (graph.nodeKind(id) != .effect) continue;
                 var watches_preview = false;
-                for (node.sources.items) |source| {
+                var sources = graph.nodeSources(id);
+                while (sources.next()) |source| {
                     if (@as(u32, @bitCast(source)) == generation.base.graph_node_raw) watches_preview = true;
                 }
                 if (!watches_preview) continue;
                 // Static style watchers may only read theme and generation.
                 // A mistakenly captured business signal must still fail.
-                for (node.sources.items) |source| {
+                sources = graph.nodeSources(id);
+                while (sources.next()) |source| {
                     const raw: u32 = @bitCast(source);
                     const theme = if (cx.theme_signal) |signal| raw == signal.base.graph_node_raw else false;
                     if (!(raw == generation.base.graph_node_raw or theme)) return error.UnexpectedStyleDependency;
@@ -62,17 +66,18 @@ pub fn staticCounts(cx: *ui.Cx) !@TypeOf(cx.owner.graph.countByKind()) {
 pub fn expectOnlySignals(cx: *ui.Cx, scope: ?*ui.Scope, extra: ?*ui.Scope) !void {
     const expected = (try services(cx)) + (if (scope) |s| s.signals.items.len else @as(usize, 0)) + (if (extra) |s| s.signals.items.len else @as(usize, 0));
     try t.expectEqual(expected, cx.owner.graph.nodeCount());
-    for (cx.owner.graph.nodes.items, 0..) |node, index| {
-        if (!node.alive) continue;
-        try t.expectEqual(.signal, node.kind);
-        try t.expectEqual(@as(usize, 0), node.sources.items.len);
-        try t.expectEqual(@as(usize, 0), node.observers.items.len);
-        var owned = serviceSignal(cx, @as(u32, @intCast(index)) | (@as(u32, cx.owner.graph.generations.items[index]) << 24));
+    const graph = &cx.owner.graph;
+    var live = graph.liveNodeIds();
+    while (live.next()) |id| {
+        try t.expectEqual(.signal, graph.nodeKind(id).?);
+        try t.expectEqual(@as(usize, 0), graph.nodeSourceCount(id));
+        try t.expectEqual(@as(usize, 0), graph.nodeObserverCount(id));
+        var owned = serviceSignal(cx, @bitCast(id));
         if (scope) |s| for (s.signals.items) |signal| {
-            if (@as(u24, @truncate(signal.graph_node_raw)) == index) owned = true;
+            if (signal.graph_node_raw == @as(u32, @bitCast(id))) owned = true;
         };
         if (extra) |s| for (s.signals.items) |signal| {
-            if (@as(u24, @truncate(signal.graph_node_raw)) == index) owned = true;
+            if (signal.graph_node_raw == @as(u32, @bitCast(id))) owned = true;
         };
         try t.expect(owned);
     }

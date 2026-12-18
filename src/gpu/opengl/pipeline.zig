@@ -15,8 +15,17 @@ pub const State = extern struct {
     source_alpha: u32 = 1,
     destination_alpha: u32 = 5,
     alpha_operation: u32 = 0,
+    /// 0 or `Format.d32_float`; see the native header.
+    depth_format: u32 = 0,
+    depth_compare: u32 = 0,
+    depth_write: u32 = 0,
 };
-pub const DrawRegion = extern struct { viewport: [6]f32, scissor: [4]u32 };
+pub const DrawRegion = extern struct {
+    viewport: [6]f32,
+    scissor: [4]u32,
+    /// Native texture handle of the depth attachment.
+    depth: ?*anyopaque = null,
+};
 const ShaderCode = extern struct { code: [*]const u8, length: usize };
 const TextureUnit = extern struct {
     unit: u32,
@@ -56,7 +65,13 @@ pub const Pipeline = struct {
     pub fn initConfigured(device: *gl.Device, vertex: []const u8, vertex_entry: [:0]const u8, fragment: []const u8, fragment_entry: [:0]const u8, bindings: []const Binding, state: State, diag: *gl.Diagnostic) gl.Error!Pipeline {
         const vs_entry = findEntry(vertex_entry) orelse return error.InvalidDescriptor;
         const fs_entry = findEntry(fragment_entry) orelse return error.InvalidDescriptor;
-        if (vs_entry.stage != .vertex or fs_entry.stage != .fragment or !std.mem.eql(u8, vs_entry.program, fs_entry.program) or !std.mem.eql(u8, vs_entry.code, vertex) or !std.mem.eql(u8, fs_entry.code, fragment)) return error.InvalidDescriptor;
+        if (!std.mem.eql(u8, vs_entry.code, vertex) or !std.mem.eql(u8, fs_entry.code, fragment)) return error.InvalidDescriptor;
+        return initEntries(device, vs_entry, fs_entry, bindings, state, diag);
+    }
+    /// Same contract from the manifest entries themselves, including programs
+    /// compiled outside the renderer inventory.
+    pub fn initEntries(device: *gl.Device, vs_entry: shaders.Entry, fs_entry: shaders.Entry, bindings: []const Binding, state: State, diag: *gl.Diagnostic) gl.Error!Pipeline {
+        if (vs_entry.stage != .vertex or fs_entry.stage != .fragment or !std.mem.eql(u8, vs_entry.program, fs_entry.program)) return error.InvalidDescriptor;
         var merged: [64]Binding = undefined;
         var count: usize = 0;
         for (bindings) |binding| {
@@ -82,8 +97,8 @@ pub const Pipeline = struct {
             unit_count += 1;
         };
         var handle: ?*Handle = null;
-        const vs: ShaderCode = .{ .code = vertex.ptr, .length = vertex.len };
-        const fs: ShaderCode = .{ .code = fragment.ptr, .length = fragment.len };
+        const vs: ShaderCode = .{ .code = vs_entry.code.ptr, .length = vs_entry.code.len };
+        const fs: ShaderCode = .{ .code = fs_entry.code.ptr, .length = fs_entry.code.len };
         try gl.check(zenit_gl_pipeline_create_configured(device.handle orelse return error.InvalidDescriptor, &vs, &fs, merged[0..count].ptr, @intCast(count), texture_units[0..unit_count].ptr, @intCast(unit_count), &state, &handle, diag));
         return .{ .handle = handle };
     }

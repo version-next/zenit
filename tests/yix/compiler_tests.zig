@@ -89,7 +89,7 @@ test "Yix diagnostics: unsupported features and malformed syntax fail explicitly
         .{ "pub fn C() View { var r = ref(); return <col ref={r}></col>; }", "ref declarations must use const" },
         .{ "pub fn C() View { var n: i32 = signal(0); effect(n = n + 1); return <text>{n}</text>; }", "the effect writes `n` and also reads it" },
         .{ "pub fn C() View { var n: i32 = signal(0); var m: i32 = signal(0); effect({ m = n; n = m * 2; }); return <text>{n}</text>; }", "the effect writes" },
-        .{ "pub fn C() View { return <text>{x]}</text>; }", "unbalanced interpolation" },
+        .{ "pub fn C() View { return <text>{x]}</text>; }", "unbalanced Zig expression" },
         .{ "pub fn C() View { return <input />; }", "unknown host tag" },
         .{ "pub fn C() View { return <text", "unexpected token" },
     };
@@ -325,7 +325,7 @@ test "yss diagnostics point at the .yss source" {
         .{ "style s { corner-radus: 4; }", "did you mean `corner-radius`" },
         .{ "style s { colour: accent; }", "is not a style property" },
         .{ "style s { direction: colum; }", "`colum` is not a value of `direction` (expected row, row-reverse, column, column-reverse)" },
-        .{ "style s { overflow-hidden: yes; }", "not a value of `overflow-hidden`" },
+        .{ "style s { layout-isolation: yes; }", "not a value of `layout-isolation`" },
         .{ "mixin m(d) { direction: d; } style s { m(sideways); }", "`sideways` is not a value of `direction`" },
         .{ "recipe T slots(a-b) { base { a-b { gap: 1; } } }", "must be a Zig identifier" },
         .{ "recipe T { variant error { a { } } }", "is a Zig keyword" },
@@ -1074,4 +1074,449 @@ test "LP5 preview nested regions preserve envelopes controller keys and slot ide
     const key = try std.mem.replaceOwned(u8, a, source, "key={item}", "key={item + 1}");
     const keyed = (try compiler.compilePreview(a, "fixture.yix", key)).document;
     try std.testing.expect(!std.mem.eql(u8, before.regions[0].key_tokens, keyed.regions[0].key_tokens));
+}
+
+test "Yix events: initializer fields in call arguments are not assignments" {
+    const cases = [_][]const u8{
+        "send(vm, .{ .x = 1 })",
+        "send(vm, Point{ .x = vm.x, .nested = .{ .y = 2 } })",
+        "send(vm, .{ vm.x, .{ .y = 2 }, Point{ .x = 3 } })",
+        "send(vm, Point{ .x = if (vm.x == 1) 2 else 3 })",
+        "send(vm, .{ .text = \"x = 1\", .ok = vm.x == 1 })",
+    };
+    for (cases) |statement| {
+        for ([_][]const u8{ "box", "Button" }) |tag| {
+            const source = try std.fmt.allocPrint(std.testing.allocator, "pub fn C(vm: VM) View {{ return <{s} onClick={{{s}}} />; }}", .{ tag, statement });
+            defer std.testing.allocator.free(source);
+            const r = try compiler.compile(std.testing.allocator, source);
+            defer r.deinit(std.testing.allocator);
+            try std.testing.expect(r == .output);
+            try expectContains(r.output, "__yix_ctx.vm.peek()");
+            const z = try std.testing.allocator.dupeSentinel(u8, r.output, 0);
+            defer std.testing.allocator.free(z);
+            var ast = try std.zig.Ast.parse(std.testing.allocator, z, .{});
+            defer ast.deinit(std.testing.allocator);
+            try std.testing.expectEqual(@as(usize, 0), ast.errors.len);
+        }
+    }
+}
+
+test "Yix events: initializer arguments do not hide field writes or nested assignments" {
+    const cases = [_][]const u8{
+        "vm.x = 1",                                             "vm.x += 1",                                             "vm.x -= 1",                       "vm.x *= 2", "vm.x /= 2",
+        "send(vm, .{ .x = blk: { vm.x = 1; break :blk 2; } })", "send(vm, .{ .x = blk: { vm.x += 1; break :blk 2; } })", "send(vm, .{ .x = 1 }, vm.x = 2)",
+    };
+    for (cases) |statement| {
+        const source = try std.fmt.allocPrint(std.testing.allocator, "pub fn C(vm: VM) View {{ return <box onClick={{{s}}} />; }}", .{statement});
+        defer std.testing.allocator.free(source);
+        const r = try compiler.compile(std.testing.allocator, source);
+        defer r.deinit(std.testing.allocator);
+        try std.testing.expect(r == .diagnostic);
+        try expectContains(r.diagnostic.message, "field writes and nested event statements");
+    }
+    const r = try compiler.compile(std.testing.allocator, "pub fn C() View { var n: i32 = signal(0); return <box onClick={n += 1} />; }");
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    try expectContains(r.output, ".n.set(");
+}
+
+test "Yix switch: grouped enum values and trailing comma lower to one prong" {
+    const source = "pub fn C(x: Tag) View { return <col>{switch (x) { .a, .b, => <text>group</text>, .c => <text>single</text>, else => <text>other</text> }}</col>; }";
+    const r = try compiler.compile(std.testing.allocator, source);
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    try expectContains(r.output, ".a, .b => {");
+    try expectContains(r.output, ".c => {");
+    try expectContains(r.output, "else => {");
+    const z = try std.testing.allocator.dupeSentinel(u8, r.output, 0);
+    defer std.testing.allocator.free(z);
+    var ast = try std.zig.Ast.parse(std.testing.allocator, z, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), ast.errors.len);
+}
+
+test "Yix switch: grouped payload captures extract each selected tag" {
+    const r = try compiler.compile(std.testing.allocator, "pub fn C(x: Shape) View { return <col>{switch (x) { .a, .b => |value| <text>{value}</text>, .c => |single| <text>{single}</text>, else => <text>none</text> }}</col>; }");
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    try expectContains(r.output, ".a => {");
+    try expectContains(r.output, ".b => {");
+    try expectContains(r.output, ".c => {");
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, r.output, "ui.view.payloadOf("));
+    try expectContains(r.output, ", .a));");
+    try expectContains(r.output, ", .b));");
+    const z = try std.testing.allocator.dupeSentinel(u8, r.output, 0);
+    defer std.testing.allocator.free(z);
+    var ast = try std.zig.Ast.parse(std.testing.allocator, z, .{});
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), ast.errors.len);
+}
+
+test "Yix switch: malformed value lists and else payloads stay rejected" {
+    const cases = [_][]const u8{
+        ", .a => <text/>",     ".a,, .b => <text/>",                   ".a, else => <text/>",
+        "else, .a => <text/>", "else => |value| <text>{value}</text>", ".a, .b <text/>",
+    };
+    for (cases) |prong| {
+        const source = try std.fmt.allocPrint(std.testing.allocator, "pub fn C(x: Tag) View {{ return <col>{{switch (x) {{ {s} }}}}</col>; }}", .{prong});
+        defer std.testing.allocator.free(source);
+        const r = try compiler.compile(std.testing.allocator, source);
+        defer r.deinit(std.testing.allocator);
+        try std.testing.expect(r == .diagnostic);
+        try std.testing.expect(r.diagnostic.offset < source.len);
+    }
+}
+
+test "Yix bodies: standalone line comments disappear while URLs and inline slashes stay text" {
+    const source =
+        \\pub fn C() View {
+        \\    return <col>
+        \\        // between tags <broken> { }
+        \\        <text>https://example.com</text>
+        \\        // unmatched comment braces } { and <tag
+        \\        <text>keep // inline</text>
+        \\        {if (true) <col>
+        \\            // inside branch <broken> {
+        \\            <text>branch</text>
+        \\        </col>}
+        \\    </col>;
+        \\}
+    ;
+    const r = try compiler.compile(std.testing.allocator, source);
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    try expectContains(r.output, ".literal_text = \"https://example.com\"");
+    try expectContains(r.output, ".literal_text = \"keep // inline\"");
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "between tags") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "inside branch") == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const preview = try compiler.compilePreview(arena.allocator(), "comments.yix", source);
+    try std.testing.expect(preview == .document);
+    var url = false;
+    for (preview.document.components) |component| for (component.ops) |op| {
+        if (op.literal) |literal| {
+            if (std.mem.eql(u8, literal, "\"https://example.com\"")) url = true;
+            try std.testing.expect(std.mem.indexOf(u8, literal, "between tags") == null);
+            try std.testing.expect(std.mem.indexOf(u8, literal, "inside branch") == null);
+        }
+    };
+    try std.testing.expect(url);
+}
+
+test "Yix bodies: comment at text boundary and after indentation preserves neighboring text" {
+    const r = try compiler.compile(std.testing.allocator,
+        \\pub fn C() View { return <col>// first comment
+        \\<text>before
+        \\  // hidden
+        \\after https://example.com/path//part</text><text>{"// literal"}</text></col>; }
+    );
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "first comment") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "hidden") == null);
+    try expectContains(r.output, ".literal_text = \"before after https://example.com/path//part\"");
+    try expectContains(r.output, "// literal");
+}
+
+test "Yix bodies: line comments do not hide malformed tags on later lines" {
+    const cases = [_][]const u8{
+        "pub fn C() View { return <col>\n// comment\n<text></col>; }",
+        "pub fn C() View { return <col>// closing tag is commented </col>; }",
+        "pub fn C() View { return <text>https://example.com</box>; }",
+    };
+    for (cases) |source| {
+        const r = try compiler.compile(std.testing.allocator, source);
+        defer r.deinit(std.testing.allocator);
+        try std.testing.expect(r == .diagnostic);
+        try std.testing.expect(r.diagnostic.offset <= source.len);
+    }
+}
+
+test "Yix diagnostics: unmatched file brace returns a positioned error instead of panicking" {
+    const r = try compiler.compileSource(std.testing.allocator, "broken.yix", "}\npub fn C() View { return <box/>; }");
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .diagnostic);
+    try std.testing.expectEqual(@as(usize, 0), r.diagnostic.offset);
+    try expectContains(r.diagnostic.message, "unbalanced");
+}
+
+test "Yix diagnostics: malformed braces in files templates and Zig islands are positioned" {
+    const Case = struct { source: []const u8, offset: usize };
+    const cases = [_]Case{
+        .{ .source = "{", .offset = 0 },
+        .{ .source = "}", .offset = 0 },
+        .{ .source = "pub fn C() View { return <box/>; }\n}", .offset = "pub fn C() View { return <box/>; }\n".len },
+        .{ .source = "const Helpers = struct {\npub fn C() View { return <box/>; }", .offset = "const Helpers = struct ".len },
+        .{ .source = "pub fn C() View { return <box/>;", .offset = "pub fn C() View { return <box/>;".len },
+        .{ .source = "pub fn C() View { return <text>}</text>; }", .offset = "pub fn C() View { return <text>".len },
+        .{ .source = "pub fn C() View { return <col>{if (true) <text>}</text>}</col>; }", .offset = "pub fn C() View { return <col>{if (true) <text>".len },
+        .{ .source = "pub fn C() View { return <text>{value", .offset = "pub fn C() View { return <text>{value".len },
+        .{ .source = "pub fn C() View { return <box title={f(1} />; }", .offset = "pub fn C() View { return <box title={f(1".len },
+        .{ .source = "pub fn C() View { return <col>{switch (x) { .a => <text>x</text> }", .offset = "pub fn C() View { return <col>{switch (x) { .a => <text>x</text> }".len },
+    };
+    for (cases) |case| {
+        const memory = try compiler.compile(std.testing.allocator, case.source);
+        defer memory.deinit(std.testing.allocator);
+        try std.testing.expect(memory == .diagnostic);
+        try std.testing.expectEqual(case.offset, memory.diagnostic.offset);
+        const r = try compiler.compileMappedSource(std.testing.allocator, "broken.yix", case.source);
+        defer r.deinit(std.testing.allocator);
+        try std.testing.expect(r == .diagnostic);
+        try std.testing.expectEqual(case.offset, r.diagnostic.offset);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const preview = try compiler.compilePreview(arena.allocator(), "broken.yix", case.source);
+        try std.testing.expect(preview == .diagnostic);
+        try std.testing.expectEqual(case.offset, preview.diagnostic.offset);
+    }
+}
+
+test "Yix diagnostics: balanced declarations and literal or commented braces stay valid" {
+    const source =
+        \\// unmatched comment braces } {
+        \\const Helpers = struct { const braces = "}{"; };
+        \\pub fn C() View { return <col>
+        \\    // unmatched body braces } {
+        \\    <text>{"{"}{"}"}{Helpers.braces}</text>
+        \\    <box a11y={.{ .label = "}" }} />
+        \\</col>; }
+    ;
+    const r = try compiler.compileSource(std.testing.allocator, "balanced.yix", source);
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const preview = try compiler.compilePreview(arena.allocator(), "balanced.yix", source);
+    try std.testing.expect(preview == .document);
+}
+
+test "组件参数不能用组件元素上另有含义的名字（key / ref / 根节点属性），在参数位置报错；相近的名字照常可用" {
+    const rejected = .{
+        .{ "pub fn C(key: u32 = 0) View { return <col></col>; }", "a component parameter cannot be named `key`: on a component element `key` is the {for} row key" },
+        .{ "pub fn C(testId: []const u8) View { return <col testId={testId}></col>; }", "a component parameter cannot be named `testId`: on a component element `testId` is applied to the component's root node" },
+        .{ "pub fn C(ref: u32 = 0) View { return <col></col>; }", "`ref` is the mount handle" },
+        .{ "pub fn C(style: u32 = 0) View { return <col></col>; }", "cannot be named `style`" },
+        .{ "pub fn C(onKeyDown: ?Handler(void) = null) View { return <col></col>; }", "cannot be named `onKeyDown`" },
+    };
+    inline for (rejected) |c| {
+        const r = try compiler.compile(std.testing.allocator, c[0]);
+        defer r.deinit(std.testing.allocator);
+        try std.testing.expect(r == .diagnostic);
+        try std.testing.expect(std.mem.indexOf(u8, r.diagnostic.message, c[1]) != null);
+        // Points at the parameter name.
+        try std.testing.expect(std.mem.startsWith(u8, c[0][r.diagnostic.offset..], c[1][std.mem.indexOf(u8, c[1], "`").? + 1 ..][0..2]));
+    }
+    const accepted = .{
+        "pub fn C(rowKey: u32 = 0, rowId: []const u8 = \"\", baseStyle: u32 = 0, shown: bool = true) View { return <col testId={rowId} visible={shown}></col>; }",
+    };
+    inline for (accepted) |src| {
+        const r = try compiler.compile(std.testing.allocator, src);
+        defer r.deinit(std.testing.allocator);
+        try std.testing.expect(r != .diagnostic);
+    }
+}
+
+test "Yix style: recipe dimension values read through a row variable or a call are lifted like attributes" {
+    const src =
+        \\fn locked(n: i32) bool { return n > 0; }
+        \\pub fn C(n: i32 = 0, on: bool = false) View {
+        \\    var rows: []const Item = signal(&items);
+        \\    return <col style={S.R.of(.{ .locked = locked(n), .on = on })}>{for (rows) |x| <box style={.{ S.base, S.R.of(.{ .on = x.on, .kind = .a }) }} />}<text style={S.T.of(.{ .on = on })} box={S.B.of(.{ .on = !on })}>t</text></col>;
+        \\}
+    ;
+    const r = try compiler.compile(std.testing.allocator, src);
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    const out = r.output;
+    // Row field and parameter call become derived sources; whole names and enum literals stay.
+    try expectContains(out, "return __yix_ctx.x.get().on;");
+    try expectContains(out, "return locked(__yix_ctx.n.get());");
+    try expectContains(out, "return !__yix_ctx.on.get();");
+    try expectContains(out, ", .on = __yix_view_ctx.on })");
+    try expectContains(out, ".kind = .a })");
+    try expectContains(out, "S.T.of(.{ .on = __yix_view_ctx.on })");
+    // A name-only style generates what it always did: one marked span, no derive.
+    const plain = try compiler.compile(std.testing.allocator, "pub fn C(on: bool = false) View { return <box style={S.R.of(.{ .on = on })} />; }");
+    defer plain.deinit(std.testing.allocator);
+    try std.testing.expect(plain == .output);
+    try std.testing.expect(std.mem.indexOf(u8, plain.output, "derive") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain.output, "createMemo") == null);
+}
+
+test "Yix component attribute that is a style-part call passes as written, dimensions lifted" {
+    const r = try compiler.compile(std.testing.allocator, "pub fn C(on: bool = false) View { return <col><W.Button look={S.R.of(.{ .on = !on, .k = on })} /><W.Button label={f(on)} /></col>; }");
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    // The part call is not derived as a whole (no attrType for look); `!on` is.
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "ui.view.attrType(W.Button, \"look\")") == null);
+    try expectContains(r.output, "return !__yix_ctx.on.get();");
+    try expectContains(r.output, ", .k = __yix_view_ctx.on })");
+    // Anything else after the call is an ordinary attribute expression.
+    try expectContains(r.output, "ui.view.attrType(W.Button, \"label\")");
+}
+
+test "onKeyDownCapture / onKeyUpCapture：宿主元素上带 |e| 编译到 on_key_down_capture；组件元素与 <text> 上在原文位置报错" {
+    const a = std.testing.allocator;
+    const ok = try compiler.compile(a, "pub fn C() View { return <box onKeyDownCapture={|e| if (e.key == .escape) e.stop()} onKeyUpCapture={|e| e.consume()}><col /></box>; }");
+    defer ok.deinit(a);
+    try std.testing.expect(ok == .output);
+    try expectContains(ok.output, ".on_key_down_capture = ");
+    try expectContains(ok.output, ".on_key_up_capture = ");
+    const Case = struct { src: []const u8, at: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .src = "<W.Input onKeyDownCapture={|e| e.stop()} />", .at = "onKeyDownCapture", .want = "`onKeyDownCapture` works on host elements (box / row / col / grid / canvas); on a component element `onKeyDown` already runs on the component's root" },
+        .{ .src = "<text onKeyUpCapture={|e| e.stop()}>t</text>", .at = "onKeyUpCapture", .want = "<text> has no attribute `onKeyUpCapture`" },
+        .{ .src = "<box onKeyDownCapures={|e| e.stop()} />", .at = "onKeyDownCapures", .want = "did you mean `onKeyDownCapture`?" },
+    };
+    for (cases) |cs| {
+        const src = try std.fmt.allocPrint(a, "pub fn C() View {{ return {s}; }}", .{cs.src});
+        defer a.free(src);
+        const r = try compiler.compile(a, src);
+        defer r.deinit(a);
+        try std.testing.expect(r == .diagnostic);
+        expectContains(r.diagnostic.message, cs.want) catch |err| {
+            std.debug.print("case: {s} -> {s}\n", .{ cs.src, r.diagnostic.message });
+            return err;
+        };
+        try std.testing.expectEqual(std.mem.indexOf(u8, src, cs.at).?, r.diagnostic.offset);
+    }
+}
+
+test "声明式焦点属性：宿主元素 focusId / autoFocus / focusRequest / focusRestore，组件元素上 focusId / autoFocus 作用于根；同名组件参数被拒" {
+    const a = std.testing.allocator;
+    const ok = try compiler.compile(a, "pub fn C(vm: *Vm) View { return <col focusRequest={vm.focus}><box focusRestore><box focusId=\"name\" autoFocus focusable /></box><W.Input focusId={vm.search_id} autoFocus /></col>; }");
+    defer ok.deinit(a);
+    try std.testing.expect(ok == .output);
+    try expectContains(ok.output, ".focus_request = ");
+    try expectContains(ok.output, ".focus_restore = true");
+    try expectContains(ok.output, ".focus_id = \"name\"");
+    try expectContains(ok.output, ".auto_focus = true");
+    // The component element's focusId / autoFocus go to ui.view.templateAttrs (the component root), not its parameters.
+    const attrs_at = std.mem.indexOf(u8, ok.output, "ui.view.templateAttrs(") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfPos(u8, ok.output, attrs_at, ".focus_id = ") != null);
+    const rejected = .{
+        .{ "pub fn C(focusId: []const u8) View { return <col></col>; }", "cannot be named `focusId`" },
+        .{ "pub fn C(autoFocus: bool = false) View { return <col></col>; }", "cannot be named `autoFocus`" },
+    };
+    inline for (rejected) |c| {
+        const r = try compiler.compile(a, c[0]);
+        defer r.deinit(a);
+        try std.testing.expect(r == .diagnostic);
+        try expectContains(r.diagnostic.message, c[1]);
+    }
+    const bad = try compiler.compile(a, "pub fn C() View { return <text focusId=\"x\">t</text>; }");
+    defer bad.deinit(a);
+    try std.testing.expect(bad == .diagnostic);
+    try expectContains(bad.diagnostic.message, "<text> has no attribute `focusId`");
+}
+
+test "Yix controlled values owned by a view-model: read-only value + change handler (Input value)" {
+    const source =
+        \\pub fn Search(vm: *m.Vm) View {
+        \\    return <W.Input value={m.query(vm)} onChange={|q| m.searchFor(vm, q)} />;
+        \\}
+    ;
+    const r = try compiler.compile(std.testing.allocator, source);
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    // The value is a derived source typed by the receiver's Model value type (props.coerce pairs it
+    // with the handler into ui.split); the handler is an event prop, not a value.
+    try expectContains(r.output, "ui.view.attrType(W.Input, \"value\")");
+    try expectContains(r.output, ".on_change = ui.view.eventProp(W.Input, \"on_change\"");
+}
+
+test "Yix ScrollArea offset: scrollY lowers to the scroll_y Model, onScrollYChange to its change handler" {
+    const source =
+        \\pub fn Page(vm: *m.Vm) View {
+        \\    return <W.ScrollArea scrollY={m.offset(vm)} onScrollYChange={|y| m.remember(vm, y)}><text>body</text></W.ScrollArea>;
+        \\}
+    ;
+    const r = try compiler.compile(std.testing.allocator, source);
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    try expectContains(r.output, "ui.view.attrType(W.ScrollArea, \"scroll_y\")");
+    try expectContains(r.output, ".on_scroll_y_change = ui.view.eventProp(W.ScrollArea, \"on_scroll_y_change\"");
+}
+
+test "Yix parts / state / a11y: field values that read a source or call a function are lifted like attributes" {
+    const src =
+        \\fn flag(vm: *Vm) bool { return vm.on; }
+        \\fn idOf(vm: *Vm) []const u8 { return vm.id; }
+        \\pub fn C(vm: *Vm, off: bool = false) View {
+        \\    return <col><W.Input parts={.{ .input_container = .{ .style = S.R.of(.{ .on = flag(vm) }), .test_id = idOf(vm) } }} /><W.ScrollArea parts={.{ .content = S.R.of(.{ .on = !off }), .bar_v = idOf(vm) }} /><box state={.{ .selected = !off }} a11y={.{ .role = .button, .label = idOf(vm) }} /></col>;
+        \\}
+    ;
+    const r = try compiler.compile(std.testing.allocator, src);
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    const out = r.output;
+    try expectContains(out, "return flag(__yix_ctx.vm.get());");
+    try expectContains(out, "return idOf(__yix_ctx.vm.get());");
+    try expectContains(out, "return !__yix_ctx.off.get();");
+    // Nothing is left reading the source where its value is expected.
+    try std.testing.expect(std.mem.indexOf(u8, out, "flag(__yix_view_ctx.vm)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "idOf(__yix_view_ctx.vm)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "!__yix_view_ctx.off }") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "!__yix_view_ctx.off,") == null);
+    // Names, literals and plain styles generate what they always did: no derive.
+    const plain = try compiler.compile(std.testing.allocator, "pub fn C(id: []const u8 = \"\", on: bool = false) View { return <col><W.ScrollArea parts={.{ .content = .{ .style = S.R.of(.{ .on = on }), .test_id = id }, .bar_v = \"v\", .bar_h = id }} /><box state={.{ .selected = on, .hover = true }} a11y={.{ .role = .button, .label = \"x\" }} /></col>; }");
+    defer plain.deinit(std.testing.allocator);
+    try std.testing.expect(plain == .output);
+    try std.testing.expect(std.mem.indexOf(u8, plain.output, "derive") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain.output, "createMemo") == null);
+}
+
+test "Yix a11y: a whole value that is an expression is lifted; names and literals stay as written" {
+    const src =
+        \\fn a11yOf(row: Row, on: bool) ?ui.A11yProps { return .{ .label = row.name, .checked = on }; }
+        \\pub fn C(row: Row, on: bool = false, sem: ?ui.A11yProps = null) View {
+        \\    return <col><W.Switch checked={on} a11y={a11yOf(row, on)} /><box a11y={sem} /><box a11y={null} /></col>;
+        \\}
+    ;
+    const r = try compiler.compile(std.testing.allocator, src);
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    const out = r.output;
+    try expectContains(out, "return a11yOf(__yix_ctx.row.get(), __yix_ctx.on.get());");
+    try std.testing.expect(std.mem.indexOf(u8, out, "a11yOf(__yix_view_ctx.row, __yix_view_ctx.on)") == null);
+    try expectContains(out, ".a11y = __yix_view_ctx.sem,");
+    try expectContains(out, ".a11y = null,");
+}
+
+test "Yix builder props: a forwarded parameter reaches a builder widget's plain prop as its source (props.coerce reads it once)" {
+    const r = try compiler.compile(std.testing.allocator, "pub fn C(unit: []const u8 = \"\") View { return <W.Input appendText={unit} />; }");
+    defer r.deinit(std.testing.allocator);
+    try std.testing.expect(r == .output);
+    try expectContains(r.output, ".append_text = ");
+    try expectContains(r.output, "__yix_view_ctx.unit");
+}
+
+test "收向锚点属性：宿主元素 motionAnchor / anchorCollapsed / anchorTo / anchorRect / anchorMotion，组件元素上作用于根；同名组件参数被拒" {
+    const a = std.testing.allocator;
+    const ok = try compiler.compile(a, "pub fn C(vm: *Vm) View { return <col><box motionAnchor={vm.tab_id} /><box anchorCollapsed={away(vm)} anchorTo=\"tab-1\" anchorMotion={motion} /><box anchorCollapsed anchorRect={rectOf(vm)} /><W.Card anchorCollapsed={away(vm)} anchorTo={vm.tab_id} /></col>; }");
+    defer ok.deinit(a);
+    try std.testing.expect(ok == .output);
+    try expectContains(ok.output, ".motion_anchor = ");
+    try expectContains(ok.output, ".anchor_collapsed = ");
+    try expectContains(ok.output, ".anchor_to = \"tab-1\"");
+    try expectContains(ok.output, ".anchor_rect = ");
+    try expectContains(ok.output, ".anchor_motion = ");
+    // The component element's anchor attributes go to ui.view.templateAttrs (the component root).
+    const attrs_at = std.mem.indexOf(u8, ok.output, "ui.view.templateAttrs(") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfPos(u8, ok.output, attrs_at, ".anchor_collapsed = ") != null);
+    const rejected = .{
+        .{ "pub fn C(anchorCollapsed: bool = false) View { return <col></col>; }", "cannot be named `anchorCollapsed`" },
+        .{ "pub fn C(motionAnchor: []const u8) View { return <col></col>; }", "cannot be named `motionAnchor`" },
+    };
+    inline for (rejected) |c| {
+        const r = try compiler.compile(a, c[0]);
+        defer r.deinit(a);
+        try std.testing.expect(r == .diagnostic);
+        try expectContains(r.diagnostic.message, c[1]);
+    }
+    const bad = try compiler.compile(a, "pub fn C() View { return <text anchorCollapsed>t</text>; }");
+    defer bad.deinit(a);
+    try std.testing.expect(bad == .diagnostic);
+    try expectContains(bad.diagnostic.message, "<text> has no attribute `anchorCollapsed`");
 }

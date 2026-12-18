@@ -8,13 +8,13 @@
 /// - Spacing: none, sm, md, lg
 /// - Label support
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const theme = core.theme;
-const reactive = @import("../../reactive.zig");
+const reactive = @import("core").internal.reactive;
 const Scope = reactive.Scope;
 
 /// Divider orientation.
@@ -185,7 +185,7 @@ test "Divider: dashed 是裁剪容器里的定长段，颜色缺省跟随主题"
         ctx.root = null;
         ctx.freeNode(d);
     }
-    try std.testing.expect(d.style.overflow_hidden);
+    try std.testing.expect(d.style.clipsOverflow());
     try std.testing.expectEqual(@as(usize, 128), d.children.items.len);
     const seg = d.children.items[0];
     try std.testing.expectEqual(@as(f32, 6), seg.style.width.px);

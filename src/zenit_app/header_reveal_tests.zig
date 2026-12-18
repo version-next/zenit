@@ -122,7 +122,7 @@ test "pinned header sync preserves app margins across strip changes and unmount"
     try expectStable(&f, t, 0);
     var margin = t.slot.style.margin;
     margin.bottom = 5;
-    t.slot.setStyle(null, .margin, margin);
+    t.slot.setStyleInline(cx.allocator, .{ .margin = margin });
     cx.layout();
     try expectStable(&f, t, 30);
     try expectStable(&f, t, 0);

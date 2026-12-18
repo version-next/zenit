@@ -48,7 +48,7 @@ fn branch(app: *App, state: *State, depth: usize, y: f32, id: []const u8, label:
         parent = child;
     }
     const leaf = try ui.text(app.cx, label, .{ .font_size = 18, .color = ui.Color.BLACK });
-    leaf.meta.ownership.meta.test_id = id;
+    leaf.setTestId(id);
     if (state == &deep) deep_leaf = leaf;
     leaf.behavior.events.on_click = ui.Cx.simpleHandler(clicked, state);
     try parent.appendChild(app.allocator, leaf);

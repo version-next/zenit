@@ -356,6 +356,12 @@ pub const UnsupportedWindow = struct {
         _ = self;
     }
 
+    /// Native traffic-light button height (logical px); null where there are none.
+    pub fn trafficLightsButtonHeight(self: *UnsupportedWindow) ?f32 {
+        _ = self;
+        return null;
+    }
+
     pub fn setTrafficLightsInset(self: *UnsupportedWindow, inset_x: f32, inset_y: f32) void {
         _ = self;
         _ = inset_x;
@@ -363,20 +369,11 @@ pub const UnsupportedWindow = struct {
     }
 
     pub fn postEmptyEvent() void {}
+    pub fn wakeOnSignal(_: c_int) void {}
 
     pub fn setTitle(self: *UnsupportedWindow, title: [:0]const u8) void {
         _ = self;
         _ = title;
-    }
-
-    pub fn setTitlebarDragHeight(self: *UnsupportedWindow, height: f32) void {
-        _ = self;
-        _ = height;
-    }
-
-    pub fn setTitlebarDragRightInset(self: *UnsupportedWindow, inset: f32) void {
-        _ = self;
-        _ = inset;
     }
 
     pub fn getPendingOpenFile(self: *UnsupportedWindow, buf: []u8) error{BufferTooSmall}!?[]const u8 {

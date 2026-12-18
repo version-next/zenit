@@ -325,6 +325,12 @@ fn convert(comptime T: type, comptime cat: css.Category, value: ir.Value, t: *co
         out.len = @intCast(value.call.args.len);
         return out;
     }
+    if (comptime T == core.Gradient) {
+        // `gradient: from to [direction]` (the `{zig}` form arrives frozen above).
+        if (value != .list or (value.list.len != 2 and value.list.len != 3)) return error.UnsupportedValue;
+        const v = value.list;
+        return .{ .from = try color(v[0], t), .to = try color(v[1], t), .direction = if (v.len == 3) try convert(core.GradientDirection, .none, v[2], t) else .vertical };
+    }
     if (comptime T == sv.TypographyPatch) {
         if (value == .name) return token(T, .typography, value.name, t);
         return error.UnsupportedValue;

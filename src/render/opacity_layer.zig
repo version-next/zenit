@@ -6,14 +6,12 @@ const std = @import("std");
 const gpu = @import("gpu");
 const offscreen_texture = @import("offscreen_texture.zig");
 const blend_composite = @import("blend_composite.zig");
+const image_renderer = @import("image_renderer.zig");
 const debug_env = @import("debug_env.zig");
 const TextureLease = offscreen_texture.TextureLease;
+const genie_warp = @import("zenit_genie_warp");
 
-/// Upscale magnification factor of the composite transform (>= 1, max 4). The offscreen texture
-/// is allocated at parent raster scale x this factor and drawn at that scale inside the layer,
-/// so upscaled composites re-rasterize at target size instead of stretching a 1x bitmap
-/// (measured: text and strokes at scale 2 looked blurry). Downscaling does not lower resolution
-/// (factor stays 1).
+/// Upscale magnification factor of the composite transform (>= 1, max 4).
 pub fn layerMagnification(use_draw_transform: bool, draw_transform: [6]f32, w: f32, h: f32, draw_w: f32, draw_h: f32) f32 {
     const m: f32 = if (use_draw_transform)
         @max(@sqrt(draw_transform[0] * draw_transform[0] + draw_transform[1] * draw_transform[1]), @sqrt(draw_transform[2] * draw_transform[2] + draw_transform[3] * draw_transform[3]))
@@ -24,6 +22,56 @@ pub fn layerMagnification(use_draw_transform: bool, draw_transform: [6]f32, w: f
     };
     if (!std.math.isFinite(m)) return 1;
     return std.math.clamp(m, 1, 4);
+}
+
+/// The magnification a layer rasterizes at: its composite magnification at rest when the UI knows
+/// it (CompositedLayer.surface_rest_scale: the composite's scale with a scale animation at its
+/// settle value), else the current one. Rasterizing at the current magnification gave a scale animation above 1 a new
+/// texture pixel grid every frame, so glyphs snapped to that grid re-rounded one by one each
+/// frame; at the rest value the texture is the same picture for the whole animation and the
+/// composite only resamples it (the settled frame is that texture texel for pixel).
+/// The surface composites at its rest pose this frame (or knows none): its matrix translation is
+/// the rest origin and its scale the rest scale.
+pub fn atRestPose(it: anytype) bool {
+    if (comptime !@hasField(@TypeOf(it), "surface_rest_origin")) return true;
+    const rest = it.surface_rest_origin orelse return true;
+    if (@abs(it.draw_transform[4] - rest[0]) > 1e-3 or @abs(it.draw_transform[5] - rest[1]) > 1e-3) return false;
+    const scale = restScaleOf(it) orelse return true;
+    return @abs(it.draw_transform[0] - scale[0]) <= 1e-4 and @abs(it.draw_transform[3] - scale[1]) <= 1e-4;
+}
+
+/// An item's surface_rest_scale (null for item types that do not carry one).
+pub fn restScaleOf(it: anytype) ?[2]f32 {
+    return if (comptime @hasField(@TypeOf(it), "surface_rest_scale")) it.surface_rest_scale else null;
+}
+
+pub fn rasterMagnification(rest: ?[2]f32, use_draw_transform: bool, draw_transform: [6]f32, w: f32, h: f32, draw_w: f32, draw_h: f32) f32 {
+    if (use_draw_transform) if (rest) |r| {
+        const m = @max(r[0], r[1]);
+        if (std.math.isFinite(m)) return std.math.clamp(m, 1, 4);
+    };
+    return layerMagnification(use_draw_transform, draw_transform, w, h, draw_w, draw_h);
+}
+
+pub const LayerRaster = struct {
+    scale: f32,
+    size: offscreen_texture.OffscreenTextureSize,
+};
+
+pub fn computeLayerRaster(base_scale: f32, w: f32, h: f32, magnification: f32, max_dimension: u32) ?LayerRaster {
+    if (!std.math.isFinite(base_scale) or base_scale <= 0) return null;
+    if (magnification > 1.001) {
+        // Rotation can change the computed length of a uniformly scaled matrix's axes by
+        // a few ULPs. Use a shared 1/64 raster scale grid for the cache key and viewport.
+        const upper = base_scale * 4;
+        const scaled = std.math.clamp(@round(base_scale * magnification * 64) / 64, base_scale, upper);
+        if (offscreen_texture.computeOffscreenTextureSize(w, h, scaled, max_dimension)) |size| {
+            return .{ .scale = scaled, .size = size };
+        }
+        // If magnification exceeds the texture limit, fall back to the parent scale.
+    }
+    const size = offscreen_texture.computeOffscreenTextureSize(w, h, base_scale, max_dimension) orelse return null;
+    return .{ .scale = base_scale, .size = size };
 }
 
 /// Composite UVs of a layer texture: the content's own extent (w x raster scale), not the
@@ -81,6 +129,33 @@ pub fn compositeQuad(layer: anytype, raster_scale: f32, localized: [6]f32) Compo
     };
 }
 
+/// Map the layer's raster-local `edge_fade` into composite-quad coordinates (logical px for
+/// ImageRenderer when `scale == 1`, physical px for BlendComposite when `scale == encoder.scale`).
+pub fn resolvedEdgeFade(layer: anytype, cq: CompositeQuad, scale: f32, is_genie: bool) image_renderer.EdgeFadeParams {
+    if (comptime !@hasField(@TypeOf(layer), "edge_fade")) return .{};
+    var out = layer.edge_fade;
+    if (!out.isActive()) return .{};
+    if (layer.quad[2] > 0 and layer.quad[3] > 0) {
+        out.rect[0] -= layer.quad[0];
+        out.rect[1] -= layer.quad[1];
+    }
+    const sx: f32 = if (!layer.use_draw_transform and layer.w > 0 and layer.draw_w > 0) layer.draw_w / layer.w else 1.0;
+    const sy: f32 = if (!layer.use_draw_transform and layer.h > 0 and layer.draw_h > 0) layer.draw_h / layer.h else 1.0;
+    const fx = sx * scale;
+    const fy = sy * scale;
+    out.rect = .{ out.rect[0] * fx, out.rect[1] * fy, out.rect[2] * fx, out.rect[3] * fy };
+    out.width = .{ out.width[0] * fy, out.width[1] * fx, out.width[2] * fy, out.width[3] * fx };
+    out.clear = .{ out.clear[0] * fy, out.clear[1] * fx, out.clear[2] * fy, out.clear[3] * fx };
+    if (is_genie) {
+        const du = cq.uv[2] - cq.uv[0];
+        const dv = cq.uv[3] - cq.uv[1];
+        if (du > 1e-6 and dv > 1e-6) {
+            out.uv_map = .{ cq.uv[0], cq.uv[1], (cq.w * fx) / du, (cq.h * fy) / dv };
+        }
+    }
+    return out;
+}
+
 /// Zero is a safety sentinel from the retained planner: backdrop-dependent
 /// and untracked layers cannot be cached. Never turn that sentinel into a key.
 pub fn rasterContentHash(content_hash: u64, geometry: anytype, scale: f32) u64 {
@@ -129,7 +204,10 @@ pub fn alignTranslationSurface(it: anytype, scale: f32, offset: [2]f32) @TypeOf(
         (if (it.use_draw_transform) it.surface_rest_origin else null)
     else
         null;
-    if (rest) |r| return alignToRestOrigin(it, scale, offset, lin, r);
+    if (rest) |r| {
+        const rest_lin: [2]f32 = if (comptime @hasField(@TypeOf(it), "surface_rest_scale")) (it.surface_rest_scale orelse .{ 1, 1 }) else .{ 1, 1 };
+        return alignToRestOrigin(it, scale, offset, lin, rest_lin, r);
+    }
     const origin: [2]f32 = if (it.use_draw_transform)
         .{ it.draw_transform[4], it.draw_transform[5] }
     else
@@ -168,18 +246,23 @@ pub fn alignTranslationSurface(it: anytype, scale: f32, offset: [2]f32) @TypeOf(
 /// the owner scales or slides the texture-local frame (and every texel) stays the same. Bounds
 /// are surface-local units, which equal target units at rest; the composite translation moves by
 /// the current linear part times the bounds shift so the content keeps its place.
-fn alignToRestOrigin(it: anytype, scale: f32, offset: [2]f32, lin: [2]f32, rest: [2]f32) @TypeOf(it) {
+/// `lin` is the current composite scale (per axis), `rest_lin` the one at rest
+/// (surface_rest_scale): the bounds move so the texture origin lands on a device pixel at rest,
+/// and a magnified layer, rasterized at the rest magnification, then composes texel for pixel.
+fn alignToRestOrigin(it: anytype, scale: f32, offset: [2]f32, lin: [2]f32, rest_lin: [2]f32, rest: [2]f32) @TypeOf(it) {
     var out = it;
     var delta: [2]f32 = undefined;
     var extent: [2]f32 = undefined;
     const size = [2]f32{ it.geom.w, it.geom.h };
     for (0..2) |axis| {
+        if (!std.math.isFinite(rest_lin[axis]) or !(rest_lin[axis] > 0)) return it;
         const target = rest[axis] + offset[axis];
         const lo = @floor(target * scale);
-        const hi = @ceil((target + size[axis]) * scale);
+        const hi = @ceil((target + size[axis] * rest_lin[axis]) * scale);
         if (!std.math.isFinite(lo) or !std.math.isFinite(hi)) return it;
-        delta[axis] = lo / scale - target;
-        extent[axis] = (hi - lo) / scale;
+        // target-frame shift and extent at rest, in layer-local units
+        delta[axis] = (lo / scale - target) / rest_lin[axis];
+        extent[axis] = (hi - lo) / scale / rest_lin[axis];
     }
     out.geom.x = it.geom.x + delta[0];
     out.geom.y = it.geom.y + delta[1];
@@ -195,12 +278,69 @@ fn alignToRestOrigin(it: anytype, scale: f32, offset: [2]f32, lin: [2]f32, rest:
     return out;
 }
 
+/// Keep an aligned retained layer on the rect its texture was last claimed for
+/// (OffscreenTexturePool.retainedGeometry) when this frame's rect differs from it by no more than
+/// `tolerance` (layer-local units) on every edge: arithmetic noise, not a move. A rest-anchored
+/// surface's rect comes from its rest origin, which the UI derives as current position minus the
+/// animated offset; that round trip lands an ULP either side frame to frame (measured: rest x
+/// 339.59998 / 339.6 on a slide), and the raster key hashes the rect bits, so the texture was
+/// re-rasterized (plus two in-flight-guard frames drawn uncached) though nothing moved.
+/// The composite translation moves with the rect (t' = t + A * d), so every layer-local point
+/// lands exactly where the unheld layer puts it; only the texture's grid phase differs, by at
+/// most `tolerance`. Axis-aligned surface matrices only (the alignment cases); others unchanged.
+pub fn holdRetainedGeometry(it: anytype, previous: [4]f32, tolerance: f32) @TypeOf(it) {
+    if (!it.use_draw_transform or it.rotate != 0 or it.draw_transform[1] != 0 or it.draw_transform[2] != 0) return it;
+    const current = [4]f32{ it.geom.x, it.geom.y, it.geom.w, it.geom.h };
+    if (std.mem.eql(f32, &current, &previous)) return it;
+    // NaN-safe: a NaN on either side fails the comparison.
+    for (current, previous) |c, p| if (!(@abs(p - c) <= tolerance)) return it;
+    const a = it.draw_transform[0];
+    const d = it.draw_transform[3];
+    const dx = previous[0] - current[0];
+    const dy = previous[1] - current[1];
+    var out = it;
+    out.geom.x = previous[0];
+    out.geom.y = previous[1];
+    out.geom.w = previous[2];
+    out.geom.h = previous[3];
+    out.draw_transform[4] += a * dx;
+    out.draw_transform[5] += d * dy;
+    if (!std.math.isNan(it.draw_x)) out.draw_x = it.draw_x + a * dx;
+    if (!std.math.isNan(it.draw_y)) out.draw_y = it.draw_y + d * dy;
+    if (!std.math.isNan(it.draw_w)) out.draw_w = it.draw_w + a * (previous[2] - current[2]);
+    if (!std.math.isNan(it.draw_h)) out.draw_h = it.draw_h + d * (previous[3] - current[3]);
+    return out;
+}
+
 /// The mask rect a rounded layer composites from its aligned texture: the source rect in
 /// aligned-layer-local units, or the whole layer (w = 0) when alignment moved nothing.
 pub fn maskQuad(src: anytype, aligned: anytype) [4]f32 {
     if (aligned.geom.x == src.geom.x and aligned.geom.y == src.geom.y and aligned.geom.w == src.geom.w and aligned.geom.h == src.geom.h)
         return .{ 0, 0, 0, 0 };
     return .{ src.geom.x - aligned.geom.x, src.geom.y - aligned.geom.y, src.geom.w, src.geom.h };
+}
+
+/// Where a layer that fell back to direct drawing (offscreen allocation failed) must move its
+/// source-placed content. Only a pure translation is expressible by the encoder's offset;
+/// scale, rotation or shear are never approximated by a misleading translation.
+pub fn fallbackTranslation(it: anytype) [2]f32 {
+    if (it.rotate != 0) return .{ 0, 0 };
+    var delta: [2]f32 = undefined;
+    if (it.use_draw_transform) {
+        const t = it.draw_transform;
+        if (t[0] != 1 or t[1] != 0 or t[2] != 0 or t[3] != 1) return .{ 0, 0 };
+        delta = .{ t[4] - it.geom.x, t[5] - it.geom.y };
+    } else {
+        const w = if (std.math.isNan(it.draw_w)) it.geom.w else it.draw_w;
+        const h = if (std.math.isNan(it.draw_h)) it.geom.h else it.draw_h;
+        if (w != it.geom.w or h != it.geom.h) return .{ 0, 0 };
+        delta = .{
+            if (std.math.isNan(it.draw_x)) 0 else it.draw_x - it.geom.x,
+            if (std.math.isNan(it.draw_y)) 0 else it.draw_y - it.geom.y,
+        };
+    }
+    if (!std.math.isFinite(delta[0]) or !std.math.isFinite(delta[1])) return .{ 0, 0 };
+    return delta;
 }
 
 pub fn beginOpacityLayer(
@@ -218,6 +358,8 @@ pub fn beginOpacityLayer(
     use_draw_transform: bool,
     draw_transform: [6]f32,
     blend_mode: anytype,
+    /// The composite's per-axis scale at rest (rasterMagnification); null = the current one.
+    rest_scale: ?[2]f32,
 ) !bool {
     if (encoder.render_pass == null) return false;
     if (encoder.offscreen_depth >= 8) return false;
@@ -228,14 +370,10 @@ pub fn beginOpacityLayer(
 
     // 2. Calculate offscreen physical pixel size at effective raster scale.
     const max_texture_dimension = encoder.sdf_renderer.device.limits.max_texture_dimension_2d;
-    var s = encoder.scale * layerMagnification(use_draw_transform, draw_transform, w, h, draw_w, draw_h);
-    const texture_size = offscreen_texture.computeOffscreenTextureSize(w, h, s, max_texture_dimension) orelse blk: {
-        // Upscale exceeds texture limit: revert to parent scale (clarity trades for drawable).
-        s = encoder.scale;
-        break :blk offscreen_texture.computeOffscreenTextureSize(w, h, s, max_texture_dimension) orelse return false;
-    };
-    const tex_w = texture_size.width;
-    const tex_h = texture_size.height;
+    const magnification = rasterMagnification(rest_scale, use_draw_transform, draw_transform, w, h, draw_w, draw_h);
+    const raster = computeLayerRaster(encoder.scale, w, h, magnification, max_texture_dimension) orelse return false;
+    const tex_w = raster.size.width;
+    const tex_h = raster.size.height;
     // Allocate from 64px bucket (geometry animation ±1px jitter hits pool reuse);
     // content occupies [0, tex_w/h), composite clips UV by used/alloc.
     const alloc_w = offscreen_texture.bucketDimension(tex_w, max_texture_dimension);
@@ -266,7 +404,7 @@ pub fn beginOpacityLayer(
         alloc_w,
         alloc_h,
         null,
-        s,
+        raster.scale,
     ) catch |e| {
         // Layer begin fails: return texture to pool (leaks one per fail otherwise).
         _ = encoder.offscreen_pool.release(texture, encoder.frame_index);
@@ -339,7 +477,7 @@ fn beginOpacityLayerInto(
     alloc_w: u32,
     alloc_h: u32,
     partial: ?PartialRepaint,
-    /// This layer's raster scale (normal=parent x magnification; retained=parent).
+    /// This layer's effective raster scale.
     raster_scale: f32,
 ) !bool {
     const s = raster_scale;
@@ -861,6 +999,7 @@ pub fn endOpacityLayer(encoder: anytype) !void {
             // the padded mask lets it through: mask the true clip rect instead.
             if (warp_active and maxRadius(layer.corner_radii) >= 0.5) 2 * encoder.scale else 0,
             .{ (@as(f32, @floatFromInt(layer.used_tex_w)) - 0.5) / @as(f32, @floatFromInt(layer.alloc_tex_w)), (@as(f32, @floatFromInt(layer.used_tex_h)) - 0.5) / @as(f32, @floatFromInt(layer.alloc_tex_h)) },
+            resolvedEdgeFade(layer, cq, encoder.scale, false),
         );
         // Copy this frame GPU-sampled, normal return with REUSE_LAG protection.
         if (blend_dst_copy) |copy| _ = encoder.offscreen_pool.release(copy, encoder.frame_index);
@@ -871,13 +1010,22 @@ pub fn endOpacityLayer(encoder: anytype) !void {
     // 7. Composite offscreen texture with opacity blending to restore target via image
     // pipeline.
     if (encoder.image_renderer) |ir| {
-        if (layer.use_draw_transform) {
+        // The layer already left the offscreen stack, so encoder.deinit cannot return its
+        // frame-borrowed slot: return it even when queueing the quad or the flush fails.
+        defer ir.unregisterTextureBinding(layer.texture_id);
+        const use_genie = genieMeshAvailable(ir) and layerGenie(layer).isActive();
+        const ef = resolvedEdgeFade(layer, cq, 1.0, use_genie);
+        if (ef.isActive() and @hasDecl(@TypeOf(ir.*), "setEdgeFade")) ir.setEdgeFade(ef);
+        defer if (ef.isActive() and @hasDecl(@TypeOf(ir.*), "clearEdgeFade")) ir.clearEdgeFade();
+        if (use_genie) {
+            const off = encoder.offscreenOffset();
+            try compositeGenieMesh(encoder, ir, layer.texture_id, layerGenie(layer), .{ layer.x - off[0], layer.y - off[1], layer.w, layer.h }, cq.uv, layer.opacity);
+        } else if (layer.use_draw_transform) {
             try ir.addImageUVWithTransform(layer.texture_id, cq.w, cq.h, cq.uv, .{ 1, 1, 1, 1 }, layer.corner_radii, layer.opacity, cq.transform, true);
         } else {
             try ir.addImageUVPremultiplied(layer.texture_id, cq.draw[0], cq.draw[1], cq.draw[2], cq.draw[3], cq.uv, .{ 1, 1, 1, 1 }, layer.corner_radii, layer.opacity, layer.rotate);
         }
         try ir.flush(encoder.render_pass.?);
-        ir.unregisterTextureBinding(layer.texture_id);
     }
     if (encoder.icon_renderer) |ir| try ir.flush(encoder.render_pass.?);
 
@@ -896,12 +1044,13 @@ pub fn endOpacityLayer(encoder: anytype) !void {
                 encoder.offscreen_pool.storeRetainedDamageItems(
                     layer.retained_id,
                     encoder.damage_scratch[range.start .. range.start + range.len],
+                    layer.retained_raster_key,
                 );
             } else {
-                encoder.offscreen_pool.storeRetainedDamageItems(layer.retained_id, null);
+                encoder.offscreen_pool.storeRetainedDamageItems(layer.retained_id, null, 0);
             }
         } else {
-            encoder.offscreen_pool.storeRetainedDamageItems(layer.retained_id, null);
+            encoder.offscreen_pool.storeRetainedDamageItems(layer.retained_id, null, 0);
         }
     } else {
         _ = encoder.offscreen_pool.release(layer.texture, encoder.frame_index);
@@ -964,6 +1113,8 @@ pub fn tryBeginRetainedOpacityLayer(
     surface_stable_id: u32,
     surface_content_version: u64,
     content_seq: usize,
+    raster: LayerRaster,
+    raster_key: u64,
 ) !RetainedBegin {
     if (surface_stable_id == INVALID_SURFACE_ID) return .declined;
     // Diagnostic escape: ZENIT_NO_RETAINED=1 forces all per-frame redraw.
@@ -975,19 +1126,20 @@ pub fn tryBeginRetainedOpacityLayer(
     // Only **top-level** retained. Nested in other offscreen layers: content
     // rasterization depends on outer viewport/clip/coords; cross-frame reuse of texture
     // from different outer contexts unsafe. Below top level, downgrade to per-frame.
-    if (encoder.offscreen_depth != 0) return .declined;
-    // Upscale layers rasterize at post-magnification scale (see layerMagnification);
-    // retained texture fixed post-parent scale; scale animation changes scale each frame,
-    // always per-frame path.
-    if (layerMagnification(use_draw_transform, draw_transform, w, h, draw_w, draw_h) > 1.001) return .declined;
+    //
+    // Exception: an anchor-transition picture (reserved surface id) is self-contained: its
+    // commands are surface-local, its clips are its own, and the content offset inside a layer is
+    // -geom regardless of the outer layers; the raster scale is in the content hash. It is reused
+    // at any depth, so a flight inside a window-wide surface still rasterizes its picture once.
+    if (encoder.offscreen_depth != 0 and !isTransitionSurface(surface_stable_id)) return .declined;
     if (encoder.gpu_command_encoder == null) return .declined;
     if (encoder.retained_pending_depth >= encoder.retained_pending.len) return .declined;
+    if (encoder.offscreen_depth >= encoder.offscreen_stack.len) return .declined;
 
-    const s = encoder.scale;
+    const s = raster.scale;
     const max_texture_dimension = encoder.sdf_renderer.device.limits.max_texture_dimension_2d;
-    const texture_size = offscreen_texture.computeOffscreenTextureSize(w, h, s, max_texture_dimension) orelse return .declined;
-    const tex_w = texture_size.width;
-    const tex_h = texture_size.height;
+    const tex_w = raster.size.width;
+    const tex_h = raster.size.height;
     const alloc_w = offscreen_texture.bucketDimension(tex_w, max_texture_dimension);
     const alloc_h = offscreen_texture.bucketDimension(tex_h, max_texture_dimension);
 
@@ -1000,16 +1152,17 @@ pub fn tryBeginRetainedOpacityLayer(
         alloc_h,
         encoder.frame_index,
     ) orelse return .declined;
+    encoder.offscreen_pool.noteRetainedGeometry(surface_stable_id, .{ x, y, w, h });
 
     if (!got.content_matches) {
         // Claimed but needs redraw. Use normal begin path but **into this dedicated
         // texture**; end marks markRetainedPrimed, next same version hits.
         encoder.retained_misses += 1;
 
-        // Damage-rect: old pixels valid (primed + same size) & layer 'flat'
+        // Damage-rect: old pixels valid (primed + same raster grid) & layer 'flat'
         // (complete capture, no nested pass/path/clip) -> diff to dirty region.
         const damage: ?PartialRepaint = if (got.was_primed)
-            computePartialDamage(encoder, surface_stable_id, content_seq, x, y, w, h, s, tex_w, tex_h)
+            computePartialDamage(encoder, surface_stable_id, content_seq, raster_key, x, y, w, h, s, tex_w, tex_h)
         else
             null;
         if (damage != null) encoder.retained_partial_repaints += 1;
@@ -1022,7 +1175,7 @@ pub fn tryBeginRetainedOpacityLayer(
             std.debug.print("[damage] full repaint id={d} primed={} captured={} safe={} overflow={} prev_baseline={}\n", .{
                 surface_stable_id, got.was_primed,
                 range_info[0],     range_info[1],
-                range_info[2],     encoder.offscreen_pool.retainedDamageItems(surface_stable_id) != null,
+                range_info[2],     encoder.offscreen_pool.retainedDamageItems(surface_stable_id, raster_key) != null,
             });
         }
 
@@ -1047,7 +1200,7 @@ pub fn tryBeginRetainedOpacityLayer(
             alloc_w,
             alloc_h,
             damage,
-            encoder.scale,
+            s,
         );
         // Only mark retained if stack push succeeded; else marks **outer layer's**
         // unrelated texture, skipping return forever.
@@ -1066,6 +1219,7 @@ pub fn tryBeginRetainedOpacityLayer(
             }
             encoder.offscreen_stack[encoder.offscreen_depth - 1].retained_id = surface_stable_id;
             encoder.offscreen_stack[encoder.offscreen_depth - 1].retained_seq = content_seq;
+            encoder.offscreen_stack[encoder.offscreen_depth - 1].retained_raster_key = raster_key;
             if (maxRadius(corner_radii) >= 0.5) {
                 encoder.offscreen_stack[encoder.offscreen_depth - 1].corner_radii = corner_radii;
             }
@@ -1106,6 +1260,7 @@ pub fn tryBeginRetainedOpacityLayer(
         .used_tex_h = tex_h,
         .alloc_tex_w = alloc_w,
         .alloc_tex_h = alloc_h,
+        .raster_scale = s,
     };
     encoder.retained_pending_depth += 1;
     return .hit;
@@ -1118,6 +1273,7 @@ fn computePartialDamage(
     encoder: anytype,
     surface_stable_id: u32,
     content_seq: usize,
+    raster_key: u64,
     x: f32,
     y: f32,
     w: f32,
@@ -1133,7 +1289,9 @@ fn computePartialDamage(
     if (content_seq >= encoder.damage_ranges.len) return null;
     const range = encoder.damage_ranges[content_seq];
     if (!range.captured or !range.safe or range.overflow) return null;
-    const prev = encoder.offscreen_pool.retainedDamageItems(surface_stable_id) orelse return null;
+    // The same allocation bucket can hold several pixel grids. When the origin, extent or
+    // scale changes, all of the old pixels need repaint even if only one item changed.
+    const prev = encoder.offscreen_pool.retainedDamageItems(surface_stable_id, raster_key) orelse return null;
     const cur = encoder.damage_scratch[range.start .. range.start + range.len];
     const dbg = debug_env.flag("ZENIT_DEBUG_SURFDUMP");
     // Clear draw pipeline unavailable -> no partial repaint (can't erase dirty old).
@@ -1238,6 +1396,68 @@ inline fn unionBounds(min_x: *f32, min_y: *f32, max_x: *f32, max_y: *f32, b: [4]
 /// pass, draw order = flush order, must match RenderCommandEncoder.flush canonical
 /// order (sdf -> image -> icon -> text); three call sites share this to prevent
 /// drift (retained hit was sdf->icon->text, missed image).
+/// Anchor-transition picture surfaces (`surface_stable_id` in the reserved transition range,
+/// see ui/anchor_transition.zig): how often the cached texture was reused / rasterized / could not
+/// be cached. Process-wide, cumulative (harness /stats).
+pub const TransitionSurfaceStats = struct { hits: u64 = 0, rasters: u64 = 0, uncached: u64 = 0 };
+pub var transition_surface_stats: TransitionSurfaceStats = .{};
+
+pub fn isTransitionSurface(id: u32) bool {
+    return id >= 0xF00000 and id < 0xFFFFFF;
+}
+
+/// Whether this build composites genie layers as a mesh (Metal: image.metal mesh cells). Other
+/// backends composite the layer with its affine `draw_transform` (the path + scale fallback).
+pub inline fn genieMeshAvailable(ir: anytype) bool {
+    return comptime gpu.backend_kind == .metal and @hasDecl(@TypeOf(ir.*), "addImageMeshCell");
+}
+
+/// The genie warp a layer record carries (test doubles without one: none).
+fn layerGenie(layer: anytype) genie_warp.Warp {
+    return if (comptime @hasField(@TypeOf(layer), "genie")) layer.genie else .{};
+}
+
+/// Composite a layer texture through the genie mesh: a rows x cols grid over the layer's local
+/// rect (`local` = x, y, w, h, surface-local logical units, texel (0, 0) at its origin), each grid
+/// point placed by `genie_warp.localPoint` (window coordinates, localized to the current target)
+/// and textured from the matching point of `uv`. One mesh cell per grid cell; the caller flushes.
+pub fn compositeGenieMesh(encoder: anytype, ir: anytype, tex_id: u32, g: genie_warp.Warp, local: [4]f32, uv: [4]f32, opacity: f32) !void {
+    const max_cells = 64;
+    const rows: usize = std.math.clamp(@as(usize, g.rows), 1, max_cells);
+    const cols: usize = std.math.clamp(@as(usize, g.cols), 1, max_cells);
+    // Dense lines across the travel (the rows bend), fewer along it.
+    const vertical = g.dir().vertical();
+    const nx: usize = if (vertical) cols else rows;
+    const ny: usize = if (vertical) rows else cols;
+    const off = encoder.offscreenOffset();
+    var prev: [max_cells + 1][2]f32 = undefined;
+    var cur: [max_cells + 1][2]f32 = undefined;
+    const fx = 1 / @as(f32, @floatFromInt(nx));
+    const fy = 1 / @as(f32, @floatFromInt(ny));
+    var j: usize = 0;
+    while (j <= ny) : (j += 1) {
+        const ty = @as(f32, @floatFromInt(j)) * fy;
+        var i: usize = 0;
+        while (i <= nx) : (i += 1) {
+            const tx = @as(f32, @floatFromInt(i)) * fx;
+            const p = genie_warp.localPoint(g, local[0] + tx * local[2], local[1] + ty * local[3]);
+            cur[i] = .{ p[0] + off[0], p[1] + off[1] };
+        }
+        if (j > 0) {
+            const va = uv[1] + (uv[3] - uv[1]) * (ty - fy);
+            const vb = uv[1] + (uv[3] - uv[1]) * ty;
+            i = 0;
+            while (i < nx) : (i += 1) {
+                const tx = @as(f32, @floatFromInt(i)) * fx;
+                const ua = uv[0] + (uv[2] - uv[0]) * tx;
+                const ub = uv[0] + (uv[2] - uv[0]) * (tx + fx);
+                try ir.addImageMeshCell(tex_id, .{ prev[i], prev[i + 1], cur[i], cur[i + 1] }, .{ ua, va, ub, vb }, opacity, true);
+            }
+        }
+        @memcpy(prev[0 .. nx + 1], cur[0 .. nx + 1]);
+    }
+}
+
 pub fn flushLayerBoundaryPipelines(encoder: anytype) !void {
     const rp = encoder.render_pass.?;
     try encoder.sdf_renderer.flush(rp);
@@ -1269,12 +1489,16 @@ pub fn compositeRetainedLayer(encoder: anytype) !void {
     defer ir.unregisterTextureBinding(tex_id);
     if (comptime gpu.backend_kind == .metal and @hasDecl(@TypeOf(ir.*), "setTextureSamplingExtent")) ir.setTextureSamplingExtent(tex_id, layer.used_tex_w, layer.used_tex_h);
 
-    // retained layers rasterize at the parent scale (no magnification); draw_transform stored
-    // **un-localized** original: normal path also localizes after pop; current offscreen
-    // context = that point, one localize here. Pre-adding offset would calculate twice (Modal
-    // blank root cause).
-    const cq = compositeQuad(layer, encoder.scale, if (layer.use_draw_transform) encoder.localizeDrawTransformForCurrentTarget(layer.draw_transform) else .{ 1, 0, 0, 1, 0, 0 });
-    if (layer.use_draw_transform) {
+    // Localize the original draw transform once, in the parent target frame, as on repaint.
+    const cq = compositeQuad(layer, layer.raster_scale, if (layer.use_draw_transform) encoder.localizeDrawTransformForCurrentTarget(layer.draw_transform) else .{ 1, 0, 0, 1, 0, 0 });
+    const use_genie = genieMeshAvailable(ir) and layerGenie(layer).isActive();
+    const ef = resolvedEdgeFade(layer, cq, 1.0, use_genie);
+    if (ef.isActive() and @hasDecl(@TypeOf(ir.*), "setEdgeFade")) ir.setEdgeFade(ef);
+    defer if (ef.isActive() and @hasDecl(@TypeOf(ir.*), "clearEdgeFade")) ir.clearEdgeFade();
+    if (use_genie) {
+        const off = encoder.offscreenOffset();
+        try compositeGenieMesh(encoder, ir, tex_id, layerGenie(layer), .{ layer.x - off[0], layer.y - off[1], layer.w, layer.h }, cq.uv, layer.opacity);
+    } else if (layer.use_draw_transform) {
         try ir.addImageUVWithTransform(tex_id, cq.w, cq.h, cq.uv, .{ 1, 1, 1, 1 }, layer.corner_radii, layer.opacity, cq.transform, true);
     } else {
         try ir.addImageUVPremultiplied(tex_id, cq.draw[0], cq.draw[1], cq.draw[2], cq.draw[3], cq.uv, .{ 1, 1, 1, 1 }, layer.corner_radii, layer.opacity, layer.rotate);
@@ -1354,6 +1578,7 @@ test "compositeRetainedLayer: hit 路径 flush 顺序与普通路径一致（sdf
         used_tex_h: u32 = 0,
         alloc_tex_w: u32 = 0,
         alloc_tex_h: u32 = 0,
+        raster_scale: f32 = 2,
         quad: [4]f32 = .{ 0, 0, 0, 0 },
     };
     var log = Log{};
@@ -1366,7 +1591,6 @@ test "compositeRetainedLayer: hit 路径 flush 顺序与普通路径一致（sdf
     const Enc = struct {
         retained_pending_depth: usize = 1,
         retained_pending: [1]Pending = .{.{}},
-        scale: f32 = 2,
         render_pass: ?*Rp,
         sdf_renderer: *Flusher,
         image_renderer: ?*ImgFlusher,
@@ -1410,6 +1634,35 @@ test "adoptRestoredPass: 补开的父 pass 重新施加 offscreen viewport/sciss
     try std.testing.expectEqual(@as(u32, 7), enc.render_pass.?.id);
     try std.testing.expect(enc.render_pass.? == &enc.offscreen_stack[0].render_pass);
     try std.testing.expectEqual(@as(u32, 1), enc.viewport_applied);
+}
+
+test "holdRetainedGeometry keeps noise on the claimed rect and lets a real move through" {
+    const Item = struct {
+        geom: struct { x: f32, y: f32, w: f32, h: f32 },
+        rotate: f32 = 0,
+        use_draw_transform: bool = true,
+        draw_transform: [6]f32,
+        draw_x: f32 = 0,
+        draw_y: f32 = 0,
+        draw_w: f32 = 304.5,
+        draw_h: f32 = 69,
+    };
+    // A slide frame whose rest-anchored rect came out one ULP off the claimed one.
+    const claimed = [4]f32{ -2.1, -2.25, 304.5, 69 };
+    const noisy_x = std.math.nextAfter(f32, claimed[0], 0);
+    const it = Item{ .geom = .{ .x = noisy_x, .y = -2.25, .w = 304.5, .h = 69 }, .draw_transform = .{ 1.5, 0, 0, 1.5, 320.7, 418.3 }, .draw_x = 320.7, .draw_y = 418.3 };
+    const held = holdRetainedGeometry(it, claimed, 1.0 / 128.0);
+    try std.testing.expectEqual(claimed[0], held.geom.x);
+    try std.testing.expectEqual(claimed[1], held.geom.y);
+    // Every layer-local point composes where it did: t - A * geom is invariant.
+    try std.testing.expectApproxEqAbs(it.draw_transform[4] - 1.5 * it.geom.x, held.draw_transform[4] - 1.5 * held.geom.x, 1e-4);
+    try std.testing.expectApproxEqAbs(it.draw_transform[5] - 1.5 * it.geom.y, held.draw_transform[5] - 1.5 * held.geom.y, 1e-4);
+    // A real move (more than the tolerance), an unclaimed (NaN) rect, a rotated matrix: unchanged.
+    try std.testing.expectEqualDeep(it, holdRetainedGeometry(it, .{ -2.6, -2.25, 304.5, 69 }, 1.0 / 128.0));
+    try std.testing.expectEqualDeep(it, holdRetainedGeometry(it, @splat(std.math.nan(f32)), 1.0 / 128.0));
+    var rotated = it;
+    rotated.draw_transform = .{ 0, 1, -1, 0, 320.7, 418.3 };
+    try std.testing.expectEqualDeep(rotated, holdRetainedGeometry(rotated, claimed, 1.0 / 128.0));
 }
 
 test "translation surface grid keeps content placement and leaves rotated/skewed surfaces unchanged" {
@@ -1599,6 +1852,21 @@ test "raster content key preserves the non-cacheable sentinel" {
     try std.testing.expect(rasterContentHash(42, bounds, 1.75) != rasterContentHash(42, bounds, 2));
 }
 
+test "opacity layer raster scale preserves base scale and texture limits" {
+    const testing = std.testing;
+    const base: f32 = 1.37;
+    const small = computeLayerRaster(base, 70, 49, 1.001, 128).?;
+    try testing.expectEqual(@as(u32, @bitCast(base)), @as(u32, @bitCast(small.scale)));
+    const magnified = computeLayerRaster(base, 70, 49, 1.03, 128).?;
+    try testing.expectEqual(@as(f32, 90.0 / 64.0), magnified.scale);
+    try testing.expectEqual(@as(u32, 99), magnified.size.width);
+    const fallback = computeLayerRaster(base, 70, 49, 2, 128).?;
+    try testing.expectEqual(small, fallback);
+    try testing.expect(computeLayerRaster(base, 100, 49, 2, 128) == null);
+    try testing.expect(computeLayerRaster(base, std.math.nan(f32), 49, 2, 128) == null);
+    try testing.expect(computeLayerRaster(0, 70, 49, 2, 128) == null);
+}
+
 test "rounded clip at a fractional origin: texture on the pixel grid, mask on the original rect" {
     // Settled notification card at 1x: GlassBox content clip (radius 18) at a fractional
     // surface origin. Composited unaligned, every glyph inside went through a half-pixel
@@ -1627,4 +1895,39 @@ test "rounded clip at a fractional origin: texture on the pixel grid, mask on th
     const grid = Item{ .geom = .{ .x = 0, .y = 0, .w = 392, .h = 117 }, .draw_transform = .{ 1, 0, 0, 1, 354, 861 } };
     const same = alignTranslationSurface(grid, 1, .{ 0, 0 });
     try std.testing.expectEqual([4]f32{ 0, 0, 0, 0 }, maskQuad(grid, same));
+}
+
+test "fallback translation keeps a translated placement and declines other transforms" {
+    const Item = struct {
+        geom: struct { x: f32 = -2, y: f32 = -3, w: f32 = 100, h: f32 = 80 } = .{},
+        rotate: f32 = 0,
+        use_draw_transform: bool = true,
+        draw_transform: [6]f32 = .{ 1, 0, 0, 1, 398, 347 },
+        draw_x: f32 = 398,
+        draw_y: f32 = 347,
+        draw_w: f32 = 100,
+        draw_h: f32 = 80,
+    };
+    var it = Item{};
+    try std.testing.expectEqual([2]f32{ 400, 350 }, fallbackTranslation(it));
+    it.use_draw_transform = false;
+    try std.testing.expectEqual([2]f32{ 400, 350 }, fallbackTranslation(it));
+    it.draw_x = std.math.nan(f32);
+    it.draw_y = std.math.nan(f32);
+    try std.testing.expectEqual([2]f32{ 0, 0 }, fallbackTranslation(it));
+    for (0..4) |index| {
+        var changed = Item{};
+        changed.draw_transform[index] += 0.5;
+        try std.testing.expectEqual([2]f32{ 0, 0 }, fallbackTranslation(changed));
+    }
+    it = .{};
+    it.draw_transform[4] = std.math.inf(f32);
+    try std.testing.expectEqual([2]f32{ 0, 0 }, fallbackTranslation(it));
+    it = .{};
+    it.rotate = 0.5;
+    try std.testing.expectEqual([2]f32{ 0, 0 }, fallbackTranslation(it));
+    it = .{};
+    it.use_draw_transform = false;
+    it.draw_w += 1;
+    try std.testing.expectEqual([2]f32{ 0, 0 }, fallbackTranslation(it));
 }

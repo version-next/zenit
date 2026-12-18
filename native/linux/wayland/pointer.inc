@@ -2,7 +2,7 @@
  * Keep button transitions queued; a full queue is a transport error, never a
  * silent loss of the release that would leave a widget permanently pressed. */
 static void enqueue_pointer_button(ZenitWaylandWindow *w, uint32_t button, int pressed, int cancelled) {
-    if (getenv("ZENIT_WAYLAND_IME_TRACE")) fprintf(stderr,
+    if (zenitAutomationEnvironment("ZENIT_WAYLAND_IME_TRACE")) fprintf(stderr,
         "IME pointer button x=%.2f y=%.2f button=%u pressed=%d cancelled=%d\n",
         w->input.x, w->input.y, button, pressed, cancelled);
     if (w->ordered_input) {
@@ -37,7 +37,7 @@ static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t seria
     w->pointer_enter_serial = serial; w->pointer_focused = 1;
     /* Hover acceptance evidence (scripts/run_linux_hover_acceptance.py): pointer focus is
      * independent of keyboard focus (activation). */
-    if (getenv("ZENIT_WAYLAND_POINTER_TRACE")) fprintf(stderr,
+    if (zenitAutomationEnvironment("ZENIT_WAYLAND_POINTER_TRACE")) fprintf(stderr,
         "POINTER native enter x=%.1f y=%.1f keyboard_focused=%d\n", (float)x / 256, (float)y / 256, w->keyboard_focused);
     if (!apply_cursor(w)) fprintf(stderr, "Wayland cursor unavailable\n");
     if (!w->pointer_focused) return;
@@ -50,7 +50,7 @@ static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t seria
     (void)pointer; (void)serial; ZenitWaylandWindow *w = data;
     if (shadow_pointer_leave(w, surface)) return;
     if (surface != w->surface) return;
-    if (getenv("ZENIT_WAYLAND_POINTER_TRACE")) fprintf(stderr,
+    if (zenitAutomationEnvironment("ZENIT_WAYLAND_POINTER_TRACE")) fprintf(stderr,
         "POINTER native leave keyboard_focused=%d\n", w->keyboard_focused);
     if (w->gesture_active) emit_scroll(w, 0, 0, 5);
     w->gesture_active = 0; w->gesture_axes = 0; reset_axis_frame(w);
@@ -126,9 +126,9 @@ static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t seri
  * motion (as on macOS/Windows). The compositor already applies natural-scroll
  * preferences: invert once at this boundary, never again for device settings. */
 static void emit_scroll(ZenitWaylandWindow *w, float dx, float dy, uint32_t phase) {
-    if (getenv("ZENIT_WAYLAND_SCROLL_TRACE")) fprintf(stderr,
+    if (zenitAutomationEnvironment("ZENIT_WAYLAND_SCROLL_TRACE")) fprintf(stderr,
         "SCROLL native dx=%.4f dy=%.4f phase=%u\n", dx, dy, phase);
-    if (getenv("ZENIT_WAYLAND_POINTER_TRACE")) fprintf(stderr,
+    if (zenitAutomationEnvironment("ZENIT_WAYLAND_POINTER_TRACE")) fprintf(stderr,
         "POINTER native axis dy=%.4f keyboard_focused=%d\n", dy, w->keyboard_focused);
     if (w->ordered_input) {
         enqueue_input(w, (ZenitWaylandInputEvent){ .kind = 5, .x = w->input.x, .y = w->input.y,

@@ -166,6 +166,12 @@ int zenit_d12_device_vertex_viewport_index(ZenitD12Device *device);
 int zenit_d12_device_is_software(ZenitD12Device *device);
 int zenit_d12_buffer_create(ZenitD12Device *device, uint64_t size, uint32_t usage,
                             ZenitD12Buffer **out);
+/* Mapped storage bound in place with this record stride (gpu.BufferDescriptor
+ * .in_place_stride). Usage must be exactly MAP_WRITE | STORAGE. */
+int zenit_d12_buffer_create_in_place(ZenitD12Device *device, uint64_t size, uint32_t usage,
+                                     uint32_t stride, ZenitD12Buffer **out);
+/* Publishes CPU writes to [0, size) before the next draw that reads them. */
+int zenit_d12_buffer_did_write(ZenitD12Buffer *buffer, uint64_t size);
 void zenit_d12_buffer_retain(ZenitD12Buffer *buffer);
 void zenit_d12_buffer_release(ZenitD12Buffer *buffer);
 void *zenit_d12_buffer_mapping(ZenitD12Buffer *buffer);

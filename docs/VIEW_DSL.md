@@ -36,7 +36,7 @@ fn mountUI(cx: *ui.Cx, scope: *ui.Scope) !*ui.Node {
 | 点一下按钮要 `Bindings` 结构体 + `cx.bindState` + `cx.on` | `ui.on.set / toggle / update / assign / call / bind` |
 | `Show` / `For` 要包 `struct { fn build }` | `v.show(cond, .{...})` / `v.each(items, .id, row)`，子元素描述值直接存进区域 |
 | 组件 `.mount(scope, cx)` + 取 `result.container / .content` | 组件 builder 直接当子元素；`v.with(组件, .{子元素})` |
-| 样式：`boxStyled` 只收一个函数，条件样式要自己写 effect | `.style` 收函数 / 字面量 / tuple 合并 / `when` / `hover` / `styleBy` |
+| 样式：`boxThemed` 只收一个函数，条件样式要自己写 effect | `.style` 收函数 / 字面量 / tuple 合并 / `when` / `hover` / `styleBy` |
 
 模型不变：**没有 VDOM，组件函数不重跑**。元素是值，`render` 一次性挂成保留模式节点树，之后只有细粒度 effect 更新（与 Solid 一致，也与 SIGNAL_API_DESIGN §1.4 的非目标一致）。
 
@@ -54,7 +54,7 @@ fn mountUI(cx: *ui.Cx, scope: *ui.Scope) !*ui.Node {
 | `v.each(items, key, row)` / `v.eachWith(ctx, items, key, row)` | keyed 列表；key 是 `.field` 或 `fn (T) u64` |
 | `v.with(组件, children).trigger(children)` | 子元素放进组件 slot / trigger |
 | `v.component(f, props)` | 有状态组件：`f(props, scope, cx) !*Node` |
-| `v.attrs(.{ .test_id, .a11y, .on_click, .style, .parts, … }, 元素)` | 给任意单节点元素（常用于组件根）补属性；`.style` 叠加在组件样式上，条件撤销回到挂载时快照（不跟随组件后续更新，见下文限制）；`.parts = .{ .dialog = "id", .chrome = .{ .style = S.panel, .test_id = "x" } }` 给组件内部部件（Result 的 `*Node` 字段）设 test_id 或叠属性 / 样式；`v.with(...).parts(...)` 同义 |
+| `v.attrs(.{ .test_id, .a11y, .on_click, .style, .state, .parts, … }, 元素)` | 给任意单节点元素（常用于组件根）补属性；`.style` 叠加在组件样式上，条件撤销回到挂载时快照（不跟随组件后续更新，见下文限制）；`.state = .{ .invalid = 源, … }` 只给这层叠加样式自己的条件（`_invalid` / `_selected` …）供源——读调用方的源，不读组件私有状态；也接受 `hover` / `active` / `focus` / `focus_visible` 钉住（同元素 `state`）；`.parts = .{ .dialog = "id", .body = .{ .style = S.panel, .test_id = "x" } }` 只能访问组件 `public_parts` 显式公开的部件和属性（如 Modal 关闭按钮保护交互/a11y 不被意外覆写）；`v.with(...).parts(...)` 同义 |
 | `v.ref(handle, 元素)` | `handle = try v.createRef(scope, T)`；组件 T 为 `v.MountResult(Builder)`，普通元素 T 为 `*ui.Node`。`get()` 返回 `?T`，卸载或回滚清空。持有 scope 必须是挂载 scope 自身或祖先，句柄本身只在持有 scope 存活期间有效；较早挂载的 cleanup 不会清掉后来写入的句柄 |
 | `v.capture(&dest, 元素)` | 同步挂载时取一次节点或组件结果，允许栈变量；目标卸载或挂载失败后捕获值无效。跨 show/each 生命周期使用 live ref |
 | `v.dynamic(src, f)` | 根据源值重建动态区域；区域拥有内容的 scope，旧内容先卸载 |
@@ -62,7 +62,8 @@ fn mountUI(cx: *ui.Cx, scope: *ui.Scope) !*ui.Node {
 | `v.items(ctx, slice, f)` / `v.repeat(ctx, n, f)` | 运行期切片 / 次数在挂载时一次展开（不建区域）；`f` 的返回类型要写明（Zig 不能从函数体推导，写不出时包成 `v.component`） |
 | `if (cond) 元素 else null` / `v.branch(cond, a, b)` | 静态条件：挂载时决定有无 / 二选一，不建锚点、不建 effect；运行期会变用 `v.show` |
 | `v.image(.{ .style, .tint }, texture_id)` | 纹理图像（应用自带位图）；SVG 资源用 `v.icon` |
-| `v.append(scope, cx, parent, 元素) !*Node` | 往已有节点追加单根元素，scope 绑在根上（组件「清空后重建」的循环用，不累积 scope）；`v.mount` 的 scope 随调用方 scope 释放 |
+| `v.mountScoped(scope, cx, parent, 元素) !void` | 调用方管理生命周期的挂载：scope 随调用方销毁；失败时仅回滚本次插入 |
+| `v.mountOwned(scope, cx, parent, 元素) !*Node` | 节点管理生命周期的挂载：往已有节点追加单根元素，子 scope 绑在根上，移除该节点子树即连带清理 effect / ref（组件「清空后重建」的循环用，不累积 scope） |
 | `v.setup(元素, ctx, f)` | 逃生口：挂上后拿根节点做 DSL 覆盖不到的事（底层事件、before_render、自绘） |
 
 **子元素**可以是：上表元素、组件 builder（有 `mount`）、`*Node` / `?*Node`、`null`、字符串字面量（默认主题文本样式）、嵌套 tuple 或数组（fragment，原地展开）。
@@ -72,6 +73,10 @@ fn mountUI(cx: *ui.Cx, scope: *ui.Scope) !*ui.Node {
 **样式字面量**支持嵌套：`.{ .width = .{ .px = 80 }, .padding = .{ .top = 4 } }` 递归转换到 `BoxStyle`。
 
 **props**：box / attrs 收 `style / test_id / a11y（可写字面量）/ on_click / on_hover / on_leave / on_focus / on_blur / visible / focusable / hit_test / tag`，text 收 `style / test_id / a11y / visible / hit_test`，icon / image 另收 `tint`。拼错字段是编译错误，并列出可用字段。文本节点要盒样式（固定尺寸、padding、grow 宽）或事件时，用 `v.attrs(.{ .style = …, .on_click = … }, v.text(...))`。
+
+`v.attrs(.{ .component_name = "Settings.Header" }, element)` 给元素的根节点指定 DevTools 名称。手动构建节点时，可直接写 `node.component_name = "Settings.Header"`。测试定位使用独立的 `test_id`。
+
+`visible`（bool 或 bool 源）切 `display`：隐藏时子树保留（effect、列表、`v.dynamic` 照常更新），不占位、不命中、不进 a11y，也不排版。隐藏期间子树里发生的变化在重新显示后的**第一次** layout 就按终值排好（框架在显示时补排，见 `docs/BUGS.md` 2026-11-13 条目），应用侧不需要也不应再手动把整棵子树重新标脏。
 
 **文本内容**：`v.text` 把内容拷成节点拥有的堆副本，地址在节点生命周期内稳定（a11y label / live_text 可借用）。`node.getText()` 的副本不带所有权（`owned` 恒为 false），读-改-写换成借用内容是安全的；要问「节点是否已拥有某内容」用 `getTextRaw()`。
 
@@ -98,7 +103,7 @@ fn mountUI(cx: *ui.Cx, scope: *ui.Scope) !*ui.Node {
 
 **盒样式的三条执行路径，编译期决定**：
 
-1. 样式编译期可知、且没有响应式部件（`S.card`、`.{ S.card, .{ .gap = 4 } }`）→ 挂 `on_theme` hook，与 `ui.boxStyled` 同等零成本：不建 effect；挂载时按需预分配 StyleExt，不影响 promoted 渲染缓存资格。
+1. 样式编译期可知、且没有响应式部件（`S.card`、`.{ S.card, .{ .gap = 4 } }`）→ 挂 `on_theme` hook，与 `ui.boxThemed` 同等零成本：不建 effect；挂载时按需预分配 StyleExt，不影响 promoted 渲染缓存资格。
 2. 只有运行期字面量、不读主题 → 挂载时应用一次。
 3. 含响应式 `when`、`hover / styleBy`，或读主题但带运行期值 → 一个 effect 同时订阅条件源与主题 signal，重算后增量应用。
 

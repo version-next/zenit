@@ -159,6 +159,11 @@ pub const ShaderModule = struct {
         const context = try device.liveContext();
         return .{ .inner = try shaders.ShaderModule.initFromSource(&context.device, source) };
     }
+    /// A program compiled by the application (`renderer_shaders.adaptEntries`).
+    pub fn initFromEntries(device: *Device, entries: []const shaders.Entry) !ShaderModule {
+        const context = try device.liveContext();
+        return .{ .inner = try shaders.ShaderModule.initFromEntries(&context.device, entries) };
+    }
     pub fn getFunction(self: *const ShaderModule, name: []const u8) !ShaderFunction {
         return self.inner.getFunction(name);
     }

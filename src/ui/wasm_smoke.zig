@@ -28,6 +28,7 @@ pub fn reactiveCase(allocator: std.mem.Allocator) !i32 {
 pub fn layoutCase(allocator: std.mem.Allocator, io: std.Io) !types.ComputedRect {
     const cx = try core.Cx.init(allocator, io);
     defer cx.deinit();
+    if (cx.inspector.hooks != null) return error.UnexpectedInspectionHooks;
     const root = try cx.createNode(.box, .{ .width = .{ .px = 300 }, .height = .{ .px = 100 }, .direction = .row, .gap = 10, .align_items = .center });
     cx.root = root;
     const first = try cx.createNode(.box, .{ .width = .{ .px = 50 }, .height = .{ .px = 20 } });
@@ -81,7 +82,7 @@ fn smoke_measure() callconv(.c) f32 {
 }
 fn smoke_environment() callconv(.c) u32 {
     const env = @import("zenit_environment");
-    if (env.has("PATH") or env.getNative("PATH") != null or env.getBorrowed("PATH") != null) return 0;
+    if (env.has("PATH") or env.getRaw("PATH") != null or env.getBorrowed("PATH") != null) return 0;
     const value = env.getOwned(std.heap.page_allocator, "PATH") catch |err| return if (err == error.EnvironmentVariableNotFound) 1 else 0;
     std.heap.page_allocator.free(value);
     return 0;
