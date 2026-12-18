@@ -1,21 +1,19 @@
-//! 文本脚本判定 / ASCII 分类，与 encoder 状态零耦合的纯函数簇。
+//! Text script detection / ASCII classification: pure functions decoupled from encoder state.
 //!
-//! 从 command_encoder.zig 析出（2026-08-05）。这一簇的共同点是**只看字节，
-//! 不看 encoder**：入参全是 `[]const u8` + 标量，返回 bool/f32，不触
-//! self、不分配、无副作用。它们回答的是同一个问题域,
-//! “这段文本属于哪个书写系统 / 能不能走定宽 ASCII 快路径”，
-//! 供 encoder 的字体回退选择（selectCjkFallbackFont）和定宽推进
-//! （fixedMonospaceAdvance）决策使用。
+//! This cluster **sees bytes only, not the encoder**: params are `[]const u8` + scalars, returns
+//! bool/f32, no self, no allocation, no side effects. Common question: 'which writing system is
+//! this text / can we take the fixed-width ASCII fast path', used by the encoder's font fallback
+//! selection (selectCjkFallbackFont) and fixed-width advance (fixedMonospaceAdvance).
 //!
-//! 与 font_selector.zig 的分工：那边挑**字体档位**（拿到 Font 句柄），
-//! 这边只做**脚本判定**（纯谓词），font_selector 自己那份 isAllAscii 是
-//! inline 的热路径私有副本，两边刻意不互相依赖。
+//! Division with font_selector.zig: that picks the **font tier** (returns a Font handle); this only
+//! does **script detection** (pure predicate). font_selector's own isAllAscii is an inline hot-path
+//! private copy; the two are deliberately independent.
 //!
-//! command_encoder.zig 保留同名 re-export，公共 API 与既有调用点不变。
+//! command_encoder.zig re-exports the same names.
 
 const std = @import("std");
 
-/// 整段是否全 ASCII（无 0x80+ 字节）。定宽快路径的前置条件。
+/// entire segment is ASCII (no 0x80+ bytes). Precondition for fixed-width fast path.
 pub fn isAllAscii(content: []const u8) bool {
     for (content) |b| {
         if (b >= 0x80) return false;
@@ -23,32 +21,51 @@ pub fn isAllAscii(content: []const u8) bool {
     return true;
 }
 
-/// 定宽字体下每字符的固定推进宽度；不适用时返回 0。
+/// fixed advance per ASCII char on an explicit cell grid; return 0 if inapplicable.
 ///
-/// monospace 长行路径的测量、滚动、命中、选区都按同一个固定 ASCII 单元格算，
-/// 渲染必须用同一个宽度，否则大横向偏移下会累积 glyph-advance 漂移。
+/// Monospace long-line path measurement, scroll, hit, selection all use same fixed ASCII cell,
+/// rendering must use same width or accumulate glyph-advance drift under large horizontal offset.
+/// A positive `monospace_char_width` is itself the opt-in: terminals and editors that configure
+/// their own face through `font_family` get the same grid as the global monospace face. The
+/// default cell width is 0, so ordinary text never takes this path.
 pub fn fixedMonospaceAdvance(content: []const u8, use_monospace_font: bool, monospace_char_width: f32) f32 {
-    if (!use_monospace_font or monospace_char_width <= 0) return 0;
+    _ = use_monospace_font;
+    if (!(monospace_char_width > 0)) return 0;
     return if (isAllAscii(content)) monospace_char_width else 0;
 }
 
-/// 韩文优先回退：含谚文且不含汉字/假名。
+test "fixed ASCII grid applies to any explicitly configured cell width" {
+    try std.testing.expectEqual(@as(f32, 0), fixedMonospaceAdvance("abc", false, 0));
+    try std.testing.expectEqual(@as(f32, 0), fixedMonospaceAdvance("abc", true, 0));
+    try std.testing.expectEqual(@as(f32, 0), fixedMonospaceAdvance("abc", false, std.math.nan(f32)));
+    try std.testing.expectEqual(@as(f32, 8.25), fixedMonospaceAdvance("abc", true, 8.25));
+    try std.testing.expectEqual(@as(f32, 8.25), fixedMonospaceAdvance("abc", false, 8.25));
+    try std.testing.expectEqual(@as(f32, 0), fixedMonospaceAdvance("a\u{4E16}", false, 8.25));
+}
+
+/// Korean preferred fallback: contains Hangul and no Han/Kana.
 ///
-/// 混排（韩 + 中/日）时不走韩文档位，韩文字体的汉字字形与中日排版不一致。
+/// Mixed (Korean + Han/Kanji) doesn't take Korean tier, Korean font Han glyphs differ from
+/// Han/Kanji typography.
 pub fn preferKoreanFallback(text: []const u8) bool {
     return containsHangul(text) and !containsHanOrKana(text);
 }
 
-/// CJK 回退：含汉字或假名即可。
+/// CJK fallback: contains Han or Kana.
 pub fn preferCjkFallback(text: []const u8) bool {
     return containsHanOrKana(text);
 }
 
-/// 逐码点扫描的公共骨架：非法 UTF-8 字节跳过而非报错（渲染路径不能因为
-/// 一个坏字节整段失败），truncated 尾序列直接停。
+/// Per-codepoint scan common skeleton: invalid UTF-8 bytes skip not error (render path can't fail
+/// on one bad byte), truncated tail sequence stops immediately.
 fn anyCodepoint(text: []const u8, comptime pred: fn (u21) bool) bool {
     var i: usize = 0;
     while (i < text.len) {
+        if (text[i] < 0x80) {
+            if (pred(text[i])) return true;
+            i += 1;
+            continue;
+        }
         const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
             i += 1;
             continue;
@@ -85,4 +102,42 @@ pub fn containsHangul(text: []const u8) bool {
 
 pub fn containsHanOrKana(text: []const u8) bool {
     return anyCodepoint(text, isHanOrKanaCodepoint);
+}
+
+/// Han/Kana always wins over Hangul. Checking it first avoids walking a
+/// whole CJK suffix just to prove it contains no Hangul before finding Han.
+pub fn preferredFallback(text: []const u8) enum { none, korean, cjk } {
+    if (containsHanOrKana(text)) return .cjk;
+    if (containsHangul(text)) return .korean;
+    return .none;
+}
+
+test "preferred fallback preserves legacy script priority for every partial stream" {
+    const samples = [_][]const u8{
+        "plain ASCII and 123",
+        "한국어 English",
+        "中文 suffix 한국어",
+        "한국어 prefix 日本語",
+        "한글\xff\xed\xa0\x80かな",
+        "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb English",
+        "\xe4\xb8\xff\xe3\x81\x82",
+        "\xe1\x84\x80\xe3\x80\x80",
+        "\xc0\xaf\xf5\x80\x80\x80",
+    };
+    for (samples) |text| {
+        for (0..text.len + 1) |end| {
+            for (0..end + 1) |start| {
+                const part = text[start..end];
+                const old: @TypeOf(preferredFallback(part)) = if (preferKoreanFallback(part)) .korean else if (preferCjkFallback(part)) .cjk else .none;
+                try std.testing.expectEqual(old, preferredFallback(part));
+            }
+        }
+    }
+    var suffix: [16384]u8 = @splat('x');
+    @memcpy(suffix[0..3], "中");
+    try std.testing.expectEqual(.cjk, preferredFallback(&suffix));
+    @memcpy(suffix[0..3], "한");
+    try std.testing.expectEqual(.korean, preferredFallback(&suffix));
+    @memcpy(suffix[suffix.len - 3 ..], "日");
+    try std.testing.expectEqual(.cjk, preferredFallback(&suffix));
 }

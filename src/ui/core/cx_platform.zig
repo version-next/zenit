@@ -1,5 +1,6 @@
-//! Cx ↔ 平台：SystemSdk 挂载与窗口身份（多窗口 a11y 路由键）、原生文本输入
-//! 会话（焦点文本客户端解析、IME 光标矩形 / 丢弃 preedit）、无障碍播报。
+//! Cx <-> platform: SystemSdk mounting and window identity (multi-window a11y routing key), native
+//! text input
+//! session (focused text client parsing, IME cursor rect / preedit discard), a11y announcement.
 
 const core = @import("../core.zig");
 const Cx = core.Cx;
@@ -110,19 +111,28 @@ pub fn refreshTextInputSession(self: *Cx) void {
             null
     else
         null;
-    // 焦点解析留在 Cx（要碰 focus_manager / node_registry），对账交给
-    // 状态机（三态语义与下发失败重试在那里，可独立单测）。
+    // Focus parsing stays in Cx (needs to touch focus_manager / node_registry), account to state
+    // machine
+    // (three-state semantics and retry on dispatch failure there, independently testable).
     self.text_input_session.reconcile(
         .{ .node = next_node, .context = next_context },
         textInputHost(self),
     );
+    const sdk = self.system_sdk orelse return;
+    const api = sdk.vtable.ime orelse return;
+    if (api.set_surrounding == null) return;
+    const client = resolveFocusedTextInputClient(self) orelse return;
+    var buffer: [4000]u8 = undefined;
+    const state = @import("text_input_protocol.zig").surrounding(client, &buffer) orelse
+        @import("text_input_protocol.zig").Snapshot{ .text = "", .cursor = 0, .anchor = 0 };
+    sdk.setImeSurrounding(self.window_id, state.text, state.cursor, state.anchor, client.secure) catch {};
 }
 
 pub fn deactivateTextInputSession(self: *Cx) void {
     self.text_input_session.deactivate(textInputHost(self));
 }
 
-/// 把 Cx 的平台能力包成状态机要的 Host（它不该知道 system_sdk）。
+/// Package Cx's platform capability into state machine's Host (it shouldn't know system_sdk).
 fn textInputHost(self: *Cx) text_input_session_mod.Host {
     const Adapter = struct {
         fn setEnabled(ctx: *anyopaque, enabled: bool) bool {
@@ -145,12 +155,37 @@ pub fn notifyAccessibilityPropertyChange(self: *Cx, node: *Node) void {
     self.focus_manager.a11y_bridge.notifyPropertyChange(node);
 }
 
+/// See `Cx.setReservedKeyChords`.
+pub fn setReservedKeyChords(self: *Cx, chords: []const @import("../events.zig").KeyChord) bool {
+    const sdk = self.system_sdk orelse return false;
+    var buf: [32]system_sdk_mod.events.ReservedChord = undefined;
+    const n = @min(chords.len, buf.len);
+    for (chords[0..n], buf[0..n]) |c, *out| out.* = .{
+        .keycode = @backingInt(c.key),
+        .modifiers = .{ .shift = c.mods.shift, .ctrl = c.mods.ctrl, .alt = c.mods.alt, .super = c.mods.super },
+    };
+    sdk.setReservedKeyChords(self.window_id, buf[0..n]) catch return false;
+    return true;
+}
+
 pub fn setImeCursorRect(self: *Cx, x: f32, y: f32, width: f32, height: f32) bool {
+    if (comptime @import("zenit_environment").web_host) {
+        // The browser reads this geometry through zw_caret to position its IME
+        // bridge, including during the invisible phase of the painted caret.
+        self.addBlinkCaretRect(.{ x, y, width, height });
+        return true;
+    }
     const sdk = self.system_sdk orelse return false;
     sdk.setImeCursorRect(self.window_id, x, y, width, height) catch return false;
     return true;
 }
 
+/// Same as `measureTextWidthCallback` in the monospace face (Textarea `monospace` wrapping).
+pub fn measureMonoTextWidthCallback(context: *anyopaque, text_ptr: [*]const u8, text_len: usize, font_size: f32, font_weight: u16, italic: bool) f32 {
+    const self: *Cx = @ptrCast(@alignCast(context));
+    const line = self.text.visualLine(.{ .text = text_ptr[0..text_len], .font_family = "system", .font_size = font_size, .font_weight = font_weight, .use_italic = italic, .use_monospace = true }) catch return 0;
+    return line.width;
+}
 pub fn measureTextWidthCallback(context: *anyopaque, text_ptr: [*]const u8, text_len: usize, font_size: f32, font_weight: u16, italic: bool) f32 {
     const self: *Cx = @ptrCast(@alignCast(context));
     return self.text.measureTextWidth(text_ptr[0..text_len], font_size, font_weight, italic);

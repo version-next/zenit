@@ -1,61 +1,83 @@
-/// Image Shader
-///
-/// Metal Shading Language 实现的图片渲染
-/// 支持：纹理采样、SDF 圆角裁剪、alpha 混合
-/// 每个 instance 对应一个纹理化矩形
+/// Image Shader.
+/// Metal Shading Language implementation of image rendering.
+/// Supports: texture sampling, SDF rounded corner clipping, alpha blending.
+/// Each instance corresponds to one textured rectangle.
 
 #include <metal_stdlib>
 using namespace metal;
 
 // ============================================================================
-// Uniforms 和顶点数据结构
+// Uniforms and vertex data structures
 // ============================================================================
 
-/// 全局 Uniforms
+/// Global uniforms.
 struct Uniforms {
-    float2 viewport_size;  // 视口尺寸（物理像素）
-    float scale_factor;    // DPI 缩放因子 (Retina=2.0)
+    float2 viewport_size; // Viewport size (physical pixels).
+    float scale_factor; // DPI scale factor (Retina=2.0).
     uint clip_shape_kind;
     float4 clip_rect;
-    float clip_radius;
+    float4 clip_radii; // TL, TR, BR, BL (logical px)
     uint clip_fill_rule;
     uint clip_point_count;
     uint clip_contour_count;
+    uint clip_pad; // keeps the polygon arrays 16-byte aligned (cbuffer register)
     uint clip_polygon_end_points[8];
     float2 clip_polygon_points[32];
+    // Scoped per-flush edge-fade mask (logical px in composite-quad-local space; w/h <= 0 = disabled).
+    float4 edge_fade_rect;
+    float4 edge_fade_width;
+    float4 edge_fade_clear;
+    float4 edge_fade_strength;
+    float4 edge_fade_uv_map;
+    // Second shape clip (shape_clip_pair.zig): kind 0 none, 1 rounded rect, 2 ellipse;
+    // logical px like clip_rect. Coverage multiplies the primary shape clip's.
+    float4 clip2_rect;
+    float4 clip2_radii; // TL, TR, BR, BL
+    uint clip2_shape_kind;
 };
 
-/// 实例数据（每个图片一个）— 64 bytes
+/// Per-instance data (one per image) - 128 bytes.
 struct ImageInstanceData {
-    float4 rect;          // x, y, width, height（逻辑像素）
-    float4 uv_rect;       // u0, v0, u1, v1 (纹理坐标范围)
-    float4 tint_color;    // 着色颜色 RGBA (1,1,1,1 = 无着色)
-    float4 transform_linear; // a, b, c, d（逻辑像素 affine）
-    float2 transform_translation; // tx, ty（逻辑像素 affine）
-    float corner_radius;  // 圆角半径
-    float opacity;        // 不透明度 (0-1)
-    float source_premultiplied; // 是否为预乘 alpha 源纹理（离屏 layer 回贴）
-    float4 rect_clip;     // x, y, w, h（逻辑像素）；0-size = disabled
+    float4 rect; // x, y, width, height (logical pixels).
+    float4 uv_rect; // u0, v0, u1, v1 (texture coordinate range).
+    float4 tint_color; // Tint color RGBA (1,1,1,1 = no tint).
+    float4 transform_linear; // a, b, c, d (logical pixel affine).
+    float4 corner_radii; // Corner radii TL, TR, BR, BL (logical pixels; a rounded layer's mask).
+    float2 transform_translation; // tx, ty (logical pixel affine).
+    float opacity; // Opacity (0-1).
+    float source_premultiplied; // Whether source is premultiplied alpha texture (offscreen layer composite).
+    float sampling_max_u;
+    float sampling_max_v;
+    float sampling_padding0;
+    float sampling_padding1;
+    float4 rect_clip; // x, y, w, h (logical pixels); zero-size = disabled.
 };
 
-/// 顶点输出
+/// Vertex output.
 struct ImageVertexOutput {
     float4 position [[position]];
-    float2 uv;            // 纹理坐标
-    float2 local_pos;     // 相对于图元中心的位置
-    float2 size;          // 图元尺寸的一半
-    float2 screen_pos;    // 当前片元的物理像素坐标
+    float2 uv; // Texture coordinate.
+    float2 local_pos; // Position relative to primitive center.
+    float2 size; // Half of primitive size.
+    float2 screen_pos; // Current fragment physical pixel coordinate.
     float4 rect_clip;
     uint instance_id;
 };
 
 // ============================================================================
-// SDF 函数 (用于圆角裁剪)
+// SDF functions (for rounded corner clipping)
 // ============================================================================
 
 float sdf_rounded_rect_image(float2 p, float2 size, float radius) {
     float2 d = abs(p) - size + radius;
     return min(max(d.x, d.y), 0.0) + length(max(d, float2(0.0))) - radius;
+}
+
+/// Overflow clip with per-corner radii (TL, TR, BR, BL): the quadrant picks the corner, so a
+/// uniform radius evaluates exactly as the single-radius distance.
+float sdf_rounded_rect_corners_image(float2 p, float2 size, float4 radii) {
+    const float r = (p.x < 0.0) ? ((p.y < 0.0) ? radii.x : radii.w) : ((p.y < 0.0) ? radii.y : radii.z);
+    return sdf_rounded_rect_image(p, size, r);
 }
 
 float sdf_ellipse_image(float2 p, float2 radius_xy) {
@@ -133,7 +155,7 @@ float rect_clip_alpha(float2 screen_pos, float4 rect_clip, float scale_factor) {
     return smoothstep(clip_aa, -clip_aa, clip_sdf);
 }
 
-float shape_clip_alpha(float2 screen_pos, constant Uniforms& uniforms) {
+float primary_shape_clip_alpha(float2 screen_pos, constant Uniforms& uniforms) {
     if (uniforms.clip_shape_kind == 0u) {
         return 1.0;
     }
@@ -142,8 +164,8 @@ float shape_clip_alpha(float2 screen_pos, constant Uniforms& uniforms) {
     const float2 clip_size = uniforms.clip_rect.zw * uniforms.scale_factor * 0.5;
     float clip_sdf = 1.0;
     if (uniforms.clip_shape_kind == 1u) {
-        const float clip_radius = uniforms.clip_radius * uniforms.scale_factor;
-        clip_sdf = sdf_rounded_rect_image(screen_pos - clip_center, clip_size, clip_radius);
+        const float4 clip_radii = uniforms.clip_radii * uniforms.scale_factor;
+        clip_sdf = sdf_rounded_rect_corners_image(screen_pos - clip_center, clip_size, clip_radii);
     } else if (uniforms.clip_shape_kind == 2u) {
         clip_sdf = sdf_ellipse_image(screen_pos - clip_center, clip_size);
     } else if (uniforms.clip_shape_kind == 3u) {
@@ -178,12 +200,55 @@ float shape_clip_alpha(float2 screen_pos, constant Uniforms& uniforms) {
     return smoothstep(clip_aa, -clip_aa, clip_sdf);
 }
 
+float partner_shape_clip_alpha(float2 screen_pos, constant Uniforms& uniforms) {
+    if (uniforms.clip2_shape_kind == 0u) {
+        return 1.0;
+    }
+    const float2 clip_center = (uniforms.clip2_rect.xy + uniforms.clip2_rect.zw * 0.5) * uniforms.scale_factor;
+    const float2 clip_size = uniforms.clip2_rect.zw * uniforms.scale_factor * 0.5;
+    const float clip_sdf = uniforms.clip2_shape_kind == 2u
+        ? sdf_ellipse_image(screen_pos - clip_center, clip_size)
+        : sdf_rounded_rect_corners_image(screen_pos - clip_center, clip_size, uniforms.clip2_radii * uniforms.scale_factor);
+    const float clip_aa = max(fwidth(clip_sdf) * 0.5, 0.5);
+    return smoothstep(clip_aa, -clip_aa, clip_sdf);
+}
+
+float shape_clip_alpha(float2 screen_pos, constant Uniforms& uniforms) {
+    return primary_shape_clip_alpha(screen_pos, uniforms) * partner_shape_clip_alpha(screen_pos, uniforms);
+}
+
 float clip_alpha(float2 screen_pos, float4 rect_clip, constant Uniforms& uniforms) {
     return rect_clip_alpha(screen_pos, rect_clip, uniforms.scale_factor) * shape_clip_alpha(screen_pos, uniforms);
 }
 
+float edge_fade_ramp(float d, float clear_px, float fade_px, float strength) {
+    if (strength <= 0.0 || (fade_px <= 0.0 && clear_px <= 0.0)) return 1.0;
+    float ramp;
+    if (d <= clear_px) {
+        ramp = 0.0;
+    } else if (fade_px <= 0.0) {
+        ramp = 1.0;
+    } else {
+        float t = clamp((d - clear_px) / max(fade_px, 1e-4), 0.0, 1.0);
+        ramp = t * t * (3.0 - 2.0 * t);
+    }
+    return 1.0 - strength * (1.0 - ramp);
+}
+
+float edge_fade_coverage(float2 quad_local_pos, constant Uniforms& uniforms) {
+    if (uniforms.edge_fade_rect.z <= 0.0 || uniforms.edge_fade_rect.w <= 0.0) return 1.0;
+    float d_top    = quad_local_pos.y - uniforms.edge_fade_rect.y;
+    float d_right  = (uniforms.edge_fade_rect.x + uniforms.edge_fade_rect.z) - quad_local_pos.x;
+    float d_bottom = (uniforms.edge_fade_rect.y + uniforms.edge_fade_rect.w) - quad_local_pos.y;
+    float d_left   = quad_local_pos.x - uniforms.edge_fade_rect.x;
+    return edge_fade_ramp(d_top,    uniforms.edge_fade_clear.x, uniforms.edge_fade_width.x, uniforms.edge_fade_strength.x)
+         * edge_fade_ramp(d_right,  uniforms.edge_fade_clear.y, uniforms.edge_fade_width.y, uniforms.edge_fade_strength.y)
+         * edge_fade_ramp(d_bottom, uniforms.edge_fade_clear.z, uniforms.edge_fade_width.z, uniforms.edge_fade_strength.z)
+         * edge_fade_ramp(d_left,   uniforms.edge_fade_clear.w, uniforms.edge_fade_width.w, uniforms.edge_fade_strength.w);
+}
+
 // ============================================================================
-// 顶点着色器
+// Vertex shader
 // ============================================================================
 
 vertex ImageVertexOutput image_vertex_main(
@@ -213,6 +278,13 @@ vertex ImageVertexOutput image_vertex_main(
         inst.transform_linear.x * local_pos.x + inst.transform_linear.z * local_pos.y + inst.transform_translation.x,
         inst.transform_linear.y * local_pos.x + inst.transform_linear.w * local_pos.y + inst.transform_translation.y
     );
+    if (inst.sampling_padding1 > 0.5) {
+        // Mesh cell (genie composite): the four corners TL, TR, BL, BR are given directly
+        // (rect = TL.xy TR.xy, transform_linear = BL.xy BR.xy); no rounded mask.
+        float2 cell[4] = { inst.rect.xy, inst.rect.zw, inst.transform_linear.xy, inst.transform_linear.zw };
+        logical_pos = cell[corner_index];
+        local_pos = float2(0.0);
+    }
     float2 pixel_pos = logical_pos * s;
     float2 center_local = inst.rect.xy + inst.rect.zw * 0.5;
 
@@ -221,10 +293,11 @@ vertex ImageVertexOutput image_vertex_main(
 
     out.position = float4(ndc, 0.0, 1.0);
 
-    // 纹理坐标插值
+    // Texture coordinate interpolation.
     out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, corner);
 
-    // SDF 裁剪用的本地坐标保持在未变换空间，圆角跟随内容本身而不是跟随屏幕 AABB。
+    // Local coords for SDF clipping stay in untransformed space; corners follow content geometry,
+    // not screen AABB.
     out.local_pos = (local_pos - center_local) * s;
     out.size = inst.rect.zw * s * 0.5;
     out.screen_pos = pixel_pos;
@@ -236,7 +309,7 @@ vertex ImageVertexOutput image_vertex_main(
 }
 
 // ============================================================================
-// 片段着色器
+// Fragment shader
 // ============================================================================
 
 fragment float4 image_fragment_main(
@@ -247,24 +320,33 @@ fragment float4 image_fragment_main(
     sampler smp [[sampler(0)]]
 ) {
     ImageInstanceData inst = instances[in.instance_id];
-    const float corner_radius = inst.corner_radius * uniforms.scale_factor;
+    const float4 corner_radii = inst.corner_radii * uniforms.scale_factor;
 
-    // 采样纹理
-    float4 color = tex.sample(smp, in.uv);
+    // Sample texture.
+    float2 uv = in.uv;
+    if (inst.sampling_max_u > 0.0 && inst.sampling_max_v > 0.0)
+        uv = min(uv, float2(inst.sampling_max_u, inst.sampling_max_v));
+    float4 color = tex.sample(smp, uv);
 
-    // 着色
+    // Apply tint.
     color *= inst.tint_color;
 
     float coverage = 1.0;
 
-    // 圆角裁剪
-    if (corner_radius > 0.0) {
-        float sdf = sdf_rounded_rect_image(in.local_pos, in.size, corner_radius);
+    // Rounded corner clipping.
+    if (any(corner_radii > 0.0)) {
+        float sdf = sdf_rounded_rect_corners_image(in.local_pos, in.size, corner_radii);
         float aa = fwidth(sdf) * 0.5;
         coverage *= smoothstep(aa, -aa, sdf);
     }
 
     coverage *= clip_alpha(in.screen_pos, in.rect_clip, uniforms);
+    if (uniforms.edge_fade_rect.z > 0.0 && uniforms.edge_fade_rect.w > 0.0) {
+        float2 quad_local_pos = (inst.sampling_padding1 > 0.5)
+            ? (in.uv - uniforms.edge_fade_uv_map.xy) * uniforms.edge_fade_uv_map.zw
+            : (in.local_pos + in.size) / max(uniforms.scale_factor, 1e-4);
+        coverage *= edge_fade_coverage(quad_local_pos, uniforms);
+    }
     coverage *= inst.opacity;
 
     if (inst.source_premultiplied > 0.5) {

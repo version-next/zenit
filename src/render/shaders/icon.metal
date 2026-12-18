@@ -1,6 +1,6 @@
 /// Icon Shader
 ///
-/// 专用于 UI icon 的单通道 mask 渲染。
+/// Single-channel mask rendering specialized for UI icons.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -10,12 +10,18 @@ struct Uniforms {
     float scale_factor;
     uint clip_shape_kind;
     float4 clip_rect;
-    float clip_radius;
+    float4 clip_radii; // TL, TR, BR, BL (logical px)
     uint clip_fill_rule;
     uint clip_point_count;
     uint clip_contour_count;
+    uint clip_pad; // keeps the polygon arrays 16-byte aligned (cbuffer register)
     uint clip_polygon_end_points[8];
     float2 clip_polygon_points[32];
+    // Second shape clip (shape_clip_pair.zig): kind 0 none, 1 rounded rect, 2 ellipse;
+    // logical px like clip_rect. Coverage multiplies the primary shape clip's.
+    float4 clip2_rect;
+    float4 clip2_radii; // TL, TR, BR, BL
+    uint clip2_shape_kind;
 };
 
 struct IconInstanceData {
@@ -24,7 +30,7 @@ struct IconInstanceData {
     float4 rect_clip;
     float corner_radius;
     float opacity;
-    float rotate;         // 旋转角度（弧度），以中心为 transform origin
+    float rotate; // Rotation angle (radians), with center as transform origin
     float _padding2;
 };
 
@@ -41,6 +47,13 @@ struct IconVertexOutput {
 float sdf_rounded_rect_icon(float2 p, float2 size, float radius) {
     float2 d = abs(p) - size + radius;
     return min(max(d.x, d.y), 0.0) + length(max(d, float2(0.0))) - radius;
+}
+
+/// Overflow clip with per-corner radii (TL, TR, BR, BL): the quadrant picks the corner, so a
+/// uniform radius evaluates exactly as the single-radius distance.
+float sdf_rounded_rect_corners_icon(float2 p, float2 size, float4 radii) {
+    const float r = (p.x < 0.0) ? ((p.y < 0.0) ? radii.x : radii.w) : ((p.y < 0.0) ? radii.y : radii.z);
+    return sdf_rounded_rect_icon(p, size, r);
 }
 
 float sdf_ellipse_icon(float2 p, float2 radius_xy) {
@@ -118,7 +131,7 @@ float rect_clip_alpha_icon(float2 screen_pos, float4 rect_clip, float scale_fact
     return smoothstep(clip_aa, -clip_aa, clip_sdf);
 }
 
-float shape_clip_alpha_icon(float2 screen_pos, constant Uniforms& uniforms) {
+float primary_shape_clip_alpha_icon(float2 screen_pos, constant Uniforms& uniforms) {
     if (uniforms.clip_shape_kind == 0u) {
         return 1.0;
     }
@@ -127,8 +140,8 @@ float shape_clip_alpha_icon(float2 screen_pos, constant Uniforms& uniforms) {
     const float2 clip_size = uniforms.clip_rect.zw * uniforms.scale_factor * 0.5;
     float clip_sdf = 1.0;
     if (uniforms.clip_shape_kind == 1u) {
-        const float clip_radius = uniforms.clip_radius * uniforms.scale_factor;
-        clip_sdf = sdf_rounded_rect_icon(screen_pos - clip_center, clip_size, clip_radius);
+        const float4 clip_radii = uniforms.clip_radii * uniforms.scale_factor;
+        clip_sdf = sdf_rounded_rect_corners_icon(screen_pos - clip_center, clip_size, clip_radii);
     } else if (uniforms.clip_shape_kind == 2u) {
         clip_sdf = sdf_ellipse_icon(screen_pos - clip_center, clip_size);
     } else if (uniforms.clip_shape_kind == 3u) {
@@ -163,6 +176,23 @@ float shape_clip_alpha_icon(float2 screen_pos, constant Uniforms& uniforms) {
     return smoothstep(clip_aa, -clip_aa, clip_sdf);
 }
 
+float partner_shape_clip_alpha_icon(float2 screen_pos, constant Uniforms& uniforms) {
+    if (uniforms.clip2_shape_kind == 0u) {
+        return 1.0;
+    }
+    const float2 clip_center = (uniforms.clip2_rect.xy + uniforms.clip2_rect.zw * 0.5) * uniforms.scale_factor;
+    const float2 clip_size = uniforms.clip2_rect.zw * uniforms.scale_factor * 0.5;
+    const float clip_sdf = uniforms.clip2_shape_kind == 2u
+        ? sdf_ellipse_icon(screen_pos - clip_center, clip_size)
+        : sdf_rounded_rect_corners_icon(screen_pos - clip_center, clip_size, uniforms.clip2_radii * uniforms.scale_factor);
+    const float clip_aa = max(fwidth(clip_sdf) * 0.5, 0.5);
+    return smoothstep(clip_aa, -clip_aa, clip_sdf);
+}
+
+float shape_clip_alpha_icon(float2 screen_pos, constant Uniforms& uniforms) {
+    return primary_shape_clip_alpha_icon(screen_pos, uniforms) * partner_shape_clip_alpha_icon(screen_pos, uniforms);
+}
+
 float clip_alpha_icon(float2 screen_pos, float4 rect_clip, constant Uniforms& uniforms) {
     return rect_clip_alpha_icon(screen_pos, rect_clip, uniforms.scale_factor) * shape_clip_alpha_icon(screen_pos, uniforms);
 }
@@ -191,7 +221,7 @@ vertex IconVertexOutput icon_vertex_main(
     const float2 size = inst.rect.zw * s;
     float2 pixel_pos = pos + corner * size;
 
-    // 旋转：以中心为 transform origin
+    // Rotate: with center as transform origin
     const float2 center = pos + size * 0.5;
     if (abs(inst.rotate) > 0.0001) {
         float cos_r = cos(inst.rotate);
@@ -208,7 +238,7 @@ vertex IconVertexOutput icon_vertex_main(
 
     out.position = float4(ndc, 0.0, 1.0);
     out.uv = corner;
-    // SDF 裁剪用的本地坐标（旋转前空间）
+    // Local coordinates for SDF clipping (pre-rotation space)
     out.local_pos = (pos + corner * size) - center;
     out.size = size * 0.5;
     out.screen_pos = pixel_pos;

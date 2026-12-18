@@ -1,7 +1,7 @@
-/// 类型转换模块
+/// Type conversion module
 ///
-/// 提供 gpu.zig 前端类型 <-> Metal 原生类型的转换
-/// 参考: wgpu-hal/src/metal/conv.rs
+/// Provides conversions between gpu.zig frontend types <-> Metal native types
+/// Reference: wgpu-hal/src/metal/conv.rs
 const gpu = @import("../gpu.zig");
 const mtl = @import("metal_bindings.zig");
 
@@ -76,14 +76,14 @@ pub fn toMetalPixelFormat(format: gpu.TextureFormat) mtl.MTLPixelFormat {
         .bc7_rgba_unorm => .BC7_RGBAUnorm,
         .bc7_rgba_unorm_srgb => .BC7_RGBAUnorm_sRGB,
 
-        // Metal 不支持的格式，使用最近的等价格式。
-        // depth24plus 的 WebGPU 语义就是"至少 24 位、实现自选"，Metal 在
-        // Apple Silicon 上本就无 D24, Depth32Float 是规范授权的合规实现
-        // （Dawn/wgpu 同此），不是降级。
+        // Metal unsupported formats, use nearest equivalent format.
+        // depth24plus WebGPU semantics = "at least 24 bits, implementation-chosen"; Metal on
+        // Apple Silicon has no D24, Depth32Float is standards-compliant (same as Dawn/wgpu),
+        // not a fallback.
         .depth24_plus => .Depth32Float,
         .depth24_plus_stencil8 => .Depth32Float_Stencil8,
-        // Metal 原生支持 RGB10A2；此前占位回退到 BGRA8, 10 位掉 8 位
-        // （HDR/宽色域 banding）且通道序 RGB->BGR，调用方毫无感知。
+        // Metal natively supports RGB10A2; prior fallback to BGRA8 lost 10-bit depth (HDR/wide
+        // color banding) and swapped channels RGB->BGR, undetected by caller.
         .rgb10a2_unorm => .RGB10A2Unorm,
     };
 }
@@ -104,21 +104,26 @@ pub fn toMetalTextureType(dimension: gpu.TextureDimension) mtl.MTLTextureType {
 // Texture Usage Conversion
 // ============================================================================
 
-pub fn toMetalTextureUsage(usage: gpu.TextureUsages) c_ulong {
+/// `pixel_format_view` must be true only for textures that will be viewed or
+/// reinterpreted with another pixel format (`TextureDescriptor.view_formats`).
+/// MTLTextureUsagePixelFormatView prevents the driver from using lossless
+/// compression on Private render targets, so it is never added implicitly.
+pub fn toMetalTextureUsage(usage: gpu.TextureUsages, pixel_format_view: bool) c_ulong {
     var result: c_ulong = 0;
 
     if (usage.texture_binding) {
-        result |= @intFromEnum(mtl.MTLTextureUsage.ShaderRead);
+        result |= @backingInt(mtl.MTLTextureUsage.ShaderRead);
     }
     if (usage.storage_binding) {
-        result |= @intFromEnum(mtl.MTLTextureUsage.ShaderWrite);
+        result |= @backingInt(mtl.MTLTextureUsage.ShaderWrite);
     }
     if (usage.render_attachment) {
-        result |= @intFromEnum(mtl.MTLTextureUsage.RenderTarget);
+        result |= @backingInt(mtl.MTLTextureUsage.RenderTarget);
     }
 
-    // Metal 总是允许 PixelFormatView
-    result |= @intFromEnum(mtl.MTLTextureUsage.PixelFormatView);
+    if (pixel_format_view) {
+        result |= @backingInt(mtl.MTLTextureUsage.PixelFormatView);
+    }
 
     return result;
 }
@@ -128,13 +133,36 @@ pub fn toMetalTextureUsage(usage: gpu.TextureUsages) c_ulong {
 // ============================================================================
 
 pub fn toMetalResourceOptions(usage: gpu.BufferUsages) mtl.MTLResourceOptions {
-    // 判断存储模式
+    // Determine storage mode
     const storage_mode: mtl.MTLStorageMode = if (usage.map_read or usage.map_write)
-        .Shared // CPU 可见
+        .Shared // CPU visible
     else
-        .Private; // 仅 GPU（最快）
+        .Private; // GPU only (fastest)
 
-    return mtl.resourceOptionsFromStorageMode(storage_mode);
+    var options = mtl.resourceOptionsFromStorageMode(storage_mode);
+    // Upload-only streams (instances, uniforms, vertices): write-combined
+    // avoids CPU cache pollution and snooping. Read-back buffers keep caching.
+    if (usage.map_write and !usage.map_read) options |= mtl.MTLResourceCPUCacheModeWriteCombined;
+    return options;
+}
+
+/// Write-combined CPU mapping applies only to host textures declared write-only.
+pub fn textureWriteCombined(desc: gpu.TextureDescriptor) bool {
+    return desc.memory == .host_upload and desc.host_access == .write_only;
+}
+
+test "only CPU write-only resources are write-combined" {
+    const testing = @import("std").testing;
+    const wc = mtl.MTLResourceCPUCacheModeWriteCombined;
+    try testing.expectEqual(wc, toMetalResourceOptions(.{ .vertex = true, .map_write = true }) & wc);
+    try testing.expectEqual(@as(mtl.MTLResourceOptions, 0), toMetalResourceOptions(.{ .map_read = true, .copy_dst = true }) & wc);
+    try testing.expectEqual(@as(mtl.MTLResourceOptions, 0), toMetalResourceOptions(.{ .map_read = true, .map_write = true }) & wc);
+    try testing.expectEqual(@as(mtl.MTLResourceOptions, 0), toMetalResourceOptions(.{ .vertex = true }) & wc);
+    const size: gpu.Extent3D = .{ .width = 4, .height = 4 };
+    const usage: gpu.TextureUsages = .{ .texture_binding = true, .copy_dst = true };
+    try testing.expect(textureWriteCombined(.{ .size = size, .format = .r8_unorm, .usage = usage, .memory = .host_upload, .host_access = .write_only }));
+    try testing.expect(!textureWriteCombined(.{ .size = size, .format = .r8_unorm, .usage = usage, .memory = .host_upload }));
+    try testing.expect(!textureWriteCombined(.{ .size = size, .format = .r8_unorm, .usage = usage, .host_access = .write_only }));
 }
 
 // ============================================================================
@@ -175,6 +203,31 @@ pub fn toMetalCompareFunction(function: gpu.CompareFunction) c_ulong {
         .greater_equal => 6,
         .always => 7,
     };
+}
+
+/// True when a texture created with `desc` may be viewed in a pixel format
+/// other than its own. Views in the texture's own format need no flag.
+pub fn needsPixelFormatView(desc: gpu.TextureDescriptor) bool {
+    for (desc.view_formats) |format| {
+        if (format != desc.format) return true;
+    }
+    return false;
+}
+
+test "texture usage adds PixelFormatView only for declared foreign view formats" {
+    const testing = @import("std").testing;
+    const pfv: c_ulong = @backingInt(mtl.MTLTextureUsage.PixelFormatView);
+    const usage: gpu.TextureUsages = .{ .texture_binding = true, .render_attachment = true, .storage_binding = true };
+    const base: gpu.TextureDescriptor = .{ .size = .{ .width = 4, .height = 4 }, .format = .bgra8_unorm, .usage = usage };
+    try testing.expect(!needsPixelFormatView(base));
+    try testing.expectEqual(@as(c_ulong, 0), toMetalTextureUsage(usage, needsPixelFormatView(base)) & pfv);
+    var same = base;
+    same.view_formats = &.{.bgra8_unorm};
+    try testing.expect(!needsPixelFormatView(same));
+    var foreign = base;
+    foreign.view_formats = &.{ .bgra8_unorm, .bgra8_unorm_srgb };
+    try testing.expect(needsPixelFormatView(foreign));
+    try testing.expectEqual(pfv, toMetalTextureUsage(usage, needsPixelFormatView(foreign)) & pfv);
 }
 
 test "sampler descriptor enums map without leaking Metal values to callers" {

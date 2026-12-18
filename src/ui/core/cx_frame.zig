@@ -1,8 +1,8 @@
-//! Cx 帧节奏：墙钟派生的帧时钟（advanceFrameClock）、layout 入口、
-//! idle 停帧门控（wantsFrame / hasPendingSceneWork / nextWakeDelayNs）
-//! 与 deferred 任务预算。
+//! Cx frame pacing: wall-time-derived frame clock (advanceFrameClock), layout entry, idle frame
+//! gating (wantsFrame / hasPendingSceneWork / nextWakeDelayNs) and deferred task budget.
 
 const std = @import("std");
+const a11y_preferences = @import("../a11y/preferences.zig");
 const core = @import("../core.zig");
 const Cx = core.Cx;
 const PartialInteractionRoots = cx_runtime_index.PartialInteractionRoots;
@@ -13,6 +13,9 @@ const Task = core.Task;
 const TaskPriority = core.TaskPriority;
 const WorkKey = core.WorkKey;
 const cx_cursor = @import("cx_cursor.zig");
+const cx_hover = @import("cx_hover.zig");
+const cx_inbox = @import("cx_inbox.zig");
+const cx_node_lifetime = @import("cx_node_lifetime.zig");
 const cx_render = @import("cx_render.zig");
 const cx_runtime_index = @import("cx_runtime_index.zig");
 const debug_env = @import("debug_env.zig");
@@ -21,80 +24,151 @@ const layout_engine = core.layout_engine;
 const renderDirtyDebugEnabled = debug_env.renderDirtyDebugEnabled;
 const wantsFrameDebugEnabled = debug_env.wantsFrameDebugEnabled;
 
+/// delta frame interval cap (seconds), see advanceFrameClock.
+pub const max_frame_dt_seconds: f32 = 1.0;
+
 pub fn advanceFrameClock(self: *Cx) void {
-    const now = std.time.Instant.now() catch return;
-    // 始终更新 last_frame_instant（即便 idle 帧也要记当前时刻），让下一个
-    // 活跃帧的 dt 从"现在"算起，而不是把整段 idle 时长一次性灌进动画。
+    // Before the idle check: tests set test_frame_step_ms directly as well as through
+    // setTestFrameStep.
+    syncOverlayClockMode(self);
+    const now = @import("zenit_time").Instant.now(self.io) catch return;
+    // always update last_frame_instant (even idle frames record current time), so next active
+    // frame's dt starts from 'now', not dumping entire idle duration into animation.
     defer self.last_frame_instant = now;
 
-    // 逻辑时钟原点：首次调用时锚定（含 idle 首帧，保证 epoch 一定早于任何 active 帧）。
+    // logic clock origin: anchored on first call (includes idle first frame, ensures epoch always
+    // before any active frame).
     if (self.clock_epoch == null) self.clock_epoch = now;
 
-    // Idle 帧不推进逻辑时钟：根全 clean + 无浮层入/出场动画 + 无显式重绘请求
-    // -> frame_time_ms 冻结 -> render() 的 time_unchanged 零脏帧快速路径保持成立
-    // （否则每帧时钟都变，永远走全量 render，且 e2e query 在空闲态读到的帧不稳定）。
-    // 任一活跃信号都会让时钟前进，驱动 overlay/Spring 等绝对时间戳动画。
-    const idle = if (self.root) |r|
-        cx_render.isTreeFullyClean(r) and
-            !self.overlay_stack.hasActiveAnimations() and
-            !self.needs_redraw
-    else
-        true;
+    // idle frame doesn't advance logic clock: root fully clean + no overlay in/out animations + no
+    // explicit redraw -> frame_time_ms frozen -> render()'s time_unchanged zero-dirty fast path
+    // stays valid (else clock changes every frame, always full render, e2e query on idle gives
+    // unstable frame). any active signal advances clock, drives overlay/Spring etc
+    // absolute-timestamp animations.
+    // A frame requested for interaction/runtime work or animation is active
+    // even when paint/layout bits are clean. Otherwise its clock freezes and
+    // render's cache can keep the host-requesting work alive indefinitely.
+    const idle = !hasPendingSceneWork(self) and !self.needs_redraw;
     if (idle) {
-        // idle 期间真实时间照走，但逻辑时钟必须冻结。把这段时长记进暂停偏移，
-        // 否则下一个 active 帧会把整段 idle 一次性灌进动画（浮层瞬间跳到终态）。
-        if (self.last_frame_instant) |prev| self.clock_paused_ns += now.since(prev);
+        // Locked test clock with budget left but nothing animating: the granted
+        // time still elapses (timers come due), in one step.
+        if (self.test_frame_step_ms != null) if (self.test_clock_budget_ms) |*budget| if (budget.* > 0) {
+            self.frame_time_ms += budget.*;
+            budget.* = 0;
+        };
+        // during idle real time flows, logic clock must freeze. record this duration in pause
+        // offset, else next active frame dumps entire idle into animation (overlay instant jump to
+        // end).
+        // A compositor sprite is an animation of this clock that keeps
+        // running while the window renders nothing: the clock keeps flowing,
+        // so the first frame after it hands back paints the picture the
+        // compositor shows at that moment, not the one from when it took over.
+        if (self.last_frame_instant) |prev| {
+            if (!self.sprites.anyActive()) self.clock_paused_ns += now.since(prev);
+        }
+        self.frame_clock_was_idle = true;
         return;
     }
+    // first frame waking from idle: since last tick is host blocking/waiting idle time, no
+    // incremental animation running, can't dump as frame interval (else animation just started by
+    // event skips far ahead). advance by nominal one frame.
+    const resumed_from_idle = self.frame_clock_was_idle;
+    self.frame_clock_was_idle = false;
 
-    // 边沿消费：显式重绘请求驱动了本帧的时钟推进，到此即被消费。
-    // 帧内活跃信号（动画 tick / overlay tick / deferred work / 事件）
-    // 会重新置 true 驱动下一帧；帧末仍为 false = 可进入 idle 停帧。
-    // 注意消费点必须在 idle 判定**之后**，在帧循环里提前清会把
-    // 本次唤醒的时钟冻住（时间驱动的 overlay 入场动画会永远停在 0）。
+    // edge-triggered consume: explicit redraw request drove this frame's clock advance, consumed
+    // here. frame-active signals (anim tick / overlay tick / deferred work / events) re-set true
+    // driving next frame; end of frame still false = can enter idle gating. note consume point must
+    // be AFTER idle check, clearing early in frame loop freezes time this wake (time-driven overlay
+    // entrance freezes at 0).
+    // Every host renews declarations only when advancing/painting a fresh frame.
+    // The idle cache fast path retains its last declaration and wake deadline.
+    self.caret_phase_valid = false;
+    self.caret_rect_count = 0;
+    self.caret_shown = null;
+    self.caret_rect_overflow = false;
     self.needs_redraw = false;
+
+    if (self.test_frame_step_ms) |step| {
+        // f64 throughout: a granted budget lands the clock exactly on the
+        // instant it names (pixel checks compare against a flipbook sample).
+        var taken: f64 = step;
+        if (self.test_clock_budget_ms) |*budget| {
+            taken = @min(taken, budget.*);
+            budget.* -= taken;
+        }
+        self.frame_dt_ms = @floatCast(taken);
+        self.frame_dt_seconds = @floatCast(taken / 1000);
+        self.frame_time_ms += taken;
+        return;
+    }
 
     if (self.last_frame_instant) |prev| {
         const dt_ns = now.since(prev);
         const dt_s = @as(f32, @floatFromInt(dt_ns)) / 1_000_000_000.0;
-        // 增量 dt 仍钳到 [~0, 0.1s]：Spring 等物理积分器需要有界步长才稳定，
-        // 一个超大 dt 会让弹簧数值发散。这个 clamp 只服务增量消费者,
-        // 绝对时钟另算（见下），否则慢帧会被永久削短。
-        self.frame_dt_seconds = std.math.clamp(dt_s, 0.0, 0.1);
+        // delta dt uses real frame interval: all consumers exact on any step (spring critical
+        // damping analytical, material exponential, rest by absolute time or countdown), clamping
+        // to 0.1s only slows low-fps animations by 0.1/interval (software raster 2fps -> 1/5
+        // speed). 1s cap only prevents anomalous stall; idle clock already frozen, doesn't
+        // accumulate.
+        self.frame_dt_seconds = if (resumed_from_idle) @min(dt_s, 1.0 / 60.0) else std.math.clamp(dt_s, 0.0, max_frame_dt_seconds);
         self.frame_dt_ms = self.frame_dt_seconds * 1000.0;
     } else {
-        // 首帧：无前一拍，给一个标称 60fps dt。
+        // first frame: no previous, give nominal 60fps dt.
         self.frame_dt_seconds = 1.0 / 60.0;
         self.frame_dt_ms = 1000.0 / 60.0;
     }
 
-    // 绝对时钟从 epoch 派生，扣除累计 idle 暂停。**不经 clamp**：tween/keyframe
-    // 按 (now_ms - start_time_ms) 算进度，任何削短都会让动画慢放且永不追回。
+    // absolute clock derived from epoch, subtract cumulative idle pause. **no clamping**:
+    // tween/keyframe progress by (now_ms - start_time_ms), any shortening slows animation forever.
     const since_epoch_ns = now.since(self.clock_epoch.?);
     const live_ns = since_epoch_ns -| self.clock_paused_ns;
-    self.frame_time_ms = @as(f64, @floatFromInt(live_ns)) / std.time.ns_per_ms;
+    self.frame_time_ms = self.clock_time_offset_ms + @as(f64, @floatFromInt(live_ns)) / std.time.ns_per_ms;
 }
 
 pub fn layout(self: *Cx) void {
     defer cx_cursor.updateCursorShape(self);
+    // Stage split of the renderer's layout_us (ZENIT_PERF_TRACE): layout engine + table sync vs.
+    // interaction / order index rebuild. Written after perf.resetFrame below.
+    var layout_engine_us: u64 = 0;
+    var interaction_index_us: u64 = 0;
+    var layout_ran = false;
+    var index_ran = false;
+    defer {
+        self.perf.frame_layout_engine_us = layout_engine_us;
+        self.perf.frame_interaction_index_us = interaction_index_us;
+        self.perf.frame_layout_ran = @intFromBool(layout_ran);
+        self.perf.frame_index_rebuild_ran = @intFromBool(index_ran);
+    }
     self.text.syncLegacyMeasureHooks();
+    self.attachPendingPortal() catch {};
     if (self.root) |r| {
         const had_dirty = r.frame_state.state_bits.dirty.core.layout or r.frame_state.state_bits.dirty.core.subtree_layout;
         const had_interaction_dirty = r.frame_state.state_bits.dirty.pipeline.subtree_interaction;
+        layout_ran = had_dirty;
+        index_ran = had_dirty or had_interaction_dirty;
         var partial_interaction_roots = PartialInteractionRoots{};
-        if ((had_dirty or had_interaction_dirty) and !r.frame_state.state_bits.dirty.runtime.subtree_dirty and !r.frame_state.state_bits.dirty.pipeline.subtree_order) {
+        if (had_dirty or had_interaction_dirty) {
             cx_runtime_index.collectPartialInteractionRoots(self, r, &partial_interaction_roots);
         }
+        var stage_timer = @import("zenit_time").Timer.start(self.io) catch null;
         if (had_dirty) {
             layout_engine.layoutNode(r, self.viewport, LayoutContext{ .frame_allocator = self.frame_arena.allocator(), .shaping_cache = &self.text.shaping_cache, .font_system = self.text.font_system });
             self.syncLayoutToTable(r);
         }
-        if (had_dirty or had_interaction_dirty) {
-            // OOM 不吞：见 rebuildRuntimeIndexesIfCurrentRootDirty 的说明。
+        if (stage_timer) |*t| layout_engine_us = t.lap() / 1000;
+        defer if (stage_timer) |*t| {
+            interaction_index_us = t.read() / 1000;
+        };
+        // Translate-only moves go to the index in place; the ones it cannot move are interaction
+        // work below.
+        const translation_fallback = cx_runtime_index.commitPendingTranslations(self, &partial_interaction_roots);
+        if (translation_fallback) index_ran = true;
+        if (had_dirty or had_interaction_dirty or translation_fallback) {
+            // OOM not swallowed: see rebuildRuntimeIndexesIfCurrentRootDirty note.
             if (r.frame_state.state_bits.dirty.runtime.subtree_dirty) {
-                cx_runtime_index.rebuildRuntimeIndexes(self) catch @panic("OOM: rebuildRuntimeIndexes (frame end)");
+                cx_runtime_index.rebuildRuntimeIndexesWithRoots(self, partial_interaction_roots) catch @panic("OOM: rebuildRuntimeIndexes (frame end)");
             } else if (r.frame_state.state_bits.dirty.pipeline.subtree_order) {
-                cx_runtime_index.rebuildOrderIndexes(self) catch @panic("OOM: rebuildOrderIndexes (frame end)");
+                cx_runtime_index.rebuildOrderIndexesWithRoots(self, partial_interaction_roots) catch @panic("OOM: rebuildOrderIndexes (frame end)");
             } else {
                 cx_runtime_index.rebuildInteractionIndexWithPartialRoots(self, partial_interaction_roots) catch @panic("OOM: rebuildInteractionIndex (frame end)");
             }
@@ -127,7 +201,7 @@ pub fn hasPendingWork(self: *const Cx) bool {
     return self.deferred_scheduler.hasPendingWork();
 }
 
-// ---- 计时器（Cx.setTimer / clearTimer / fireDueTimers 的实现）----
+// ---- timers (Cx.setTimer / clearTimer / fireDueTimers impl) ----
 
 const Timer = Cx.Timer;
 
@@ -152,7 +226,19 @@ pub fn clearTimer(self: *Cx, id: u64) void {
     }
 }
 
+// Overlay exit deadlines (OverlayLayer.exit_deadline_ns) are timers too: they come due on the
+// same clock, are reported and fired through the same three entry points, so every host that
+// honours timers (including an occluded window, which honours nothing else) commits a close on
+// time without a frame. A locked test clock (test_frame_step_ms) makes frames the only time:
+// exits then finish on frames alone, as before.
+
+fn nextOverlayExitNs(self: *const Cx) ?u64 {
+    if (self.test_frame_step_ms != null) return null;
+    return self.overlay_stack.nextExitDeadlineNs();
+}
+
 fn hasDueTimer(self: *const Cx) bool {
+    if (nextOverlayExitNs(self)) |left| if (left == 0) return true;
     if (self.timers.items.len == 0) return false;
     const now = currentDeferredTimeNs(self);
     for (self.timers.items) |t| {
@@ -161,39 +247,76 @@ fn hasDueTimer(self: *const Cx) bool {
     return false;
 }
 
-fn nextTimerDelayNs(self: *const Cx) ?u64 {
-    if (self.timers.items.len == 0) return null;
+pub fn nextTimerDelayNs(self: *const Cx) ?u64 {
+    var best: ?u64 = nextOverlayExitNs(self);
+    if (self.timers.items.len == 0) return best;
     const now = currentDeferredTimeNs(self);
-    var best: u64 = std.math.maxInt(u64);
-    for (self.timers.items) |t| best = @min(best, t.due_ns -| now);
+    for (self.timers.items) |t| {
+        const left = t.due_ns -| now;
+        best = if (best) |b| @min(b, left) else left;
+    }
     return best;
 }
 
 pub fn fireDueTimers(self: *Cx) void {
+    // nested call in callback: don't re-enter. re-entering treats 0-delay timer set in callback as
+    // 'due on entry' and fires in callback stack; remaining timers from outer loop ok. note:
+    // callback may set 0-delay timer, don't double-fire it in this round.
+    if (self.firing_timers) return;
+    self.firing_timers = true;
+    defer self.firing_timers = false;
+    commitDueOverlayExits(self);
     if (self.timers.items.len == 0) return;
     const now = currentDeferredTimeNs(self);
-    var fired: [16]Timer = undefined;
+    // on entry only snapshot due timer ids (this round only fires these, newly-set timers deferred
+    // to next round), fetch from table before firing: earlier callback in round may clearTimer
+    // timers already due (typical: callback unmounts component, cleanup clears component's timers
+    // and frees context). if snapshotted and removed wholesale then called, clearTimer finds
+    // nothing, cleared callback still runs with freed context. clearTimer contract is 'no callback
+    // after', must hold this round.
+    var due_ids: [16]u64 = undefined;
     var n: usize = 0;
-    var i: usize = 0;
-    while (i < self.timers.items.len and n < fired.len) {
-        const t = self.timers.items[i];
+    for (self.timers.items) |t| {
+        if (n == due_ids.len) break;
         if (t.due_ns <= now) {
-            fired[n] = t;
+            due_ids[n] = t.id;
             n += 1;
-            _ = self.timers.swapRemove(i);
-            continue;
         }
-        i += 1;
     }
-    for (fired[0..n]) |t| t.callback(t.context);
-    if (n > 0) self.needs_redraw = true;
+    var fired: usize = 0;
+    for (due_ids[0..n]) |id| {
+        const t = takeTimer(self, id) orelse continue;
+        fired += 1;
+        t.callback(t.context);
+    }
+    if (fired > 0) self.needs_redraw = true;
+}
+
+/// Overlay exits whose deadline passed commit now, as the frame finishing them would; the
+/// focus they hand back is restored at once (a frame would drain it right after the timers).
+fn commitDueOverlayExits(self: *Cx) void {
+    if (self.test_frame_step_ms != null) return;
+    if (self.overlay_stack.commitDueExits() == 0) return;
+    cx_node_lifetime.drainOverlayFocusRestore(self);
+    self.needs_redraw = true;
+}
+
+fn takeTimer(self: *Cx, id: u64) ?Timer {
+    for (self.timers.items, 0..) |t, i| {
+        if (t.id == id) return self.timers.swapRemove(i);
+    }
+    return null;
 }
 
 pub fn nextWakeDelayNs(self: *const Cx) ?u64 {
     var best: ?u64 = nextTimerDelayNs(self);
+    if (self.caret_phase_valid) {
+        const delay = @max(0, self.caret_next_ns - @import("zenit_time").monotonicTimestamp(self.io));
+        best = if (best) |b| @min(b, @as(u64, @intCast(delay))) else @intCast(delay);
+    }
     if (self.next_redraw_scheduled_at) |scheduled_at| {
         if (self.next_redraw_delay_ns) |delay_ns| {
-            const now = std.time.Instant.now() catch return 0;
+            const now = @import("zenit_time").Instant.now(self.io) catch return 0;
             const elapsed = switch (now.order(scheduled_at)) {
                 .lt => 0,
                 .eq, .gt => now.since(scheduled_at),
@@ -206,25 +329,55 @@ pub fn nextWakeDelayNs(self: *const Cx) ?u64 {
     if (self.deferred_scheduler.nextReadyDelayNs(now_ns)) |delay_ns| {
         best = if (best) |b| @min(b, delay_ns) else delay_ns;
     }
+    // An overlay waiting out its open delay sleeps until the delay ends.
+    if (self.overlay_stack.nextEnterDelayNs()) |delay_ns| {
+        best = if (best) |b| @min(b, delay_ns) else delay_ns;
+    }
+    // A held press waiting for its long-press threshold.
+    if (gestureDeadlineNs(self)) |delay_ns| {
+        best = if (best) |b| @min(b, delay_ns) else delay_ns;
+    }
     return best;
 }
 
 pub fn wantsFrame(self: *Cx) bool {
+    syncOverlayClockMode(self);
     _ = self.processScheduledRedraw();
-    if (wantsFrameDebugEnabled()) return wantsFrameDiagnosed(self);
-    return self.needs_redraw or
+    if (!self.caret_flip_host and self.caret_phase_valid and
+        @import("zenit_time").monotonicTimestamp(self.io) >= self.caret_next_ns)
+        self.needs_redraw = true;
+    if (self.test_force_frames) {
+        if (self.root) |root| root.markSubtreeDirty();
+        self.needs_redraw = true;
+        return true;
+    }
+    // External frame sources (custom GPU layers) first: their poll latches state
+    // and may mark an anchor node render-dirty before the frame is built.
+    const sources = self.pollFrameSources();
+    const budget_left = sources or (self.test_frame_step_ms != null and (self.test_clock_budget_ms orelse 0) > 0);
+    const wants = if (wantsFrameDebugEnabled()) wantsFrameDiagnosed(self) or budget_left else budget_left or self.needs_redraw or
+        self.a11y_prefs_version != a11y_preferences.version() or
         hasDueTimer(self) or
+        // A notified inbox: the host's next frame delivers it (Cx.deliverInboxes) before layout.
+        cx_inbox.pending(self) or
         self.hasReadyWork() or
-        self.hasPendingSceneWork();
+        self.hasPendingSceneWork() or
+        cx_hover.pending(self);
+    // host gets false, skips entire frame and blocks waiting, won't call advanceFrameClock again,
+    // its idle branch unreachable at runtime. record 'entered idle' here, so next active frame's dt
+    // doesn't dump blocking wait into just-event-started incremental animation.
+    if (!wants) self.frame_clock_was_idle = true;
+    return wants;
 }
 
-/// ZENIT_DEBUG_WANTS_FRAME=1：逐条打印 wantsFrame 的子条件，定位
-/// "静止画布却每帧想渲染"时到底是哪一条持续为真。只在 env 开启时走。
+/// ZENIT_DEBUG_WANTS_FRAME=1: print wantsFrame subconditions line-by-line, locate which keeps true
+/// when 'static canvas yet wants render every frame'. only when env enabled.
 fn wantsFrameDiagnosed(self: *Cx) bool {
-    const needs = self.needs_redraw or hasDueTimer(self);
+    const needs = self.needs_redraw or hasDueTimer(self) or cx_inbox.pending(self);
     const ready = self.hasReadyWork();
     const scene = self.hasPendingSceneWork();
-    const want = needs or ready or scene;
+    const hover = cx_hover.pending(self);
+    const want = needs or ready or scene or hover;
     if (want) {
         var buf: [512]u8 = undefined;
         var w: usize = 0;
@@ -234,7 +387,7 @@ fn wantsFrameDiagnosed(self: *Cx) bool {
                 n.* += s.len;
             }
         }.f;
-        append(&buf, &w, "[wants-frame] needs_redraw={} ready_work={} scene={}", .{ needs, ready, scene });
+        append(&buf, &w, "[wants-frame] needs_redraw={} ready_work={} scene={} hover={}", .{ needs, ready, scene, hover });
         if (scene) {
             if (self.root) |root| {
                 const d = &root.frame_state.state_bits.dirty;
@@ -245,8 +398,8 @@ fn wantsFrameDiagnosed(self: *Cx) bool {
                     d.pipeline.composite, d.pipeline.subtree_composite, d.runtime.dirty, d.runtime.subtree_dirty,
                 });
                 append(&buf, &w, " order={} sub_order={} inter={} sub_inter={} loose={}", .{
-                    d.pipeline.order,               d.pipeline.subtree_order,                               d.pipeline.interaction,
-                    d.pipeline.subtree_interaction, cx_runtime_index.subtreeHasLooseInteractionDirty(root),
+                    d.pipeline.order,               d.pipeline.subtree_order,                                     d.pipeline.interaction,
+                    d.pipeline.subtree_interaction, cx_runtime_index.subtreeHasLooseInteractionDirty(self, root),
                 });
             }
             append(&buf, &w, " anim={} overlay_anim={}", .{
@@ -258,23 +411,28 @@ fn wantsFrameDiagnosed(self: *Cx) bool {
     return want;
 }
 
+/// A locked test clock makes the frame clock the only time overlays wait by
+/// (OverlayStack.logical_clock_only). Synced at every frame decision and clock advance.
+pub fn syncOverlayClockMode(self: *Cx) void {
+    self.overlay_stack.logical_clock_only = self.test_frame_step_ms != null;
+}
+
 pub fn hasPendingSceneWork(self: *const Cx) bool {
     const root = self.root orelse return false;
-    return root.frame_state.state_bits.dirty.core.layout or
-        root.frame_state.state_bits.dirty.core.subtree_layout or
-        root.frame_state.state_bits.dirty.core.render or
-        root.frame_state.state_bits.dirty.core.subtree_render or
-        root.frame_state.state_bits.dirty.pipeline.composite or
-        root.frame_state.state_bits.dirty.pipeline.subtree_composite or
-        root.frame_state.state_bits.dirty.runtime.dirty or
-        root.frame_state.state_bits.dirty.runtime.subtree_dirty or
-        root.frame_state.state_bits.dirty.pipeline.order or
-        root.frame_state.state_bits.dirty.pipeline.subtree_order or
-        root.frame_state.state_bits.dirty.pipeline.interaction or
-        root.frame_state.state_bits.dirty.pipeline.subtree_interaction or
-        cx_runtime_index.subtreeHasLooseInteractionDirty(root) or
+    return !cx_render.isTreeFullyClean(self, root) or
         self.last_tick_animations_active or
-        self.overlay_stack.hasActiveAnimations();
+        self.overlay_stack.hasActiveAnimations() or
+        // An open delay that just ended: this frame starts the enter (the clock, the zero-dirty
+        // fast path and wantsFrame all read this same predicate).
+        self.overlay_stack.hasDueEnterDelay() or
+        // A long press whose threshold was reached: render must not take the zero-dirty fast
+        // path, which returns before the gesture tick that begins it.
+        (if (gestureDeadlineNs(self)) |left| left == 0 else false);
+}
+
+fn gestureDeadlineNs(self: *const Cx) ?u64 {
+    if (self.gesture_arena.recognizers.items.len == 0) return null;
+    return self.gesture_arena.nextDeadlineNs(@import("zenit_time").nanoTimestamp(self.io));
 }
 
 pub fn debugPrintRenderDirtyNodes(self: *const Cx, node: *Node) void {
@@ -291,8 +449,8 @@ pub fn debugPrintRenderDirtyNodes(self: *const Cx, node: *Node) void {
         node.id,
         node.frame_state.state_bits.dirty.core.render,
         node.frame_state.state_bits.dirty.core.subtree_render,
-        node.meta.ownership.meta.component_name orelse "(nil)",
-        node.meta.ownership.meta.test_id orelse "(nil)",
+        node.component_name orelse "(nil)",
+        node.testId() orelse "(nil)",
     });
 }
 
@@ -312,7 +470,7 @@ fn hasActiveNodeAnimations(node: *Node) bool {
 }
 
 pub fn deferredBudgetUs(self: *const Cx) u32 {
-    if (self.pressed_node != null or self.has_new_mouse_down) {
+    if (self.pressed_node != null or self.has_new_mouse_down or self.has_new_press_release) {
         return deferred_scheduler_mod.ACTIVE_FRAME_BUDGET_US;
     }
     if (self.focused_node == null and self.hovered_node == null) {
@@ -333,7 +491,7 @@ pub fn drainDeferredWork(self: *Cx, budget_us: u32) DrainDeferredResult {
 }
 
 fn currentDeferredTimeNs(self: *const Cx) u64 {
-    const now = std.time.Instant.now() catch return 0;
+    const now = @import("zenit_time").Instant.now(self.io) catch return 0;
     return switch (now.order(self.deferred_epoch)) {
         .lt => 0,
         .eq, .gt => now.since(self.deferred_epoch),

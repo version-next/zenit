@@ -22,10 +22,34 @@ pub const calendar = blk: {
         .{ .points = &s1_c0_pts, .closed = false },
     };
     const s2_c0_pts = [_]icon_ir.Point{
-        .{ .x = 3, .y = 3 },
-        .{ .x = 21, .y = 3 },
-        .{ .x = 21, .y = 21 },
-        .{ .x = 3, .y = 21 },
+        .{ .x = 19, .y = 3 },
+        .{ .x = 19.517637, .y = 3.0681484 },
+        .{ .x = 20, .y = 3.267949 },
+        .{ .x = 20.414213, .y = 3.5857863 },
+        .{ .x = 20.73205, .y = 4 },
+        .{ .x = 20.931852, .y = 4.482362 },
+        .{ .x = 21, .y = 5 },
+        .{ .x = 21, .y = 19 },
+        .{ .x = 20.931852, .y = 19.517637 },
+        .{ .x = 20.73205, .y = 20 },
+        .{ .x = 20.414213, .y = 20.414213 },
+        .{ .x = 20, .y = 20.732052 },
+        .{ .x = 19.517637, .y = 20.931852 },
+        .{ .x = 19, .y = 21 },
+        .{ .x = 5, .y = 21 },
+        .{ .x = 4.482362, .y = 20.931852 },
+        .{ .x = 4, .y = 20.73205 },
+        .{ .x = 3.5857863, .y = 20.414213 },
+        .{ .x = 3.267949, .y = 20 },
+        .{ .x = 3.0681481, .y = 19.517637 },
+        .{ .x = 3, .y = 19 },
+        .{ .x = 3, .y = 5.0000005 },
+        .{ .x = 3.0681481, .y = 4.4823623 },
+        .{ .x = 3.267949, .y = 4.0000005 },
+        .{ .x = 3.5857863, .y = 3.5857866 },
+        .{ .x = 4, .y = 3.267949 },
+        .{ .x = 4.482362, .y = 3.0681481 },
+        .{ .x = 5, .y = 3 },
     };
     const s2_contours = [_]icon_ir.Contour{
         .{ .points = &s2_c0_pts, .closed = true },
@@ -65,6 +89,39 @@ pub const check = blk: {
     };
     break :blk Asset{ .svg_data = @embedFile("icons_common/check.svg"), .default_width = 24, .default_height = 24, .icon_id = 1, .reps = &zi_reps };
 };
+pub const checkbox_check = blk: {
+    const s0_c0_pts = [_]icon_ir.Point{
+        .{ .x = 2.5, .y = 6.25 },
+        .{ .x = 4.85, .y = 8.6 },
+        .{ .x = 9.5, .y = 3.6 },
+    };
+    const s0_contours = [_]icon_ir.Contour{
+        .{ .points = &s0_c0_pts, .closed = false },
+    };
+    const zi_shapes = [_]icon_ir.Shape{
+        .{ .contours = &s0_contours, .fill = false, .stroke_width = 2, .fill_rule = .nonzero },
+    };
+    const zi_reps = [_]icon_ir.Rep{
+        .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 12, .view_height = 12, .shapes = &zi_shapes },
+    };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/checkbox_check.svg"), .default_width = 12, .default_height = 12, .icon_id = 2, .reps = &zi_reps };
+};
+pub const checkbox_mixed = blk: {
+    const s0_c0_pts = [_]icon_ir.Point{
+        .{ .x = 3, .y = 6 },
+        .{ .x = 9, .y = 6 },
+    };
+    const s0_contours = [_]icon_ir.Contour{
+        .{ .points = &s0_c0_pts, .closed = false },
+    };
+    const zi_shapes = [_]icon_ir.Shape{
+        .{ .contours = &s0_contours, .fill = false, .stroke_width = 2, .fill_rule = .nonzero },
+    };
+    const zi_reps = [_]icon_ir.Rep{
+        .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 12, .view_height = 12, .shapes = &zi_shapes },
+    };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/checkbox_mixed.svg"), .default_width = 12, .default_height = 12, .icon_id = 3, .reps = &zi_reps };
+};
 pub const chevron_down = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
         .{ .x = 6, .y = 9 },
@@ -80,7 +137,7 @@ pub const chevron_down = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/chevron_down.svg"), .default_width = 24, .default_height = 24, .icon_id = 2, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/chevron_down.svg"), .default_width = 24, .default_height = 24, .icon_id = 4, .reps = &zi_reps };
 };
 pub const chevron_left = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -97,7 +154,7 @@ pub const chevron_left = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/chevron_left.svg"), .default_width = 24, .default_height = 24, .icon_id = 3, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/chevron_left.svg"), .default_width = 24, .default_height = 24, .icon_id = 5, .reps = &zi_reps };
 };
 pub const chevron_right = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -114,7 +171,7 @@ pub const chevron_right = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/chevron_right.svg"), .default_width = 24, .default_height = 24, .icon_id = 4, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/chevron_right.svg"), .default_width = 24, .default_height = 24, .icon_id = 6, .reps = &zi_reps };
 };
 pub const chevron_up = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -131,7 +188,7 @@ pub const chevron_up = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/chevron_up.svg"), .default_width = 24, .default_height = 24, .icon_id = 5, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/chevron_up.svg"), .default_width = 24, .default_height = 24, .icon_id = 7, .reps = &zi_reps };
 };
 pub const code = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -157,7 +214,7 @@ pub const code = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/code.svg"), .default_width = 24, .default_height = 24, .icon_id = 6, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/code.svg"), .default_width = 24, .default_height = 24, .icon_id = 8, .reps = &zi_reps };
 };
 pub const file_text = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -167,7 +224,7 @@ pub const file_text = blk: {
         .{ .x = 4.1522408, .y = 20.765366 },
         .{ .x = 4, .y = 20 },
         .{ .x = 4, .y = 4 },
-        .{ .x = 4.1522408, .y = 3.234633 },
+        .{ .x = 4.1522408, .y = 3.2346332 },
         .{ .x = 4.585787, .y = 2.5857863 },
         .{ .x = 5.234633, .y = 2.152241 },
         .{ .x = 6, .y = 2 },
@@ -233,7 +290,7 @@ pub const file_text = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/file_text.svg"), .default_width = 24, .default_height = 24, .icon_id = 7, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/file_text.svg"), .default_width = 24, .default_height = 24, .icon_id = 9, .reps = &zi_reps };
 };
 pub const folder = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -277,7 +334,7 @@ pub const folder = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/folder.svg"), .default_width = 24, .default_height = 24, .icon_id = 8, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/folder.svg"), .default_width = 24, .default_height = 24, .icon_id = 10, .reps = &zi_reps };
 };
 pub const folder_open = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -312,7 +369,7 @@ pub const folder_open = blk: {
         .{ .x = 8.394565, .y = 3.0571182 },
         .{ .x = 8.859699, .y = 3.23462 },
         .{ .x = 9.266582, .y = 3.521506 },
-        .{ .x = 9.59, .y = 3.9 },
+        .{ .x = 9.59, .y = 3.8999999 },
         .{ .x = 10.400001, .y = 5.1000004 },
         .{ .x = 10.719739, .y = 5.475095 },
         .{ .x = 11.121501, .y = 5.7606034 },
@@ -334,7 +391,7 @@ pub const folder_open = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/folder_open.svg"), .default_width = 24, .default_height = 24, .icon_id = 9, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/folder_open.svg"), .default_width = 24, .default_height = 24, .icon_id = 11, .reps = &zi_reps };
 };
 pub const link = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -386,14 +443,14 @@ pub const link = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/link.svg"), .default_width = 24, .default_height = 24, .icon_id = 10, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/link.svg"), .default_width = 24, .default_height = 24, .icon_id = 12, .reps = &zi_reps };
 };
 pub const mark = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
         .{ .x = 22, .y = 12 },
         .{ .x = 21.951847, .y = 12.980171 },
         .{ .x = 21.807854, .y = 13.950903 },
-        .{ .x = 21.569405, .y = 14.902847 },
+        .{ .x = 21.569405, .y = 14.902846 },
         .{ .x = 21.238796, .y = 15.826835 },
         .{ .x = 20.819212, .y = 16.713966 },
         .{ .x = 20.314697, .y = 17.555702 },
@@ -426,7 +483,7 @@ pub const mark = blk: {
         .{ .x = 2.048153, .y = 11.019827 },
         .{ .x = 2.1921473, .y = 10.049095 },
         .{ .x = 2.4305973, .y = 9.097151 },
-        .{ .x = 2.7612047, .y = 8.173165 },
+        .{ .x = 2.7612047, .y = 8.173166 },
         .{ .x = 3.180788, .y = 7.286032 },
         .{ .x = 3.6853046, .y = 6.444297 },
         .{ .x = 4.2698965, .y = 5.656066 },
@@ -496,7 +553,7 @@ pub const mark = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/mark.svg"), .default_width = 24, .default_height = 24, .icon_id = 11, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/mark.svg"), .default_width = 24, .default_height = 24, .icon_id = 13, .reps = &zi_reps };
 };
 pub const plus = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -520,7 +577,7 @@ pub const plus = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/plus.svg"), .default_width = 24, .default_height = 24, .icon_id = 12, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/plus.svg"), .default_width = 24, .default_height = 24, .icon_id = 14, .reps = &zi_reps };
 };
 pub const scan = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -580,7 +637,7 @@ pub const scan = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/scan.svg"), .default_width = 24, .default_height = 24, .icon_id = 13, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/scan.svg"), .default_width = 24, .default_height = 24, .icon_id = 15, .reps = &zi_reps };
 };
 pub const search = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -627,7 +684,7 @@ pub const search = blk: {
         .{ .x = 3.0385222, .y = 10.215862 },
         .{ .x = 3.153718, .y = 9.439276 },
         .{ .x = 3.3444777, .y = 8.677721 },
-        .{ .x = 3.608964, .y = 7.9385324 },
+        .{ .x = 3.608964, .y = 7.938533 },
         .{ .x = 3.9446301, .y = 7.2288256 },
         .{ .x = 4.3482437, .y = 6.5554376 },
         .{ .x = 4.815917, .y = 5.924853 },
@@ -666,7 +723,7 @@ pub const search = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/search.svg"), .default_width = 24, .default_height = 24, .icon_id = 14, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/search.svg"), .default_width = 24, .default_height = 24, .icon_id = 16, .reps = &zi_reps };
 };
 pub const star = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -740,7 +797,7 @@ pub const star = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/star.svg"), .default_width = 24, .default_height = 24, .icon_id = 15, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/star.svg"), .default_width = 24, .default_height = 24, .icon_id = 17, .reps = &zi_reps };
 };
 pub const star_filled = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -814,7 +871,7 @@ pub const star_filled = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/star_filled.svg"), .default_width = 24, .default_height = 24, .icon_id = 16, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/star_filled.svg"), .default_width = 24, .default_height = 24, .icon_id = 18, .reps = &zi_reps };
 };
 pub const x_close = blk: {
     const s0_c0_pts = [_]icon_ir.Point{
@@ -838,7 +895,7 @@ pub const x_close = blk: {
     const zi_reps = [_]icon_ir.Rep{
         .{ .size = 24, .view_min_x = 0, .view_min_y = 0, .view_width = 24, .view_height = 24, .shapes = &zi_shapes },
     };
-    break :blk Asset{ .svg_data = @embedFile("icons_common/x_close.svg"), .default_width = 24, .default_height = 24, .icon_id = 17, .reps = &zi_reps };
+    break :blk Asset{ .svg_data = @embedFile("icons_common/x_close.svg"), .default_width = 24, .default_height = 24, .icon_id = 19, .reps = &zi_reps };
 };
 pub const Entry = struct {
     name: []const u8,
@@ -848,6 +905,8 @@ pub const Entry = struct {
 pub const all = [_]Entry{
     .{ .name = "calendar", .asset = calendar },
     .{ .name = "check", .asset = check },
+    .{ .name = "checkbox_check", .asset = checkbox_check },
+    .{ .name = "checkbox_mixed", .asset = checkbox_mixed },
     .{ .name = "chevron_down", .asset = chevron_down },
     .{ .name = "chevron_left", .asset = chevron_left },
     .{ .name = "chevron_right", .asset = chevron_right },

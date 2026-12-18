@@ -1,22 +1,65 @@
-//! eqlValue, Phase 1 reactive 相等性判定
+//! eqlValue: reactive equality check, replacing std.meta.eql, which is wrong for zenit:
+//! - `[]const u8`: std.meta.eql compares (ptr, len), not content
+//! - `f32/f64 NaN`: std.meta.eql uses ==, so NaN != NaN is always "different" -> set never consumed
+//! - `0.0 == -0.0`: == is true, which is the correct result here
 //!
-//! 替代 std.meta.eql。后者对 zenit 是错的：
-//! - `[]const u8`：std.meta.eql 比较 (ptr, len) 而非内容
-//! - `f32/f64 NaN`：std.meta.eql 用 ==，NaN != NaN 永远视作不同 -> set 永远不被吞
-//! - `0.0 == -0.0`：std.meta.eql 用 ==，silently true -> 应视作 true（这个对的）
-//!
-//! 类型分发：
-//! - 整数 / bool / enum / pointer / fn：==
-//! - float：自定义（NaN bytewise 等价判断）
-//! - 切片 []T：长度 + 元素递归 eqlValue
-//! - 数组 [N]T：元素递归 eqlValue
-//! - struct（无 union 字段）：所有字段递归 eqlValue
-//! - struct 含 union：std.meta.eql 兼容路径
-//! - optional：null/null 同；其他递归
-//! - 其他：fallback std.meta.eql
+//! Type dispatch:
+//! - int / bool / enum / pointer / fn: ==
+//! - float: custom (bytewise NaN equivalence)
+//! - slice []T: length + elements recursive eqlValue
+//! - array [N]T: elements recursive eqlValue
+//! - struct (no union fields): all fields recursive eqlValue
+//! - struct with union: std.meta.eql compatible path
+//! - optional: null/null same; else recursive
+//! - other: fallback std.meta.eql
 
 const std = @import("std");
 const testing = std.testing;
+
+/// Key for "remember old value, compare later" scenarios. Slices record content hash not slice
+/// itself: owned text (`scope.createText`) is double-buffered; next write or resize overwrites /
+/// frees previous buffer, saved old slice dangles. Other types are values themselves.
+pub fn EqKey(comptime T: type) type {
+    // An optional slice (`?[]const u8`, e.g. a Select value derived from owned text) dangles the
+    // same way: keep an optional hash.
+    if (comptime isOptionalSlice(T)) return ?u64;
+    return if (isSlice(T)) u64 else T;
+}
+
+pub fn eqKey(comptime T: type, v: T) EqKey(T) {
+    if (comptime isOptionalSlice(T)) {
+        const s = v orelse return null;
+        return eqKey(@typeInfo(T).optional.child, s);
+    }
+    if (comptime isSlice(T)) {
+        const Child = @typeInfo(T).pointer.child;
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&v.len));
+        if (comptime std.meta.hasUniqueRepresentation(Child)) {
+            h.update(std.mem.sliceAsBytes(v));
+        } else {
+            // Elements with padding (or padding bits): hash each element's bits by value
+            // (pointers by address), padding excluded, so equal elements always key alike.
+            for (v) |e| hashBits(Child, &h, e);
+        }
+        return h.final();
+    }
+    return v;
+}
+
+fn isOptionalSlice(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |o| isSlice(o.child),
+        else => false,
+    };
+}
+
+fn isSlice(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.size == .slice,
+        else => false,
+    };
+}
 
 pub fn eqlValue(comptime T: type, a: T, b: T) bool {
     const info = @typeInfo(T);
@@ -26,7 +69,7 @@ pub fn eqlValue(comptime T: type, a: T, b: T) bool {
         .float => eqlFloat(T, a, b),
         .pointer => |p| switch (p.size) {
             .slice => eqlSlice(p.child, a, b),
-            else => a == b, // 单指针 / many / c：identity 比较
+            else => a == b, // single pointer / many / c: identity comparison
         },
         .array => |arr| eqlArray(arr.child, arr.len, a, b),
         .vector => |v| eqlArray(v.child, v.len, @as([v.len]v.child, a), @as([v.len]v.child, b)),
@@ -42,15 +85,15 @@ pub fn eqlValue(comptime T: type, a: T, b: T) bool {
 }
 
 fn eqlFloat(comptime T: type, a: T, b: T) bool {
-    // NaN: bytewise 相同视作 equal（避免 NaN 永远 dirty 死循环）
-    // -0.0 vs +0.0: 视作 equal（== 同样视作 equal，与一般预期一致）
+    // NaN: bytewise same treated as equal (avoid NaN always dirty infinite loop)
+    // -0.0 vs +0.0: treat as equal (== also treats as equal, matches expectation)
     if (std.math.isNan(a) and std.math.isNan(b)) return true;
     return a == b;
 }
 
 fn eqlSlice(comptime Child: type, a: anytype, b: anytype) bool {
     if (a.len != b.len) return false;
-    if (a.ptr == b.ptr) return true; // alias 快路径
+    if (a.ptr == b.ptr) return true; // alias fast path
     if (Child == u8) {
         return std.mem.eql(u8, a, b);
     }
@@ -70,10 +113,86 @@ fn eqlArray(comptime Child: type, comptime len: usize, a: anytype, b: anytype) b
 }
 
 fn eqlStruct(comptime T: type, a: T, b: T) bool {
-    inline for (@typeInfo(T).@"struct".fields) |f| {
+    inline for (@import("zenit_reflection").fields(T)) |f| {
         if (!eqlValue(f.type, @field(a, f.name), @field(b, f.name))) return false;
     }
     return true;
+}
+
+/// Bit identity of two values as a shallow copy sees it: every field holds the same bits
+/// (pointers and slices the same address and length, floats the same encoding). Unlike a byte
+/// comparison of the whole value, padding never counts: it is undefined, and two equal
+/// literals of a padded struct (say `struct { id: u32, text: []const u8 }`) generally differ
+/// there. An untagged union has no knowable active field; its bytes decide, which can only
+/// report a difference, never hide one.
+pub fn sameBits(comptime T: type, a: T, b: T) bool {
+    if (comptime std.meta.hasUniqueRepresentation(T)) return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+    return switch (@typeInfo(T)) {
+        .bool, .int, .@"enum", .error_set, .void, .null => a == b,
+        .float => |f| @as(@Int(.unsigned, f.bits), @bitCast(a)) == @as(@Int(.unsigned, f.bits), @bitCast(b)),
+        .pointer => |p| if (p.size == .slice) a.ptr == b.ptr and a.len == b.len else a == b,
+        .optional => |o| if (a) |x| (if (b) |y| sameBits(o.child, x, y) else false) else b == null,
+        .array => |arr| sameBitsSlice(arr.child, &a, &b),
+        .error_union => |eu| if (a) |x| (if (b) |y| sameBits(eu.payload, x, y) else |_| false) else |ea| (if (b) |_| false else |eb| ea == eb),
+        .@"struct" => |s| if (s.layout == .@"packed")
+            @as(s.backing_integer.?, @bitCast(a)) == @as(s.backing_integer.?, @bitCast(b))
+        else blk: {
+            inline for (@import("zenit_reflection").fields(T)) |f| {
+                if (!sameBits(f.type, @field(a, f.name), @field(b, f.name))) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => |u| if (u.tag_type) |Tag| blk: {
+            if (@as(Tag, a) != @as(Tag, b)) break :blk false;
+            switch (a) {
+                inline else => |payload, tag| break :blk sameBits(@TypeOf(payload), payload, @field(b, @tagName(tag))),
+            }
+        } else std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b)),
+        else => std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b)),
+    };
+}
+
+/// `sameBits` element by element (lengths must match).
+pub fn sameBitsSlice(comptime E: type, a: []const E, b: []const E) bool {
+    if (a.len != b.len) return false;
+    if (comptime std.meta.hasUniqueRepresentation(E)) return std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+    for (a, b) |x, y| if (!sameBits(E, x, y)) return false;
+    return true;
+}
+
+/// Feeds the bits `sameBits` compares, and nothing else, to `h`: values that are `sameBits`
+/// hash alike whatever their padding holds.
+fn hashBits(comptime T: type, h: *std.hash.Wyhash, v: T) void {
+    if (comptime std.meta.hasUniqueRepresentation(T)) return h.update(std.mem.asBytes(&v));
+    switch (@typeInfo(T)) {
+        .bool => h.update(&.{@intFromBool(v)}),
+        .int => |i| {
+            const U = @Int(.unsigned, (i.bits + 7) / 8 * 8);
+            const wide: U = @as(@Int(.unsigned, i.bits), @bitCast(v));
+            h.update(std.mem.asBytes(&wide));
+        },
+        .@"enum" => |e| hashBits(e.tag_type, h, @backingInt(v)),
+        .float => |f| hashBits(@Int(.unsigned, f.bits), h, @bitCast(v)),
+        .pointer => |p| if (p.size == .slice) {
+            hashBits(usize, h, @intFromPtr(v.ptr));
+            hashBits(usize, h, v.len);
+        } else hashBits(usize, h, @intFromPtr(v)),
+        .optional => |o| if (v) |x| {
+            h.update(&.{1});
+            hashBits(o.child, h, x);
+        } else h.update(&.{0}),
+        .array => |arr| for (v) |x| hashBits(arr.child, h, x),
+        .@"struct" => |s| if (s.layout == .@"packed") hashBits(s.backing_integer.?, h, @bitCast(v)) else {
+            inline for (@import("zenit_reflection").fields(T)) |f| hashBits(f.type, h, @field(v, f.name));
+        },
+        .@"union" => |u| if (u.tag_type) |Tag| {
+            hashBits(Tag, h, @as(Tag, v));
+            switch (v) {
+                inline else => |payload| hashBits(@TypeOf(payload), h, payload),
+            }
+        } else h.update(std.mem.asBytes(&v)),
+        else => h.update(std.mem.asBytes(&v)),
+    }
 }
 
 // ============================================================================
@@ -112,7 +231,7 @@ test "eqlValue: []const u8 compares content not ptr" {
     const a: []const u8 = &buf1;
     const b: []const u8 = &buf2;
     try testing.expect(a.ptr != b.ptr);
-    try testing.expect(eqlValue([]const u8, a, b)); // 关键修复
+    try testing.expect(eqlValue([]const u8, a, b)); // critical fix
 }
 
 test "eqlValue: []const u8 different content" {
@@ -167,4 +286,64 @@ test "eqlValue: alias slice fast path" {
     const b: []const u8 = buf;
     try testing.expect(a.ptr == b.ptr);
     try testing.expect(eqlValue([]const u8, a, b));
+}
+
+const Padded = struct { id: u32, text: []const u8 };
+
+fn padded(id: u32, text: []const u8, fill: u8) Padded {
+    var out: Padded = undefined;
+    @memset(std.mem.asBytes(&out), fill);
+    out.id = id;
+    out.text = text;
+    return out;
+}
+
+test "sameBits: padding never counts, field bits always do" {
+    comptime std.debug.assert(@sizeOf(Padded) > @sizeOf(u32) + @sizeOf([]const u8));
+    const text: []const u8 = "alpha";
+    const a = padded(1, text, 0xAA);
+    const b = padded(1, text, 0x55);
+    try testing.expect(!std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b)));
+    try testing.expect(sameBits(Padded, a, b));
+    try testing.expect(!sameBits(Padded, a, padded(2, text, 0xAA)));
+    // Same content elsewhere is different bits.
+    var copy: [5]u8 = "alpha".*;
+    try testing.expect(text.ptr != @as([]const u8, &copy).ptr);
+    try testing.expect(!sameBits(Padded, a, padded(1, &copy, 0xAA)));
+    try testing.expect(sameBitsSlice(Padded, &.{ a, a }, &.{ b, b }));
+    try testing.expect(!sameBitsSlice(Padded, &.{a}, &.{ a, a }));
+}
+
+test "sameBits: floats by encoding, optionals, tagged unions, packed structs" {
+    try testing.expect(!sameBits(f32, 0.0, -0.0));
+    try testing.expect(sameBits(f32, std.math.nan(f32), std.math.nan(f32)));
+    try testing.expect(sameBits(?f64, null, null));
+    try testing.expect(!sameBits(?f64, null, 1.0));
+    const U = union(enum) { none, x: f32, p: Padded };
+    try testing.expect(sameBits(U, .none, .none));
+    try testing.expect(!sameBits(U, .none, .{ .x = 0 }));
+    try testing.expect(sameBits(U, .{ .p = padded(3, "t", 1) }, .{ .p = padded(3, "t", 2) }));
+    const P = packed struct { a: u3, b: bool };
+    try testing.expect(sameBits(P, .{ .a = 5, .b = true }, .{ .a = 5, .b = true }));
+    try testing.expect(!sameBits(P, .{ .a = 5, .b = true }, .{ .a = 4, .b = true }));
+    try testing.expect(sameBits(bool, true, true));
+}
+
+test "eqKey: slices of padded elements key alike whatever their padding holds" {
+    const text: []const u8 = "alpha";
+    const a = [_]Padded{ padded(1, text, 0xAA), padded(2, text, 0x11) };
+    const b = [_]Padded{ padded(1, text, 0x55), padded(2, text, 0xEE) };
+    try testing.expectEqual(eqKey([]const Padded, &a), eqKey([]const Padded, &b));
+    const c = [_]Padded{ padded(1, text, 0xAA), padded(3, text, 0x11) };
+    try testing.expect(eqKey([]const Padded, &a) != eqKey([]const Padded, &c));
+}
+
+test "eqKey: optional slice keys by content hash (old buffer overwritten in place)" {
+    var buf = [_]u8{ 't', '2' };
+    const old: ?[]const u8 = buf[0..];
+    const k_old = eqKey(?[]const u8, old);
+    buf[1] = '1'; // the double buffer is rewritten with the next value
+    const k_new = eqKey(?[]const u8, @as(?[]const u8, "t1"));
+    try testing.expect(!eqlValue(EqKey(?[]const u8), k_old, k_new));
+    try testing.expect(eqlValue(EqKey(?[]const u8), eqKey(?[]const u8, null), eqKey(?[]const u8, null)));
 }

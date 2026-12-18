@@ -1,0 +1,2877 @@
+{
+  "schema": 1,
+  "glsl_version": 430,
+  "clip_z_fixup": true,
+  "zero_initialized_variables": true,
+  "first_instance": "explicit-uniform",
+  "entries": [
+    {
+      "program": "blur",
+      "name": "kawase_vertex_main",
+      "stage": "vertex",
+      "bindings": [],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "kawase_vertex_main.glsl",
+      "spirv_sha256": "03f69a5b9d909b9d1fb0849bb5057d9517cb0fbdb34d42443471cd35da45aab0",
+      "glsl_sha256": "3b16fd5aa98669db08130ab608f5d3a483eb5b6559a52083fafc0f22f29beaf1",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "blur",
+      "name": "kawase_downsample",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 32,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "kawase_downsample.glsl",
+      "spirv_sha256": "91a1d80408c8ee44ba97c6c67d66160e21802b12f467df9e48f308c50b7adb8b",
+      "glsl_sha256": "143fe2406eac7a468fed02adae1007dabde24b16ad26eb75c706dcf2fd74236f",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_37",
+            "name": "KawaseUniforms",
+            "block_size": 32,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "blur",
+      "name": "kawase_upsample",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 32,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "kawase_upsample.glsl",
+      "spirv_sha256": "e84fba7faad250c9606911df51ee2fd3e0a1aa912acc98cc7ef65458a3b25e91",
+      "glsl_sha256": "6ca427978e42b5e3233c3752663a3ca12642a453704e4b5f9cc76fcaf7e6c7fd",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_37",
+            "name": "KawaseUniforms",
+            "block_size": 32,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "blur",
+      "name": "gaussian_blur",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 1584,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "gaussian_blur.glsl",
+      "spirv_sha256": "59ba3e7880fb1c4061662fce1425f72b70002c4843f26628fc334483f5f898cd",
+      "glsl_sha256": "53bc53b09c2b4d8e2712d4229961d517b626326ab15700d4c5ba9b7748cda5f5",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_32",
+            "name": "GaussianUniforms",
+            "block_size": 1584,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "blur",
+      "name": "gaussian_downsample",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 32,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "gaussian_downsample.glsl",
+      "spirv_sha256": "561bcbbda570c3aeb020ba7db191a9ff9d2b0eadf1b8f130384304e6a239ed2c",
+      "glsl_sha256": "298dba9f2aa575dd2217930dc11fdb4ab1476aade016d268475e6e0080611044",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_37",
+            "name": "KawaseUniforms",
+            "block_size": 32,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "blur",
+      "name": "gaussian_encode",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 32,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "gaussian_encode.glsl",
+      "spirv_sha256": "3ee0de406e8eb81ed9bffceded72fd9b39b122e34966cacce62b7e220c7cb43f",
+      "glsl_sha256": "3cd3ba347ce401bf32b5ad2f5ed2457a1991600de01cd987ded4b43d9b49c26b",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_40",
+            "name": "KawaseUniforms",
+            "block_size": 32,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "blur",
+      "name": "gaussian_decode",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "gaussian_decode.glsl",
+      "spirv_sha256": "558e1a302d0a4a8e9f99011c5a88d4811dd2a5719f54990cc026eaab49d45559",
+      "glsl_sha256": "700feee0664e9be3c2b517ac5e7bd7f7eb8f0a015aa0b4f2156ddba118341ed7",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "blur",
+      "name": "gaussian_filter_gamma",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 1584,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "gaussian_filter_gamma.glsl",
+      "spirv_sha256": "73fc868cbb707c94fd09c234e79d94ccb206ecb7cbce4033221b90cc36ea239a",
+      "glsl_sha256": "bd68fc9429bac4f57e002086bcd778306d9a69bf9317c27aaab82c59bf10cb0a",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_32",
+            "name": "GaussianUniforms",
+            "block_size": 1584,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "blur",
+      "name": "gaussian_downsample_gamma",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 32,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "gaussian_downsample_gamma.glsl",
+      "spirv_sha256": "ee0b59f6b55fc646aa90c9b203e0ff6413bfa3efe492b43c62da6484d687abb7",
+      "glsl_sha256": "11e0e371b0176e559feac541b4659045995264ab45f13c0525be90ba2072ab55",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_37",
+            "name": "GaussianAreaUniforms",
+            "block_size": 32,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "blur",
+      "name": "gaussian_variable_gamma",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 112,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "f83cf27d103002b19b9b0e3d558e349b5047fa4064e6aee9ff4cba6b26f30e28",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "gaussian_variable_gamma.glsl",
+      "spirv_sha256": "0d7bc7cebd55d95234a56dd6bd845468a7cf1642f9dd7f4c50d9bfb9e7790cf5",
+      "glsl_sha256": "0de41055fe79a2b079a2c59c52d7fedf083f639226b0488fbaed1ab2692c3754",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedsource_texturesource_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_42",
+            "name": "VariableGaussianUniforms",
+            "block_size": 112,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "composite",
+      "name": "blend_vertex_main",
+      "stage": "vertex",
+      "bindings": [],
+      "storage_layouts": {},
+      "source_sha256": "b1ee73b27a2c9e6a7b0c85e4e55852758285ae8537a0a19aeda33faafca826e6",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "blend_vertex_main.glsl",
+      "spirv_sha256": "d52aedcec842b1186ffeb7e7d55acc04ed4c2b12eabb8decaefbad560220600a",
+      "glsl_sha256": "4ffa89dd5536114c0cddb18070f98f62e5fd907da5739df25287b9de09745e7c",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "composite",
+      "name": "blend_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 240,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "b1ee73b27a2c9e6a7b0c85e4e55852758285ae8537a0a19aeda33faafca826e6",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "blend_fragment_main.glsl",
+      "spirv_sha256": "47c55a5713b6109231e7152fae6e1435b5844da2051424440cd6644a7f8bd595",
+      "glsl_sha256": "e8693a09c527f75429366b5955f40d46344407cee08527a452d3c2780e55057a",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combineddestination_textureSPIRV_Cross_DummySampler",
+          "texture_group": 1,
+          "texture_binding": 1,
+          "sampler_group": null,
+          "sampler_binding": null
+        },
+        {
+          "unit": 1,
+          "uniform": "SPIRV_Cross_Combinedsource_texturetexture_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_522",
+            "name": "BlendUniforms",
+            "block_size": 240,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "path",
+      "name": "path_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 28
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 0,
+          "min_size": 752,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {
+        "PathVertexIn": 28
+      },
+      "source_sha256": "c2ab4e5a32686e5c1274805c31f72c3b552a5eee12fb50907004e4e71798bca3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "path_vertex_main.glsl",
+      "spirv_sha256": "a4a1cb42a9433e0168da23f7e878aa6e1634b588194e05e0689f46400426536b",
+      "glsl_sha256": "6982509e9d3b9aa9fbbfbbd18d6f484c9c43966ace5a87cad611b720f040e057",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_67",
+            "name": "PathParams",
+            "block_size": 752,
+            "set": 0,
+            "binding": 1
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_22",
+            "name": "vertices",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 0
+          }
+        ]
+      }
+    },
+    {
+      "program": "path",
+      "name": "path_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 0,
+          "min_size": 752,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "c2ab4e5a32686e5c1274805c31f72c3b552a5eee12fb50907004e4e71798bca3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "path_fragment_main.glsl",
+      "spirv_sha256": "2e5415daf9484ceeb70a0aadb5339ee0332593636a0a0a2641993e2338ecceea",
+      "glsl_sha256": "2f579daf2545189571ed7667d567623004402369eb6f73ea773109412d2ed059",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_101",
+            "name": "PathParams",
+            "block_size": 752,
+            "set": 0,
+            "binding": 1
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "image",
+      "name": "image_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 432,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 128
+        }
+      ],
+      "storage_layouts": {
+        "ImageInstanceData": 128
+      },
+      "source_sha256": "ee4d7e8cb0702864f85ad97d53291b6edb03e75a9ba95ec2f52f41e14fa0b80e",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "image_vertex_main.glsl",
+      "spirv_sha256": "4be58e47b19e7a0a33abcd50d2b416bada0567340ceb8eaf439db8401da1c018",
+      "glsl_sha256": "a133603fbd199cb67a49b423d43217f3fd91d9b290b715c9dcff8c133e3607a2",
+      "first_instance_uniform": "zenit_first_instance",
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_100",
+            "name": "ImageParams",
+            "block_size": 432,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_23",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "image",
+      "name": "image_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 432,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "ee4d7e8cb0702864f85ad97d53291b6edb03e75a9ba95ec2f52f41e14fa0b80e",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "image_fragment_main.glsl",
+      "spirv_sha256": "6e3f925c88c575977e147249f10b0fc560908e4c68303341532dfe6b67e84dc7",
+      "glsl_sha256": "6c365da099177819132f5560907c90b64561d2ba170fbe509094d1c47197f135",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedimage_textureimage_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_965",
+            "name": "ImageParams",
+            "block_size": 432,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "image",
+      "name": "image_unmasked_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 432,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "ee4d7e8cb0702864f85ad97d53291b6edb03e75a9ba95ec2f52f41e14fa0b80e",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "image_unmasked_fragment_main.glsl",
+      "spirv_sha256": "b412a55b469427a05242051c3f3b3700312bc2f1c37bc9d2a5e7489b4380206d",
+      "glsl_sha256": "a452701c0ed7c2dcd05c58af98f13e89b5453d9dc8907e4b785664a7c3b2d249",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedimage_textureimage_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_965",
+            "name": "ImageParams",
+            "block_size": 432,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "damage_clear",
+      "name": "damage_clear_vertex_main",
+      "stage": "vertex",
+      "bindings": [],
+      "storage_layouts": {},
+      "source_sha256": "d32be116f46978b2b50ab6c0568e9d9929aadec581e9df45b9f10f10ba1e4ad6",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "damage_clear_vertex_main.glsl",
+      "spirv_sha256": "69ec67c3d21c01b2c0be43cb65062c2475b218d9acbd3295fff27f061481e900",
+      "glsl_sha256": "7351bc4b1739ba156b4468f57714feb4565e44dff760e693573d2cbd13002642",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "damage_clear",
+      "name": "damage_clear_fragment_main",
+      "stage": "fragment",
+      "bindings": [],
+      "storage_layouts": {},
+      "source_sha256": "d32be116f46978b2b50ab6c0568e9d9929aadec581e9df45b9f10f10ba1e4ad6",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "damage_clear_fragment_main.glsl",
+      "spirv_sha256": "7ee6efc9bdef3aed3ab223d80274e2df2183f09e0c61bbdda3cd61a3eed91927",
+      "glsl_sha256": "45bca33e5f8d4cc4862d50052edad37413730329311707ebbf53a1538c8a25d1",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "icon",
+      "name": "icon_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 352,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 64
+        }
+      ],
+      "storage_layouts": {
+        "IconInstanceData": 64
+      },
+      "source_sha256": "67b8e753150d0467ec170bc99b6d0af80b51dd29844f67a39ddda4e65eb23f67",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "icon_vertex_main.glsl",
+      "spirv_sha256": "0369ec2387fb7082a33aafe27c1c3e0206996c59cfb9cf3023651d356aa4c6c5",
+      "glsl_sha256": "6f95067bfb4a093962d1b95116eac97716c989df252b27edf82b0cb13e0d9a6d",
+      "first_instance_uniform": "zenit_first_instance",
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_91",
+            "name": "Params",
+            "block_size": 352,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_23",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "icon",
+      "name": "icon_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 352,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 64
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {
+        "IconInstanceData": 64
+      },
+      "source_sha256": "67b8e753150d0467ec170bc99b6d0af80b51dd29844f67a39ddda4e65eb23f67",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "icon_fragment_main.glsl",
+      "spirv_sha256": "592d5b995f227ef9323a2b4d9dd7e543264c0fb214b1c09a6814965f909aecb1",
+      "glsl_sha256": "ac3407a78fcc8be73627bbeadb30256a2dd2bbe215cb749723114893748faa03",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedmask_texatlas_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_834",
+            "name": "Params",
+            "block_size": 352,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_806",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "text",
+      "name": "text_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 384,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 80
+        }
+      ],
+      "storage_layouts": {
+        "GlyphInstance": 80
+      },
+      "source_sha256": "25cdc2cf8a3cc09ada8e5032c110216466402dd5b44b6e6fac0d5f05f25ff88e",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "text_vertex_main.glsl",
+      "spirv_sha256": "daa77b1e82c98585d6613f5e65318d366f93ae282997c2a44b860ebd6c54c76d",
+      "glsl_sha256": "f96018b41aa075e9e1c9a0db91362bf2503a7274c6deb1a7b265f6f971773400",
+      "first_instance_uniform": "zenit_first_instance",
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_97",
+            "name": "Params",
+            "block_size": 384,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_23",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "text",
+      "name": "text_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 384,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 80
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {
+        "GlyphInstance": 80
+      },
+      "source_sha256": "25cdc2cf8a3cc09ada8e5032c110216466402dd5b44b6e6fac0d5f05f25ff88e",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "text_fragment_main.glsl",
+      "spirv_sha256": "7abf467d9c97eebb33afe742a4e6d0ac8bd3fdcfcfe833ca27ef1b74a5fb0e3a",
+      "glsl_sha256": "d664eae1d9c4a82eb55f161fb4c5c7c41102904130b0bce9fe730120059c7544",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedglyph_atlas_coloratlas_sampler",
+          "texture_group": 1,
+          "texture_binding": 1,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        },
+        {
+          "unit": 1,
+          "uniform": "SPIRV_Cross_Combinedglyph_atlasatlas_sampler",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_820",
+            "name": "Params",
+            "block_size": 384,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_886",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_tiled_rect_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        }
+      ],
+      "storage_layouts": {
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_tiled_rect_vertex_main.glsl",
+      "spirv_sha256": "88b85dcd8b2ae94b1cdf6aa8a0890f4960cdc00245177366d3ec2f11ffaed60f",
+      "glsl_sha256": "968a250783db2ac1722fff9d3853f10a968f88cc5d71cf49ca8ceea2c125ff14",
+      "first_instance_uniform": "zenit_first_instance",
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_229",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_136",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_vertex_main.glsl",
+      "spirv_sha256": "3007b2477f36f645240ee8ce8e286096e6077da22fdde9c9ca26224927951600",
+      "glsl_sha256": "7006ced1fd218aaea9c3b45d231c7fc12bd6a8ccc07217773a87129d3c54381f",
+      "first_instance_uniform": "zenit_first_instance",
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_229",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_86",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_136",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_shadow_ring_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_shadow_ring_vertex_main.glsl",
+      "spirv_sha256": "fddb3746780980950a284e20a65108f1c8b1eb7fb62f2b049ccbaa5350bf75e4",
+      "glsl_sha256": "2810cd3e0d707b77ee59787c55f4d39e041fcc4af7873fa7ddeb9c5c7a40580f",
+      "first_instance_uniform": "zenit_first_instance",
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_229",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_86",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_136",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_shadow_gradient_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_shadow_gradient_vertex_main.glsl",
+      "spirv_sha256": "ff7ee64ec94c2d4b4aa01ff418fe0e69a66011d6f73892ab3bcdcb8b70552824",
+      "glsl_sha256": "a2a54f4ba9e0231c5c29e494d1f9e449f1c1a615951f3e1d27a3acf3430af594",
+      "first_instance_uniform": "zenit_first_instance",
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_229",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_86",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_136",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_dual_shadow_vertex_main",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_dual_shadow_vertex_main.glsl",
+      "spirv_sha256": "d37f77f8cea120a331bf18f36b10196e97e6a426aef3b6b6b950e10e5e8f7611",
+      "glsl_sha256": "7db7e43d0655e649600415c57f5c4e7c19ef36fd06517993c6ed356bddc5b6b5",
+      "first_instance_uniform": "zenit_first_instance",
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_229",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_86",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_136",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_shadow_ring_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "ShadowParam": 32
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_shadow_ring_fragment_main.glsl",
+      "spirv_sha256": "cfeef4faf8cce52421b415985c29ddc1ba13e47f9ed6ef1a9a5a20e0852c0aae",
+      "glsl_sha256": "85fa580262d3e7b787cb4109a6d4d19413218adc18ad9acada51308b7a4a7cc1",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1875",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_1792",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_shadow_gradient_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "GradientStop": 32,
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_shadow_gradient_fragment_main.glsl",
+      "spirv_sha256": "02c6db31f83023f669a8d6b9ed8075eed34bf77029a30ac94558c629666429c9",
+      "glsl_sha256": "db3cba8d68c2d9cedc55bec4afbcdd02283780d415631fc5e29678e40202234e",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1875",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_1792",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_63",
+            "name": "grad_stops",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 2
+          },
+          {
+            "type": "_3043",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_dual_shadow_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_dual_shadow_fragment_main.glsl",
+      "spirv_sha256": "11c16f69686fcdc5667e3929a17c2345e6b8bb8f8bfd782220175017d0910be5",
+      "glsl_sha256": "c30471382e076d8fe8322e388e804f4c05ed42450ec3850faebe8ce6fa74d7d5",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1875",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_linear_x_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "GradientStop": 32,
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_linear_x_fragment_main.glsl",
+      "spirv_sha256": "113176a904bc79ce8dd588af31717a111dd300eec6fe0773e77dff0c8d36d924",
+      "glsl_sha256": "b8e651a1c1fd2225df3865333cad2bee663d5e6bc2f00a7fd7fd026ac95c00fe",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1875",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_1792",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_63",
+            "name": "grad_stops",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 2
+          },
+          {
+            "type": "_3012",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_linear_y_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "GradientStop": 32,
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_linear_y_fragment_main.glsl",
+      "spirv_sha256": "caf6a95e5f04ed18d5d1e9ef02fa208d706267ee9580a38c400084e7b02668b1",
+      "glsl_sha256": "863c12ccb0badc426374e74216cca2a5356ba35b438e52dae56638fc63a63cc9",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1875",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_1792",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_63",
+            "name": "grad_stops",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 2
+          },
+          {
+            "type": "_3012",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_inset_rect_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        }
+      ],
+      "storage_layouts": {
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_inset_rect_fragment_main.glsl",
+      "spirv_sha256": "4d90350315bef1e047fb67db00fbbafeb7780140af50b903a411c69985415a57",
+      "glsl_sha256": "b0596efc5264674348d5c29b1e09042687eff3af6039603bfd136e5e0f82109b",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1867",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_2987",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "GradientStop": 32,
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_fragment_main.glsl",
+      "spirv_sha256": "ca26fdf9dcecc6ced8dc79ad410fcea3c6cc553e1afebb289d1aaedac6d17649",
+      "glsl_sha256": "a6acd744e223b7322821722bb9338f68c5f99bed27c7fe43cdf99bd36c331862",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1875",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_1792",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_63",
+            "name": "grad_stops",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 2
+          },
+          {
+            "type": "_3011",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_body_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 2,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "GradientStop": 32,
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_body_fragment_main.glsl",
+      "spirv_sha256": "eeb725a17b2cf7f8f71b9b315c26b16b70ad89028a031f1b517b0b66e8eed158",
+      "glsl_sha256": "fe54e1346b8db86d3425352ab586cd68dac750c5c41a922a4b261178ff13638b",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1867",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_1784",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_63",
+            "name": "grad_stops",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 2
+          },
+          {
+            "type": "_2986",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_outer_shadow_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 32
+        }
+      ],
+      "storage_layouts": {
+        "ShadowParam": 32,
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_outer_shadow_fragment_main.glsl",
+      "spirv_sha256": "cc5e58c3fdd5bd6790ee64672c1d87dc4949761223283fd5ee97227f0d0551d7",
+      "glsl_sha256": "8b41c101bd1b0417523fd211213c39ef74665b2cba85a11c0fb200a51f9427cc",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1867",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_1784",
+            "name": "shadow_params",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          },
+          {
+            "type": "_2986",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_inset_layer_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        }
+      ],
+      "storage_layouts": {
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_inset_layer_fragment_main.glsl",
+      "spirv_sha256": "517a7ea5fd9740f533b5654f7d307ff2c9d2f7fa88e34143a095773f2a7854cc",
+      "glsl_sha256": "24842450db0e898b49a1f7c34d7bb279badefc62906f8e00fb91b8d957b4dd3b",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1867",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_2986",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_border_layer_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 176
+        }
+      ],
+      "storage_layouts": {
+        "InstanceData": 176
+      },
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_border_layer_fragment_main.glsl",
+      "spirv_sha256": "e5ea8078ccbd6ca7faea9f16edbcdb51232dea78d004ee9e1b7814333bc42a25",
+      "glsl_sha256": "3abf2df627633a81b140389f7233b9d310e48f686d8bf47233aabccd00065d2c",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1867",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_2986",
+            "name": "instances",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_rounded_clip_rect_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_rounded_clip_rect_fragment_main.glsl",
+      "spirv_sha256": "4397597c9c0f33795f96ef56d673b7e5806b30b4a7a8bf2ab195f2595008ada9",
+      "glsl_sha256": "fa63eea86a709885adc00046805d58812090024726c86614f7298ff4395013f3",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1881",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_rect_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_rect_fragment_main.glsl",
+      "spirv_sha256": "25ce2a86f3ebcf2d56f5558fc7a22819f0250b9449356ceb387017049eaa1670",
+      "glsl_sha256": "7ced93375559585bbe7973e5438f11321355346cf45d790f506e3c9cc38f37d7",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1881",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_solid_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_solid_fragment_main.glsl",
+      "spirv_sha256": "eea157b068b2288036f9c50b1eccf00552a9a4e8efc12aa98f977e90338466bf",
+      "glsl_sha256": "8c1461fd399bcfcb8cdfe0524cae545b0f05e79ebb1eeb0e1c9f114b4dfd0557",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1881",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "sdf_primitives",
+      "name": "sdf_plain_rect_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 360,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "a7069d7724394358f4dce7648553dfaf9a1707c5a22bb0d913fa35cd6ba65cd3",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "sdf_plain_rect_fragment_main.glsl",
+      "spirv_sha256": "748fc27608f4b6242f77f58dd9e77a1e4c8dea4f67b79873104712529e3a81ba",
+      "glsl_sha256": "2054a60ccff26d3095664f0a55853b95ff8198536e72d7df19de9edea7b81881",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_286",
+            "name": "Params",
+            "block_size": 360,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "glass",
+      "name": "glass_vertex_main",
+      "stage": "vertex",
+      "bindings": [],
+      "storage_layouts": {},
+      "source_sha256": "a796d82119c93b8af8088b1098d21653cd36607827a41ec2608543da18cbb06a",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "glass_vertex_main.glsl",
+      "spirv_sha256": "69187c68663f272ce21b950588462e94efea7a3046dd9ead97a3b54ee7041dab",
+      "glsl_sha256": "eb5b58d43495caae9057638d45b11563574514c7014208953b523143cc974bf5",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "glass",
+      "name": "glass_fragment_main",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 1728,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 16
+        },
+        {
+          "group": 1,
+          "binding": 0,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 1,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 2,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 3,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 1,
+          "binding": 4,
+          "kind": 1,
+          "min_size": 0,
+          "stride": 0
+        },
+        {
+          "group": 2,
+          "binding": 0,
+          "kind": 4,
+          "min_size": 0,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {
+        "float4": 16
+      },
+      "source_sha256": "a796d82119c93b8af8088b1098d21653cd36607827a41ec2608543da18cbb06a",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "glass_fragment_main.glsl",
+      "spirv_sha256": "20bc492c35468cfb1cf209b6da472343d6e377841b691b72415459e8f4a4c37a",
+      "glsl_sha256": "6d8174033f8bd2555a51e9cad1b45d6efc2dd255558d88392c6ccfe40805e3ee",
+      "first_instance_uniform": null,
+      "texture_units": [
+        {
+          "unit": 0,
+          "uniform": "SPIRV_Cross_Combinedblur_texsmp",
+          "texture_group": 1,
+          "texture_binding": 0,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        },
+        {
+          "unit": 1,
+          "uniform": "SPIRV_Cross_Combinedcoarse_texsmp",
+          "texture_group": 1,
+          "texture_binding": 3,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        },
+        {
+          "unit": 2,
+          "uniform": "SPIRV_Cross_Combinedsoft_texsmp",
+          "texture_group": 1,
+          "texture_binding": 2,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        },
+        {
+          "unit": 3,
+          "uniform": "SPIRV_Cross_Combinedsharp_texsmp",
+          "texture_group": 1,
+          "texture_binding": 1,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        },
+        {
+          "unit": 4,
+          "uniform": "SPIRV_Cross_Combinedalternate_main_texsmp",
+          "texture_group": 1,
+          "texture_binding": 4,
+          "sampler_group": 2,
+          "sampler_binding": 0
+        }
+      ],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_1475",
+            "name": "GlassUniformsBuffer",
+            "block_size": 1728,
+            "set": 0,
+            "binding": 0
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_82",
+            "name": "tab_lens_table",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 1
+          }
+        ]
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_points_vs",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 144,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 0,
+          "min_size": 80,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 16
+        }
+      ],
+      "storage_layouts": {
+        "PlPoint": 16
+      },
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_points_vs.glsl",
+      "spirv_sha256": "359487a93f75e19ca7b9c58416ddcbc087e6c6db81fc88fac26426236f3ce86b",
+      "glsl_sha256": "d4dfc355b7fc39e5af4e19dbdfcb37d62ffdc4b8011cf76e55c3ab89c13f87c5",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_116",
+            "name": "PlLayerBlock",
+            "block_size": 144,
+            "set": 0,
+            "binding": 0
+          },
+          {
+            "type": "_316",
+            "name": "PlDrawBlock",
+            "block_size": 80,
+            "set": 0,
+            "binding": 1
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_485",
+            "name": "pl_points",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          }
+        ]
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_points_fs",
+      "stage": "fragment",
+      "bindings": [],
+      "storage_layouts": {},
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_points_fs.glsl",
+      "spirv_sha256": "7f30359298981403fd51d84ec461ce8549968f5a54b71bb7dbf442505e86102b",
+      "glsl_sha256": "be44fbf7e18f5b86230cde64b698a6e040400c3b1a47fb39c336ac42bebc0c44",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_points_round_fs",
+      "stage": "fragment",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 0,
+          "min_size": 80,
+          "stride": 0
+        }
+      ],
+      "storage_layouts": {},
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_points_round_fs.glsl",
+      "spirv_sha256": "f9bf51bac828d352bc2e24fdd006b11854c4abae48e724cb23bad91c845618b4",
+      "glsl_sha256": "a98b4ce5fc1f7b7d3466ab89e9a032381f88bc22d880c590ab1d94f5ae1da6ff",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_54",
+            "name": "PlDrawBlock",
+            "block_size": 80,
+            "set": 0,
+            "binding": 1
+          }
+        ],
+        "ssbos": []
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_arrows_vs",
+      "stage": "vertex",
+      "bindings": [
+        {
+          "group": 0,
+          "binding": 0,
+          "kind": 0,
+          "min_size": 144,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 1,
+          "kind": 0,
+          "min_size": 80,
+          "stride": 0
+        },
+        {
+          "group": 0,
+          "binding": 3,
+          "kind": 2,
+          "min_size": 0,
+          "stride": 16
+        }
+      ],
+      "storage_layouts": {
+        "PlPoint": 16
+      },
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_arrows_vs.glsl",
+      "spirv_sha256": "acf09165f3a5cc8f01ce7822ce878a851f11859cf1b77bed007481c697b58c61",
+      "glsl_sha256": "1b5cc10eccb0078a1840bdf2294ca1ef0ef501eff8d491975db4f4a6b5b871e0",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [
+          {
+            "type": "_117",
+            "name": "PlLayerBlock",
+            "block_size": 144,
+            "set": 0,
+            "binding": 0
+          },
+          {
+            "type": "_317",
+            "name": "PlDrawBlock",
+            "block_size": 80,
+            "set": 0,
+            "binding": 1
+          }
+        ],
+        "ssbos": [
+          {
+            "type": "_497",
+            "name": "pl_points",
+            "readonly": true,
+            "block_size": 0,
+            "set": 0,
+            "binding": 3
+          }
+        ]
+      }
+    },
+    {
+      "program": "point_layer",
+      "name": "pl_arrows_fs",
+      "stage": "fragment",
+      "bindings": [],
+      "storage_layouts": {},
+      "source_sha256": "c18e8e1883d1ead81f044e04b389202a999375a8343f03ee68a309b44b07952c",
+      "compiler_sha256": "eeae3f26a5d6bbf1143b4f78ccebfd07e6de4ad68cf917f0626bd9e142f4b106",
+      "source": "pl_arrows_fs.glsl",
+      "spirv_sha256": "d04c9e60ed55628757d9dccfd5df3c11f8df8756b54278d8778f0d8554bbd969",
+      "glsl_sha256": "d66c11afb68c9db6a0a787027c34267d02aa5c2921c8b65e1f7a8732c1ab6814",
+      "first_instance_uniform": null,
+      "texture_units": [],
+      "gl_resources": {
+        "ubos": [],
+        "ssbos": []
+      }
+    }
+  ],
+  "pipelines": [
+    [
+      "kawase_vertex_main",
+      "kawase_downsample"
+    ],
+    [
+      "kawase_vertex_main",
+      "kawase_upsample"
+    ],
+    [
+      "kawase_vertex_main",
+      "gaussian_blur"
+    ],
+    [
+      "kawase_vertex_main",
+      "gaussian_downsample"
+    ],
+    [
+      "kawase_vertex_main",
+      "gaussian_encode"
+    ],
+    [
+      "kawase_vertex_main",
+      "gaussian_decode"
+    ],
+    [
+      "kawase_vertex_main",
+      "gaussian_filter_gamma"
+    ],
+    [
+      "kawase_vertex_main",
+      "gaussian_downsample_gamma"
+    ],
+    [
+      "kawase_vertex_main",
+      "gaussian_variable_gamma"
+    ],
+    [
+      "blend_vertex_main",
+      "blend_fragment_main"
+    ],
+    [
+      "path_vertex_main",
+      "path_fragment_main"
+    ],
+    [
+      "image_vertex_main",
+      "image_fragment_main"
+    ],
+    [
+      "image_vertex_main",
+      "image_unmasked_fragment_main"
+    ],
+    [
+      "damage_clear_vertex_main",
+      "damage_clear_fragment_main"
+    ],
+    [
+      "icon_vertex_main",
+      "icon_fragment_main"
+    ],
+    [
+      "text_vertex_main",
+      "text_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_shadow_ring_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_shadow_gradient_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_dual_shadow_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_linear_x_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_linear_y_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_inset_rect_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_body_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_outer_shadow_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_inset_layer_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_border_layer_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_rounded_clip_rect_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_rect_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_solid_fragment_main"
+    ],
+    [
+      "sdf_vertex_main",
+      "sdf_plain_rect_fragment_main"
+    ],
+    [
+      "glass_vertex_main",
+      "glass_fragment_main"
+    ],
+    [
+      "pl_points_vs",
+      "pl_points_fs"
+    ],
+    [
+      "pl_points_vs",
+      "pl_points_round_fs"
+    ],
+    [
+      "pl_arrows_vs",
+      "pl_arrows_fs"
+    ],
+    [
+      "sdf_tiled_rect_vertex_main",
+      "sdf_rect_fragment_main"
+    ],
+    [
+      "sdf_shadow_ring_vertex_main",
+      "sdf_shadow_ring_fragment_main"
+    ],
+    [
+      "sdf_dual_shadow_vertex_main",
+      "sdf_dual_shadow_fragment_main"
+    ]
+  ],
+  "excluded_entries": [
+    {
+      "name": "sdf_region_vertex_main",
+      "reason": "Windows-only viewport-index optimization; OpenGL uses normal SDF/scissor pipelines"
+    }
+  ]
+}

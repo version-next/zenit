@@ -1,98 +1,75 @@
-/// text_core，通用文本数据结构层
-///
-/// 与编辑器无关、与语言无关的纯算法库：
-/// PieceTable / PieceTree / SumTree / FenwickTree / WrapMap / DocCursor / Anchor / Clock / Point
-///
-/// 任何 GUI 框架的文本输入控件（Input/Textarea）都可以基于这些原语实现，
-/// 不需要拖 LSP / tree-sitter / 语言智能进来。
-const std = @import("std");
+//! Compatibility facade for text primitives and editor document storage.
 
-// 核心数据结构
-pub const PieceTable = @import("piece_table.zig").PieceTable;
-pub const Piece = @import("piece_table.zig").Piece;
-pub const Source = @import("piece_table.zig").Source;
+const primitives = @import("text_primitives");
+pub const zenit_piece_tree = @import("zenit_piece_tree");
 
-pub const UndoStack = @import("undo_stack.zig").UndoStack;
-pub const Operation = @import("undo_stack.zig").Operation;
-pub const OpType = @import("undo_stack.zig").OpType;
-
-// PieceTree - 基于 SumTree 的高性能文本存储
-pub const PieceTree = @import("piece_tree.zig").PieceTree;
-pub const PieceTreeSnapshot = @import("piece_tree.zig").PieceTreeSnapshot;
-pub const TreePiece = @import("piece_tree.zig").TreePiece;
-pub const PieceSummary = @import("piece_tree.zig").PieceSummary;
-pub const ChunkIterator = @import("piece_tree.zig").ChunkIterator;
-
-pub const piece_stats = @import("piece_stats.zig");
-
-/// UTF-8 合法性判定（仓库唯一一份，替代此前散在三处的重复实现）
-pub const utf8 = @import("utf8.zig");
-pub const PieceTextStats = piece_stats.TextStats;
-
-// SumTree - 泛型 B-Tree 索引结构
-const sum_tree_mod = @import("sum_tree.zig");
-pub const sum_tree = sum_tree_mod;
-pub const SumTree = sum_tree_mod.SumTree;
-pub const TextSumTree = sum_tree_mod.TextSumTree;
-pub const TextSummary = sum_tree_mod.TextSummary;
-pub const TextChunk = sum_tree_mod.TextChunk;
-pub const ByteDim = sum_tree_mod.ByteDim;
-pub const LineDim = sum_tree_mod.LineDim;
-
-// FenwickTree
-pub const FenwickTree = @import("fenwick_tree.zig").FenwickTree;
-pub const prepared_wrap_line = @import("prepared_wrap_line.zig");
-pub const PreparedWrapLine = prepared_wrap_line.PreparedWrapLine;
-
-// WrapMap，通用 Soft Wrap 映射
-pub const wrap_map = @import("wrap_map.zig");
-pub const WrapMap = wrap_map.WrapMap;
-pub const MeasureFn = wrap_map.MeasureFn;
-pub const WrapEntry = wrap_map.WrapEntry;
-pub const DisplayLineInfo = wrap_map.DisplayLineInfo;
-pub const DisplayPoint = wrap_map.DisplayPoint;
-pub const BufferLineRange = wrap_map.BufferLineRange;
-
-// DocCursor，通用文档光标
-// Grapheme cluster 边界（UAX #29）
-pub const grapheme = @import("grapheme.zig");
+pub const utf8 = primitives.utf8;
+pub const grapheme = primitives.grapheme;
 pub const text_coordinate_corpus = @import("text_coordinate_corpus.zig");
-pub const text_coordinates = @import("text_coordinates.zig");
-pub const ByteOffset = text_coordinates.ByteOffset;
-pub const GraphemeIndex = text_coordinates.GraphemeIndex;
-pub const LineIndex = text_coordinates.LineIndex;
-pub const TextPosition = text_coordinates.TextPosition;
-pub const Affinity = text_coordinates.Affinity;
-pub const BoundaryBias = text_coordinates.BoundaryBias;
-pub const VisualLine = text_coordinates.VisualLine;
-pub const OwnedVisualLine = text_coordinates.OwnedVisualLine;
+pub const text_coordinates = primitives.text_coordinates;
+pub const ByteOffset = primitives.ByteOffset;
+pub const GraphemeIndex = primitives.GraphemeIndex;
+pub const LineIndex = primitives.LineIndex;
+pub const TextPosition = primitives.TextPosition;
+pub const Affinity = primitives.Affinity;
+pub const BoundaryBias = primitives.BoundaryBias;
+pub const VisualLine = primitives.VisualLine;
+pub const OwnedVisualLine = primitives.OwnedVisualLine;
+pub const isWordSeparator = primitives.isWordSeparator;
 
-pub const cursor = @import("cursor.zig");
-pub const DocCursor = cursor.DocCursor;
-pub const LineCol = cursor.LineCol;
+pub const PieceTable = zenit_piece_tree.PieceTable;
+pub const Piece = zenit_piece_tree.Piece;
+pub const Source = zenit_piece_tree.Source;
+pub const UndoStack = zenit_piece_tree.UndoStack;
+pub const Operation = zenit_piece_tree.Operation;
+pub const OpType = zenit_piece_tree.OpType;
+pub const PieceTree = zenit_piece_tree.PieceTree;
+pub const PieceTreeSnapshot = zenit_piece_tree.PieceTreeSnapshot;
+pub const TreePiece = zenit_piece_tree.TreePiece;
+pub const PieceSummary = zenit_piece_tree.PieceSummary;
+pub const ChunkIterator = zenit_piece_tree.ChunkIterator;
+pub const piece_stats = zenit_piece_tree.piece_stats;
+pub const PieceTextStats = zenit_piece_tree.PieceTextStats;
+pub const sum_tree = zenit_piece_tree.sum_tree;
+pub const SumTree = zenit_piece_tree.SumTree;
+pub const TextSumTree = zenit_piece_tree.TextSumTree;
+pub const TextSummary = zenit_piece_tree.TextSummary;
+pub const TextChunk = zenit_piece_tree.TextChunk;
+pub const ByteDim = zenit_piece_tree.ByteDim;
+pub const LineDim = zenit_piece_tree.LineDim;
+pub const FenwickTree = zenit_piece_tree.FenwickTree;
+pub const prepared_wrap_line = zenit_piece_tree.prepared_wrap_line;
+pub const PreparedWrapLine = zenit_piece_tree.PreparedWrapLine;
+pub const wrap_map = zenit_piece_tree.wrap_map;
+pub const WrapMap = zenit_piece_tree.WrapMap;
+pub const MeasureFn = zenit_piece_tree.MeasureFn;
+pub const WrapEntry = zenit_piece_tree.WrapEntry;
+pub const DisplayLineInfo = zenit_piece_tree.DisplayLineInfo;
+pub const DisplayPoint = zenit_piece_tree.DisplayPoint;
+pub const BufferLineRange = zenit_piece_tree.BufferLineRange;
+pub const cursor = zenit_piece_tree.cursor;
+pub const DocCursor = zenit_piece_tree.DocCursor;
+pub const LineCol = zenit_piece_tree.LineCol;
+pub const clock = zenit_piece_tree.clock;
+pub const LocalClock = zenit_piece_tree.LocalClock;
+pub const Global = zenit_piece_tree.Global;
+pub const EditTimestamp = zenit_piece_tree.EditTimestamp;
+pub const anchor = zenit_piece_tree.anchor;
+pub const Anchor = zenit_piece_tree.Anchor;
+pub const Bias = zenit_piece_tree.Bias;
+pub const point = zenit_piece_tree.point;
+pub const Point = zenit_piece_tree.Point;
+pub const PointUtf16 = zenit_piece_tree.PointUtf16;
+pub const OffsetUtf16 = zenit_piece_tree.OffsetUtf16;
+pub const unclipped = zenit_piece_tree.unclipped;
+pub const Unclipped = zenit_piece_tree.Unclipped;
+pub const dimensions = zenit_piece_tree.dimensions;
+pub const Clock = zenit_piece_tree.Clock;
 
-// 脚手架原语
-pub const clock = @import("clock.zig");
-pub const LocalClock = clock.LocalClock;
-pub const Global = clock.Global;
-pub const EditTimestamp = clock.EditTimestamp;
-
-pub const anchor = @import("anchor.zig");
-pub const Anchor = anchor.Anchor;
-pub const Bias = anchor.Bias;
-
-pub const point = @import("point.zig");
-pub const Point = point.Point;
-pub const PointUtf16 = point.PointUtf16;
-pub const OffsetUtf16 = point.OffsetUtf16;
-
-pub const unclipped = @import("unclipped.zig");
-pub const Unclipped = unclipped.Unclipped;
-
-pub const dimensions = @import("dimensions.zig");
-
-test {
-    std.testing.refAllDecls(@This());
-    // refAllDecls 不保证递归收集子模块里的 test，显式引用才算数
-    _ = @import("utf8.zig");
+test "facade shares the package types with direct imports" {
+    const testing = @import("std").testing;
+    _ = text_coordinate_corpus;
+    try testing.expect(PieceTree == zenit_piece_tree.PieceTree);
+    try testing.expect(VisualLine == primitives.text_coordinates.VisualLine);
+    try testing.expectEqual(isWordSeparator, primitives.isWordSeparator);
 }

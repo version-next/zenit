@@ -17,7 +17,6 @@ const Allocator = std.mem.Allocator;
 
 const icon_ir = @import("icon_ir");
 const types = @import("types.zig");
-const svg_assets_mod = @import("../svg_assets.zig");
 
 const Sizing = types.Sizing;
 const Style = types.Style;
@@ -34,7 +33,7 @@ pub fn hashSvgTexture(svg_data: []const u8) u64 {
 /// Each contour becomes a `move_to` + n `line_to`s; closed contours add a
 /// `close`. The resulting commands are owned by the caller (`.owned = true`).
 pub fn createIconPathGeometry(allocator: Allocator, rep: icon_ir.Rep) !PathGeometry {
-    var commands = std.ArrayList(PathCommand){};
+    var commands = @as(std.ArrayList(PathCommand), .empty);
     errdefer commands.deinit(allocator);
 
     var fill_rule: PathFillRule = .nonzero;
@@ -188,7 +187,7 @@ pub fn resolveSvgRasterSize(window_scale: f32, svg_data: []const u8, style: Styl
     };
 }
 
-pub fn resolveIconLogicalSize(asset: svg_assets_mod.Asset, style: Style) f32 {
+pub fn resolveIconLogicalSize(asset: @import("icon_ir").Asset, style: Style) f32 {
     return resolveSizingPx(style.width) orelse
         resolveSizingPx(style.height) orelse
         @as(f32, @floatFromInt(asset.default_width));

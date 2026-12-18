@@ -1,23 +1,22 @@
-//! command_encoder/paint_fingerprint.zig, paint 命令的**纯函数**工具集
+//! command_encoder/paint_fingerprint.zig: pure-function toolkit for paint commands.
 //!
-//! 从 command_encoder.zig 析出（2026-07-31）。这一簇的共同特征是
-//! **零 encoder 实例状态依赖**：全部是 `fn(anytype) -> value` 的纯函数，
-//! 只依赖传入的 paint 命令本身。放在 2600 行的 RenderCommandEncoder
-//! 内部除了撑大文件没有别的作用。
+//! Common trait: **zero encoder-instance state dependency**. All are `fn(anytype) -> value` pure
+//! functions depending only on the passed paint command.
 //!
-//! 三组职责：
-//! 1. **damage bounds**，单条命令影响的像素范围，供 damage-rect 部分
-//!    重绘求脏区并集。合同是**宁大勿小**：漏一像素 = 保留到陈旧内容。
-//! 2. **内容指纹**，把命令里影响像素的字段喂进 hasher，供 retained
-//!    层判命中。合同是**宁可多喂**：漏喂 = 内容变了却判命中 = 画面陈旧。
-//! 3. **结构折叠**，识别空的 begin/end 结构块，整块跳过。
+//! Three responsibility groups:
+//! 1. **damage bounds**: pixel range affected by one command, for damage-rect partial-redraw
+//!    dirty-union. Contract: **prefer overestimate**: a missed pixel = stale content persists.
+//! 2. **content fingerprint**: feed command fields affecting pixels into a hasher, for retained
+//!    layer hit judgment. Contract: **prefer over-feed**: a missing feed = changed content but a
+//!    hit = stale frame.
+//! 3. **structural folding**: detect empty begin/end blocks, skip the whole span.
 //!
-//! ⚠ 改这里任何一个函数前先读上面两条合同：它们的失效模式是**画面陈旧**
-//! 而非崩溃，e2e 未必抓得到。
+//! WARNING: before changing any function here, read both contracts above: the failure mode is a
+//! **stale frame**, not a crash; e2e may not catch it.
 
 const std = @import("std");
 
-// 结构 token 分类，与 tryFindNoOpStructuralBlock 同簇的纯函数。
+// Structural token classification, pure function in same cluster as tryFindNoOpStructuralBlock.
 pub const StructuralToken = enum {
     none,
     begin_clip,
@@ -62,50 +61,148 @@ pub inline fn matchingEndStructuralToken(begin_tok: StructuralToken) StructuralT
     };
 }
 
-/// damage-rect：单条命令的保守外扩 bounds。
-/// 宁大勿小，漏一像素脏区 = 保留到陈旧像素。
+/// Window-space bounds of an effect/clip group's begin token. A group with a
+/// surface transform carries its surface-local source rect in `geom` and its
+/// window-space draw rect in `draw_*`; the group writes pixels only there.
+pub fn groupWorldBounds(it: anytype) [4]f32 {
+    const pad: f32 = 2;
+    if (it.use_draw_transform) return .{ it.draw_x - pad, it.draw_y - pad, it.draw_w + 2 * pad, it.draw_h + 2 * pad };
+    return damageItemBounds(it);
+}
+
+const unbounded_rect: [4]f32 = .{ -1e7, -1e7, 2e7, 2e7 };
+
+/// Window-space rect containing every pixel an item can change; for a group
+/// begin token, every pixel its whole group can change. Items drawn through a
+/// draw transform have surface-local geometry and are unbounded here.
+pub fn inkWorldBounds(it: anytype) [4]f32 {
+    if (it.kind == .control) return switch (it.control_kind) {
+        .begin_blur_layer => glassInkBounds(it),
+        .begin_opacity_layer, .begin_rounded_clip => groupWorldBounds(it),
+        .push_clip => damageItemBounds(it),
+        else => .{ 0, 0, 0, 0 },
+    };
+    if (it.use_draw_transform) return unbounded_rect;
+    if (it.kind == .path) {
+        const b = pathItemBounds(it);
+        const pad = @max(it.stroke_width, 0) + 2;
+        return .{ b[0] - pad, b[1] - pad, b[2] + 2 * pad, b[3] + 2 * pad };
+    }
+    return damageItemBounds(it);
+}
+
+fn glassNodeRect(it: anytype) [4]f32 {
+    const nan_draw = std.math.isNan(it.draw_x) or std.math.isNan(it.draw_y) or std.math.isNan(it.draw_w) or std.math.isNan(it.draw_h);
+    return if (nan_draw) .{ it.geom.x, it.geom.y, it.geom.w, it.geom.h } else .{ it.draw_x, it.draw_y, it.draw_w, it.draw_h };
+}
+
+/// Pixels a glass composite writes, window space: the node and GlassGroup
+/// member shapes with their shadows, plus a 4 px fringe margin.
+pub fn glassWrittenBounds(it: anytype) [4]f32 {
+    const r = glassNodeRect(it);
+    const margin: f32 = 4;
+    var lo: [2]f32 = .{ r[0] - margin, r[1] - margin };
+    var hi: [2]f32 = .{ r[0] + r[2] + margin, r[1] + r[3] + margin };
+    if (it.glass_ptr) |gp| {
+        const g = gp.*;
+        if (comptime @typeInfo(@TypeOf(g)) == .@"struct" and @hasField(@TypeOf(g), "group")) if (g.group) |grp| {
+            // Member shapes are container-local (scaled by the draw/local ratio).
+            const sx: f32 = if (it.geom.w > 0) r[2] / it.geom.w else 1;
+            const sy: f32 = if (it.geom.h > 0) r[3] / it.geom.h else 1;
+            for (grp.shapes[0..@min(grp.count, grp.shapes.len)]) |sh| {
+                if (sh.w <= 0.5 or sh.h <= 0.5) continue;
+                const ext = (if (sh.shadow_alpha > 0.001) sh.shadow_blur + @max(@abs(sh.shadow_offset_x), @abs(sh.shadow_offset_y)) else 0) * @max(sx, sy) + margin;
+                lo = .{ @min(lo[0], r[0] + sh.x * sx - ext), @min(lo[1], r[1] + sh.y * sy - ext) };
+                hi = .{ @max(hi[0], r[0] + (sh.x + sh.w) * sx + ext), @max(hi[1], r[1] + (sh.y + sh.h) * sy + ext) };
+            }
+        };
+    }
+    return .{ lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1] };
+}
+
+/// Everything a glass composite reads or writes, window space: its written
+/// area and the backdrop it samples (glassReadBounds).
+fn glassInkBounds(it: anytype) [4]f32 {
+    const written = glassWrittenBounds(it);
+    const read = glassReadBounds(it);
+    const x0 = @min(read[0], written[0]);
+    const y0 = @min(read[1], written[1]);
+    const x1 = @max(read[0] + read[2], written[0] + written[2]);
+    const y1 = @max(read[1] + read[3], written[1] + written[3]);
+    return .{ x0, y0, x1 - x0, y1 - y0 };
+}
+
+/// Window-space rect containing the backdrop a glass composite samples
+/// (backdrop_blur.tryBackdropBlur's capture rect, before clipping): the node
+/// padded by max(geometry pad, blur reach, member shadow reach), or, for the
+/// native material, by the CABackdropLayer margin of its backdrop bounds plus
+/// how far those bounds overflow the node; snapped outward to the window's
+/// 4 px grid. Overestimates: the margin is taken from the written area (which
+/// holds the member bounding box) and the grid slack in logical px. No pad
+/// with capture_clamp is still covered by the larger pads.
+pub fn glassReadBounds(it: anytype) [4]f32 {
+    const r = glassNodeRect(it);
+    const written = glassWrittenBounds(it);
+    var pad: f32 = 130;
+    if (it.glass_ptr) |gp| {
+        const g = gp.*;
+        if (comptime @typeInfo(@TypeOf(g)) == .@"struct" and @hasField(@TypeOf(g), "backdrop_blur")) {
+            const overflow = @max(@max(@max(r[0] - written[0], r[1] - written[1]), @max(written[0] + written[2] - (r[0] + r[2]), written[1] + written[3] - (r[1] + r[3]))), 0);
+            const base = @max(@max(std.math.clamp(0.35 * @min(r[2], r[3]) + 8, 12, 80), @min(g.backdrop_blur, 96)), overflow + 2);
+            const native = @import("../backdrop_blur.zig").nativeBackdropMargin(@min(written[2], written[3])) + overflow;
+            pad = @max(base, native);
+        }
+    }
+    // Grid snap (up to 4 device px, at most 4 logical px) and two device
+    // pixels of rounding.
+    const m: f32 = 6;
+    return .{ r[0] - pad - m, r[1] - pad - m, r[2] + 2 * (pad + m), r[3] + 2 * (pad + m) };
+}
+
+/// damage-rect: conservative over-expanded bounds for one command. Prefer overestimate; miss one
+/// dirty pixel = stale pixel persists.
 pub fn damageItemBounds(it: anytype) [4]f32 {
     const sh1 = it.shadow_blur * 2 + @max(@abs(it.shadow_offset_x), @abs(it.shadow_offset_y)) + @max(0, it.shadow_spread);
     const sh2 = it.shadow2_blur * 2 + @max(@abs(it.shadow2_offset_x), @abs(it.shadow2_offset_y));
     var pad: f32 = 2 + it.stroke_width + @max(sh1, sh2);
-    // 文本 glyph 可能溢出测量框（斜体 overhang / 下伸部），额外让步。
+    // Text glyphs may overflow measurement box (italic overhang / descenders), extra margin.
     if (it.kind == .text) pad += 8;
     var y = it.geom.y;
     var w = it.geom.w;
     var h = it.geom.h;
     if (it.kind == .text) {
-        // ⚠️ text 命令的 geom.w/h **恒为 0**（lowering 只填绘制原点，见
-        // render_engine/gpu_draw_shadow.zig 的 .text_run 分支）。直接用它算
-        // damage bounds，脏区就只有原点周围 pad×2 ≈ 20px 的一小块,
-        // 于是同一行里只有开头一两个字进了脏区、后面的字保留上一帧像素。
+        // WARNING: a text command's geom.w/h is **always 0** (lowering only fills the draw origin;
+        // see the
+        // .text_run branch in render_engine/gpu_draw_shadow.zig). Computing bounds directly yields
+        // a tiny
+        // ~20px pad*2 region around the origin; only the first one or two chars per line enter the
+        // dirty
+        // area and the rest keep previous-frame pixels (e.g. '3 x 4' -> '3 x 5': dirty x in
+        // [331,351]
+        // covers only the lead glyph, trailing '5' at x=368 stays stale).
         //
-        // 实测（下游编辑器插入菜单表格尺寸标签，等宽 11px）：内容从 "3 × 4"
-        // 换成 "3 × 5"，脏区 x∈[331,351] 只盖住 x=341 的首字形，末尾 x=368
-        // 的 '5' 落在脏区外，屏幕上永远停在 "3 × 4"。首段更新、后段陈旧
-        // 的分段式残影就是这么来的，与字体回退分段无关（× 只是恰好让
-        // 变化落在尾段）。
-        //
-        // 这里按内容长度给一个**保守上界**：每字节最多 1 个 em 宽
-        // （font_size），等宽显式给 cell 宽时用 cell 宽。合同是宁大勿小,
-        // 高估只是多重绘几个像素，低估就是陈旧像素。
+        // So use a conservative upper bound from content length: max 1 em (font_size) per byte; for
+        // monospace, use the explicit cell width. Contract: prefer overestimate; overestimating
+        // redraws a
+        // few pixels, underestimating leaves stale pixels.
         const per_byte = if (it.text_monospace_char_width > 0)
             it.text_monospace_char_width
         else
             it.text_font_size;
         const n: f32 = @floatFromInt(it.text_content.len);
         w = @max(w, n * per_byte);
-        // ⚠️ text 的 geom.y 是**基线**（text_item_render 各 .text_run 分支都填
-        // baseline_y），字形画在基线**上方**（glyph_y = cursor_y - bearing_y）。
-        // 此前按 [y, y+2fs] 算，上伸部整个落在脏区外：fs≥14 时 retained 层里
-        // 变化文本的顶部保留陈旧像素 / 新字顶被裁。上方取 1.3em（覆盖 CJK /
-        // emoji / 带重音大写的 ascent），下方取 0.6em（下伸部 + 行内装饰）。
+        // Text's geom.y is the baseline. Allow 1.5 em above it for stacked combining
+        // marks. Add the extra ascent to the height to preserve the lower edge,
+        // including when geom.h exceeds the nominal text height.
         const fs = @max(it.text_font_size, 0);
-        y -= fs * 1.3;
-        h = @max(h, fs * 1.9);
+        const extra_ascent = fs * 0.2;
+        y -= fs * 1.3 + extra_ascent;
+        h = @max(h, fs * 1.9) + extra_ascent;
     }
-    // 旋转（image / icon 绕中心旋转，见 addImage/addIcon 的 rotate 参数）：
-    // 轴对齐 geom 盖不住旋转后的四角，旋转动画会在角上留下拖影。与
-    // local_sort.localSortImageLikeBounds 同法取外接圆。
+    // Rotation (image/icon rotates around center, see rotate param in addImage/addIcon):
+    // axis-aligned
+    // geom doesn't cover rotated corners, rotation animation leaves trails at corners. Use
+    // circumscribed circle like local_sort.localSortImageLikeBounds.
     if (it.kind != .text and @abs(it.rotate) > 0.0001) {
         const cx = it.geom.x + w * 0.5;
         const cy = it.geom.y + h * 0.5;
@@ -120,15 +217,17 @@ pub fn damageItemBounds(it: anytype) [4]f32 {
     };
 }
 
-/// damage-rect：path 命令的保守 bounds。path 的 geom.w/h 恒 0（lowering 只填
-/// offset），bounds 必须从点集算，quad/cubic 的控制点是曲线的凸包上界，
-/// 直接并入即可（过量但安全）。
+/// damage-rect: conservative bounds for path command. path's geom.w/h always 0 (lowering only fills
+/// offset); bounds must compute from points. Quad/cubic control points upper-bound curve's convex
+/// hull, include directly (over-inclusive but safe).
 pub fn pathItemBounds(it: anytype) [4]f32 {
-    // arc（spinner / 进度环）复用 `.path` kind 但**没有** path_geometry_ptr，
-    // geom 是圆心、w/h 恒 0。不单独处理的话脏区只有圆心一个点，retained
-    // 层（Modal/Sheet/Popover）里的 Spinner 做部分重绘时 scissor 把整个环
-    // 裁掉，屏幕上转圈冻结。判据与 isArcCommand / localSortArcBounds 同源
-    // （只看 arc_outer_radius）；外扩 stroke_width + 2px AA 余量（宁大勿小）。
+    // arc (spinner/progress ring) reuses the `.path` kind but has **no** path_geometry_ptr; geom is
+    // the
+    // center, w/h always 0. Without special handling the dirty region is only the center point, and
+    // a
+    // Spinner in a retained layer (Modal/Sheet/Popover) with partial redraw gets its ring
+    // scissor-clipped and freezes on screen. Criteria match isArcCommand / localSortArcBounds (only
+    // checks arc_outer_radius); over-expand by stroke_width + 2px AA margin (prefer overestimate).
     if (it.arc_outer_radius > 0) {
         const r = it.arc_outer_radius + @max(it.stroke_width, 0) + 2;
         return .{ it.geom.x - r, it.geom.y - r, r * 2, r * 2 };
@@ -167,7 +266,7 @@ pub fn pathItemBounds(it: anytype) [4]f32 {
         }
     }
     if (!any) return .{ it.geom.x, it.geom.y, 0, 0 };
-    // stroke 以线宽的一半向外扩，join/cap 再让 1 倍；+2 基础 pad
+    // stroke expands half width outward, join/cap adds 1x more; +2 base pad.
     const pad: f32 = 2 + it.stroke_width * 1.5;
     return .{
         it.geom.x + min_x - pad,
@@ -177,9 +276,9 @@ pub fn pathItemBounds(it: anytype) [4]f32 {
     };
 }
 
-/// damage-rect：嵌套 opacity 子层的合成矩形（geom ∪ draw rect ∪ 轴对齐
-/// transform rect，外扩 4px 容忍合成 bilinear/圆角边缘）。
-/// 旋转 / 非轴对齐 transform 返回 null -> 该顶层 layer 判 unsafe。
+/// damage-rect: composite rect of nested opacity sublayer (geom union draw rect union axis-aligned
+/// transform rect, over-expand 4px to tolerate composite bilinear/rounded edges). Rotation /
+/// non-axis-aligned transform returns null -> that top-level layer judges unsafe.
 pub fn nestedCompositeBounds(it: anytype) ?[4]f32 {
     if (it.rotate != 0) return null;
     var min_x = it.geom.x;
@@ -189,8 +288,9 @@ pub fn nestedCompositeBounds(it: anytype) ?[4]f32 {
     if (it.use_draw_transform) {
         const t = it.draw_transform;
         if (t[1] != 0 or t[2] != 0 or t[0] <= 0 or t[3] <= 0) return null;
-        // dt 合成：geom.xy 是嵌套-local 的内容包络原点，与父坐标无关,
-        // 合成矩形只由 transform 决定（t4,t5,a·w,d·h）。
+        // dt composite: geom.xy is nested-local content envelope origin, independent of parent
+        // coords;
+        // composite rect depends only on transform (t4,t5,a·w,d·h).
         min_x = t[4];
         min_y = t[5];
         max_x = t[4] + t[0] * it.geom.w;
@@ -201,151 +301,354 @@ pub fn nestedCompositeBounds(it: anytype) ?[4]f32 {
         max_x = @max(max_x, it.draw_x + it.draw_w);
         max_y = @max(max_y, it.draw_y + it.draw_h);
     }
+    // A genie (mesh) composite writes anywhere in its envelope, not just the affine rect.
+    if (comptime hasGenie(@TypeOf(it))) {
+        if (it.genie.isActive() and !std.math.isNan(it.draw_x) and it.draw_w > 0 and it.draw_h > 0) {
+            min_x = @min(min_x, it.draw_x);
+            min_y = @min(min_y, it.draw_y);
+            max_x = @max(max_x, it.draw_x + it.draw_w);
+            max_y = @max(max_y, it.draw_y + it.draw_h);
+        }
+    }
     const pad: f32 = 4;
     return .{ min_x - pad, min_y - pad, (max_x - min_x) + pad * 2, (max_y - min_y) + pad * 2 };
 }
 
+/// A begin token whose composite is a genie mesh (its pixels are not a translated copy).
+pub fn genieActive(it: anytype) bool {
+    if (comptime !hasGenie(@TypeOf(it))) return false;
+    return it.genie.isActive();
+}
+
+/// Strictly increasing across every encoded frame of every window (not a
+/// per-window frame index: two windows' indices can coincide, and a frame's
+/// damage pass hashes before its own encoder begins). Items whose pixels are
+/// reseeded every frame mix it into their fingerprint so neither the damage
+/// tracker nor a retained surface treats them as unchanged. Rendering is
+/// serial on the main thread.
+pub var frame_salt: u64 = 0;
+pub fn nextFrameSalt() void {
+    frame_salt +%= 1;
+}
+
+/// Within-frame identity of one paint item (frame damage): glass and icon payloads by address,
+/// a group begin token's composite parameters left out.
 pub fn hashPaintItemInto(hasher: *std.hash.Wyhash, it: anytype) void {
-    hasher.update(std.mem.asBytes(&it.kind));
-    hasher.update(std.mem.asBytes(&it.control_kind));
-    hasher.update(std.mem.asBytes(&it.geom));
-    hasher.update(std.mem.asBytes(&it.color));
-    hasher.update(std.mem.asBytes(&it.radii));
-    hasher.update(std.mem.asBytes(&it.opacity));
-    hasher.update(std.mem.asBytes(&it.rotate));
-    hasher.update(std.mem.asBytes(&it.blend_mode));
-    hasher.update(std.mem.asBytes(&it.use_draw_transform));
-    hasher.update(std.mem.asBytes(&it.draw_transform));
-    hasher.update(std.mem.asBytes(&it.stroke_width));
-    hasher.update(std.mem.asBytes(&it.clip_shape_kind));
-    // 绘制形状（rounded_rect / ellipse）换的是距离场本身，geom 不变也改像素。
-    hasher.update(std.mem.asBytes(&it.shape_kind));
-    // 文本横向渐隐（marquee / 截断淡出）：fade 区间动画时内容字节不变。
-    hasher.update(std.mem.asBytes(&it.text_fade_dx0));
-    hasher.update(std.mem.asBytes(&it.text_fade_dx1));
-    // 阴影全套参数（2026-07-30 审查补：blur/offset 动画时 geom 不变）。
-    hasher.update(std.mem.asBytes(&it.shadow_blur));
-    hasher.update(std.mem.asBytes(&it.shadow_offset_x));
-    hasher.update(std.mem.asBytes(&it.shadow_offset_y));
-    hasher.update(std.mem.asBytes(&it.shadow_spread));
-    hasher.update(std.mem.asBytes(&it.shadow_secondary_color));
-    hasher.update(std.mem.asBytes(&it.shadow2_blur));
-    hasher.update(std.mem.asBytes(&it.shadow2_offset_x));
-    hasher.update(std.mem.asBytes(&it.shadow2_offset_y));
-    // 渐变全套（终点色/方向/radial 中心/conic 角度 + multi-stop）。
-    hasher.update(std.mem.asBytes(&it.gradient_to_color));
-    hasher.update(std.mem.asBytes(&it.gradient_direction));
-    hasher.update(std.mem.asBytes(&it.gradient_extend_mode));
-    hasher.update(std.mem.asBytes(&it.gradient_radial_center_x));
-    hasher.update(std.mem.asBytes(&it.gradient_radial_center_y));
-    hasher.update(std.mem.asBytes(&it.gradient_radial_radius_x));
-    hasher.update(std.mem.asBytes(&it.gradient_radial_radius_y));
-    hasher.update(std.mem.asBytes(&it.gradient_conic_start_angle));
-    hasher.update(std.mem.asBytes(&it.mg_stop_count));
+    hashPaintItem(hasher, it, .{ .address_identity = true, .composite = false }, null);
+}
+
+/// Retained surface content fingerprint (retained_plan): everything hashPaintItemInto feeds
+/// plus the composite parameters (draw rect, warp, genie, icon snap). A layer never feeds its own
+/// begin token, so its own composite stays out of its key; a **nested** group's composite is
+/// part of the outer texture's pixels. Without it a nested surface that moved, resized or
+/// warped left the outer fingerprint unchanged and the outer layer hit its stale texture.
+pub fn hashRetainedPaintItemInto(hasher: *std.hash.Wyhash, it: anytype) void {
+    hashPaintItem(hasher, it, .{ .address_identity = true, .composite = true }, null);
+}
+
+const HashOptions = struct {
+    /// Glass and icon payloads by address (valid within one frame's arena), not by content.
+    address_identity: bool,
+    /// Feed a group's / glass's draw rect, composite warp, genie and an icon's pixel snapping.
+    composite: bool,
+};
+
+/// Synchronous caret preparation compares separate lowered frames. Glass
+/// and icon payloads are arena copies, so their addresses are not content.
+/// Retained encoding keeps its existing within-frame identity contract above.
+/// Content fingerprint of one paint item: the digest the UI computed when it
+/// lowered the item (paint_table.DisplayItem.paint_digest, see
+/// display_list_lowering.loweredDigest), or this module's own hash when it
+/// left none. Never 0.
+pub fn itemDigest(it: anytype) u64 {
+    const Item = switch (@typeInfo(@TypeOf(it))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(it),
+    };
+    if (comptime @hasField(Item, "paint_digest")) {
+        if (it.paint_digest != 0) return it.paint_digest;
+    }
+    return fullItemDigest(it);
+}
+
+/// hashCaretPaintItemInto of the item alone (never 0): what itemDigest falls
+/// back to, and what ZENIT_VERIFY_PAINT_DIGEST checks the UI digest against.
+pub fn fullItemDigest(it: anytype) u64 {
+    var h = std.hash.Wyhash.init(0);
+    hashCaretPaintItemInto(&h, it);
+    const d = h.final();
+    return if (d == 0) 1 else d;
+}
+
+pub fn hashCaretPaintItemInto(hasher: *std.hash.Wyhash, it: anytype) void {
+    hashPaintItem(hasher, it, .{ .address_identity = false, .composite = true }, null);
+}
+
+/// hashCaretPaintItemInto of `it` with its geometry replaced by `geom`
+/// (equal to hashing a copy whose geom was set), without copying the item.
+/// `it` may be a pointer to the item.
+pub fn hashCaretPaintItemWithGeomInto(hasher: *std.hash.Wyhash, it: anytype, geom: anytype) void {
+    hashPaintItem(hasher, it, .{ .address_identity = false, .composite = true }, geom);
+}
+
+fn hasGenie(comptime T: type) bool {
+    const Item = switch (@typeInfo(T)) {
+        .pointer => |ptr| ptr.child,
+        else => T,
+    };
+    return @typeInfo(Item) == .@"struct" and @hasField(Item, "genie");
+}
+
+fn hasEdgeFade(comptime T: type) bool {
+    const Item = switch (@typeInfo(T)) {
+        .pointer => |ptr| ptr.child,
+        else => T,
+    };
+    return @typeInfo(Item) == .@"struct" and @hasField(Item, "edge_fade") and @hasField(Item, "edge_fade_rect");
+}
+
+fn hashPaintItem(hasher: *std.hash.Wyhash, it: anytype, comptime opts: HashOptions, geom: ?@TypeOf(it.geom)) void {
+    // Fields are packed and fed in large chunks: Wyhash streaming is chunking-invariant (same
+    // value as one update per field), and ~70 tiny updates per item dominated whole-list scans.
+    var p: Packer = .{ .hasher = hasher };
+    defer p.flush();
+    p.add(std.mem.asBytes(&it.kind));
+    p.add(std.mem.asBytes(&it.control_kind));
+    if (geom) |g| p.add(std.mem.asBytes(&g)) else p.add(std.mem.asBytes(&it.geom));
+    if (opts.composite) {
+        // A group's or glass's window draw rect, a group's composite warp and an
+        // icon's pixel snapping all change pixels without touching the fields
+        // below. (A retained layer never feeds its own begin token, so a surface
+        // re-composited at a new place still reuses its own texture.)
+        p.add(std.mem.asBytes(&it.draw_x));
+        p.add(std.mem.asBytes(&it.draw_y));
+        p.add(std.mem.asBytes(&it.draw_w));
+        p.add(std.mem.asBytes(&it.draw_h));
+        p.add(std.mem.asBytes(&it.warp));
+        if (comptime hasGenie(@TypeOf(it))) p.add(std.mem.asBytes(&it.genie));
+        p.add(std.mem.asBytes(&it.icon_snap));
+    }
+    p.add(std.mem.asBytes(&it.color));
+    p.add(std.mem.asBytes(&it.radii));
+    p.add(std.mem.asBytes(&it.opacity));
+    p.add(std.mem.asBytes(&it.rotate));
+    p.add(std.mem.asBytes(&it.blend_mode));
+    if (comptime hasEdgeFade(@TypeOf(it))) {
+        p.add(std.mem.asBytes(&it.edge_fade));
+        p.add(std.mem.asBytes(&it.edge_fade_rect));
+    }
+    p.add(std.mem.asBytes(&it.use_draw_transform));
+    p.add(std.mem.asBytes(&it.draw_transform));
+    p.add(std.mem.asBytes(&it.stroke_width));
+    p.add(std.mem.asBytes(&it.clip_shape_kind));
+    // Drawing shape (rounded_rect / ellipse) changes distance field itself; same geom changes
+    // pixels.
+    p.add(std.mem.asBytes(&it.shape_kind));
+    // Text horizontal fade (marquee / truncation fade): fade range animation doesn't change content
+    // bytes.
+    p.add(std.mem.asBytes(&it.text_fade_dx0));
+    p.add(std.mem.asBytes(&it.text_fade_dx1));
+    // Full shadow parameters (all influencing pixels).
+    p.add(std.mem.asBytes(&it.shadow_blur));
+    p.add(std.mem.asBytes(&it.shadow_offset_x));
+    p.add(std.mem.asBytes(&it.shadow_offset_y));
+    p.add(std.mem.asBytes(&it.shadow_spread));
+    p.add(std.mem.asBytes(&it.shadow_secondary_color));
+    p.add(std.mem.asBytes(&it.shadow2_blur));
+    p.add(std.mem.asBytes(&it.shadow2_offset_x));
+    p.add(std.mem.asBytes(&it.shadow2_offset_y));
+    // Full gradient (end colors / direction / radial center / conic angle + multi-stop).
+    p.add(std.mem.asBytes(&it.gradient_to_color));
+    p.add(std.mem.asBytes(&it.gradient_direction));
+    p.add(std.mem.asBytes(&it.gradient_extend_mode));
+    p.add(std.mem.asBytes(&it.gradient_radial_center_x));
+    p.add(std.mem.asBytes(&it.gradient_radial_center_y));
+    p.add(std.mem.asBytes(&it.gradient_radial_radius_x));
+    p.add(std.mem.asBytes(&it.gradient_radial_radius_y));
+    p.add(std.mem.asBytes(&it.gradient_conic_start_angle));
+    p.add(std.mem.asBytes(&it.mg_stop_count));
     if (it.mg_stop_count > 0) {
         const n = @min(@as(usize, it.mg_stop_count), it.mg_stop_colors.len);
-        hasher.update(std.mem.sliceAsBytes(it.mg_stop_colors[0..n]));
-        hasher.update(std.mem.sliceAsBytes(it.mg_stop_positions[0..n]));
+        p.add(std.mem.sliceAsBytes(it.mg_stop_colors[0..n]));
+        p.add(std.mem.sliceAsBytes(it.mg_stop_positions[0..n]));
     }
-    // glass 参数（begin_blur_layer）：只有指针，内容必须逐字段喂,
-    // scroll_edge_strength / interactive boost 等逐帧变化不进指纹的话，
-    // retained 层会 stale hit（既有缺口，2026-07-30 补）。
+    // glass parameters (begin_blur_layer): only pointer, content must feed field-by-field; if
+    // per-frame changes like scroll_edge_strength / interactive boost don't enter fingerprint,
+    // retained
+    // layer gets stale hit (existing gap, added 2026-07-30).
     if (it.glass_ptr) |gp| {
         const g = gp.*;
         if (@typeInfo(@TypeOf(g)) == .@"struct") {
-            inline for (@typeInfo(@TypeOf(g)).@"struct".fields) |f| {
-                hasher.update(std.mem.asBytes(&@field(g, f.name)));
+            inline for (@import("zenit_reflection").fields(@TypeOf(g))) |f| {
+                p.add(std.mem.asBytes(&@field(g, f.name)));
+            }
+            if (!opts.address_identity and @hasField(@TypeOf(g), "group")) {
+                // The group itself has scope lifetime and stable identity, but
+                // its table can mutate in place between the two snapshots.
+                if (g.group) |group| p.add(std.mem.asBytes(&group.version));
             }
         }
     }
-    // arc：spinner / 进度环的角度逐帧变而 geom（中心）不变，不喂必陈旧。
-    hasher.update(std.mem.asBytes(&it.arc_start_angle));
-    hasher.update(std.mem.asBytes(&it.arc_end_angle));
-    hasher.update(std.mem.asBytes(&it.arc_outer_radius));
-    // 边框 / noise。
-    hasher.update(std.mem.asBytes(&it.border_widths));
-    hasher.update(std.mem.asBytes(&it.noise_mode));
-    hasher.update(std.mem.asBytes(&it.noise_scale));
-    hasher.update(std.mem.asBytes(&it.noise_intensity));
-    hasher.update(std.mem.asBytes(&it.noise_seed));
-    hasher.update(std.mem.asBytes(&it.path_line_join));
-    // 文本：内容 + 字号/字重/字体标志都影响像素。
-    hasher.update(it.text_content);
-    hasher.update(std.mem.asBytes(&it.text_font_size));
-    hasher.update(std.mem.asBytes(&it.text_font_weight));
-    // 字体族必须进指纹:换字体但字号字重不变时,不进指纹就不重绘。
-    hasher.update(std.mem.asBytes(&it.text_font_family));
-    hasher.update(std.mem.asBytes(&it.text_font_flags));
-    hasher.update(std.mem.asBytes(&it.text_raster_policy));
-    // 图像/图标身份。text 的 resource_handle 是 blob_id（shaping 缓存句柄）
-    // 像素由 content+字体参数完全决定，blob 身份**不进指纹**：overlay
-    // 子树重建会给内容相同的文本重新分配 blob，喂进去会造成"内容没变却
-    // 帧帧 miss"（既废掉 retained hit 又把 per-item diff 冲成 100% 脏）。
-    if (it.kind != .text) hasher.update(std.mem.asBytes(&it.resource_handle));
-    hasher.update(std.mem.asBytes(&it.text_monospace_char_width));
-    hasher.update(std.mem.asBytes(&it.image_opacity));
-    hasher.update(std.mem.asBytes(&it.image_tint));
-    hasher.update(std.mem.asBytes(&it.image_corner_radius));
-    hasher.update(std.mem.asBytes(&it.icon_tint));
-    hasher.update(std.mem.asBytes(&it.icon_rep_size));
-    hasher.update(std.mem.asBytes(&it.icon_corner_clip_radius));
-    // 阴影 / 渐变 也影响像素。
-    hasher.update(std.mem.asBytes(&it.shadow2_color));
-    // text_spans：span 着色/字重变化（选区高亮、语法色）不改文本字节,
-    // 逐字段喂（struct 直接按字节 hash 会读到 padding，不稳定）。
+    // arc: spinner/progress ring angle changes per-frame while geom (center) stays; not feeding
+    // ensures stale.
+    p.add(std.mem.asBytes(&it.arc_start_angle));
+    p.add(std.mem.asBytes(&it.arc_end_angle));
+    p.add(std.mem.asBytes(&it.arc_outer_radius));
+    // Border / noise.
+    p.add(std.mem.asBytes(&it.border_widths));
+    p.add(std.mem.asBytes(&it.noise_mode));
+    p.add(std.mem.asBytes(&it.noise_scale));
+    p.add(std.mem.asBytes(&it.noise_intensity));
+    p.add(std.mem.asBytes(&it.noise_seed));
+    // Film grain (noise mode 2) is reseeded from the frame index in the shader:
+    // a retained surface holding it froze the grain (the legacy painter never
+    // retained such groups), and the damage tracker saw no change.
+    if (it.noise_mode == 2 and it.noise_intensity > 0) p.add(std.mem.asBytes(&frame_salt));
+    p.add(std.mem.asBytes(&it.path_line_join));
+    // text: content + font-size / font-weight / font flags all affect pixels.
+    p.add(it.text_content);
+    p.add(std.mem.asBytes(&it.text_font_size));
+    p.add(std.mem.asBytes(&it.text_font_weight));
+    // Font family must enter fingerprint: changing font with same size/weight, missing fingerprint
+    // skips redraw.
+    p.add(std.mem.asBytes(&it.text_font_family));
+    p.add(std.mem.asBytes(&it.text_font_flags));
+    p.add(std.mem.asBytes(&it.text_raster_policy));
+    // Image/icon identity. text's resource_handle is blob_id (shaping cache handle); pixels
+    // determined
+    // entirely by content + font params; blob identity **doesn't enter fingerprint**: overlay
+    // subtree
+    // rebuild re-allocates blob for identical-content text, feeding kills retained hit and ruins
+    // per-item
+    // diff (100% dirty).
+    if (it.kind != .text) p.add(std.mem.asBytes(&it.resource_handle));
+    p.add(std.mem.asBytes(&it.text_monospace_char_width));
+    p.add(std.mem.asBytes(&it.image_opacity));
+    p.add(std.mem.asBytes(&it.image_tint));
+    p.add(std.mem.asBytes(&it.image_corner_radius));
+    p.add(std.mem.asBytes(&it.icon_tint));
+    p.add(std.mem.asBytes(&it.icon_rep_size));
+    p.add(std.mem.asBytes(&it.icon_corner_clip_radius));
+    // Shadow / gradient also affect pixels.
+    p.add(std.mem.asBytes(&it.shadow2_color));
+    // text_spans: span coloring/weight changes (selection highlight, syntax color) don't modify
+    // text
+    // bytes; feed field-by-field (struct bytewise hash reads padding, unstable).
     if (it.text_spans) |spans| {
         var span_len: usize = spans.len;
-        hasher.update(std.mem.asBytes(&span_len));
+        p.add(std.mem.asBytes(&span_len));
         for (spans) |sp| {
-            hasher.update(std.mem.asBytes(&sp.start));
-            hasher.update(std.mem.asBytes(&sp.end));
-            hashOptionalColor(hasher, sp.color);
-            if (sp.font_weight) |fw| hasher.update(std.mem.asBytes(&fw)) else hasher.update("n");
+            p.add(std.mem.asBytes(&sp.start));
+            p.add(std.mem.asBytes(&sp.end));
+            p.optionalColor(sp.color);
+            if (sp.font_weight) |fw| p.add(std.mem.asBytes(&fw)) else p.add("n");
             const flags = [_]bool{ sp.use_italic_font, sp.use_monospace_font, sp.strikethrough };
-            hasher.update(std.mem.asBytes(&flags));
-            hashOptionalColor(hasher, sp.bg_color);
+            p.add(std.mem.asBytes(&flags));
+            p.optionalColor(sp.bg_color);
         }
     }
-    // path 几何：**必须喂顶点内容**。只喂指针值的话，frame_arena 每帧 reset
-    // 后分配顺序相同时地址必然复用，同指针新内容 = 误命中陈旧路径（P0）。
-    // PathCommand 是 union，按字节整体 hash 会读到 padding，逐 tag 喂 payload。
+    // path geometry: **must feed vertex content**. Feeding only pointer value: after frame_arena
+    // reset
+    // each frame, same allocation order reuses address; same pointer, new content = stale path
+    // false hit
+    // (P0). PathCommand is union; bytewise hash reads padding; feed per-tag payload.
     if (it.path_geometry_ptr) |pg| {
-        hasher.update(std.mem.asBytes(&pg.fill_rule));
+        p.add(std.mem.asBytes(&pg.fill_rule));
         var cmd_len: usize = pg.commands.len;
-        hasher.update(std.mem.asBytes(&cmd_len));
+        p.add(std.mem.asBytes(&cmd_len));
         for (pg.commands) |cmd| {
-            const tag: u8 = @intFromEnum(cmd);
-            hasher.update(std.mem.asBytes(&tag));
+            const tag: u8 = @backingInt(cmd);
+            p.add(std.mem.asBytes(&tag));
             switch (cmd) {
-                .move_to, .line_to => |pt| hasher.update(std.mem.asBytes(&pt)),
-                .quad_to => |q| hasher.update(std.mem.asBytes(&q)),
-                .cubic_to => |c| hasher.update(std.mem.asBytes(&c)),
+                .move_to, .line_to => |pt| p.add(std.mem.asBytes(&pt)),
+                .quad_to => |q| p.add(std.mem.asBytes(&q)),
+                .cubic_to => |c| p.add(std.mem.asBytes(&c)),
                 .close => {},
             }
         }
     }
-    // polygon clip：点集活在 frame_arena，每帧 reset 后地址相同，只喂指针
-    // 等于"同指针新内容"误命中（与 path 几何同一类 P0）。按内容逐字段喂
-    // （整体 asBytes 会读到 padding）；有效区间外的点不影响像素，不喂。
+    // polygon clip: points live in frame_arena, same address after reset each frame; feeding only
+    // pointer = same pointer, new content false hit (same class as path geometry P0). Feed
+    // field-by-field by content (whole asBytes reads padding); points outside valid range don't
+    // affect
+    // pixels, don't feed.
     if (it.clip_polygon_ptr) |cp| {
         const pc: usize = @min(@as(usize, cp.point_count), cp.points.len);
         const cc: usize = @min(@as(usize, cp.contour_count), cp.contour_end_points.len);
-        hasher.update(std.mem.asBytes(&cp.point_count));
-        hasher.update(std.mem.asBytes(&cp.contour_count));
-        const fr: u8 = @intFromEnum(cp.fill_rule);
-        hasher.update(std.mem.asBytes(&fr));
-        hasher.update(std.mem.sliceAsBytes(cp.contour_end_points[0..cc]));
-        hasher.update(std.mem.sliceAsBytes(cp.points[0..pc]));
+        p.add(std.mem.asBytes(&cp.point_count));
+        p.add(std.mem.asBytes(&cp.contour_count));
+        const fr: u8 = @backingInt(cp.fill_rule);
+        p.add(std.mem.asBytes(&fr));
+        p.add(std.mem.sliceAsBytes(cp.contour_end_points[0..cc]));
+        p.add(std.mem.sliceAsBytes(cp.points[0..pc]));
     } else {
-        hasher.update("np");
+        p.add("np");
     }
-    // 其余指针 payload（glass/icon_rep）：喂指针值。glass 内容已在上面逐字段
-    // 喂过；icon rep 由 icon_id 静态生成不就地改写，指针值只作同帧内区分。
-    // ⚠️ 隐含合同：resource_handle 指向的 GPU 纹理内容必须不可变（动图/视频
-    // 就地更新纹理的路径若将来出现，必须给它引入版本号并喂进指纹）。
-    hasher.update(std.mem.asBytes(&@intFromPtr(it.glass_ptr)));
-    hasher.update(std.mem.asBytes(&@intFromPtr(it.icon_rep_ptr)));
+    // Remaining pointer payload (glass/icon_rep): feed the pointer value. glass content is already
+    // fed
+    // field by field above; icon_rep is generated statically from icon_id and never mutated in
+    // place;
+    // the pointer value distinguishes within a frame only. Image texture pixels are not part of
+    // the item: retained surface planning additionally hashes the texture's content revision
+    // (retained_plan.scan), and textures without a known revision disable reuse.
+    if (opts.address_identity) p.add(std.mem.asBytes(&@intFromPtr(it.glass_ptr)));
+    if (opts.address_identity) {
+        p.add(std.mem.asBytes(&@intFromPtr(it.icon_rep_ptr)));
+    } else if (it.icon_rep_ptr) |rep| {
+        p.add("icon");
+        p.add(std.mem.asBytes(&rep.size));
+        p.add(std.mem.asBytes(&rep.view_min_x));
+        p.add(std.mem.asBytes(&rep.view_min_y));
+        p.add(std.mem.asBytes(&rep.view_width));
+        p.add(std.mem.asBytes(&rep.view_height));
+        p.add(std.mem.asBytes(&rep.shapes.len));
+        for (rep.shapes) |shape| {
+            p.add(std.mem.asBytes(&shape.fill));
+            p.add(std.mem.asBytes(&shape.stroke_width));
+            p.add(std.mem.asBytes(&shape.fill_rule));
+            p.add(std.mem.asBytes(&shape.contours.len));
+            for (shape.contours) |contour| {
+                p.add(std.mem.asBytes(&contour.closed));
+                p.add(std.mem.asBytes(&contour.points.len));
+                for (contour.points) |point| {
+                    p.add(std.mem.asBytes(&point.x));
+                    p.add(std.mem.asBytes(&point.y));
+                }
+            }
+        }
+    } else p.add("no-icon");
 }
+
+/// Buffers small hasher updates into one (see hashPaintItem).
+const Packer = struct {
+    hasher: *std.hash.Wyhash,
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    inline fn add(self: *Packer, bytes: []const u8) void {
+        if (self.len + bytes.len > self.buf.len) {
+            self.flush();
+            if (bytes.len > self.buf.len) return self.hasher.update(bytes);
+        }
+        @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+    }
+
+    fn flush(self: *Packer) void {
+        if (self.len == 0) return;
+        self.hasher.update(self.buf[0..self.len]);
+        self.len = 0;
+    }
+
+    fn optionalColor(self: *Packer, c: anytype) void {
+        if (c) |v| {
+            self.add("c");
+            self.add(std.mem.asBytes(&v));
+        } else {
+            self.add("n");
+        }
+    }
+};
 
 pub fn hashOptionalColor(hasher: *std.hash.Wyhash, c: anytype) void {
     if (c) |v| {
@@ -372,7 +675,7 @@ pub fn tryFindNoOpStructuralBlock(commands: anytype, start: usize) ?NoOpStructur
     var i = start + 1;
     while (i < commands.len) {
         const tok = structuralToken(commands[i]);
-        if (tok == .none) return null; // 遇到真实绘制命令，非空结构块
+        if (tok == .none) return null; // encounter real paint command, non-empty struct block.
         if (tok == expected_end) {
             return .{
                 .end_index = i,
@@ -385,8 +688,30 @@ pub fn tryFindNoOpStructuralBlock(commands: anytype, start: usize) ?NoOpStructur
             i = nested.end_index + 1;
             continue;
         }
-        // 非预期的 end token（结构不平衡）或其他结构噪音，不做折叠
+        // unexpected end token (unbalanced struct) or other struct noise, don't fold.
         return null;
     }
-    return null; // 未找到匹配 end
+    return null; // no matching end found.
+}
+
+test "packed item hashing feeds the same bytes as one update per field" {
+    var prng = std.Random.DefaultPrng.init(0x9ac4);
+    const random = prng.random();
+    var data: [3000]u8 = undefined;
+    random.bytes(&data);
+    for (0..200) |_| {
+        var packed_hash = std.hash.Wyhash.init(3);
+        var direct = std.hash.Wyhash.init(3);
+        var p: Packer = .{ .hasher = &packed_hash };
+        var i: usize = 0;
+        while (i < data.len) {
+            // Mostly field-sized pieces, sometimes longer than the buffer (text content).
+            const n = @min(data.len - i, if (random.uintLessThan(u8, 10) == 0) random.uintLessThan(usize, 900) else random.uintLessThan(usize, 24));
+            p.add(data[i .. i + n]);
+            direct.update(data[i .. i + n]);
+            i += n;
+        }
+        p.flush();
+        try std.testing.expectEqual(direct.final(), packed_hash.final());
+    }
 }

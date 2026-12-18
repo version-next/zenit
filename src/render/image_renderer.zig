@@ -1,17 +1,13 @@
-/// Image Renderer - GPU 图片渲染管线
-///
-/// 基于 image.metal 的纹理渲染:
-/// - 纹理采样 + SDF 圆角裁剪
-/// - 着色 (tint) 和不透明度
-/// - 纹理缓存管理
-///
-/// 用法:
-/// 1. init() 创建渲染器
-/// 2. loadTexture() 加载纹理（从 RGBA 像素数据）
-/// 3. addImage() 添加图片实例
-/// 4. render() 提交到 GPU
+/// Image Renderer - GPU image rendering pipeline. Based on image.metal:
+/// texture sampling + SDF rounded clip, tinting and opacity, texture caching.
+/// Usage: (1) init() create renderer, (2) loadTexture() load from RGBA pixel data,
+/// (3) addImage() add instance, (4) render() submit to GPU
 const std = @import("std");
+const idle_storage = @import("idle_storage.zig");
+const SlotBuffer = @import("slot_buffer.zig").SlotBuffer;
 const gpu = @import("gpu");
+const shape_clip_pair = @import("shape_clip_pair.zig");
+const corner_radii_mod = @import("zenit_corner_radii");
 
 const MAX_CLIP_POLYGON_POINTS = 32;
 const MAX_CLIP_POLYGON_CONTOURS = 8;
@@ -19,51 +15,102 @@ const MAX_CLIP_POLYGON_CONTOURS = 8;
 extern fn macos_load_image_from_url(url: [*:0]const u8, out_width: *u32, out_height: *u32) ?[*]u8;
 extern fn macos_free_image_data(data: [*]u8) void;
 
-/// Image Shader 源码（单一事实源）
-const image_shader_source: []const u8 = @embedFile("shaders/image.metal");
+/// Image Shader source (single source of truth)
+const image_shader_source: []const u8 = @import("shader_sources.zig").image;
 
-/// Uniforms 结构，与 SDF renderer 相同
-const Uniforms = extern struct {
+/// Scoped per-flush alpha feather mask for offscreen opacity-layer composites.
+/// Coordinates and widths are in composite-quad-local logical pixels (ImageRenderer)
+/// or physical pixels (BlendComposite). Zero rect/strength disables masking.
+pub const EdgeFadeParams = struct {
+    rect: [4]f32 = .{ 0, 0, 0, 0 },
+    width: [4]f32 = .{ 0, 0, 0, 0 },
+    clear: [4]f32 = .{ 0, 0, 0, 0 },
+    strength: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Genie mesh cells only: xy = cq.uv.xy, zw = (cq.w / du, cq.h / dv) to recover undeformed quad coords.
+    uv_map: [4]f32 = .{ 0, 0, 0, 0 },
+
+    pub fn isActive(self: EdgeFadeParams) bool {
+        if (!(self.rect[2] > 0 and self.rect[3] > 0)) return false;
+        for (0..4) |i| {
+            if (self.strength[i] > 0 and (self.width[i] > 0 or self.clear[i] > 0)) return true;
+        }
+        return false;
+    }
+};
+
+/// Uniforms struct, same as SDF renderer
+pub const Uniforms = extern struct {
     viewport_size: [2]f32,
     scale_factor: f32,
     clip_shape_kind: u32 = 0,
     clip_rect: [4]f32 = .{ 0, 0, 0, 0 },
-    clip_radius: f32 = 0,
+    clip_radii: [4]f32 = .{ 0, 0, 0, 0 },
     clip_fill_rule: u32 = 0,
     clip_point_count: u32 = 0,
     clip_contour_count: u32 = 0,
-    clip_polygon_end_points: [MAX_CLIP_POLYGON_CONTOURS]u32 = [_]u32{0} ** MAX_CLIP_POLYGON_CONTOURS,
-    clip_polygon_points: [MAX_CLIP_POLYGON_POINTS][2]f32 = [_][2]f32{.{ 0, 0 }} ** MAX_CLIP_POLYGON_POINTS,
+    /// Keeps the polygon arrays on a 16-byte (cbuffer register) boundary after `clip_radii`.
+    _clip_pad: u32 = 0,
+    clip_polygon_end_points: [MAX_CLIP_POLYGON_CONTOURS]u32 = @as([MAX_CLIP_POLYGON_CONTOURS]u32, @splat(0)),
+    clip_polygon_points: [MAX_CLIP_POLYGON_POINTS][2]f32 = @as([MAX_CLIP_POLYGON_POINTS][2]f32, @splat(.{ 0, 0 })),
+    /// Scoped per-flush edge-fade mask (logical px in composite-quad-local space; zero = disabled).
+    /// Placed before `clip2` so byte offsets match identically on Metal, D3D12, and OpenGL/Vulkan.
+    edge_fade_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_width: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_clear: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_strength: [4]f32 = .{ 0, 0, 0, 0 },
+    edge_fade_uv_map: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Second shape clip (shape_clip_pair.zig); zero-sized off Metal.
+    clip2: shape_clip_pair.Field = shape_clip_pair.none,
 };
 
-/// 图片实例数据，对齐 image.metal ImageInstanceData
+// Shared clip header ABI (Metal struct / HLSL cbuffer / GLSL std140): per-corner radii sit on their own
+// 16-byte register and the polygon arrays start at the next one.
+comptime {
+    std.debug.assert(@offsetOf(Uniforms, "clip_rect") == 16);
+    std.debug.assert(@offsetOf(Uniforms, "clip_radii") == 32);
+    std.debug.assert(@offsetOf(Uniforms, "clip_fill_rule") == 48);
+    std.debug.assert(@offsetOf(Uniforms, "clip_polygon_end_points") == 64);
+    std.debug.assert(@offsetOf(Uniforms, "clip_polygon_points") == 96);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_rect") == 352);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_width") == 368);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_clear") == 384);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_strength") == 400);
+    std.debug.assert(@offsetOf(Uniforms, "edge_fade_uv_map") == 416);
+}
+
+/// Image instance data, aligned with image.metal ImageInstanceData
 pub const ImageInstance = extern struct {
-    rect: [4]f32, // x, y, w, h (逻辑像素)
-    uv_rect: [4]f32, // u0, v0, u1, v1 (纹理坐标)
-    tint_color: [4]f32, // RGBA float (1,1,1,1 = 无着色)
+    rect: [4]f32, // x, y, w, h (logical pixels)
+    uv_rect: [4]f32, // u0, v0, u1, v1 (texture coordinates)
+    tint_color: [4]f32, // RGBA float (1,1,1,1 = no tinting)
     transform_linear: [4]f32 = .{ 1, 0, 0, 1 }, // a, b, c, d
+    /// Rounded mask radii TL, TR, BR, BL (logical pixels): an image's corner radius, or a rounded
+    /// layer's (possibly per-corner) clip when compositing an offscreen surface.
+    corner_radii: [4]f32,
     transform_translation: [2]f32 = .{ 0, 0 }, // tx, ty
-    corner_radius: f32,
     opacity: f32,
     source_premultiplied: f32 = 0,
-    // MSL aligns the trailing float4 to 16 bytes; keep CPU/GPU instance layout identical.
-    _rect_clip_padding: [3]f32 = .{ 0, 0, 0 },
-    rect_clip: [4]f32 = .{ 0, 0, -1, -1 }, // x, y, w, h (逻辑像素); negative size = disabled
+    /// xy = max sampled UV (0 = unclamped); zw padding. MSL aligns the trailing float4 to 16 bytes.
+    sampling: [4]f32 = .{ 0, 0, 0, 0 },
+    rect_clip: [4]f32 = .{ 0, 0, -1, -1 }, // x, y, w, h (logical pixels); negative size = disabled
 
     comptime {
-        if (@offsetOf(ImageInstance, "rect_clip") != 96) {
-            @compileError("ImageInstance.rect_clip must start at byte 96 to match image.metal");
+        if (@offsetOf(ImageInstance, "corner_radii") != 64) {
+            @compileError("ImageInstance.corner_radii must start at byte 64 to match image.metal");
         }
-        if (@sizeOf(ImageInstance) != 112) {
-            @compileError("ImageInstance must be 112 bytes to match image.metal");
+        if (@offsetOf(ImageInstance, "rect_clip") != 112) {
+            @compileError("ImageInstance.rect_clip must start at byte 112 to match image.metal");
+        }
+        if (@sizeOf(ImageInstance) != 128) {
+            @compileError("ImageInstance must be 128 bytes to match image.metal");
         }
     }
 };
 
-/// 纹理 ID
+/// Texture ID
 pub const TextureId = u32;
 
-/// 纹理槽位
+/// Texture slot
 const TextureSlot = struct {
     kind: TextureKind,
     binding: gpu.Backend.TextureBinding,
@@ -71,12 +118,17 @@ const TextureSlot = struct {
     width: u32,
     height: u32,
     mip_level_count: u32,
+    /// Advances on every in-place stream upload; retained surfaces and damage
+    /// fingerprints hash it because the paint item itself does not change.
+    content_revision: u64 = 0,
     atlas_page_index: u16 = 0,
+    sampling_max: [2]f32 = .{ 0, 0 },
     uv_rect: [4]f32 = .{ 0, 0, 1, 1 },
 };
 
 const AtlasPage = struct {
     texture: gpu.Backend.Texture,
+    size: u32 = ATLAS_PAGE_SIZE,
     next_x: u32 = 0,
     next_y: u32 = 0,
     shelf_height: u32 = 0,
@@ -89,20 +141,30 @@ const AtlasAllocation = struct {
     y: u32,
 };
 
-/// 最大实例数
-const MAX_INSTANCES = 4096;
+/// Max instance count
+/// Starting per-slot instance capacity; slots grow with the frame's demand.
+const MIN_INSTANCE_BYTES = @sizeOf(ImageInstance) * 128;
 const MAX_UNIFORM_UPDATES = 256;
+// D3D12 CBV addresses require 256-byte alignment. Append aligned slots so
+// normal shared draws can bind the retained frame buffer without snapshots.
+// D3D12 CBV addresses need 256-byte alignment; Metal buffer offsets need 16.
+const UNIFORM_STRIDE = std.mem.alignForward(usize, @sizeOf(Uniforms), if (gpu.is_direct3d) 256 else 16);
 
-/// Triple buffering 常量
+/// Triple buffering constant
 const BUFFER_COUNT = 3;
 
-/// 最大纹理数
+/// Max texture count
 const MAX_TEXTURES = 4096;
+/// Atlas pages grow with demand: the first page is small so an app showing a
+/// few icons (or only the 1x1 fallback) does not pay for a 16 MiB page; each
+/// further page doubles up to the maximum.
 const ATLAS_PAGE_SIZE = 2048;
+const ATLAS_MIN_PAGE_SIZE = 512;
+const ATLAS_FIRST_PAGE_MIN = 128;
 const ATLAS_MAX_TEXTURE_SIZE = 256;
 const ATLAS_GUTTER = 1;
 
-/// 白色常量
+/// White constant
 const WHITE: [4]f32 = .{ 1, 1, 1, 1 };
 
 const TextureKind = enum {
@@ -110,19 +172,23 @@ const TextureKind = enum {
     stream,
     atlas_region,
     external,
+    /// Persistent handle onto a caller-owned texture that the caller may
+    /// re-point (custom GPU layer render targets that resize). Not owned.
+    borrowed,
 };
 
-/// Metal Image Renderer
-/// 图片管线累计计数器（进程级单调递增；帧值 = 与上帧快照的差）。
-/// 图片画布场景 N 张截图 ≈ N 次 draw call + N 次纹理绑定，
-/// 这些计数是验证合批/图集优化是否生效的依据。
+/// Metal Image Renderer. Accumulated counters per pipeline (process-level
+/// monotonic; frame value = delta from previous frame). N images/screenshots ~=
+/// N draw calls + N texture binds; these verify batch/atlas optimizations work.
 pub var image_draw_calls: u64 = 0;
 pub var image_instances_drawn: u64 = 0;
+/// Mesh cells drawn (genie composites; process-wide, cumulative).
+pub var image_mesh_cells: u64 = 0;
 pub var image_texture_binds: u64 = 0;
 
-/// 纹理内存用量快照（供应用侧 LRU 预算驱逐决策，避免影子记账漂移）。
+/// Texture memory snapshot (app-side LRU eviction budget avoids shadow drift).
 pub const TextureMemoryStats = struct {
-    /// 独立纹理数（不含 atlas 页）
+    /// Standalone texture count (excludes atlas pages)
     texture_count: u32,
     /// RGBA8 texel bytes over every mip level, including whole atlas pages.
     /// Excludes driver padding and storage retained by pending/in-flight draws.
@@ -139,23 +205,18 @@ const SLOT_BITS = 12;
 const SLOT_MASK = MAX_TEXTURES - 1;
 const MAX_GENERATION = (SHARED_TEXTURE_BIT - 1) >> SLOT_BITS;
 
-/// 借用型（external）绑定专用槽位区间 [EXTERNAL_SLOT_BASE, MAX_TEXTURES)。
-///
-/// 背景：offscreen / retained / glass 合成每帧 register+unregister 数十次，
-/// 每次 unregister 都 bump 槽位 generation；generation 到 MAX_GENERATION 的
-/// 槽位永久退役。按 20-30 次/帧 @120Hz，全部 4096×2^19 次注册约一周耗尽，
-/// 之后所有离屏层 TooManyTextures（整片 overlay 消失）。
-///
-/// 解法：external 槽位与持久纹理槽位隔离，且 external 槽位的 generation
-/// **允许回绕**。ABA 论证：
-///   - generation 的作用是让缓存在 display list 里的**旧句柄**失效。持久纹理
-///     句柄可以被 app 长期持有，所以持久槽位仍然"耗尽即退役"，绝不回绕。
-///   - external 句柄的生命周期严格限于一次编码（register -> draw -> flush ->
-///     unregister，调用点见 opacity_layer / backdrop_blur），从不跨帧缓存。
-///     回绕后要与某个旧句柄撞号，需要该旧句柄在同一槽位又经历 2^19 次
-///     register/unregister 之后仍被使用，远超单帧可能的注册次数。
-///   - 区间隔离保证持久句柄永远不会落在会回绕的槽位上（否则持久句柄可能
-///     被回绕后的新 external 绑定"复活"成别的纹理）。
+/// External (borrowed) bindings use a dedicated slot range [EXTERNAL_SLOT_BASE, MAX_TEXTURES).
+/// Offscreen/retained/glass composite register+unregister tens of times per frame, and each
+/// unregister bumps the generation; slots at MAX_GENERATION retire forever. At 20-30x/frame
+/// @120Hz that exhausts all 4096*2^19 registrations in ~1 week, after which every offscreen
+/// layer hits TooManyTextures (overlay vanishes). So external slots are isolated from
+/// persistent ones and their generation wraps.
+/// ABA argument: generation invalidates old *cached* handles in display lists. External
+/// lifetime spans one encoding (register->draw->flush->unregister) and is never cached, so a
+/// wraparound collision needs the same slot after 2^19 more register/unregisters while still
+/// in use, which exceeds single-frame registrations. Persistent handles (held long-term by the
+/// app) never wrap; slot isolation keeps them out of wrapping slots, else a new external
+/// registration after wraparound would revive a persistent handle.
 const EXTERNAL_SLOT_COUNT = 256;
 const EXTERNAL_SLOT_BASE = MAX_TEXTURES - EXTERNAL_SLOT_COUNT;
 
@@ -163,35 +224,60 @@ const EXTERNAL_SLOT_BASE = MAX_TEXTURES - EXTERNAL_SLOT_COUNT;
 /// All access is on the render thread. Its owner must drain GPU work before
 /// destruction. A shared instance must outlive all borrowing ImageRenderers.
 pub const ImageTextureStore = struct {
+    const Slot = struct { texture: ?TextureSlot = null, generation: u32 = 0 };
+
     allocator: std.mem.Allocator,
     device: *gpu.Backend.Device,
     namespace: u32,
-    textures: [MAX_TEXTURES]?TextureSlot = [_]?TextureSlot{null} ** MAX_TEXTURES,
-    generations: [MAX_TEXTURES]u32 = [_]u32{0} ** MAX_TEXTURES,
+    /// Persistent slots [0, EXTERNAL_SLOT_BASE), grown on demand (a full
+    /// inline table kept ~430 KiB resident per renderer).
+    persistent: std.ArrayList(Slot) = .empty,
+    /// External (frame-borrowed) slots [EXTERNAL_SLOT_BASE, MAX_TEXTURES).
+    external: [EXTERNAL_SLOT_COUNT]Slot = @splat(.{}),
     texture_count: u32 = 0,
-    atlas_pages: std.ArrayList(AtlasPage) = .{},
+    atlas_pages: std.ArrayList(AtlasPage) = .empty,
     /// Admission limit for resident storage; configure before the first upload.
     memory_budget_bytes: u64 = std.math.maxInt(u64),
 
-    pub fn init(allocator: std.mem.Allocator, device: *gpu.Backend.Device, shared: bool) ImageTextureStore {
-        return .{ .allocator = allocator, .device = device, .namespace = if (shared) SHARED_TEXTURE_BIT else 0 };
+    pub fn init(self: *ImageTextureStore, allocator: std.mem.Allocator, device: *gpu.Backend.Device, shared: bool) void {
+        self.allocator = allocator;
+        self.device = device;
+        self.namespace = if (shared) SHARED_TEXTURE_BIT else 0;
+        self.persistent = .empty;
+        self.external = @splat(.{});
+        self.texture_count = 0;
+        self.atlas_pages = .empty;
+        self.memory_budget_bytes = std.math.maxInt(u64);
     }
 
     pub fn deinit(self: *ImageTextureStore) void {
-        for (&self.textures) |*entry| {
-            if (entry.*) |slot| if (slot.owned_texture) |owned| {
+        for ([_][]Slot{ self.persistent.items, &self.external }) |slots| for (slots) |*entry| {
+            if (entry.texture) |slot| if (slot.owned_texture) |owned| {
                 var texture = owned;
                 texture.destroy();
             };
-            entry.* = null;
-        }
+            entry.texture = null;
+        };
+        self.persistent.deinit(self.allocator);
+        self.persistent = .empty;
         for (self.atlas_pages.items) |*page| page.texture.destroy();
         self.atlas_pages.deinit(self.allocator);
-        self.atlas_pages = .{};
+        self.atlas_pages = .empty;
+    }
+
+    /// Slot storage for an index handed out by this store.
+    fn slotPtr(self: *ImageTextureStore, index: u32) *Slot {
+        return if (index >= EXTERNAL_SLOT_BASE) &self.external[index - EXTERNAL_SLOT_BASE] else &self.persistent.items[index];
+    }
+
+    /// Any index (a stale or foreign handle may name a slot never grown).
+    fn slotAt(self: *const ImageTextureStore, index: u32) Slot {
+        if (index >= EXTERNAL_SLOT_BASE) return self.external[index - EXTERNAL_SLOT_BASE];
+        return if (index < self.persistent.items.len) self.persistent.items[index] else .{};
     }
 
     fn handle(self: *const ImageTextureStore, index: u32) TextureId {
-        return self.namespace | (self.generations[index] << SLOT_BITS) | index;
+        return self.namespace | (self.slotAt(index).generation << SLOT_BITS) | index;
     }
 
     pub fn getTextureSize(self: *const ImageTextureStore, id: TextureId) ?[2]u32 {
@@ -216,24 +302,24 @@ pub const ImageTextureStore = struct {
                 var old = self.atlas_pages.swapRemove(removed);
                 old.texture.destroy();
                 if (removed < self.atlas_pages.items.len) {
-                    for (&self.textures) |*entry| if (entry.*) |*other| {
+                    for (self.persistent.items) |*entry| if (entry.texture) |*other| {
                         if (other.kind == .atlas_region and other.atlas_page_index == self.atlas_pages.items.len)
                             other.atlas_page_index = @intCast(removed);
                     };
                 }
             }
         }
-        self.textures[index] = null;
+        const entry = self.slotPtr(index);
+        entry.texture = null;
         if (index >= EXTERNAL_SLOT_BASE) {
-            // external 专用槽位：generation 回绕（ABA 论证见 EXTERNAL_SLOT_BASE）。
-            self.generations[index] = if (self.generations[index] >= MAX_GENERATION) 0 else self.generations[index] + 1;
+            // External-only slot: generation wraps (ABA argument in EXTERNAL_SLOT_BASE).
+            entry.generation = if (entry.generation >= MAX_GENERATION) 0 else entry.generation + 1;
         } else {
-            self.generations[index] += 1; // exhausted persistent slots are never reused
+            entry.generation += 1; // exhausted persistent slots are never reused
         }
     }
 
-    /// 加载纹理（从 RGBA 像素数据）
-    /// 返回纹理 ID
+    /// Load texture from RGBA pixel data. Return texture ID.
     pub fn loadTexture(self: *ImageTextureStore, width: u32, height: u32, rgba_data: []const u8) !TextureId {
         const expected_len = try pixelLength(width, height);
         if (rgba_data.len < expected_len) return error.InvalidPixelData;
@@ -251,7 +337,8 @@ pub const ImageTextureStore = struct {
         _ = pixelLength(width, height) catch return false;
         var additional = textureByteLength(width, height, calcMipLevelCount(width, height));
         if (canAtlasTexture(width, height)) {
-            additional = ATLAS_PAGE_SIZE * ATLAS_PAGE_SIZE * 4;
+            const next = atlasPageSizeFor(self.atlas_pages.items.len, width, height);
+            additional = @as(u64, next) * next * 4;
             for (self.atlas_pages.items) |page| {
                 var candidate = page;
                 if (allocAtlasOnPage(&candidate, width, height) != null) {
@@ -271,27 +358,29 @@ pub const ImageTextureStore = struct {
     fn loadStandaloneTexture(self: *ImageTextureStore, width: u32, height: u32, rgba_data: []const u8) !TextureId {
         const mip_level_count = calcMipLevelCount(width, height);
 
-        // 创建 RGBA8 sRGB 纹理（带 mipmap）
+        // Create RGBA8 sRGB texture (with mipmap)
         var texture = try self.device.createTexture(self.allocator, .{
             .label = "Zenit.Image.Standalone",
             .size = .{ .width = width, .height = height },
             .mip_level_count = mip_level_count,
-            .format = .rgba8_unorm_srgb,
+            .format = .rgba8_unorm,
             .usage = .{ .copy_dst = true, .texture_binding = true },
             .memory = .host_upload,
+            // Upload-only: no CPU path reads image pixels back.
+            .host_access = .write_only,
         });
         errdefer texture.destroy();
 
-        // 上传 base level
+        // Upload base level
         try texture.writeRegion(0, 0, 0, width, height, rgba_data, width * 4);
 
-        // 生成并上传 mip levels（CPU box filter）
+        // Generate and upload mip levels (CPU box filter)
         if (mip_level_count > 1) {
             try self.uploadMipChain(&texture, width, height, rgba_data, mip_level_count);
         }
 
         const id = try self.allocateTextureSlot();
-        self.textures[id] = TextureSlot{
+        self.slotPtr(id).texture = TextureSlot{
             .kind = .standalone,
             .binding = texture.binding(),
             .owned_texture = texture,
@@ -322,14 +411,14 @@ pub const ImageTextureStore = struct {
         );
 
         page.live_entries += 1;
-        self.textures[id] = TextureSlot{
+        self.slotPtr(id).texture = TextureSlot{
             .kind = .atlas_region,
             .binding = page.texture.binding(),
             .width = width,
             .height = height,
             .mip_level_count = 1,
             .atlas_page_index = @intCast(allocation.page_index),
-            .uv_rect = atlasRegionUvRect(allocation.x, allocation.y, width, height, ATLAS_PAGE_SIZE),
+            .uv_rect = atlasRegionUvRect(allocation.x, allocation.y, width, height, page.size),
         };
         self.texture_count = @max(self.texture_count, id + 1);
         return self.handle(id);
@@ -337,17 +426,18 @@ pub const ImageTextureStore = struct {
 
     /// Register a borrowed backend texture binding. The caller owns its lifetime.
     /// Used to sample an offscreen render target through the image pipeline.
-    /// 句柄只在本次编码内有效（必须在同一帧 unregister），见 EXTERNAL_SLOT_BASE。
+    /// Handle valid only this encoding (must unregister same frame), see EXTERNAL_SLOT_BASE.
     pub fn registerTextureBinding(self: *ImageTextureStore, binding: gpu.Backend.TextureBinding, width: u32, height: u32) !TextureId {
         const id = try self.allocateExternalSlot();
-        self.textures[id] = TextureSlot{
+        self.slotPtr(id).texture = TextureSlot{
             .kind = .external,
             .binding = binding,
             .width = width,
             .height = height,
             .mip_level_count = 1,
         };
-        // texture_count 只覆盖持久区间（内存统计用）；external 槽位不计入。
+        // texture_count covers only persistent range (memory stats);
+        // external slots not included.
         return self.handle(id);
     }
 
@@ -355,6 +445,28 @@ pub const ImageTextureStore = struct {
     pub fn unregisterTextureBinding(self: *ImageTextureStore, id: TextureId) void {
         const slot = self.resolveTextureSlot(id) orelse return;
         if (slot.kind == .external) self.unloadTexture(id);
+    }
+
+    /// Persistent (cross-frame) handle onto a caller-owned texture. Unlike
+    /// `registerTextureBinding` the id stays valid until `unloadTexture`, so a
+    /// UI node can keep it in its ImageProps. The caller keeps the texture alive
+    /// while the id is registered and re-points it with `rebindBorrowedTexture`.
+    pub fn registerBorrowedTexture(self: *ImageTextureStore, binding: gpu.Backend.TextureBinding, width: u32, height: u32) !TextureId {
+        const id = try self.allocateTextureSlot();
+        self.slotPtr(id).texture = .{ .kind = .borrowed, .binding = binding, .width = width, .height = height, .mip_level_count = 1 };
+        self.texture_count = @max(self.texture_count, id + 1);
+        return self.handle(id);
+    }
+
+    /// Re-point a borrowed handle (render target resized/recreated).
+    pub fn rebindBorrowedTexture(self: *ImageTextureStore, id: TextureId, binding: gpu.Backend.TextureBinding, width: u32, height: u32) !void {
+        const slot = self.resolveTextureSlot(id) orelse return error.InvalidTexture;
+        if (slot.kind != .borrowed) return error.TextureNotWritable;
+        const entry = &self.slotPtr(id & SLOT_MASK).texture.?;
+        entry.binding = binding;
+        entry.width = width;
+        entry.height = height;
+        entry.sampling_max = .{ 0, 0 };
     }
 
     pub fn createStreamTexture(self: *ImageTextureStore, width: u32, height: u32) !TextureId {
@@ -365,12 +477,14 @@ pub const ImageTextureStore = struct {
             .label = "Zenit.Image.Stream",
             .size = .{ .width = width, .height = height },
             .mip_level_count = 1,
-            .format = .rgba8_unorm_srgb,
+            .format = .rgba8_unorm,
             .usage = .{ .copy_dst = true, .texture_binding = true },
             .memory = .host_upload,
+            // Upload-only: no CPU path reads image pixels back.
+            .host_access = .write_only,
         });
         errdefer texture.destroy();
-        self.textures[index] = .{ .kind = .stream, .binding = texture.binding(), .owned_texture = texture, .width = width, .height = height, .mip_level_count = 1 };
+        self.slotPtr(index).texture = .{ .kind = .stream, .binding = texture.binding(), .owned_texture = texture, .width = width, .height = height, .mip_level_count = 1 };
         self.texture_count = @max(self.texture_count, index + 1);
         return self.handle(index);
     }
@@ -382,6 +496,9 @@ pub const ImageTextureStore = struct {
         if (rgba.len != expected) return error.InvalidPixelData;
         var texture = slot.owned_texture.?;
         try texture.writeRegion(0, 0, 0, slot.width, slot.height, rgba, slot.width * 4);
+        const stored = &self.slotPtr(id & SLOT_MASK).texture.?;
+        stored.content_revision +%= 1;
+        if (stored.content_revision == 0) stored.content_revision = 1;
     }
 
     /// Resident RGBA8 texel bytes, including exact mip dimensions and atlas pages.
@@ -393,38 +510,45 @@ pub const ImageTextureStore = struct {
             .slots_used = 0,
             .slots_total = EXTERNAL_SLOT_BASE,
         };
-        for (self.textures[0..self.texture_count]) |maybe_slot| {
-            const slot = maybe_slot orelse continue;
+        for (self.persistent.items[0..self.texture_count]) |entry| {
+            const slot = entry.texture orelse continue;
             stats.slots_used += 1;
-            // atlas 槽位共享页纹理，页内存在下面按页统计，避免重复计入
+            // atlas slots share page texture; page memory accounted below
+            // per-page to avoid duplication.
             if (slot.kind == .atlas_region) continue;
             stats.texture_count += 1;
             stats.estimated_bytes +|= textureByteLength(slot.width, slot.height, slot.mip_level_count);
         }
-        const page_bytes: u64 = @as(u64, ATLAS_PAGE_SIZE) * ATLAS_PAGE_SIZE * 4;
-        stats.estimated_bytes +|= page_bytes * stats.atlas_page_count;
+        for (self.atlas_pages.items) |page| stats.estimated_bytes +|= @as(u64, page.size) * page.size * 4;
         return stats;
     }
 
     fn resolveTextureSlot(self: *const ImageTextureStore, id: TextureId) ?TextureSlot {
         if (id & SHARED_TEXTURE_BIT != self.namespace) return null;
         const index = id & SLOT_MASK;
-        if (self.generations[index] > MAX_GENERATION or self.handle(index) != id) return null;
-        return self.textures[index];
+        const entry = self.slotAt(index);
+        if (entry.generation > MAX_GENERATION or self.handle(index) != id) return null;
+        return entry.texture;
     }
 
-    /// 持久纹理槽位（[0, EXTERNAL_SLOT_BASE)），耗尽 generation 的槽位跳过。
+    /// Persistent texture slots ([0, EXTERNAL_SLOT_BASE));
+    /// slots with exhausted generation are skipped.
     fn allocateTextureSlot(self: *ImageTextureStore) !u32 {
-        for (self.textures[0..EXTERNAL_SLOT_BASE], 0..) |slot, index| {
-            if (slot == null and self.generations[index] <= MAX_GENERATION) return @intCast(index);
+        for (self.persistent.items, 0..) |*entry, index| {
+            if (entry.texture == null and entry.generation <= MAX_GENERATION) return @intCast(index);
         }
-        return error.TooManyTextures;
+        if (self.persistent.items.len >= EXTERNAL_SLOT_BASE) return error.TooManyTextures;
+        try self.persistent.append(self.allocator, .{});
+        return @intCast(self.persistent.items.len - 1);
     }
 
-    /// external（帧内借用）槽位：[EXTERNAL_SLOT_BASE, MAX_TEXTURES)，generation 回绕。
+    /// external (frame-borrowed) slots: [EXTERNAL_SLOT_BASE, MAX_TEXTURES);
+    /// generation wraps.
     fn allocateExternalSlot(self: *ImageTextureStore) !u32 {
-        for (self.textures[EXTERNAL_SLOT_BASE..], EXTERNAL_SLOT_BASE..) |slot, index| {
-            if (slot == null) return @intCast(index);
+        // Iterate through a pointer: `for (self.external)` copies the 64 KiB array onto the
+        // stack (inlined into the per-command encoder path, it inflated dispatchCommand's frame).
+        for (&self.external, EXTERNAL_SLOT_BASE..) |*entry, index| {
+            if (entry.texture == null) return @intCast(index);
         }
         return error.TooManyTextures;
     }
@@ -436,23 +560,26 @@ pub const ImageTextureStore = struct {
             }
         }
 
-        var texture = try self.createAtlasTexture(self.atlas_pages.items.len);
+        const size = atlasPageSizeFor(self.atlas_pages.items.len, width, height);
+        var texture = try self.createAtlasTexture(self.atlas_pages.items.len, size);
         errdefer texture.destroy();
-        try self.atlas_pages.append(self.allocator, .{ .texture = texture });
+        try self.atlas_pages.append(self.allocator, .{ .texture = texture, .size = size });
         const page = &self.atlas_pages.items[self.atlas_pages.items.len - 1];
         const pos = allocAtlasOnPage(page, width, height) orelse return error.AtlasAllocationFailed;
         return .{ .page_index = self.atlas_pages.items.len - 1, .x = pos[0], .y = pos[1] };
     }
 
-    fn createAtlasTexture(self: *ImageTextureStore, page_index: usize) !gpu.Backend.Texture {
+    fn createAtlasTexture(self: *ImageTextureStore, page_index: usize, size: u32) !gpu.Backend.Texture {
         var label_buf: [64]u8 = undefined;
         const label = try std.fmt.bufPrint(&label_buf, "Zenit.Image.Atlas[{d}]", .{page_index});
         return self.device.createTexture(self.allocator, .{
             .label = label,
-            .size = .{ .width = ATLAS_PAGE_SIZE, .height = ATLAS_PAGE_SIZE },
-            .format = .rgba8_unorm_srgb,
+            .size = .{ .width = size, .height = size },
+            .format = .rgba8_unorm,
             .usage = .{ .copy_dst = true, .texture_binding = true },
             .memory = .host_upload,
+            // Upload-only: no CPU path reads image pixels back.
+            .host_access = .write_only,
         });
     }
 
@@ -492,67 +619,87 @@ pub const ImageTextureStore = struct {
 };
 
 pub const ImageRenderer = struct {
+    // Owned by texture_store, released with all other renderer textures.
+    solid_fallback_texture: ?TextureId = null,
     allocator: std.mem.Allocator,
     device: *gpu.Backend.Device,
     pipeline: gpu.Backend.RenderPipeline,
-    /// Triple-buffered uniform buffers，必须与 instance buffers 一样按帧轮转。
-    /// 曾经是**单个** buffer 而每帧把 uniform_write_offset 归零：三帧在飞时第 N+1
-    /// 帧会覆写 GPU 尚未消费的第 N 帧 viewport/clip/scale，表现为偶发闪烁/错误裁剪。
+    unmasked_pipeline: ?gpu.Backend.RenderPipeline = null,
+    /// Triple-buffered uniform buffers must rotate per-frame like instance
+    /// buffers. Previously single buffer resetting uniform_write_offset per frame:
+    /// with 3 frames in flight, frame N+1 overwrites N's viewport/clip/scale still
+    /// unconsumed, causing random flicker/wrong clips.
     uniform_buffers: [BUFFER_COUNT]gpu.Backend.Buffer,
     uniform_write_offset: usize = 0,
-    /// 单帧 uniform 槽位溢出次数（诊断用）
+    /// Single-frame uniform slot overflow count (diagnostic)
     uniform_overflow_count: u64 = 0,
-    /// Triple-buffered instance buffers
-    instance_buffers: [BUFFER_COUNT]gpu.Backend.Buffer,
+    /// Triple-buffered instance storage sized by demand (see SlotBuffer).
+    instance_buffers: SlotBuffer(BUFFER_COUNT) = .init("Zenit.Image.InstanceBuffer", MIN_INSTANCE_BYTES),
     current_buffer: usize = 0,
 
-    /// 溢出实例缓冲（每帧槽位各一个，随需增长后**保留**）。
-    ///
-    /// 旧实现在 MAX_INSTANCES 用尽后对**每一批**都 createBuffer + destroy,
-    /// 重内容帧每帧多次 driver 分配（走驱动，非 malloc）。改为按帧槽位持有
-    /// 一个可增长的 buffer：容量够就直接复用，不够才重建一次。槽位随
-    /// current_buffer 轮转，因此不会覆写 GPU 尚在消费的在飞帧数据。
-    /// 与 sdf_renderer 的保留池同款。
-    /// 溢出 uniform 缓冲（每帧槽位各一个，随需增长后**保留**）。
-    /// 与 text_renderer 同款：槽位用尽不再丢批（丢批时 instances 不清空，
-    /// 下一批带着旧实例再溢出，该帧剩余内容全部不画），改为切到按需增长、
-    /// 跨帧保留的溢出 buffer 继续画。
-    uniform_overflow_buffers: [BUFFER_COUNT]?gpu.Backend.Buffer = [_]?gpu.Backend.Buffer{null} ** BUFFER_COUNT,
-    uniform_overflow_capacities: [BUFFER_COUNT]usize = [_]usize{0} ** BUFFER_COUNT,
+    /// Overflowed uniform buffer (one per frame slot, retained). Same as text_renderer: batches are
+    /// not dropped when slots are exhausted (otherwise instances stay dirty and the next batch
+    /// overflows the old ones, leaving the rest invisible). Grown on demand, retained across
+    /// frames.
+    uniform_overflow: SlotBuffer(BUFFER_COUNT) = .init("Zenit.Image.OverflowUniforms", UNIFORM_STRIDE * 64),
     uniform_overflow_used: usize = 0,
-    overflow_buffers: [BUFFER_COUNT]?gpu.Backend.Buffer = [_]?gpu.Backend.Buffer{null} ** BUFFER_COUNT,
-    overflow_capacities: [BUFFER_COUNT]usize = [_]usize{0} ** BUFFER_COUNT,
-    /// 本帧槽位内溢出缓冲的写入游标（字节），保证同帧多批次不互相覆写。
-    overflow_write_offset: usize = 0,
     sampler: ?gpu.Backend.Sampler,
 
-    // 纹理管理
+    // Texture management
     texture_store: ImageTextureStore,
     shared_texture_store: ?*ImageTextureStore = null,
 
-    // 实例分组（按纹理 ID 分组渲染）
+    // Instance grouping (group render by texture ID)
     instances: std.ArrayList(ImageInstance),
+    /// Advances whenever the pending instances are dropped (see TextRenderer.pending_generation).
+    pending_generation: u64 = 0,
     instance_textures: std.ArrayList(struct { binding: gpu.Backend.TextureBinding, view: gpu.Backend.TextureView }),
 
     viewport_width: f32,
     viewport_height: f32,
     scale_factor: f32,
     clip_rect: [4]f32 = .{ 0, 0, 0, 0 },
-    clip_radius: f32 = 0,
+    clip_radii: [4]f32 = .{ 0, 0, 0, 0 },
     clip_shape_kind: u32 = 0,
+    clip2: shape_clip_pair.Uniform = .{},
     clip_fill_rule: u32 = 0,
     clip_point_count: u32 = 0,
     clip_contour_count: u32 = 0,
-    clip_polygon_end_points: [MAX_CLIP_POLYGON_CONTOURS]u32 = [_]u32{0} ** MAX_CLIP_POLYGON_CONTOURS,
-    clip_polygon_points: [MAX_CLIP_POLYGON_POINTS][2]f32 = [_][2]f32{.{ 0, 0 }} ** MAX_CLIP_POLYGON_POINTS,
+    clip_polygon_end_points: [MAX_CLIP_POLYGON_CONTOURS]u32 = @as([MAX_CLIP_POLYGON_CONTOURS]u32, @splat(0)),
+    clip_polygon_points: [MAX_CLIP_POLYGON_POINTS][2]f32 = @as([MAX_CLIP_POLYGON_POINTS][2]f32, @splat(.{ 0, 0 })),
     current_rect_clip: [4]f32 = .{ 0, 0, -1, -1 },
+    edge_fade: EdgeFadeParams = .{},
     instance_high_water_mark: usize = 0,
-    /// flush 偏移：同一帧内多次 flush 时追加写入，避免覆盖前面的 draw call 数据
+    /// flush offset: multiple flushes in same frame append,
+    /// not overwrite previous draw call data
     buffer_write_offset: usize = 0,
 
-    /// 初始化
-    pub fn init(allocator: std.mem.Allocator, device: *gpu.Backend.Device) !ImageRenderer {
-        // 编译 shader
+    /// Initialization
+    pub fn init(self: *ImageRenderer, allocator: std.mem.Allocator, device: *gpu.Backend.Device) !void {
+        self.solid_fallback_texture = null;
+        self.unmasked_pipeline = null;
+        self.uniform_write_offset = 0;
+        self.uniform_overflow_count = 0;
+        self.current_buffer = 0;
+        self.uniform_overflow = .init("Zenit.Image.OverflowUniforms", UNIFORM_STRIDE * 64);
+        self.uniform_overflow_used = 0;
+        self.instance_buffers = .init("Zenit.Image.InstanceBuffer", MIN_INSTANCE_BYTES);
+        self.shared_texture_store = null;
+        self.clip_rect = .{ 0, 0, 0, 0 };
+        self.clip_radii = .{ 0, 0, 0, 0 };
+        self.clip_shape_kind = 0;
+        self.clip2 = .{};
+        self.clip_fill_rule = 0;
+        self.clip_point_count = 0;
+        self.clip_contour_count = 0;
+        @memset(&self.clip_polygon_end_points, 0);
+        @memset(&self.clip_polygon_points, .{ 0, 0 });
+        self.current_rect_clip = .{ 0, 0, -1, -1 };
+        self.edge_fade = .{};
+        self.instance_high_water_mark = 0;
+        self.buffer_write_offset = 0;
+
+        // Compile shader
         var shader = try gpu.Backend.ShaderModule.initFromSource(device, image_shader_source);
         defer shader.deinit();
 
@@ -561,11 +708,11 @@ pub const ImageRenderer = struct {
         var fragment_func = try shader.getFunction("image_fragment_main");
         defer fragment_func.deinit();
 
-        // 创建 pipeline（带 alpha 混合）
+        // Create pipeline (with alpha blending)
         var pipeline = try gpu.Backend.createRenderPipeline(device, .{
             .vertex_function = &vertex_func,
             .fragment_function = &fragment_func,
-            .color_attachment_formats = &[_]gpu.TextureFormat{.bgra8_unorm_srgb},
+            .color_attachment_formats = &[_]gpu.TextureFormat{gpu.color_format},
             .blend_state = .{
                 .source_rgb = .one,
                 .destination_rgb = .one_minus_src_alpha,
@@ -577,37 +724,34 @@ pub const ImageRenderer = struct {
         });
 
         errdefer pipeline.deinit();
+        var unmasked_pipeline: ?gpu.Backend.RenderPipeline = null;
+        errdefer if (unmasked_pipeline) |*value| value.deinit();
+        if (gpu.is_direct3d) {
+            var unmasked_fragment = try shader.getFunction("image_unmasked_fragment_main");
+            defer unmasked_fragment.deinit();
+            unmasked_pipeline = try gpu.Backend.createRenderPipeline(device, .{
+                .vertex_function = &vertex_func,
+                .fragment_function = &unmasked_fragment,
+                .color_attachment_formats = &.{gpu.color_format},
+                .blend_state = .{ .source_rgb = .one, .destination_rgb = .one_minus_src_alpha, .source_alpha = .one, .destination_alpha = .one_minus_src_alpha },
+            });
+        }
 
-        // Uniform buffer（errdefer 必须在循环外，循环体内的 errdefer 随迭代
-        // 作用域失效，等于死代码，这里曾经就是这么写的）
+        // Uniform buffer (errdefer must be outside loop; inside loop body
+        // it dies with iteration scope = dead code; was the bug here once)
         var uniform_buffers: [BUFFER_COUNT]gpu.Backend.Buffer = undefined;
         var uniform_created: usize = 0;
         errdefer for (uniform_buffers[0..uniform_created]) |*ub| ub.destroy();
         for (&uniform_buffers) |*ubuf| {
             ubuf.* = try device.createBuffer(allocator, .{
                 .label = "Zenit.Image.Uniforms",
-                .size = @sizeOf(Uniforms) * MAX_UNIFORM_UPDATES,
+                .size = UNIFORM_STRIDE * MAX_UNIFORM_UPDATES,
                 .usage = .{ .vertex = true, .map_write = true },
             });
             uniform_created += 1;
         }
 
-        // Triple-buffered instance buffers
-        var instance_buffers: [BUFFER_COUNT]gpu.Backend.Buffer = undefined;
-        var instance_created: usize = 0;
-        errdefer for (instance_buffers[0..instance_created]) |*ib| ib.destroy();
-        for (&instance_buffers, 0..) |*buf, i| {
-            const label = try std.fmt.allocPrint(allocator, "Zenit.Image.InstanceBuffer[{d}]", .{i});
-            defer allocator.free(label);
-            buf.* = try device.createBuffer(allocator, .{
-                .label = label,
-                .size = @sizeOf(ImageInstance) * MAX_INSTANCES,
-                .usage = .{ .vertex = true, .map_write = true },
-            });
-            instance_created += 1;
-        }
-
-        // 创建 Linear + Mip 采样器（图片缩小时减少闪烁）
+        // Create Linear + Mip sampler (reduce flicker when image shrinks)
         const sampler = try device.createSampler(allocator, .{
             .label = "Zenit.Image.LinearMipSampler",
             .min_filter = .linear,
@@ -617,39 +761,54 @@ pub const ImageRenderer = struct {
 
         std.log.info("[ImageRenderer] Initialized (64-byte image pipeline)", .{});
 
-        return ImageRenderer{
-            .allocator = allocator,
-            .device = device,
-            .pipeline = pipeline,
-            .uniform_buffers = uniform_buffers,
-            .instance_buffers = instance_buffers,
-            .sampler = sampler,
-            .texture_store = ImageTextureStore.init(allocator, device, false),
-            .instances = .{},
-            .instance_textures = .{},
-            .viewport_width = 800,
-            .viewport_height = 600,
-            .scale_factor = 1.0,
-        };
+        self.allocator = allocator;
+        self.device = device;
+        self.pipeline = pipeline;
+        self.unmasked_pipeline = unmasked_pipeline;
+        self.uniform_buffers = uniform_buffers;
+        self.sampler = sampler;
+        self.texture_store.init(allocator, device, false);
+        self.instances = .empty;
+        self.instance_textures = .empty;
+        self.viewport_width = 800;
+        self.viewport_height = 600;
+        self.scale_factor = 1.0;
     }
 
-    /// 销毁
+    /// Destruction
+    /// Per-slot scratch storage is rewritten every frame; see idle_storage.
+    pub fn setScratchVolatile(self: *ImageRenderer, make_volatile: bool) void {
+        idle_storage.setBuffersVolatile(&self.uniform_buffers, make_volatile);
+        self.instance_buffers.setVolatile(make_volatile);
+        self.uniform_overflow.setVolatile(make_volatile);
+    }
+
+    /// Drop demand-sized scratch so the next frame regrows it to what it
+    /// draws. Only while no submitted frame is executing.
+    pub fn releaseScratch(self: *ImageRenderer) void {
+        self.instance_buffers.release();
+        self.uniform_overflow.release();
+    }
+
     pub fn deinit(self: *ImageRenderer) void {
         self.clearInstances();
         self.texture_store.deinit();
         if (self.sampler) |*sampler| sampler.destroy();
         self.instances.deinit(self.allocator);
         self.instance_textures.deinit(self.allocator);
-        for (&self.instance_buffers) |*buf| buf.destroy();
-        for (&self.overflow_buffers) |*maybe_buf| {
-            if (maybe_buf.*) |*buf| buf.destroy();
-        }
-        for (&self.uniform_overflow_buffers) |*maybe_buf| {
-            if (maybe_buf.*) |*buf| buf.destroy();
-        }
+        self.instance_buffers.deinit(self.allocator);
+        self.uniform_overflow.deinit(self.allocator);
         for (&self.uniform_buffers) |*ubuf| ubuf.destroy();
+        if (self.unmasked_pipeline) |*value| value.deinit();
         self.pipeline.deinit();
         std.log.info("[ImageRenderer] Destroyed", .{});
+    }
+
+    pub fn solidFallbackTexture(self: *ImageRenderer) !TextureId {
+        if (self.solid_fallback_texture) |id| return id;
+        const id = try self.loadTexture(1, 1, &.{ 255, 255, 255, 255 });
+        self.solid_fallback_texture = id;
+        return id;
     }
 
     pub fn loadTexture(self: *ImageRenderer, width: u32, height: u32, rgba: []const u8) !TextureId {
@@ -664,8 +823,27 @@ pub const ImageRenderer = struct {
         self.texture_store.unregisterTextureBinding(id);
     }
 
+    pub fn registerBorrowedTexture(self: *ImageRenderer, binding: gpu.Backend.TextureBinding, width: u32, height: u32) !TextureId {
+        return self.texture_store.registerBorrowedTexture(binding, width, height);
+    }
+
+    pub fn rebindBorrowedTexture(self: *ImageRenderer, id: TextureId, binding: gpu.Backend.TextureBinding, width: u32, height: u32) !void {
+        return self.texture_store.rebindBorrowedTexture(id, binding, width, height);
+    }
+
     pub fn unloadTexture(self: *ImageRenderer, id: TextureId) void {
         self.texture_store.unloadTexture(id);
+    }
+
+    /// Clamp borrowed opacity surfaces to their used texel centers on Metal.
+    /// Stored in existing instance padding: other backend shader ABIs are unchanged.
+    pub fn setTextureSamplingExtent(self: *ImageRenderer, id: TextureId, width: u32, height: u32) void {
+        const slot = self.texture_store.resolveTextureSlot(id) orelse return;
+        const index = id & SLOT_MASK;
+        self.texture_store.slotPtr(index).texture.?.sampling_max = .{
+            (@as(f32, @floatFromInt(width)) - 0.5) / @as(f32, @floatFromInt(slot.width)),
+            (@as(f32, @floatFromInt(height)) - 0.5) / @as(f32, @floatFromInt(slot.height)),
+        };
     }
 
     pub fn getTextureSize(self: *const ImageRenderer, id: TextureId) ?[2]u32 {
@@ -677,42 +855,60 @@ pub const ImageRenderer = struct {
         for (self.instance_textures.items) |*entry| entry.view.destroy();
         self.instance_textures.clearRetainingCapacity();
         self.instances.clearRetainingCapacity();
+        self.pending_generation +%= 1;
     }
 
-    /// 开始新帧
+    /// Start new frame
+    /// Start a GPU frame.
     pub fn beginFrame(self: *ImageRenderer, width: f32, height: f32, scale: f32) void {
+        self.beginFrameFor(width, height, scale, true);
+    }
+
+    /// `gpu_frame` false: a CPU patch encode (cpu_flat), which reads only the
+    /// CPU-side batches: the triple-buffered GPU slots keep rotating with GPU
+    /// frames alone, so a slot an in-flight frame reads is never reused.
+    pub fn beginFrameFor(self: *ImageRenderer, width: f32, height: f32, scale: f32, gpu_frame: bool) void {
         self.clearInstances();
         self.buffer_write_offset = 0;
-        self.current_buffer = (self.current_buffer + 1) % BUFFER_COUNT;
+        if (gpu_frame) {
+            self.current_buffer = (self.current_buffer + 1) % BUFFER_COUNT;
+            self.instance_buffers.beginSlot(self.current_buffer);
+            self.uniform_overflow.beginSlot(self.current_buffer);
+        }
         self.uniform_write_offset = 0;
         self.uniform_overflow_used = 0;
-        // 新槽位的溢出缓冲从头写起（该槽位上一次使用已隔了 BUFFER_COUNT 帧）
-        self.overflow_write_offset = 0;
         self.viewport_width = width * scale;
         self.viewport_height = height * scale;
         self.scale_factor = scale;
         self.clip_rect = .{ 0, 0, 0, 0 };
-        self.clip_radius = 0;
+        self.clip_radii = .{ 0, 0, 0, 0 };
         self.clip_shape_kind = 0;
+        self.clip2 = .{};
         self.clip_fill_rule = 0;
         self.clip_point_count = 0;
         self.clip_contour_count = 0;
-        self.clip_polygon_end_points = [_]u32{0} ** MAX_CLIP_POLYGON_CONTOURS;
-        self.clip_polygon_points = [_][2]f32{.{ 0, 0 }} ** MAX_CLIP_POLYGON_POINTS;
+        self.clip_polygon_end_points = @as([MAX_CLIP_POLYGON_CONTOURS]u32, @splat(0));
+        self.clip_polygon_points = @as([MAX_CLIP_POLYGON_POINTS][2]f32, @splat(.{ 0, 0 }));
         self.current_rect_clip = .{ 0, 0, -1, -1 };
     }
 
-    /// 仅更新 viewport 尺寸（离屏合成 render pass 切换时使用）
+    /// Update only viewport size (used when offscreen composite
+    /// render pass switches)
     pub fn setViewport(self: *ImageRenderer, width: f32, height: f32, scale: f32) void {
         self.viewport_width = width * scale;
         self.viewport_height = height * scale;
         self.scale_factor = scale;
     }
 
-    pub fn setClipMask(self: *ImageRenderer, shape_kind: u32, rect: ?[4]f32, radius: f32, fill_rule: u32, point_count: u32, contour_count: u32, contour_end_points: [MAX_CLIP_POLYGON_CONTOURS]u8, polygon_points: [MAX_CLIP_POLYGON_POINTS][2]f32) void {
+    /// Second shape clip intersected with the primary one (shape_clip_pair.zig).
+    pub fn setPartnerClip(self: *ImageRenderer, clip: shape_clip_pair.Uniform) void {
+        self.clip2 = clip;
+    }
+
+    pub fn setClipMask(self: *ImageRenderer, shape_kind: u32, rect: ?[4]f32, radii: [4]f32, fill_rule: u32, point_count: u32, contour_count: u32, contour_end_points: [MAX_CLIP_POLYGON_CONTOURS]u8, polygon_points: [MAX_CLIP_POLYGON_POINTS][2]f32) void {
         if (rect) |mask_rect| {
             self.clip_rect = mask_rect;
-            self.clip_radius = radius;
+            self.clip_radii = radii;
             self.clip_shape_kind = shape_kind;
             self.clip_fill_rule = fill_rule;
             self.clip_point_count = point_count;
@@ -721,13 +917,14 @@ pub const ImageRenderer = struct {
             self.clip_polygon_points = polygon_points;
         } else {
             self.clip_rect = .{ 0, 0, 0, 0 };
-            self.clip_radius = 0;
+            self.clip_radii = .{ 0, 0, 0, 0 };
             self.clip_shape_kind = 0;
+            self.clip2 = .{};
             self.clip_fill_rule = 0;
             self.clip_point_count = 0;
             self.clip_contour_count = 0;
-            self.clip_polygon_end_points = [_]u32{0} ** MAX_CLIP_POLYGON_CONTOURS;
-            self.clip_polygon_points = [_][2]f32{.{ 0, 0 }} ** MAX_CLIP_POLYGON_POINTS;
+            self.clip_polygon_end_points = @as([MAX_CLIP_POLYGON_CONTOURS]u32, @splat(0));
+            self.clip_polygon_points = @as([MAX_CLIP_POLYGON_POINTS][2]f32, @splat(.{ 0, 0 }));
         }
     }
 
@@ -735,7 +932,7 @@ pub const ImageRenderer = struct {
         self.current_rect_clip = rect orelse .{ 0, 0, -1, -1 };
     }
 
-    /// 添加图片实例
+    /// Add image instance
     pub fn addImage(
         self: *ImageRenderer,
         texture_id: TextureId,
@@ -753,14 +950,14 @@ pub const ImageRenderer = struct {
             h,
             .{ 0, 0, 1, 1 },
             WHITE,
-            corner_radius,
+            @as([4]f32, @splat(corner_radius)),
             opacity,
             transform,
             false,
         );
     }
 
-    /// 添加图片实例（自定义 UV 区域，用于图集）
+    /// Add image instance (custom UV region, for atlas)
     pub fn addImageUV(
         self: *ImageRenderer,
         texture_id: TextureId,
@@ -781,7 +978,7 @@ pub const ImageRenderer = struct {
             h,
             uv,
             tint,
-            corner_radius,
+            @as([4]f32, @splat(corner_radius)),
             opacity,
             transform,
             false,
@@ -797,7 +994,7 @@ pub const ImageRenderer = struct {
         h: f32,
         uv: [4]f32,
         tint: [4]f32,
-        corner_radius: f32,
+        corner_radii: [4]f32,
         opacity: f32,
         rotate: f32,
     ) !void {
@@ -808,7 +1005,7 @@ pub const ImageRenderer = struct {
             h,
             uv,
             tint,
-            corner_radius,
+            corner_radii,
             opacity,
             transform,
             true,
@@ -822,7 +1019,7 @@ pub const ImageRenderer = struct {
         h: f32,
         uv: [4]f32,
         tint: [4]f32,
-        corner_radius: f32,
+        corner_radii: [4]f32,
         opacity: f32,
         transform: [6]f32,
         source_premultiplied: bool,
@@ -836,19 +1033,54 @@ pub const ImageRenderer = struct {
             .tint_color = tint,
             .transform_linear = .{ transform[0], transform[1], transform[2], transform[3] },
             .transform_translation = .{ transform[4], transform[5] },
-            .corner_radius = corner_radius,
+            // The mask is the instance rect (0, 0, w, h): fit the radii to it like every other
+            // rounded shape, so an offscreen composite traces the same outline as the direct clip.
+            .corner_radii = corner_radii_mod.normalize(corner_radii, w, h),
             .opacity = opacity,
             .source_premultiplied = if (source_premultiplied) 1 else 0,
+            .sampling = .{ slot.sampling_max[0], slot.sampling_max[1], 0, 0 },
             .rect_clip = self.current_rect_clip,
         });
         self.instance_textures.appendAssumeCapacity(.{ .binding = slot.binding, .view = slot.binding.createView() });
+    }
+
+    /// One cell of a warped texture mesh (Metal only: image.metal reads the four corners when
+    /// `sampling[3]` is 1). Corners TL, TR, BL, BR in logical target coordinates; `uv` is the
+    /// cell's texel rect (u0, v0, u1, v1). The two triangles interpolate the texture affinely,
+    /// and neighbouring cells share their corners exactly, so a grid of cells has no seams.
+    pub fn addImageMeshCell(
+        self: *ImageRenderer,
+        texture_id: TextureId,
+        corners: [4][2]f32,
+        uv: [4]f32,
+        opacity: f32,
+        source_premultiplied: bool,
+    ) !void {
+        const slot = self.resolveTextureSlot(texture_id) orelse return error.UnknownTexture;
+        try self.instances.ensureUnusedCapacity(self.allocator, 1);
+        try self.instance_textures.ensureUnusedCapacity(self.allocator, 1);
+        self.instances.appendAssumeCapacity(.{
+            .rect = .{ corners[0][0], corners[0][1], corners[1][0], corners[1][1] },
+            .uv_rect = composeUvRect(slot.uv_rect, uv),
+            .tint_color = .{ 1, 1, 1, 1 },
+            .transform_linear = .{ corners[2][0], corners[2][1], corners[3][0], corners[3][1] },
+            .corner_radii = .{ 0, 0, 0, 0 },
+            .opacity = opacity,
+            .source_premultiplied = if (source_premultiplied) 1 else 0,
+            .sampling = .{ slot.sampling_max[0], slot.sampling_max[1], 0, 1 },
+            .rect_clip = self.current_rect_clip,
+        });
+        self.instance_textures.appendAssumeCapacity(.{ .binding = slot.binding, .view = slot.binding.createView() });
+        image_mesh_cells += 1;
     }
 
     fn affineTranslation(x: f32, y: f32) [6]f32 {
         return .{ 1, 0, 0, 1, x, y };
     }
 
-    fn affineRectRotate(x: f32, y: f32, w: f32, h: f32, rotate: f32) [6]f32 {
+    /// Quad (x, y, w, h) rotated about its centre; the blend composite inverts
+    /// this same affine (blend_composite.rectRotateAffine).
+    pub fn affineRectRotate(x: f32, y: f32, w: f32, h: f32, rotate: f32) [6]f32 {
         if (@abs(rotate) <= 0.0001) return affineTranslation(x, y);
         const cos_r = @cos(rotate);
         const sin_r = @sin(rotate);
@@ -864,64 +1096,60 @@ pub const ImageRenderer = struct {
         };
     }
 
-    /// 渲染所有实例（按纹理分组，自动分批防溢出，支持 buffer_write_offset 累加）
-    /// 保证本帧槽位的溢出 uniform buffer 至少能放下 `slots` 个 Uniforms。
+    /// Render all instances (group by texture, auto-batch overflow-safe,
+    /// supports buffer_write_offset accumulation).
+    /// Ensure frame slot's overflow uniform buffer fits `slots` Uniforms.
     fn ensureUniformOverflowCapacity(self: *ImageRenderer, slots: usize) !*gpu.Backend.Buffer {
-        const needed = slots * @sizeOf(Uniforms);
-        if (self.uniform_overflow_capacities[self.current_buffer] < needed) {
-            var new_capacity = @max(self.uniform_overflow_capacities[self.current_buffer], @sizeOf(Uniforms) * 64);
-            while (new_capacity < needed) new_capacity *= 2;
-            const replacement = try self.device.createBuffer(self.allocator, .{
-                .label = "Zenit.Image.OverflowUniforms",
-                .size = new_capacity,
-                .usage = .{ .vertex = true, .map_write = true },
-            });
-            if (self.uniform_overflow_buffers[self.current_buffer]) |*old| old.destroy();
-            self.uniform_overflow_buffers[self.current_buffer] = replacement;
-            self.uniform_overflow_capacities[self.current_buffer] = new_capacity;
-        }
-        return &self.uniform_overflow_buffers[self.current_buffer].?;
+        return (try self.uniform_overflow.ensure(self.allocator, self.device, self.current_buffer, slots * UNIFORM_STRIDE)).buffer;
     }
 
     pub fn render(self: *ImageRenderer, render_pass: *gpu.Backend.RenderPass) !void {
         if (self.instances.items.len == 0) return;
 
-        // 更新 uniforms
-        // 溢出**不能** clamp 到最后一槽，那会让本批及后续 draw 别名同一块随后
-        // 被覆写的内存，静默画错。宁可丢掉这一批并计数告警。
+        // Update uniforms. Overflow can't clamp to last slot -- aliases
+        // with this batch/subsequent draw calls, silent corruption. Drop batch
+        // and alert instead.
         const uniform_buffer, const uniform_byte_offset = blk: {
             if (self.uniform_write_offset < MAX_UNIFORM_UPDATES) {
                 const slot = self.uniform_write_offset;
                 self.uniform_write_offset += 1;
-                break :blk .{ &self.uniform_buffers[self.current_buffer], slot * @sizeOf(Uniforms) };
+                break :blk .{ &self.uniform_buffers[self.current_buffer], slot * UNIFORM_STRIDE };
             }
             self.uniform_overflow_count += 1;
             const slot = self.uniform_overflow_used;
-            self.uniform_overflow_used += 1;
             const buf = try self.ensureUniformOverflowCapacity(slot + 1);
-            break :blk .{ buf, slot * @sizeOf(Uniforms) };
+            self.uniform_overflow_used += 1;
+            break :blk .{ buf, slot * UNIFORM_STRIDE };
         };
         const uniforms = Uniforms{
             .viewport_size = .{ self.viewport_width, self.viewport_height },
             .scale_factor = self.scale_factor,
             .clip_shape_kind = self.clip_shape_kind,
+            .clip2 = shape_clip_pair.field(self.clip2),
             .clip_rect = self.clip_rect,
-            .clip_radius = self.clip_radius,
+            .clip_radii = self.clip_radii,
             .clip_fill_rule = self.clip_fill_rule,
             .clip_point_count = self.clip_point_count,
             .clip_contour_count = self.clip_contour_count,
             .clip_polygon_end_points = self.clip_polygon_end_points,
             .clip_polygon_points = self.clip_polygon_points,
+            .edge_fade_rect = self.edge_fade.rect,
+            .edge_fade_width = self.edge_fade.width,
+            .edge_fade_clear = self.edge_fade.clear,
+            .edge_fade_strength = self.edge_fade.strength,
+            .edge_fade_uv_map = self.edge_fade.uv_map,
         };
         const uniform_data = try uniform_buffer.getMappedRange(uniform_byte_offset, @sizeOf(Uniforms));
         @memcpy(uniform_data, std.mem.asBytes(&uniforms));
 
-        // 设置 pipeline
-        render_pass.setPipeline(&self.pipeline);
-        render_pass.setVertexBuffer(0, uniform_buffer, @intCast(uniform_byte_offset));
-        render_pass.setFragmentBuffer(0, uniform_buffer, @intCast(uniform_byte_offset));
+        // Set pipeline
+        render_pass.setPipeline(if (self.clip_shape_kind == 0 and self.clip2.kind == 0 and self.unmasked_pipeline != null) &self.unmasked_pipeline.? else &self.pipeline);
+        // One uniform slot, not the rest of the ring: Direct3D snapshots the bound
+        // range per draw (constant buffers over 4 KiB are copied into a new buffer).
+        gpu.setVertexBufferRange(render_pass, 0, uniform_buffer, @intCast(uniform_byte_offset), UNIFORM_STRIDE);
+        gpu.setFragmentBufferRange(render_pass, 0, uniform_buffer, @intCast(uniform_byte_offset), UNIFORM_STRIDE);
 
-        // 绑定 sampler
+        // Bind sampler
         if (self.sampler) |smp| {
             render_pass.setFragmentSampler(0, &smp);
         }
@@ -930,47 +1158,20 @@ pub const ImageRenderer = struct {
         self.instance_high_water_mark = @max(self.instance_high_water_mark, total);
         image_instances_drawn += total;
 
-        // 分批上传，追加写入 buffer（不覆盖前面 flush 的数据）
+        // Batch upload, append to buffer (don't overwrite previous flush)
         var global_offset: usize = 0;
         while (global_offset < total) {
-            const remaining_total = total - global_offset;
-            const remaining_capacity = MAX_INSTANCES - self.buffer_write_offset;
-            const chunk_count = if (remaining_capacity == 0)
-                remaining_total
-            else
-                @min(remaining_total, remaining_capacity);
+            const chunk_count = total - global_offset;
             const chunk_size = @sizeOf(ImageInstance) * chunk_count;
-            if (remaining_capacity == 0) {
-                // 复用本帧槽位的溢出缓冲；容量不足才重建（几何增长，避免抖动）。
-                const needed = self.overflow_write_offset + chunk_size;
-                if (self.overflow_capacities[self.current_buffer] < needed) {
-                    var new_capacity = @max(self.overflow_capacities[self.current_buffer], chunk_size);
-                    while (new_capacity < needed) new_capacity *= 2;
-                    const replacement = try self.device.createBuffer(self.allocator, .{
-                        .label = "Zenit.Image.OverflowInstanceBuffer",
-                        .size = new_capacity,
-                        .usage = .{ .vertex = true, .map_write = true },
-                    });
-                    if (self.overflow_buffers[self.current_buffer]) |*old| old.destroy();
-                    self.overflow_buffers[self.current_buffer] = replacement;
-                    self.overflow_capacities[self.current_buffer] = new_capacity;
-                }
-                const overflow_buffer = &self.overflow_buffers[self.current_buffer].?;
-                const overflow_data = try overflow_buffer.getMappedRange(self.overflow_write_offset, chunk_size);
-                @memcpy(overflow_data, std.mem.sliceAsBytes(self.instances.items[global_offset .. global_offset + chunk_count]));
-                render_pass.setVertexBuffer(1, overflow_buffer, @intCast(self.overflow_write_offset));
-                render_pass.setFragmentBuffer(1, overflow_buffer, @intCast(self.overflow_write_offset));
-                self.overflow_write_offset += chunk_size;
-            } else {
-                const byte_offset = self.buffer_write_offset * @sizeOf(ImageInstance);
-                const chunk_data = try self.instance_buffers[self.current_buffer].getMappedRange(byte_offset, chunk_size);
-                @memcpy(chunk_data, std.mem.sliceAsBytes(self.instances.items[global_offset .. global_offset + chunk_count]));
-                render_pass.setVertexBuffer(1, &self.instance_buffers[self.current_buffer], @intCast(byte_offset));
-                render_pass.setFragmentBuffer(1, &self.instance_buffers[self.current_buffer], @intCast(byte_offset));
-                self.buffer_write_offset += chunk_count;
-            }
+            const byte_offset = self.buffer_write_offset * @sizeOf(ImageInstance);
+            const storage = try self.instance_buffers.ensure(self.allocator, self.device, self.current_buffer, byte_offset + chunk_size);
+            const chunk_data = try storage.buffer.getMappedRange(byte_offset, chunk_size);
+            @memcpy(chunk_data, std.mem.sliceAsBytes(self.instances.items[global_offset .. global_offset + chunk_count]));
+            gpu.setVertexBufferRange(render_pass, 1, storage.buffer, @intCast(byte_offset), @intCast(chunk_size));
+            gpu.setFragmentBufferRange(render_pass, 1, storage.buffer, @intCast(byte_offset), @intCast(chunk_size));
+            self.buffer_write_offset += chunk_count;
 
-            // 在当前 chunk 内按纹理分组
+            // Group by texture within current chunk
             var i: usize = 0;
             while (i < chunk_count) {
                 const current_texture = self.instance_textures.items[global_offset + i].binding;
@@ -990,7 +1191,17 @@ pub const ImageRenderer = struct {
         }
     }
 
-    /// 刷新
+    /// Set scoped per-flush edge-fade mask for offscreen opacity-layer composites.
+    pub fn setEdgeFade(self: *ImageRenderer, params: EdgeFadeParams) void {
+        self.edge_fade = params;
+    }
+
+    /// Clear scoped edge-fade mask immediately after the opacity-layer composite flush.
+    pub fn clearEdgeFade(self: *ImageRenderer) void {
+        self.edge_fade = .{};
+    }
+
+    /// Flush
     pub fn flush(self: *ImageRenderer, render_pass: *gpu.Backend.RenderPass) !void {
         try self.render(render_pass);
         self.clearInstances();
@@ -1007,6 +1218,20 @@ pub const ImageRenderer = struct {
             if (shared.device != self.device or shared.namespace != SHARED_TEXTURE_BIT) return error.InvalidTextureStore;
         }
         self.shared_texture_store = store;
+    }
+
+    /// Content revision of a texture's pixels. Immutable textures report 0 and
+    /// stream textures advance on every upload. External bindings can change
+    /// without notifying this store, so they (and unknown handles) report null:
+    /// enclosing retained surfaces must not reuse their pixels.
+    pub fn textureContentRevision(self: *const ImageRenderer, id: TextureId) ?u64 {
+        const slot = self.resolveTextureSlot(id) orelse return null;
+        return switch (slot.kind) {
+            .standalone, .atlas_region => 0,
+            .stream => slot.content_revision,
+            // The owner renders into borrowed textures without telling this store.
+            .external, .borrowed => null,
+        };
     }
 
     fn resolveTextureSlot(self: *const ImageRenderer, id: TextureId) ?TextureSlot {
@@ -1040,6 +1265,19 @@ fn textureByteLength(width: u32, height: u32, levels: u32) u64 {
     return total;
 }
 
+fn atlasPageSizeAfter(existing_pages: usize) u32 {
+    const shift: u5 = @intCast(@min(existing_pages, 2));
+    return @min(ATLAS_PAGE_SIZE, @as(u32, ATLAS_MIN_PAGE_SIZE) << shift);
+}
+
+/// First page: just large enough for the first image (most windows show a
+/// few small images; a 512 px page is 1 MiB resident). Later pages grow.
+fn atlasPageSizeFor(existing_pages: usize, width: u32, height: u32) u32 {
+    if (existing_pages > 0) return atlasPageSizeAfter(existing_pages);
+    const needed = @max(width, height) + ATLAS_GUTTER * 2;
+    return @max(ATLAS_FIRST_PAGE_MIN, std.math.ceilPowerOfTwo(u32, needed) catch ATLAS_PAGE_SIZE);
+}
+
 fn canAtlasTexture(width: u32, height: u32) bool {
     return width <= ATLAS_MAX_TEXTURE_SIZE and height <= ATLAS_MAX_TEXTURE_SIZE;
 }
@@ -1047,14 +1285,14 @@ fn canAtlasTexture(width: u32, height: u32) bool {
 fn allocAtlasOnPage(page: *AtlasPage, width: u32, height: u32) ?[2]u32 {
     const padded_w = width + ATLAS_GUTTER * 2;
     const padded_h = height + ATLAS_GUTTER * 2;
-    if (padded_w > ATLAS_PAGE_SIZE or padded_h > ATLAS_PAGE_SIZE) return null;
+    if (padded_w > page.size or padded_h > page.size) return null;
 
-    if (page.next_x + padded_w > ATLAS_PAGE_SIZE) {
+    if (page.next_x + padded_w > page.size) {
         page.next_x = 0;
         page.next_y += page.shelf_height;
         page.shelf_height = 0;
     }
-    if (page.next_y + padded_h > ATLAS_PAGE_SIZE) return null;
+    if (page.next_y + padded_h > page.size) return null;
 
     const inner_x = page.next_x + ATLAS_GUTTER;
     const inner_y = page.next_y + ATLAS_GUTTER;
@@ -1063,14 +1301,42 @@ fn allocAtlasOnPage(page: *AtlasPage, width: u32, height: u32) ?[2]u32 {
     return .{ inner_x, inner_y };
 }
 
+/// The region's exact edges. The gutter around it replicates the edge texels,
+/// so linear filtering at the edge equals clamp-to-edge and never reaches a
+/// neighbouring region. Insetting half a texel instead maps texel centres onto
+/// the quad edges: every image is shrunk by one texel, and a 2x2 texture turns
+/// into a full gradient (each quadrant centre must sample its own texel).
 fn atlasRegionUvRect(x: u32, y: u32, width: u32, height: u32, page_size: u32) [4]f32 {
     const inv = 1.0 / @as(f32, @floatFromInt(page_size));
     return .{
-        (@as(f32, @floatFromInt(x)) + 0.5) * inv,
-        (@as(f32, @floatFromInt(y)) + 0.5) * inv,
-        (@as(f32, @floatFromInt(x + width)) - 0.5) * inv,
-        (@as(f32, @floatFromInt(y + height)) - 0.5) * inv,
+        @as(f32, @floatFromInt(x)) * inv,
+        @as(f32, @floatFromInt(y)) * inv,
+        @as(f32, @floatFromInt(x + width)) * inv,
+        @as(f32, @floatFromInt(y + height)) * inv,
     };
+}
+
+test "image atlas pages start small and double up to the maximum page size" {
+    try std.testing.expectEqual(@as(u32, 512), atlasPageSizeAfter(0));
+    try std.testing.expectEqual(@as(u32, 1024), atlasPageSizeAfter(1));
+    try std.testing.expectEqual(@as(u32, 2048), atlasPageSizeAfter(2));
+    try std.testing.expectEqual(@as(u32, 2048), atlasPageSizeAfter(9));
+    try std.testing.expectEqual(@as(u32, 128), atlasPageSizeFor(0, 24, 24));
+    try std.testing.expectEqual(@as(u32, 512), atlasPageSizeFor(0, 256, 200));
+    try std.testing.expectEqual(@as(u32, 1024), atlasPageSizeFor(1, 24, 24));
+    // The largest atlas-eligible image plus its gutter fits the first page.
+    var small = AtlasPage{ .texture = undefined, .size = ATLAS_MIN_PAGE_SIZE };
+    try std.testing.expect(allocAtlasOnPage(&small, ATLAS_MAX_TEXTURE_SIZE, ATLAS_MAX_TEXTURE_SIZE) != null);
+}
+
+test "atlasRegionUvRect maps texel centres to their own positions in the quad" {
+    // 2x2 region at (8, 4) on a 64 page: the centre of the top-left quadrant
+    // (quad fraction 0.25) must land on the first texel's centre.
+    const uv = atlasRegionUvRect(8, 4, 2, 2, 64);
+    const u = uv[0] + (uv[2] - uv[0]) * 0.25;
+    try std.testing.expectApproxEqAbs(@as(f32, 8.5), u * 64, 1e-4);
+    const v = uv[1] + (uv[3] - uv[1]) * 0.75;
+    try std.testing.expectApproxEqAbs(@as(f32, 5.5), v * 64, 1e-4);
 }
 
 fn composeUvRect(base: [4]f32, uv: [4]f32) [4]f32 {
@@ -1127,7 +1393,7 @@ fn downsampleRgbaBox(src: []const u8, src_w: u32, src_h: u32, dst: []u8, dst_w: 
             const idx11 = (@as(usize, sy1) * @as(usize, src_w) + @as(usize, sx1)) * 4;
             const di = (@as(usize, y) * @as(usize, dst_w) + @as(usize, x)) * 4;
 
-            // RGB 在 linear 空间做 box filter，再编码回 sRGB，避免 mip 偏灰
+            // RGB in linear space box filter, re-encode to sRGB; avoids mip graying
             var c: usize = 0;
             while (c < 3) : (c += 1) {
                 const l0 = srgb8ToLinear(src[idx00 + c]);
@@ -1138,46 +1404,24 @@ fn downsampleRgbaBox(src: []const u8, src_w: u32, src_h: u32, dst: []u8, dst_w: 
                 dst[di + c] = linearToSrgb8(lavg);
             }
 
-            // Alpha 在线性标量空间做平均
+            // Alpha averaged in linear scalar space
             const alpha_sum: u32 = @as(u32, src[idx00 + 3]) + @as(u32, src[idx10 + 3]) + @as(u32, src[idx01 + 3]) + @as(u32, src[idx11 + 3]);
             dst[di + 3] = @intCast(alpha_sum / 4);
         }
     }
 }
 
-// ============================================================================
-// sRGB ↔ linear 转换查表
+// sRGB <-> linear conversion LUT.
 //
-// mip 链生成（uploadMipChain -> downsampleRgbaBox）对**每个像素的每个通道**
-// 都要做一次往返转换。原实现每次调 std.math.pow，一张 6016×3384 的 Retina
-// 全屏截图整条 mip 链约需 6800 万次 pow，实测 ReleaseFast 下耗时 1195ms，
-// 主线程直接卡死一秒多。
-//
-// 正向输入是 u8，只有 256 种取值 -> 256 项表，**与原实现逐位相同，无精度损失**。
-// 反向输入是 f32，用 12bit 量化表近似；mip 是缩略图，该精度绰绰有余
-// （最大误差 < 1/255，肉眼与逐位比对均不可见）。
-//
-// 实测（ReleaseFast，6016×3384 完整 mip 链）：
-//   原实现          1195 ms
-//   仅正向 LUT        88 ms   (13.6×)
-//   正反向都 LUT      21 ms   (57×)
-// ============================================================================
+// Mip chain generation (uploadMipChain -> downsampleRgbaBox) round-trips every pixel channel;
+// std.math.pow per call stalls the main thread (6016x3384 full-screen: ~68M pow calls,
+// 1195ms ReleaseFast). Forward input is 256 values -> shared 256-entry LUT, using
+// the same single-rounded curve as command encoding. Reverse input is f32, 12-bit quantized approximation; the mip is a
+// thumbnail, max error <1/255 is invisible. ReleaseFast full mip chain: pow 1195ms,
+// forward-only LUT 88ms (13.6x), both LUTs 21ms (57x).
 
-const SRGB_TO_LINEAR_LUT: [256]f32 = blk: {
-    @setEvalBranchQuota(100_000);
-    var table: [256]f32 = undefined;
-    for (&table, 0..) |*e, i| {
-        const c = @as(f32, @floatFromInt(i)) / 255.0;
-        e.* = if (c <= 0.04045)
-            c / 12.92
-        else
-            std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
-    }
-    break :blk table;
-};
-
-/// 反向表的量化档数（12bit）。+1 是为了让 v==1.0 能直接索引到末项，
-/// 省掉一次 clamp 分支。
+/// Inverse table quantization bins (12bit). +1 lets v==1.0 index final
+/// entry, skips clamp branch.
 const LINEAR_TO_SRGB_STEPS = 4096;
 
 const LINEAR_TO_SRGB_LUT: [LINEAR_TO_SRGB_STEPS + 1]u8 = blk: {
@@ -1195,7 +1439,7 @@ const LINEAR_TO_SRGB_LUT: [LINEAR_TO_SRGB_STEPS + 1]u8 = blk: {
 };
 
 inline fn srgb8ToLinear(v: u8) f32 {
-    return SRGB_TO_LINEAR_LUT[v];
+    return @import("color_conversion.zig").srgbByteToLinear(v);
 }
 
 inline fn linearToSrgb8(v: f32) u8 {
@@ -1204,9 +1448,9 @@ inline fn linearToSrgb8(v: f32) u8 {
     return LINEAR_TO_SRGB_LUT[idx];
 }
 
-/// Whether a slot kind owns its texture storage (destroyed by this renderer).
-/// atlas_region 共享图集页（页由 atlas_pages 循环统一释放，再放就是 double-release
-/// -> 退出必崩，下游回归）；external storage remains caller-owned.
+/// Whether slot kind owns texture storage (destroyed by this renderer).
+/// atlas_region shares atlas page (page freed by atlas_pages rotation,
+/// refree -> crash exit regression); external remains caller-owned.
 fn slotOwnsTexture(kind: TextureKind) bool {
     return kind == .standalone or kind == .stream;
 }
@@ -1218,21 +1462,25 @@ test "deinit texture ownership: standalone and stream own storage (downstream re
     try std.testing.expect(!slotOwnsTexture(.external));
 }
 
-test "srgb8ToLinear LUT is bit-exact vs reference pow implementation" {
-    // 正向输入只有 256 种取值，查表必须与直算**逐位相同**（不是近似）。
+test "srgb8ToLinear LUT is bit-exact vs single-rounded f64 reference" {
+    // Require every stored bit, using higher precision for intermediate math.
+    // This is stable across debug/safe builds without a tolerance escape hatch.
     for (0..256) |i| {
         const v: u8 = @intCast(i);
-        const c = @as(f32, @floatFromInt(v)) / 255.0;
-        const reference = if (c <= 0.04045)
+        const c: f64 = @as(f32, @floatFromInt(v)) / 255.0;
+        const reference: f32 = @floatCast(if (c <= 0.04045)
             c / 12.92
         else
-            std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
-        try std.testing.expectEqual(reference, srgb8ToLinear(v));
+            std.math.pow(f64, (c + 0.055) / 1.055, 2.4));
+        try std.testing.expectEqual(@as(u32, @bitCast(reference)), @as(u32, @bitCast(srgb8ToLinear(v))));
     }
+    // Independent fixed values also pin the branch boundary and midrange.
+    for ([_]struct { u8, u32 }{ .{ 0, 0 }, .{ 10, 0x3b46eb61 }, .{ 11, 0x3b5b518e }, .{ 128, 0x3e5d0a8b }, .{ 255, 0x3f800000 } }) |sample|
+        try std.testing.expectEqual(sample[1], @as(u32, @bitCast(srgb8ToLinear(sample[0]))));
 }
 
 test "linearToSrgb8 LUT stays within 1/255 of reference" {
-    // 反向是 12bit 量化近似；断言误差不超过 1 个 u8 级差。
+    // Inverse is 12bit quantized approximate; assert error <= 1 u8 step.
     var i: u32 = 0;
     while (i <= 2048) : (i += 1) {
         const v = @as(f32, @floatFromInt(i)) / 2048.0;
@@ -1248,7 +1496,7 @@ test "linearToSrgb8 LUT stays within 1/255 of reference" {
 }
 
 test "sRGB round-trip preserves endpoints exactly" {
-    // 端点必须精确：全黑/全白经过 mip 降采样不能漂移。
+    // Endpoints exact: full-black/white through mip downsampling can't drift.
     try std.testing.expectEqual(@as(u8, 0), linearToSrgb8(srgb8ToLinear(0)));
     try std.testing.expectEqual(@as(u8, 255), linearToSrgb8(srgb8ToLinear(255)));
 }
@@ -1291,15 +1539,20 @@ test "makePaddedAtlasPixels duplicates edge texels into gutter" {
 }
 
 test "ImageInstance ABI matches image shader layout" {
-    try std.testing.expectEqual(@as(usize, 96), @offsetOf(ImageInstance, "rect_clip"));
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(ImageInstance));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(ImageInstance, "corner_radii"));
+    try std.testing.expectEqual(@as(usize, 112), @offsetOf(ImageInstance, "rect_clip"));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(ImageInstance));
 }
 
 test "texture namespaces and generations reject released handles and wrong owners" {
     var device: gpu.Backend.Device = undefined;
-    var local = ImageTextureStore.init(std.testing.allocator, &device, false);
+    const local = try std.testing.allocator.create(ImageTextureStore);
+    defer std.testing.allocator.destroy(local);
+    local.init(std.testing.allocator, &device, false);
     defer local.deinit();
-    var shared = ImageTextureStore.init(std.testing.allocator, &device, true);
+    const shared = try std.testing.allocator.create(ImageTextureStore);
+    defer std.testing.allocator.destroy(shared);
+    shared.init(std.testing.allocator, &device, true);
     defer shared.deinit();
     const binding = gpu.Backend.TextureBinding.testBinding(16, 1, 1);
     const local_id = try local.registerTextureBinding(binding, 1, 1);
@@ -1316,9 +1569,10 @@ test "texture namespaces and generations reject released handles and wrong owner
     try std.testing.expect(shared.getTextureSize(shared_id) == null);
     try std.testing.expectEqual([2]u32{ 4, 5 }, shared.getTextureSize(replacement).?);
     shared.unregisterTextureBinding(replacement);
-    // 持久槽位：generation 耗尽即退役（旧句柄可能被 app 长期缓存，不能回绕）。
-    shared.textures[0] = .{ .kind = .standalone, .binding = binding, .width = 1, .height = 1, .mip_level_count = 1 };
-    shared.generations[0] = MAX_GENERATION;
+    // Persistent slots: generation exhausted, slot retires (old handle
+    // might be cached long-term, can't wrap).
+    try std.testing.expectEqual(@as(u32, 0), try shared.allocateTextureSlot());
+    shared.slotPtr(0).* = .{ .texture = .{ .kind = .standalone, .binding = binding, .width = 1, .height = 1, .mip_level_count = 1 }, .generation = MAX_GENERATION };
     const last_persistent = shared.handle(0);
     shared.unloadTexture(last_persistent);
     try std.testing.expect(shared.getTextureSize(last_persistent) == null);
@@ -1326,16 +1580,20 @@ test "texture namespaces and generations reject released handles and wrong owner
 }
 
 test "external 绑定槽位 generation 回绕：高频 register/unregister 不会耗尽" {
-    // 回归：每次 unregister 都 bump generation，到 MAX_GENERATION 的槽位永久
-    // 退役。离屏/retained/glass 合成每帧注册数十次 -> 约一周后 TooManyTextures，
-    // 所有 opacity 层消失。
+    // Regression: each unregister bumps generation; slots reaching
+    // MAX_GENERATION retire forever. Offscreen/retained/glass composite
+    // register ~10s of times/frame -> ~1 week TooManyTextures, all opacity
+    // layers vanish.
     var device: gpu.Backend.Device = undefined;
-    var store = ImageTextureStore.init(std.testing.allocator, &device, false);
+    const store = try std.testing.allocator.create(ImageTextureStore);
+    defer std.testing.allocator.destroy(store);
+    store.init(std.testing.allocator, &device, false);
     defer store.deinit();
     const binding = gpu.Backend.TextureBinding.testBinding(16, 1, 1);
 
-    // 把全部 external 槽位推到 generation 上限：旧实现下它们全部退役。
-    for (EXTERNAL_SLOT_BASE..MAX_TEXTURES) |i| store.generations[i] = MAX_GENERATION;
+    // Push all external slots to generation max: old implementation had
+    // them all retire.
+    for (&store.external) |*entry| entry.generation = MAX_GENERATION;
     var i: usize = 0;
     var prev: TextureId = 0;
     while (i < EXTERNAL_SLOT_COUNT * 2) : (i += 1) {
@@ -1343,27 +1601,28 @@ test "external 绑定槽位 generation 回绕：高频 register/unregister 不�
         try std.testing.expect((id & SLOT_MASK) >= EXTERNAL_SLOT_BASE);
         try std.testing.expectEqual([2]u32{ 8, 8 }, store.getTextureSize(id).?);
         store.unregisterTextureBinding(id);
-        // 注销后旧句柄立即失效（回绕到 0 也不等于旧 generation）
+        // After unregister, old handle invalid immediately
+        // (wraparound to 0 != old generation)
         try std.testing.expect(store.getTextureSize(id) == null);
         if (i > 0) try std.testing.expect(id != prev);
         prev = id;
     }
-    // 持久区间一个槽位都没被 external 占用
-    for (store.textures[0..EXTERNAL_SLOT_BASE]) |slot| try std.testing.expect(slot == null);
-    try std.testing.expectEqual(@as(u32, 0), store.generations[0]);
+    // No persistent slot occupied by external
+    try std.testing.expectEqual(@as(usize, 0), store.persistent.items.len);
 }
 
 test "image instance preparation failure cannot leave mismatched instance and texture arrays" {
     for (0..2) |fail_index| {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        var renderer: ImageRenderer = undefined;
+        const renderer = try std.testing.allocator.create(ImageRenderer);
+        defer std.testing.allocator.destroy(renderer);
         renderer.allocator = failing.allocator();
         renderer.shared_texture_store = null;
-        renderer.texture_store = ImageTextureStore.init(std.testing.allocator, undefined, false);
+        renderer.texture_store.init(std.testing.allocator, undefined, false);
         defer renderer.texture_store.deinit();
-        renderer.instances = .{};
+        renderer.instances = .empty;
         defer renderer.instances.deinit(renderer.allocator);
-        renderer.instance_textures = .{};
+        renderer.instance_textures = .empty;
         defer renderer.instance_textures.deinit(renderer.allocator);
         renderer.current_rect_clip = .{ 0, 0, -1, -1 };
         const id = try renderer.texture_store.registerTextureBinding(gpu.Backend.TextureBinding.testBinding(16, 1, 1), 1, 1);
@@ -1374,7 +1633,9 @@ test "image instance preparation failure cannot leave mismatched instance and te
 }
 
 test "invalid image dimensions fail before touching the GPU" {
-    var store = ImageTextureStore.init(std.testing.allocator, undefined, true);
+    const store = try std.testing.allocator.create(ImageTextureStore);
+    defer std.testing.allocator.destroy(store);
+    store.init(std.testing.allocator, undefined, true);
     defer store.deinit();
     try std.testing.expectError(error.InvalidPixelData, store.loadTexture(0, 2, &.{}));
     try std.testing.expectError(error.InvalidPixelData, store.loadTexture(std.math.maxInt(u32), 2, &.{}));
@@ -1389,4 +1650,27 @@ test "resident texture bytes include exact thin and odd mip levels" {
     try t.expectEqual(@as(u64, 60 + 8 + 4), textureByteLength(5, 3, calcMipLevelCount(5, 3)));
     try t.expectEqual(@as(u64, 22369620), textureByteLength(2048, 2048, calcMipLevelCount(2048, 2048)));
     try t.expectEqual(@as(u64, 16), textureByteLength(2, 2, 1));
+}
+
+test "borrowed textures are persistent handles that follow a resized target" {
+    var device: gpu.Backend.Device = undefined;
+    const store = try std.testing.allocator.create(ImageTextureStore);
+    defer std.testing.allocator.destroy(store);
+    store.init(std.testing.allocator, &device, false);
+    defer store.deinit();
+    const small = gpu.Backend.TextureBinding.testBinding(21, 4, 4);
+    const id = try store.registerBorrowedTexture(small, 4, 4);
+    // Survives a frame boundary (unlike registerTextureBinding's external slots).
+    try std.testing.expectEqual([2]u32{ 4, 4 }, store.getTextureSize(id).?);
+    const big = gpu.Backend.TextureBinding.testBinding(22, 640, 480);
+    try store.rebindBorrowedTexture(id, big, 640, 480);
+    try std.testing.expectEqual([2]u32{ 640, 480 }, store.getTextureSize(id).?);
+    // Only borrowed slots can be re-pointed.
+    const ext = try store.registerTextureBinding(small, 4, 4);
+    try std.testing.expectError(error.TextureNotWritable, store.rebindBorrowedTexture(ext, big, 640, 480));
+    store.unregisterTextureBinding(ext);
+    // Unloading never destroys the caller-owned texture (no owned_texture), and the id dies.
+    store.unloadTexture(id);
+    try std.testing.expect(store.getTextureSize(id) == null);
+    try std.testing.expectError(error.InvalidTexture, store.rebindBorrowedTexture(id, big, 640, 480));
 }

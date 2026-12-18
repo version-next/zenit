@@ -1,14 +1,15 @@
-/// DatePicker Component
+/// DatePicker and DateTimePicker components: date and date-time pickers based on Popover + Calendar.
 ///
-/// 日期选择器，基于 Popover + Calendar
-///
-/// 特性:
-/// - Input 风格触发器
-/// - 弹出 Calendar 选择
-/// - 选中日期回显
+/// Features:
+/// - Input-style trigger (ControlShell)
+/// - Popup Calendar selection
+/// - Single-value Signal-first contracts:
+///   - `DatePicker`: `value: Model(?SimpleDate)`, `on_change: ?Handler(SimpleDate)`, immediate commit
+///   - `DateTimePicker`: `value: Model(?DateTime)`, `on_change: ?Handler(DateTime)`, draft until Apply
+/// - Trigger, calendar, popover and layout implementation shared internally
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const control_shell = @import("../control_shell/mod.zig");
 const button_mod = @import("../button/mod.zig");
 const Cx = core.Cx;
@@ -18,426 +19,698 @@ const Color = core.Color;
 const Shadow = core.Shadow;
 const Padding = core.Padding;
 const theme = core.theme;
-const Scope = @import("../../reactive.zig").Scope;
-const events = @import("../../events.zig");
+const reactive = @import("core").internal.reactive;
+const Scope = reactive.Scope;
+const Model = reactive.Model;
+const Source = reactive.Source;
+const Handler = core.Handler;
+const events = @import("core").internal.events;
 const popover_mod = @import("../popover/mod.zig");
 const Popover = popover_mod.Popover;
 const calendar_mod = @import("../calendar/mod.zig");
 const CalendarComp = calendar_mod.Calendar;
+const Input = @import("../input/mod.zig").Input;
 const SimpleDate = calendar_mod.SimpleDate;
-const svg_assets = @import("../../svg_assets.zig");
+const svg_assets = @import("icons").assets;
 const styles = @import("styles.zig");
+const view = @import("core").internal.view;
 
-/// DatePicker 属性
+pub const Time = struct { hour: u8 = 0, minute: u8 = 0, second: u8 = 0 };
+pub const DateTime = struct { date: SimpleDate, time: Time = .{} };
+
+const PickerMode = enum { date, datetime };
+
+/// DatePicker properties (single-value `Model(?SimpleDate)`, immediate commit on calendar pick).
 pub const DatePickerProps = struct {
     placeholder: []const u8 = "Select date...",
-    selected_date: ?SimpleDate = null,
-    initial_year: u16 = 2025,
-    initial_month: u8 = 1,
+    /// Selected date: `?SimpleDate` uncontrolled init; `*Signal(?SimpleDate)` controlled
+    /// (interaction writes directly); `ui.split` intercepts.
+    value: Model(?SimpleDate) = .{ .local = null },
     width: f32 = 220,
-    /// 控件尺寸（与 Button / Input / Select 同一 ControlSize，默认 md）
-    size: theme.ControlSize = .md,
-    disabled: bool = false,
-    on_change: ?core.HandlerRef = null,
+    /// Control size (same ControlSize as Button / Input / Select, default md)
+    size: control_shell.ControlSize = .md,
+    /// Disabled (can pass signal): when disabled, clicking trigger does not toggle
+    disabled: Source(bool) = .{ .value = false },
+    /// Panel toggle
+    open: Model(bool) = .{ .local = false },
+    on_open_change: ?Handler(bool) = null,
+    /// Validation state; error border takes precedence over open/focus.
+    invalid: Source(bool) = .{ .value = false },
+    /// Called with the settled `SimpleDate` after a selection lands.
+    on_change: ?Handler(SimpleDate) = null,
     calendar_icon_asset: ?svg_assets.Asset = null,
     prev_icon_asset: ?svg_assets.Asset = null,
     next_icon_asset: ?svg_assets.Asset = null,
     test_id: ?[]const u8 = null,
 };
 
-/// DatePicker 状态
+/// DateTimePicker properties (single-value `Model(?DateTime)`, atomic draft commit on Apply).
+pub const DateTimePickerProps = struct {
+    placeholder: []const u8 = "Select date...",
+    /// Selected date-time: `?DateTime` uncontrolled init; `*Signal(?DateTime)` bound;
+    /// `ui.split` intercepts atomically; `Source(?DateTime)` controlled.
+    value: Model(?DateTime) = .{ .local = null },
+    width: f32 = 276,
+    /// Control size (same ControlSize as Button / Input / Select, default md)
+    size: control_shell.ControlSize = .md,
+    /// Disabled (can pass signal): when disabled, clicking trigger does not toggle
+    disabled: Source(bool) = .{ .value = false },
+    /// Panel toggle
+    open: Model(bool) = .{ .local = false },
+    on_open_change: ?Handler(bool) = null,
+    /// Validation state; error border takes precedence over open/focus.
+    invalid: Source(bool) = .{ .value = false },
+    /// Called with the settled `DateTime` (both date and time) after Apply lands.
+    on_change: ?Handler(DateTime) = null,
+    calendar_icon_asset: ?svg_assets.Asset = null,
+    prev_icon_asset: ?svg_assets.Asset = null,
+    next_icon_asset: ?svg_assets.Asset = null,
+    test_id: ?[]const u8 = null,
+};
+
+const DateModel = struct {
+    value: reactive.Bound(?SimpleDate),
+    on_change: ?Handler(SimpleDate),
+};
+
+const DateTimeModel = struct {
+    value: reactive.Bound(?DateTime),
+    on_change: ?Handler(DateTime),
+    draft_date: *Signal(?SimpleDate),
+    fields: [3]*Signal([]const u8),
+    field_errors: [3]*Signal([]const u8),
+    apply_disabled: *Signal(bool),
+    draft_time: ?Time = null,
+};
+
+/// Shared DatePicker / DateTimePicker runtime (owned by Popover scope). view = f(value, open)
 pub const DatePickerState = struct {
-    selected_date: ?SimpleDate,
+    model: union(PickerMode) {
+        date: DateModel,
+        datetime: DateTimeModel,
+    },
+    /// Currently displayed selected date (derived from data source)
+    selected_date: ?SimpleDate = null,
     display_node: *Node,
     trigger_node: *Node,
     leading_icon_node: *Node,
     chevron_node: *Node,
     panel_node: *Node,
-    calendar_state: *calendar_mod.CalendarState,
-    is_open: *Signal(bool),
-    on_change: ?core.HandlerRef,
+    calendar_state: *calendar_mod.CalendarState = undefined,
+    /// Panel toggle data source (shared with Popover)
+    open: Source(bool),
+    /// Request close / toggle: goes through Popover toggle pipeline
+    close: Handler(void),
+    toggle: Handler(void),
+    disabled: Source(bool),
+    invalid: Source(bool) = .{ .value = false },
+    shown_open: bool = false,
+    shown_disabled: bool = false,
+    /// Trigger look the frame and icon tints follow (styleBy / tintBy); syncTriggerVisual writes it.
+    trigger_look: *Signal(styles.TriggerLook),
+    /// Embedded calendar visible month; reset to null on each open (follow selected date)
+    calendar_month: *Signal(?calendar_mod.YearMonth),
     placeholder: []const u8,
     cx: *Cx,
-    /// a11y: trigger value_text（"Mar 22, 2026"）的持久存储，a11y 投影每帧
-    /// 读这个 slice，栈上 buf 会悬垂。
-    a11y_value_buf: [24]u8 = undefined,
+    /// a11y: trigger value_text ("Mar 22, 2026" or "Mar 22, 2026 14:30:00") persistent storage;
+    /// a11y projection reads this slice every frame, stack buf would become invalid.
+    a11y_value_buf: [40]u8 = undefined,
 
-    /// 程序化设置选中日期（null = 清空，显示 placeholder）。
-    ///
-    /// 此前 DatePickerState 公开但 `updateDisplayLabel` 是私有自由函数,
-    /// 直接写 `state.selected_date` **不会刷新显示文本**，属于
-    /// "暴露了 state 却没有生效的写入口"。
-    ///
-    /// 同步日历面板的选中态；不触发 on_change（程序化设值非用户交互）。
-    pub fn setSelectedDate(self: *DatePickerState, date: ?SimpleDate) void {
-        self.selected_date = date;
-        self.calendar_state.selected_date = date;
+    fn view(self: *DatePickerState, comptime tracked: bool) void {
+        self.selected_date = self.currentDate(tracked);
+        const open = self.open.read(tracked);
+        _ = self.invalid.read(tracked);
+        // On each open, calendar returns to month of selected date (regardless of opener: click /
+        // external open write)
+        if (open and !self.shown_open) {
+            self.calendar_month.set(null);
+            self.resetTimeDraft();
+        }
+        if (!open and self.shown_open) self.resetTimeDraft();
+        self.shown_open = open;
+        const disabled = self.disabled.read(tracked);
+        if (disabled != self.shown_disabled) self.applyDisabled(disabled);
         updateDisplayLabel(self);
+        syncTriggerVisual(self, open);
     }
 
-    /// 清空选择（`setSelectedDate(null)` 的语义糖）。
-    pub fn clearSelection(self: *DatePickerState) void {
-        self.setSelectedDate(null);
+    /// Dynamic disabled: disable styling by recipe, click entry gated by disabled
+    fn applyDisabled(self: *DatePickerState, disabled: bool) void {
+        self.shown_disabled = disabled;
+        // Frame and cursor: the trigger shell (disabled parameter) and its look (syncTriggerVisual).
+        if (self.trigger_node.behavior.interaction.a11y) |*a| a.disabled = disabled;
+        self.trigger_node.markRenderDirty();
+    }
+
+    fn onTriggerClick(ptr: *anyopaque) void {
+        const self: *DatePickerState = @ptrCast(@alignCast(ptr));
+        if (self.disabled.peek()) return;
+        self.toggle.invoke();
+    }
+
+    fn viewEffect(self: *DatePickerState) void {
+        self.view(true);
+    }
+
+    /// Calendar select (via split write back) / Today:
+    /// - date mode: propose immediately, close panel, report landed `SimpleDate`
+    /// - datetime mode: update draft date until Apply
+    fn pick(self: *DatePickerState, date: ?SimpleDate) void {
+        const d = date orelse return;
+        switch (self.model) {
+            .date => |m| {
+                const owner = self.cx.owner;
+                owner.beginBatch();
+                defer owner.endBatch();
+                const on_change = m.on_change;
+                const close = self.close;
+                const landed = m.value.commit(d);
+                close.invoke();
+                if (landed) |l| {
+                    if (l) |v| {
+                        if (on_change) |h| h.call(v);
+                    }
+                }
+            },
+            .datetime => |m| {
+                m.draft_date.set(d);
+            },
+        }
+    }
+
+    fn currentDate(self: *const DatePickerState, comptime tracked: bool) ?SimpleDate {
+        return switch (self.model) {
+            .date => |m| m.value.readAs(tracked),
+            .datetime => |m| if (m.value.readAs(tracked)) |v| v.date else null,
+        };
+    }
+
+    fn currentDateTime(self: *const DatePickerState, comptime tracked: bool) ?DateTime {
+        return switch (self.model) {
+            .date => null,
+            .datetime => |m| m.value.readAs(tracked),
+        };
+    }
+
+    fn resetTimeDraft(self: *DatePickerState) void {
+        const m = switch (self.model) {
+            .date => return,
+            .datetime => |*dt| dt,
+        };
+        const current = m.value.readAs(false);
+        m.draft_date.set(if (current) |v| v.date else null);
+        const t: Time = if (current) |v| v.time else .{};
+        for ([_]u8{ t.hour, t.minute, t.second }, 0..) |n, i| {
+            var buf: [4]u8 = undefined;
+            m.fields[i].set(std.fmt.bufPrint(&buf, "{d:0>2}", .{n}) catch "");
+        }
+    }
+
+    fn timeEffect(self: *DatePickerState) void {
+        const m = switch (self.model) {
+            .date => return,
+            .datetime => |*dt| dt,
+        };
+        const limits = [_]u8{ 23, 59, 59 };
+        const errors = [_][]const u8{ "Hour must be 0–23", "Minute must be 0–59", "Second must be 0–59" };
+        var parts: [3]u8 = undefined;
+        var valid = true;
+        for (0..3) |i| {
+            const n = std.fmt.parseInt(u8, m.fields[i].get(), 10) catch 255;
+            const ok = n <= limits[i];
+            m.field_errors[i].set(if (ok) "" else errors[i]);
+            valid = valid and ok;
+            parts[i] = n;
+        }
+        m.draft_time = if (valid) .{ .hour = parts[0], .minute = parts[1], .second = parts[2] } else null;
+        m.apply_disabled.set(!valid or m.draft_date.get() == null);
+    }
+
+    fn cancelTime(ptr: *anyopaque) void {
+        const self: *DatePickerState = @ptrCast(@alignCast(ptr));
+        self.resetTimeDraft();
+        self.close.invoke();
+    }
+
+    fn applyTime(ptr: *anyopaque) void {
+        const self: *DatePickerState = @ptrCast(@alignCast(ptr));
+        if (self.disabled.peek()) return;
+        const m = switch (self.model) {
+            .date => return,
+            .datetime => |*dt| dt,
+        };
+        const time = m.draft_time orelse return;
+        const date = m.draft_date.peek() orelse return;
+        const owner = self.cx.owner;
+        owner.beginBatch();
+        defer owner.endBatch();
+        const close = self.close;
+        const on_change = m.on_change;
+        const proposal: ?DateTime = .{ .date = date, .time = time };
+        const unchanged = std.meta.eql(m.value.peek(), proposal);
+        const landed = m.value.commit(proposal);
+        // Rejected proposals leave the value and the open draft untouched.
+        if (landed) |changed| {
+            // Keep draft aligned with the actual landed value (handles parent proposal rewrites
+            // and runs before close may unmount this picker).
+            self.resetTimeDraft();
+            close.invoke();
+            if (changed) |v| if (on_change) |h| h.call(v);
+        } else if (unchanged) {
+            close.invoke();
+        }
     }
 };
 
-/// DatePicker mount 结果
+/// DatePicker mount result
 pub const DatePickerResult = struct {
     wrapper: *Node,
-    state: *DatePickerState,
+    trigger: *Node,
+    label: *Node,
+    panel: *Node,
+    /// Selected date signal (`ui.split` / controlled -> null)
+    value: ?*Signal(?SimpleDate),
+    /// Toggle signal (`ui.split` / controlled -> null)
+    open: ?*Signal(bool),
+
+    pub const public_parts = .{
+        .wrapper = core.PartAccess{ .test_id = true, .style = true },
+        .trigger = core.PartAccess{ .test_id = true, .style = true },
+        .label = core.PartAccess{ .test_id = true, .style = true },
+        .panel = core.PartAccess{ .test_id = true, .style = true },
+    };
+
+    /// `ui.view` integration (see src/ui/view_parts.zig).
+    pub fn viewParts(self: DatePickerResult) core.ViewParts {
+        return .{ .root = self.wrapper };
+    }
 };
 
-/// 创建 DatePicker
-pub fn DatePicker(props: DatePickerProps) DatePickerBuilder {
-    return DatePickerBuilder{ .props = props };
+/// DateTimePicker mount result
+pub const DateTimePickerResult = struct {
+    wrapper: *Node,
+    trigger: *Node,
+    label: *Node,
+    panel: *Node,
+    /// Selected date-time signal (`ui.split` / controlled -> null)
+    value: ?*Signal(?DateTime),
+    /// Toggle signal (`ui.split` / controlled -> null)
+    open: ?*Signal(bool),
+
+    pub const public_parts = .{
+        .wrapper = core.PartAccess{ .test_id = true, .style = true },
+        .trigger = core.PartAccess{ .test_id = true, .style = true },
+        .label = core.PartAccess{ .test_id = true, .style = true },
+        .panel = core.PartAccess{ .test_id = true, .style = true },
+    };
+
+    /// `ui.view` integration (see src/ui/view_parts.zig).
+    pub fn viewParts(self: DateTimePickerResult) core.ViewParts {
+        return .{ .root = self.wrapper };
+    }
+};
+
+/// Create DatePicker: `W.DatePicker(.{ .value = due })`
+pub fn DatePicker(props: anytype) DatePickerBuilder {
+    return .{ .props = reactive.props.coerce(DatePickerProps, props) };
+}
+
+/// Create DateTimePicker: `W.DateTimePicker(.{ .value = due_at })`
+pub fn DateTimePicker(props: anytype) DateTimePickerBuilder {
+    return .{ .props = reactive.props.coerce(DateTimePickerProps, props) };
 }
 
 pub const DatePickerBuilder = struct {
     props: DatePickerProps,
 
-    pub fn placeholder(self: DatePickerBuilder, ph: []const u8) DatePickerBuilder {
-        var new = self;
-        new.props.placeholder = ph;
-        return new;
-    }
-
-    pub fn selectedDate(self: DatePickerBuilder, d: SimpleDate) DatePickerBuilder {
-        var new = self;
-        new.props.selected_date = d;
-        return new;
-    }
-
-    pub fn onChange(self: DatePickerBuilder, handler_ref: core.HandlerRef) DatePickerBuilder {
-        var new = self;
-        new.props.on_change = handler_ref;
-        return new;
-    }
-
-    /// 保留模式: mount
+    /// Retain mode: mount
     pub fn mount(self: DatePickerBuilder, scope: *Scope, cx: *Cx) !DatePickerResult {
-        const my_scope = try scope.childScope();
-        const allocator = cx.allocator;
-        const t = cx.tokens;
-        const p = self.props;
-
-        // Popover
-        const pop_result = try Popover(.{
-            .position = .bottom_start,
-            .trigger = if (p.disabled) .manual else .click,
-            .offset = .{ .static = 4 },
-            .flip = false,
-            .close_on_outside_click = true,
-            .close_on_escape = true,
-            // prewarm 已默认关闭：CA-pure surface 首开帧即完整渲染（逐帧截图验证），无需隐藏副本预热。
-        }).mount(my_scope, cx);
-
-        // sweep：Popover 返回的 wrapper 由本组件持有，守到 return；下面的子树建好即 adopt
-        errdefer cx.freeNode(pop_result.wrapper);
-        // 失败时 hooks（useAnimatedBackground 等）登记在 my_scope 上、destroy 会解引用节点：
-        // 必须先 dispose my_scope（连带 Popover 子 scope 解绑）再 freeNode, errdefer 逆序，后声明的先跑。
-        errdefer my_scope.dispose();
-        pop_result.wrapper.meta.ownership.meta.component_name = "DatePicker";
-        pop_result.wrapper.behavior.interaction.a11y = .{ .role = .textbox, .disabled = p.disabled };
-        if (p.test_id) |tid| {
-            pop_result.wrapper.meta.ownership.meta.test_id = tid;
-        }
-
-        // 取消 Popover 默认 chrome，DatePicker 自己提供 panel shell。
-        pop_result.content.setBackgroundRaw(Color.TRANSPARENT);
-        pop_result.content.style.border = .{};
-        pop_result.content.style.padding = Padding.ZERO;
-        const pop_content_ext = try pop_result.content.style.ensureExtFallible(allocator);
-        pop_content_ext.clearShadows();
-        pop_content_ext.hit_shape = .auto;
-        pop_content_ext.clip_shape = .auto;
-
-        // ---- Trigger：与 Input / Select 同一个 ControlShell（.field）----
-        // icon_slot = 日历图标、content_slot = 日期文本（grow，可收缩裁剪）、
-        // append_slot = chevron。几何（padding / 圆角 / 行盒高度 / gap）全部来自
-        // ControlShell recipe，外框高度 = padding_y × 2 + 行高。
-        const has_value = p.selected_date != null;
-        const cm = t.control.get(p.size);
-        const shell = try control_shell.controlShell(.{
-            .size = p.size,
-            .variant = .field,
-            .disabled = p.disabled,
-            .leading_icon = true,
-            .style = .{
-                .width = .{ .px = p.width },
-                .background = t.color.bg_primary,
-                .border = .{ .width = 1, .color = styles.triggerBorderColor(false, has_value, t), .radius = cm.radius },
-            },
-            // 边框色随 open / has_value 由 syncTriggerVisual 驱动；焦点与悬停不另画。
-            .interactive = false,
-            .focus_ring = false,
-            .cursor = if (p.disabled) .not_allowed else .pointer,
-        }, my_scope, cx);
-        var icon_slot_detached = true;
-        errdefer if (icon_slot_detached) cx.freeNode(shell.icon_slot);
-        var append_slot_detached = true;
-        errdefer if (append_slot_detached) cx.freeNode(shell.append_slot);
-        const trigger = try core.adoptChild(cx, allocator, pop_result.trigger, shell.node);
-        trigger.tag = .button;
-        // aria role combobox + haspopup=dialog (Calendar popover)
-        // expanded/value_text 由 syncTriggerA11y 跟随开合与选中日期更新。
-        trigger.behavior.interaction.a11y = .{
-            .role = .combobox,
-            .has_popup = .dialog,
-            .label = p.placeholder,
-            .disabled = p.disabled,
-            .expanded = false,
-        };
-        if (p.test_id) |tid| {
-            var buf: [128]u8 = undefined;
-            const trigger_tid = std.fmt.bufPrint(&buf, "{s}.trigger", .{tid}) catch null;
-            if (trigger_tid) |s| {
-                trigger.meta.ownership.meta.test_id = allocator.dupe(u8, s) catch null;
-                trigger.frame_state.state_bits.flags.test_id_owned = (trigger.meta.ownership.meta.test_id != null);
-            }
-        }
-
-        const content = shell.content_slot;
-        content.style.width = .{ .grow = .{ .min = 0 } };
-        content.style.flex_shrink = 1;
-        content.style.overflow_hidden = true;
-        (try content.style.ensureExtFallible(allocator)).min_width = 0;
-
-        const calendar_icon_asset = p.calendar_icon_asset orelse svg_assets.common.calendar;
-        const leading_icon = try core.adoptChild(cx, allocator, shell.icon_slot, try core.iconTint(cx, calendar_icon_asset, styles.leadingIconTint(has_value, t), .{
-            .width = .{ .px = cm.icon_size },
-            .height = .{ .px = cm.icon_size },
-        }));
-        try trigger.replaceChildOrder(allocator, &.{ shell.icon_slot, content });
-        icon_slot_detached = false;
-
-        // 显示文本
-        var label_buf: [24]u8 = undefined;
-        const display_text = if (p.selected_date) |date| formatDisplayDate(date, &label_buf) else p.placeholder;
-        const display_node = try core.adoptChild(cx, allocator, content, try core.text(cx, display_text, .{}));
-        if (display_node.getText()) |old| {
-            var txt = old;
-            if (has_value) try txt.setContent(cx.allocator, display_text);
-            txt.color = styles.displayTextColor(has_value, t);
-            txt.font_size = cm.font_size;
-            txt.line_height = cm.line_height;
-            display_node.setText(txt);
-        }
-        if (p.test_id) |tid| {
-            var buf: [128]u8 = undefined;
-            const label_tid = std.fmt.bufPrint(&buf, "{s}.label", .{tid}) catch null;
-            if (label_tid) |s| {
-                display_node.meta.ownership.meta.test_id = allocator.dupe(u8, s) catch null;
-                display_node.frame_state.state_bits.flags.test_id_owned = (display_node.meta.ownership.meta.test_id != null);
-            }
-        }
-        const chevron_icon = try core.adoptChild(cx, allocator, shell.append_slot, try core.iconTint(cx, svg_assets.common.chevron_down, styles.chevronTint(false, t), .{
-            .width = .{ .px = cm.icon_size },
-            .height = .{ .px = cm.icon_size },
-        }));
-        append_slot_detached = false;
-        _ = try core.adoptChild(cx, allocator, trigger, shell.append_slot);
-
-        // ---- Calendar 内容 ----
-        const select_ctx = try allocator.create(DateSelectCtx);
-        select_ctx.* = .{ .state = undefined, .is_open = pop_result.is_open };
-        try my_scope.adoptResource(@ptrCast(select_ctx), struct {
-            fn cleanup(ptr: *anyopaque, alloc: Allocator) void {
-                alloc.destroy(@as(*DateSelectCtx, @ptrCast(@alignCast(ptr))));
-            }
-        }.cleanup);
-
-        const select_handler = core.HandlerRef{
-            .callback = dateSelectHandler,
-            .context = @ptrCast(select_ctx),
-        };
-
-        // panelStyle 内含 shadow（BoxStyle.shadow -> ensureExt.setShadow，等价旧的手动 ext 写入）
-        // panel 先建并挂进 popover content，日历 / Today 建好即 adopt
-        const panel = try core.adoptChild(cx, allocator, pop_result.content, try box(cx, styles.panelStyle(t), .{}));
-        panel.meta.ownership.meta.component_name = "DatePickerPanel";
-        if (p.test_id) |tid| {
-            var buf: [128]u8 = undefined;
-            const panel_tid = std.fmt.bufPrint(&buf, "{s}.panel", .{tid}) catch null;
-            if (panel_tid) |s| {
-                panel.meta.ownership.meta.test_id = allocator.dupe(u8, s) catch null;
-                panel.frame_state.state_bits.flags.test_id_owned = (panel.meta.ownership.meta.test_id != null);
-            }
-        }
-        const panel_ext = try panel.style.ensureExtFallible(allocator);
-        panel_ext.hit_shape = .{ .rounded_rect = styles.panel_radius };
-        panel_ext.clip_shape = .{ .rounded_rect = styles.panel_radius };
-        // 让 panel 空白区域也拦截指针事件，防止穿透到底层内容
-        panel_ext.hit_roles = .{ .pointer = true, .scroll = false, .inspect = true };
-
-        const cal_result = try CalendarComp(.{
-            .initial_year = p.initial_year,
-            .initial_month = p.initial_month,
-            .selected_date = p.selected_date,
-            .on_select = select_handler,
-            .cell_size = 32,
-            .prev_icon_asset = p.prev_icon_asset orelse svg_assets.common.chevron_left,
-            .next_icon_asset = p.next_icon_asset orelse svg_assets.common.chevron_right,
-        }).mount(my_scope, cx);
-        _ = try core.adoptChild(cx, allocator, panel, cal_result.wrapper);
-
-        // Calendar 内层去 chrome，交给 DatePicker panel shell。
-        cal_result.wrapper.style.width = .{ .grow = .{} };
-        cal_result.wrapper.setBackgroundRaw(Color.TRANSPARENT);
-        cal_result.wrapper.style.border = .{};
-        cal_result.wrapper.style.padding = Padding.ZERO;
-
-        // Today：Button 组件（尺寸跟随 control metrics，hover 走按钮自身动画）；
-        // 覆盖为浅填充、无边框、占满宽度。
-        const today_ctx = try allocator.create(TodayClickCtx);
-        today_ctx.* = .{ .select_ctx = select_ctx };
-        try my_scope.adoptResource(@ptrCast(today_ctx), struct {
-            fn cleanup(ptr: *anyopaque, alloc: Allocator) void {
-                alloc.destroy(@as(*TodayClickCtx, @ptrCast(@alignCast(ptr))));
-            }
-        }.cleanup);
-        const today_btn = try core.adoptChild(cx, allocator, panel, try button_mod.Button(.{
-            .label = "Today",
-            .variant = .secondary,
-            .size = p.size,
-            .style = styles.todayBtnOverride(t),
-            .hover_style = .{ .background = t.color.bg_active },
-            .on_click = core.Cx.simpleHandler(todayClickHandler, @ptrCast(today_ctx)),
-        }).mount(my_scope, cx));
-        if (p.test_id) |tid| {
-            var buf: [128]u8 = undefined;
-            const today_tid = std.fmt.bufPrint(&buf, "{s}.today", .{tid}) catch null;
-            if (today_tid) |s| {
-                today_btn.meta.ownership.meta.test_id = allocator.dupe(u8, s) catch null;
-                today_btn.frame_state.state_bits.flags.test_id_owned = (today_btn.meta.ownership.meta.test_id != null);
-            }
-        }
-
-        // State
-        const state = try allocator.create(DatePickerState);
-        state.* = .{
-            .selected_date = p.selected_date,
-            .display_node = display_node,
-            .trigger_node = trigger,
-            .leading_icon_node = leading_icon,
-            .chevron_node = chevron_icon,
-            .panel_node = panel,
-            .calendar_state = cal_result.state,
-            .is_open = pop_result.is_open,
-            .on_change = p.on_change,
-            .placeholder = p.placeholder,
-            .cx = cx,
-        };
-        try my_scope.adoptResource(@ptrCast(state), struct {
-            fn cleanup(ptr: *anyopaque, alloc: Allocator) void {
-                alloc.destroy(@as(*DatePickerState, @ptrCast(@alignCast(ptr))));
-            }
-        }.cleanup);
-
-        select_ctx.state = state;
-        select_ctx.cal_state = cal_result.state;
-
-        // 初始选中日期也要进 a11y value（AT 打开界面第一次读就要有值）
-        syncTriggerA11y(state, false);
-
-        const open_ctx = try allocator.create(OpenEffectCtx);
-        open_ctx.* = .{ .state = state, .cx = cx };
-        try my_scope.adoptResource(@ptrCast(open_ctx), struct {
-            fn cleanup(ptr: *anyopaque, alloc: Allocator) void {
-                alloc.destroy(@as(*OpenEffectCtx, @ptrCast(@alignCast(ptr))));
-            }
-        }.cleanup);
-        try my_scope.createEffect(.{
-            .is_open = pop_result.is_open,
-            .open_ctx = open_ctx,
-        }, struct {
-            fn update(c: anytype) void {
-                const oc: *OpenEffectCtx = c.open_ctx;
-                syncTriggerVisual(oc.state, c.is_open.get());
-            }
-        }.update);
-
-        return .{ .wrapper = pop_result.wrapper, .state = state };
+        return mountShared(.date, self.props, scope, cx);
     }
 };
 
-// ========== 内部辅助 ==========
+pub const DateTimePickerBuilder = struct {
+    props: DateTimePickerProps,
+
+    /// Retain mode: mount
+    pub fn mount(self: DateTimePickerBuilder, scope: *Scope, cx: *Cx) !DateTimePickerResult {
+        return mountShared(.datetime, self.props, scope, cx);
+    }
+};
+
+fn mountShared(
+    comptime mode: PickerMode,
+    p: if (mode == .date) DatePickerProps else DateTimePickerProps,
+    scope: *Scope,
+    cx: *Cx,
+) !(if (mode == .date) DatePickerResult else DateTimePickerResult) {
+    cx.owner.enterMount();
+    defer cx.owner.exitMount();
+    const allocator = cx.allocator;
+    const t = cx.tokens;
+
+    const disabled0 = p.disabled.peek();
+    // Static disabled handled by shell; dynamic disabled styled by view via recipe
+    const static_disabled = p.disabled.isStatic() and disabled0;
+
+    // Popover
+    const pop_result = try Popover(.{
+        .position = .bottom_start,
+        // Click handled by component itself (gated by disabled), toggle via same pipeline
+        .trigger = .manual,
+        .open = p.open,
+        .on_open_change = p.on_open_change,
+        .offset = .{ .static = 4 },
+        .flip = false,
+        .close_on_outside_click = true,
+        .consume_outside_click = false,
+        .close_on_escape = true,
+        .enter_transition = .scale_fade,
+        .exit_transition = .scale_fade,
+        // prewarm defaults off: CA-pure surface fully renders on first open frame
+        // (frame-by-frame screenshot verification), no hidden copy prewarming needed.
+    }).mount(scope, cx);
+
+    // sweep: Popover's wrapper held by this component, guarded to return; subtree built below
+    // adopted immediately. freeNode disposes Popover scope first (all hooks/resources
+    // registered above) then node.
+    errdefer cx.freeNode(pop_result.wrapper);
+    // All picker resources, hooks and effects owned by Popover scope: calendar in portal,
+    // freed together on unmount
+    const my_scope = pop_result.scope;
+
+    const resolved_value = switch (mode) {
+        .date => try reactive.resolveModel(?SimpleDate, my_scope, p.value),
+        .datetime => try reactive.resolveModel(?DateTime, my_scope, p.value),
+    };
+    const initial_date: ?SimpleDate = switch (mode) {
+        .date => resolved_value.readAs(false),
+        .datetime => if (resolved_value.readAs(false)) |v| v.date else null,
+    };
+
+    pop_result.wrapper.component_name = if (mode == .date) "DatePicker" else "DateTimePicker";
+    // wrapper is layout container only: semantics on trigger (combobox). Old role=.textbox
+    // creates phantom "textbox" wrapper in AX tree containing combobox.
+    pop_result.wrapper.behavior.interaction.a11y = .{ .disabled = disabled0 };
+    if (p.test_id) |tid| {
+        pop_result.wrapper.setTestId(tid);
+    }
+
+    // Cancel Popover default chrome, picker provides panel shell itself.
+    pop_result.content.setBackgroundRaw(Color.TRANSPARENT);
+    pop_result.content.style.border = .{};
+    pop_result.content.style.padding = Padding.ZERO;
+    const pop_content_ext = try pop_result.content.style.ensureExtFallible(allocator);
+    pop_content_ext.clearShadows();
+    pop_content_ext.hit_shape = .auto;
+    pop_content_ext.clip_shape = .auto;
+
+    // ---- Trigger: same ControlShell (.field) as Input / Select ----
+    // icon_slot = calendar icon, content_slot = date text (grow, shrink-clip), append_slot =
+    // chevron.
+    // Geometry (padding / radius / line height / gap) all from ControlShell recipe, shell
+    // height = padding_y * 2 + line_height.
+    const has_value = initial_date != null;
+    const cm = control_shell.metrics(t, p.size);
+    const trigger_look = try my_scope.createSignal(styles.TriggerLook, .{ .size = p.size, .width = p.width, .has_value = has_value, .invalid = p.invalid.peek(), .disabled = disabled0 });
+    const icon_size: core.Sizing = .{ .px = cm.icon_size };
+    var label_buf: [40]u8 = undefined;
+    const display_text = switch (mode) {
+        .date => if (initial_date) |date| formatDisplayDate(date, &label_buf) else p.placeholder,
+        .datetime => if (resolved_value.readAs(false)) |dt| formatDisplayDateTime(dt, &label_buf) else p.placeholder,
+    };
+    const TriggerParts = struct { leading_icon: *Node = undefined, display: *Node = undefined, chevron: *Node = undefined };
+    var tparts: TriggerParts = .{};
+    var shell: core.ViewParts = undefined;
+    // The trigger is a ControlShell (structure, slots, cursor, disabled); the picker's look
+    // stacks on it as an overlay following trigger_look.
+    try view.mountScoped(my_scope, cx, pop_result.trigger, view.attrs(.{ .style = view.styleBy(trigger_look, styles.triggerFrame) }, view.with(control_shell.ControlShell(.{
+        .variant = .field,
+        .size = p.size,
+        .disabled = p.disabled,
+        .leading_icon = true,
+        .tag = .button,
+        .cursor = .pointer,
+        .content_style = core.BoxStyle{
+            .width = .{ .grow = .{ .min = 0 } },
+            .flex_shrink = 1,
+            .overflow = .hidden,
+            .min_width = 0,
+        },
+    }), .{}).capture(&shell).slots(.{
+        .icon = view.capture(&tparts.leading_icon, view.icon(.{
+            .style = .{ .width = icon_size, .height = icon_size },
+            .tint = view.tintBy(trigger_look, styles.triggerLeadingTint),
+        }, p.calendar_icon_asset orelse svg_assets.common.calendar)),
+        // Display text (view.text copies node-owned copy, label_buf only needs to live until
+        // mount)
+        .content = view.capture(&tparts.display, view.text(.{ .style = core.TextStyle{
+            .color = styles.displayTextColor(has_value, t),
+            .font_size = cm.font_size,
+            .line_height = cm.line_height,
+        } }, display_text)),
+        .append = view.capture(&tparts.chevron, view.icon(.{
+            .style = .{ .width = icon_size, .height = icon_size },
+            .tint = view.tintBy(trigger_look, styles.triggerChevronTint),
+        }, svg_assets.common.chevron_down)),
+    })));
+    const trigger = shell.root.?;
+    // aria role combobox + haspopup=dialog (Calendar popover). expanded/value_text follow
+    // open/selected value updates via syncTriggerA11y.
+    trigger.behavior.interaction.a11y = .{
+        .role = .combobox,
+        .has_popup = .dialog,
+        .label = p.placeholder,
+        .disabled = disabled0,
+        .expanded = false,
+    };
+    const leading_icon = tparts.leading_icon;
+    const display_node = tparts.display;
+    const chevron_icon = tparts.chevron;
+    if (p.test_id) |tid| {
+        try trigger.setTestIdFmt(allocator, "{s}.trigger", .{tid});
+        try display_node.setTestIdFmt(allocator, "{s}.label", .{tid});
+    }
+
+    // ---- Runtime (calendar and Today / Apply-Cancel callback it) ----
+    // Do failables before allocating state: no try between alloc and registration
+    const calendar_month = try my_scope.createSignal(?calendar_mod.YearMonth, null);
+    const state_model: @FieldType(DatePickerState, "model") = switch (mode) {
+        .date => .{ .date = .{
+            .value = resolved_value,
+            .on_change = p.on_change,
+        } },
+        .datetime => blk: {
+            const draft_date = try my_scope.createSignal(?SimpleDate, initial_date);
+            const apply_disabled = try my_scope.createSignal(bool, initial_date == null);
+            const initial_time: Time = if (resolved_value.readAs(false)) |v| v.time else .{};
+            var fields: [3]*Signal([]const u8) = undefined;
+            var field_errors: [3]*Signal([]const u8) = undefined;
+            for ([_]u8{ initial_time.hour, initial_time.minute, initial_time.second }, 0..) |n, i| {
+                var buf: [4]u8 = undefined;
+                fields[i] = try my_scope.createText(std.fmt.bufPrint(&buf, "{d:0>2}", .{n}) catch "", .{});
+                field_errors[i] = try my_scope.createSignal([]const u8, "");
+            }
+            break :blk .{ .datetime = .{
+                .value = resolved_value,
+                .on_change = p.on_change,
+                .draft_date = draft_date,
+                .fields = fields,
+                .field_errors = field_errors,
+                .apply_disabled = apply_disabled,
+                .draft_time = initial_time,
+            } };
+        },
+    };
+    const state = try my_scope.allocator.create(DatePickerState);
+    state.* = .{
+        .model = state_model,
+        .selected_date = initial_date,
+        .display_node = display_node,
+        .trigger_node = trigger,
+        .leading_icon_node = leading_icon,
+        .chevron_node = chevron_icon,
+        .panel_node = undefined,
+        .open = pop_result.open_read,
+        .close = pop_result.close,
+        .toggle = pop_result.toggle,
+        .disabled = p.disabled,
+        .invalid = p.invalid,
+        .shown_disabled = disabled0,
+        .trigger_look = trigger_look,
+        .calendar_month = calendar_month,
+        .placeholder = p.placeholder,
+        .cx = cx,
+    };
+    try my_scope.adoptResource(@ptrCast(state), struct {
+        fn cleanup(ptr: *anyopaque, alloc: Allocator) void {
+            alloc.destroy(@as(*DatePickerState, @ptrCast(@alignCast(ptr))));
+        }
+    }.cleanup);
+    // Static disabled completely lazy (no click handler); dynamic disabled still hooks,
+    // entry gated by disabled
+    if (!static_disabled) pop_result.trigger.behavior.events.on_click = core.Cx.simpleHandler(DatePickerState.onTriggerClick, state);
+    pop_result.wrapper.addDebugState(@ptrCast(state));
+
+    // panel hung into popover content: calendar + Today (date mode) or Time editor + Cancel/Apply (datetime mode).
+    // panelStyle has shadow (BoxStyle.shadow -> ensureExt.setShadow, equivalent old manual ext write)
+    const PanelParts = struct { panel: *Node = undefined, calendar: calendar_mod.CalendarResult = undefined, today: *Node = undefined };
+    var parts: PanelParts = .{};
+    const calendar_read: Source(?SimpleDate) = switch (state.model) {
+        .date => |m| m.value.read,
+        .datetime => |m| .{ .signal = m.draft_date },
+    };
+    try view.mountScoped(my_scope, cx, pop_result.content, view.capture(&parts.panel, view.box(.{
+        .style = .{
+            styles.panelStyle(t),
+            core.BoxStyle{
+                .hit_shape = .{ .rounded_rect = styles.panel_radius },
+                .clip_shape = .{ .rounded_rect = styles.panel_radius },
+                // Let panel blank area intercept pointer events, prevent pierce to underlying
+                // content
+                .hit_roles = .{ .pointer = true, .scroll = false, .inspect = true },
+            },
+        },
+    }, .{
+        // Calendar and picker share data source: read date (or datetime draft), write back via pick.
+        // Calendar inner has no chrome; panel shell wraps it.
+        view.attrs(.{ .style = core.BoxStyle{
+            .width = .{ .grow = .{} },
+            .background = Color.TRANSPARENT,
+            .border = .{},
+            .padding = Padding.ZERO,
+        } }, view.capture(&parts.calendar, CalendarComp(.{
+            .value = Model(?SimpleDate){ .split = .{
+                .read = calendar_read,
+                .write = reactive.Callback(?SimpleDate).from(DatePickerState, state, DatePickerState.pick),
+            } },
+            .month = state.calendar_month,
+            .cell_size = 36,
+            .prev_icon_asset = p.prev_icon_asset orelse svg_assets.common.chevron_left,
+            .next_icon_asset = p.next_icon_asset orelse svg_assets.common.chevron_right,
+        }))),
+        // Today: Button component (size follows control metrics, hover via button animation);
+        // override to shallow fill, no border, full width.
+        if (mode == .date) view.capture(&parts.today, button_mod.Button(.{
+            .label = "Today",
+            .variant = .ghost,
+            .size = p.size,
+            .base_style = styles.todayBtnOverride(t),
+            .hover_style = .{ .background = t.tokens.color.bg_active },
+            .on_click = core.Cx.simpleHandler(todayClickHandler, @ptrCast(state)),
+        })) else null,
+    })));
+    const panel = parts.panel;
+    panel.component_name = if (mode == .date) "DatePickerPanel" else "DateTimePickerPanel";
+    if (p.test_id) |tid| {
+        try panel.setTestIdFmt(allocator, "{s}.panel", .{tid});
+    }
+    state.panel_node = panel;
+    state.calendar_state = @ptrCast(@alignCast(parts.calendar.wrapper.meta.ownership.debug_slots.state_ptrs[0].?));
+    if (mode == .date) {
+        const today_btn = parts.today;
+        if (p.test_id) |tid| {
+            try today_btn.setTestIdFmt(allocator, "{s}.today", .{tid});
+        }
+    } else {
+        const m = &state.model.datetime;
+        var time_inputs: [3]@import("../input/mod.zig").InputResult = undefined;
+        try view.mountScoped(my_scope, cx, panel, view.col(.{ .style = styles.timeEditorStyle }, .{
+            view.text(.{ .style = styles.timeHeadingStyle }, "TIME"),
+            view.row(.{ .style = styles.timeFieldsStyle }, .{
+                view.capture(&time_inputs[0], Input(.{ .value = m.fields[0], .width = 76, .size = .sm, .placeholder = "HH", .error_msg = m.field_errors[0] })),
+                view.capture(&time_inputs[1], Input(.{ .value = m.fields[1], .width = 76, .size = .sm, .placeholder = "MM", .error_msg = m.field_errors[1] })),
+                view.capture(&time_inputs[2], Input(.{ .value = m.fields[2], .width = 76, .size = .sm, .placeholder = "SS", .error_msg = m.field_errors[2] })),
+            }),
+        }));
+        for (time_inputs) |input| {
+            try input.input_container.setStyleInlineFallible(cx.allocator, styles.timeFieldStyle(t));
+        }
+        try view.mountScoped(my_scope, cx, panel, view.row(.{ .style = styles.timeFooterStyle }, .{
+            button_mod.Button(.{ .label = "Cancel", .variant = .secondary, .base_style = styles.timeButtonStyle(cx.tokens), .on_click = Cx.simpleHandler(DatePickerState.cancelTime, state) }),
+            button_mod.Button(.{ .label = "Apply", .disabled = m.apply_disabled, .base_style = styles.timeButtonStyle(cx.tokens), .on_click = Cx.simpleHandler(DatePickerState.applyTime, state) }),
+        }));
+        try my_scope.createEffect(state, DatePickerState.timeEffect);
+    }
+    // view = f(value, open): display text, border / icon tint, a11y
+    state.view(false);
+    try my_scope.createEffect(state, DatePickerState.viewEffect);
+
+    return .{
+        .wrapper = pop_result.wrapper,
+        .trigger = trigger,
+        .label = display_node,
+        .panel = panel,
+        .value = resolved_value.asSignal(),
+        .open = pop_result.open,
+    };
+}
+
+// ========== Internal helpers ==========
 
 const Signal = core.Signal;
 
-const DateSelectCtx = struct {
-    state: *DatePickerState,
-    is_open: *Signal(bool),
-    cal_state: *calendar_mod.CalendarState = undefined,
-};
-
-const TodayClickCtx = struct {
-    select_ctx: *DateSelectCtx,
-};
-
-const OpenEffectCtx = struct {
-    state: *DatePickerState,
-    cx: *Cx,
-};
-
-fn dateSelectHandler(ctx_ptr: ?*anyopaque) void {
-    if (ctx_ptr) |ctx| {
-        const dc: *DateSelectCtx = @ptrCast(@alignCast(ctx));
-        if (dc.cal_state.selected_date) |date| {
-            dc.state.selected_date = date;
-            updateDisplayLabel(dc.state);
-
-            // 关闭弹出
-            dc.is_open.set(false);
-
-            if (dc.state.on_change) |handler| handler.invoke();
-        }
-    }
-}
-
 fn todayClickHandler(ctx_ptr: *anyopaque) void {
-    const tc: *TodayClickCtx = @ptrCast(@alignCast(ctx_ptr));
+    const st: *DatePickerState = @ptrCast(@alignCast(ctx_ptr));
     const today = calendar_mod.currentLocalDate() orelse return;
-    tc.select_ctx.cal_state.selectDate(today);
-    tc.select_ctx.is_open.set(false);
+    st.calendar_month.set(null); // calendar follows selected date, jumps to today's month
+    st.pick(today);
 }
 
 fn updateDisplayLabel(state: *DatePickerState) void {
-    var buf: [24]u8 = undefined;
-    const label = if (state.selected_date) |date| formatDisplayDate(date, &buf) else state.placeholder;
-    // 分配式写入：inline 缓冲只有 16 字节，调用方给的 placeholder 会被截断。
+    var buf: [64]u8 = undefined;
+    const label = switch (state.model) {
+        .date => if (state.selected_date) |date|
+            formatDisplayDate(date, &buf)
+        else
+            state.placeholder,
+        .datetime => if (state.currentDateTime(false)) |dt|
+            formatDisplayDateTime(dt, &buf)
+        else
+            state.placeholder,
+    };
+    // Allocating write: inline buffer only 16 bytes, caller's placeholder truncated.
     state.display_node.setTextContent(state.cx.allocator, label) catch {};
     if (state.display_node.getText()) |old| {
         var txt = old;
-        txt.color = styles.displayTextColor(state.selected_date != null, state.cx.tokens);
+        txt.color = styles.triggerForeground(state.selected_date != null, state.disabled.peek(), state.cx.tokens);
         state.display_node.setText(txt);
     }
     state.display_node.markRenderDirty();
-    syncTriggerA11y(state, state.is_open.peek());
 }
 
-/// a11y 状态跟随交互（form_field 模式）：expanded 跟开合、value_text 跟选中
-/// 日期；撤回选择时 value 也必须撤回，否则 AT 播报的是已清空的旧值。
+/// a11y state follows interaction (form_field mode): expanded follows open, value_text
+/// follows selected value. When the selection is retracted, value_text must also be retracted;
+/// otherwise AT announces the old value that has already been cleared.
 fn syncTriggerA11y(state: *DatePickerState, open: bool) void {
     if (state.trigger_node.behavior.interaction.a11y) |*a| {
         a.expanded = open;
-        a.value_text = if (state.selected_date) |date|
-            formatDisplayDate(date, &state.a11y_value_buf)
-        else
-            null;
+        a.value_text = switch (state.model) {
+            .date => if (state.selected_date) |date|
+                formatDisplayDate(date, &state.a11y_value_buf)
+            else
+                null,
+            .datetime => if (state.currentDateTime(false)) |dt|
+                formatDisplayDateTime(dt, &state.a11y_value_buf)
+            else
+                null,
+        };
     }
     state.trigger_node.markRenderDirty();
 }
 
 fn syncTriggerVisual(state: *DatePickerState, open: bool) void {
     syncTriggerA11y(state, open);
-    const t = state.cx.tokens;
     const has_value = state.selected_date != null;
 
-    state.trigger_node.setBorderColor(styles.triggerBorderColor(open, has_value, t));
-
-    _ = state.leading_icon_node.setTint(styles.leadingIconTint(has_value, t));
-
-    _ = state.chevron_node.setTint(styles.chevronTint(open, t));
+    var look = state.trigger_look.peek();
+    look.open = open;
+    look.has_value = has_value;
+    look.invalid = state.invalid.peek();
+    look.disabled = state.disabled.peek();
+    state.trigger_look.set(look);
+    if (state.trigger_node.behavior.interaction.a11y) |*a| a.invalid = look.invalid;
+    state.chevron_node.setRotate(state.cx.allocator, if (open) std.math.pi else 0);
 }
 
 fn monthAbbrev(month: u8) []const u8 {
@@ -462,10 +735,24 @@ fn formatDisplayDate(date: SimpleDate, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s} {d}, {d}", .{ monthAbbrev(date.month), date.day, date.year }) catch "Invalid date";
 }
 
-// ========== 测试 ==========
+fn formatDisplayDateTime(dt: DateTime, buf: []u8) []const u8 {
+    var date_buf: [24]u8 = undefined;
+    return std.fmt.bufPrint(buf, "{s} {d:0>2}:{d:0>2}:{d:0>2}", .{
+        formatDisplayDate(dt.date, &date_buf),
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
+    }) catch "Invalid date";
+}
+
+// ========== Tests ==========
+
+fn stateOf(r: anytype) *DatePickerState {
+    return @ptrCast(@alignCast(r.wrapper.meta.ownership.debug_slots.state_ptrs[0].?));
+}
 
 test "DatePicker: basic structure" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 500 }, .height = .{ .px = 500 } }, .{});
@@ -477,8 +764,8 @@ test "DatePicker: basic structure" {
     const result = try DatePicker(.{}).mount(scope, ctx);
 
     try root.appendChild(std.testing.allocator, result.wrapper);
-    try std.testing.expect(result.state.selected_date == null);
-    if (result.state.display_node.getText()) |txt| {
+    try std.testing.expect(stateOf(result).selected_date == null);
+    if (stateOf(result).display_node.getText()) |txt| {
         try std.testing.expectEqualStrings("Select date...", txt.content);
     } else {
         try std.testing.expect(false);
@@ -486,7 +773,7 @@ test "DatePicker: basic structure" {
 }
 
 test "DatePicker: with initial date" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 500 }, .height = .{ .px = 500 } }, .{});
@@ -496,13 +783,13 @@ test "DatePicker: with initial date" {
     defer scope.dispose();
 
     const result = try DatePicker(.{
-        .selected_date = .{ .year = 2025, .month = 6, .day = 15 },
+        .value = SimpleDate{ .year = 2025, .month = 6, .day = 15 },
     }).mount(scope, ctx);
 
     try root.appendChild(std.testing.allocator, result.wrapper);
-    try std.testing.expect(result.state.selected_date != null);
-    try std.testing.expectEqual(@as(u8, 15), result.state.selected_date.?.day);
-    if (result.state.display_node.getText()) |txt| {
+    try std.testing.expect(stateOf(result).selected_date != null);
+    try std.testing.expectEqual(@as(u8, 15), stateOf(result).selected_date.?.day);
+    if (stateOf(result).display_node.getText()) |txt| {
         try std.testing.expectEqualStrings("Jun 15, 2025", txt.content);
     } else {
         try std.testing.expect(false);
@@ -510,7 +797,7 @@ test "DatePicker: with initial date" {
 }
 
 test "DatePicker: selecting date updates label and closes popover" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 500 }, .height = .{ .px = 500 } }, .{});
@@ -522,12 +809,12 @@ test "DatePicker: selecting date updates label and closes popover" {
     const result = try DatePicker(.{}).mount(scope, ctx);
 
     try root.appendChild(std.testing.allocator, result.wrapper);
-    result.state.is_open.set(true);
-    result.state.calendar_state.selectDate(.{ .year = 2026, .month = 3, .day = 22 });
+    result.open.?.set(true);
+    stateOf(result).calendar_state.selectDate(.{ .year = 2026, .month = 3, .day = 22 });
 
-    try std.testing.expect(!result.state.is_open.peek());
-    try std.testing.expectEqual(@as(u16, 2026), result.state.selected_date.?.year);
-    if (result.state.display_node.getText()) |txt| {
+    try std.testing.expect(!result.open.?.peek());
+    try std.testing.expectEqual(@as(u16, 2026), stateOf(result).selected_date.?.year);
+    if (stateOf(result).display_node.getText()) |txt| {
         try std.testing.expectEqualStrings("Mar 22, 2026", txt.content);
     } else {
         try std.testing.expect(false);
@@ -535,11 +822,12 @@ test "DatePicker: selecting date updates label and closes popover" {
 }
 
 test "DatePicker: open render emits full calendar day texts after prewarm settles" {
-    // History: 此测试原名 "first open render already emits..."，期望 set(is_open=true)
-    // 后单帧就能看到 calendar texts。实测 popover prewarm 路径需要多帧才让 panel
-    // 内容进入 render command stream（可能 prewarm + animation initial 各占一帧）。
-    // 改成跑多帧直到 settle。这反映真实行为，用户视觉上"open"也是经过 transition。
-    var ctx = try Cx.init(std.testing.allocator);
+    // History: test was "first open render already emits...", expected set(is_open=true) then
+    // calendar texts visible next frame. Measured: popover prewarm path takes multiple frames for
+    // panel content to enter render command stream (prewarm + animation init each frame). Changed
+    // to run frames until settle. Reflects real behavior, user-perceived "open" is through
+    // transition.
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     ctx.setViewport(640, 480);
 
@@ -552,21 +840,20 @@ test "DatePicker: open render emits full calendar day texts after prewarm settle
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    const result = try DatePicker(.{
-        .initial_year = 2026,
-        .initial_month = 3,
-    }).mount(scope, ctx);
+    const result = try DatePicker(.{}).mount(scope, ctx);
+    stateOf(result).calendar_month.set(calendar_mod.YearMonth{ .year = 2026, .month = 3 });
 
     try root.appendChild(std.testing.allocator, result.wrapper);
     ctx.layout();
     _ = ctx.render();
 
-    result.state.is_open.set(true);
+    result.open.?.set(true);
 
-    // 跑多帧让 popover prewarm + 入场动画 settle。当前实测 2 帧足够。
+    // Run multiple frames for popover prewarm + entrance settle. Currently 2 frames measured
+    // sufficient.
     var i: usize = 0;
     var day_text_count: usize = 0;
-    var commands: []const @import("../../core.zig").paint_table.DisplayItem = &.{};
+    var commands: []const @import("core").ui_core.paint_table.DisplayItem = &.{};
     while (i < 8) : (i += 1) {
         ctx.frame_time_ms += 16;
         ctx.layout();
@@ -590,8 +877,8 @@ test "DatePicker: open render emits full calendar day texts after prewarm settle
 }
 
 test "DatePicker: open render emits day texts in panel after prewarm settles" {
-    // History: 同样需要多帧 settle 才能进入 panel render 状态（见上一 test 注释）。
-    var ctx = try Cx.init(std.testing.allocator);
+    // History: likewise needs multiple frames to settle into panel render state (see prior test).
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     ctx.setViewport(640, 480);
 
@@ -604,18 +891,16 @@ test "DatePicker: open render emits day texts in panel after prewarm settles" {
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    const result = try DatePicker(.{
-        .initial_year = 2026,
-        .initial_month = 3,
-    }).mount(scope, ctx);
+    const result = try DatePicker(.{}).mount(scope, ctx);
+    stateOf(result).calendar_month.set(calendar_mod.YearMonth{ .year = 2026, .month = 3 });
 
     try root.appendChild(std.testing.allocator, result.wrapper);
     ctx.layout();
     _ = ctx.render();
 
-    result.state.is_open.set(true);
+    result.open.?.set(true);
 
-    var commands: []const @import("../../core.zig").paint_table.DisplayItem = &.{};
+    var commands: []const @import("core").ui_core.paint_table.DisplayItem = &.{};
     var day_idx: ?usize = null;
     var today_idx: ?usize = null;
     var iter: usize = 0;
@@ -639,14 +924,15 @@ test "DatePicker: open render emits day texts in panel after prewarm settles" {
         if (day_idx != null and today_idx != null) break;
     }
 
-    // P6.3 后 DatePicker panel 走 composited_group surface。断言真正不变量「day text + Today 被绘制」，而非旧的 opacity-layer
-    // 包裹（那条 promoted-surface 路径会丢 children，见 docs/BUGS.md）。
+    // P6.3 onward DatePicker panel uses composited_group surface. Assert true invariant
+    // "day text + Today drawn", not old opacity-layer wrapper (promoted-surface path drops
+    // children, see docs/BUGS.md).
     try std.testing.expect(day_idx != null);
     try std.testing.expect(today_idx != null);
 }
 
 test "DatePicker: disabled stays inert and keeps overlay collapsed" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     ctx.setViewport(640, 480);
 
@@ -658,26 +944,25 @@ test "DatePicker: disabled stays inert and keeps overlay collapsed" {
 
     const result = try DatePicker(.{
         .disabled = true,
-        .initial_year = 2026,
-        .initial_month = 3,
     }).mount(scope, ctx);
+    stateOf(result).calendar_month.set(calendar_mod.YearMonth{ .year = 2026, .month = 3 });
     try root.appendChild(std.testing.allocator, result.wrapper);
 
     ctx.layout();
     _ = ctx.render();
 
-    try std.testing.expect(!result.state.is_open.peek());
+    try std.testing.expect(!result.open.?.peek());
     try std.testing.expectEqual(@as(usize, 1), result.wrapper.children.items.len);
     try std.testing.expect(result.wrapper.children.items[0].behavior.events.on_click == null);
-    const detached_panel_host = result.state.panel_node.parent.?;
+    const detached_panel_host = stateOf(result).panel_node.parent.?;
     try std.testing.expect(detached_panel_host.parent == null);
     try std.testing.expectEqual(@as(f32, 0), detached_panel_host.rectFromWorldOrFallback().w);
     try std.testing.expectEqual(@as(f32, 0), detached_panel_host.rectFromWorldOrFallback().h);
 }
 
 test "DatePicker: first 10 open frames progress from enter state instead of flashing" {
-    const render_engine = @import("../../core/render_engine/mod.zig");
-    var ctx = try Cx.init(std.testing.allocator);
+    const render_engine = @import("core").internal.render_engine;
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     ctx.setViewport(640, 480);
 
@@ -687,25 +972,27 @@ test "DatePicker: first 10 open frames progress from enter state instead of flas
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    const result = try DatePicker(.{
-        .initial_year = 2026,
-        .initial_month = 3,
-    }).mount(scope, ctx);
+    const result = try DatePicker(.{}).mount(scope, ctx);
+    stateOf(result).calendar_month.set(calendar_mod.YearMonth{ .year = 2026, .month = 3 });
     try root.appendChild(std.testing.allocator, result.wrapper);
 
     ctx.layout();
     _ = ctx.render();
 
-    result.state.is_open.set(true);
-    const animated_container = result.state.panel_node.parent.?;
+    result.open.?.set(true);
+    const animated_container = stateOf(result).panel_node.parent.?;
 
     var opacities: [10]f32 = undefined;
     var scales: [10]f32 = undefined;
+    // Overlay transitions run on the Cx frame clock (wall-clock derived): sample it in fixed
+    // 16ms steps, as a host frame would, so the enter animation actually advances.
+    ctx.test_frame_step_ms = 16;
     var now_ms: f64 = 0;
     for (0..10) |i| {
         now_ms += 16.0;
         render_engine.current_frame_time_ms = now_ms;
         render_engine.current_frame_dt_ms = 16.0;
+        ctx.advanceFrameClock();
         ctx.layout();
         _ = ctx.render();
         opacities[i] = animated_container.getOpacity();
@@ -720,24 +1007,26 @@ test "DatePicker: first 10 open frames progress from enter state instead of flas
         }
     }
 
-    if (first_visible_idx) |idx| {
-        try std.testing.expect(opacities[idx] < 0.3);
-        try std.testing.expect(scales[idx] < 1.0);
+    const idx = first_visible_idx orelse return error.DatePickerDidNotAppear;
+    try std.testing.expect(opacities[idx] < 0.3);
+    try std.testing.expect(scales[idx] < 1.0);
 
-        var last_opacity = opacities[idx];
-        var last_scale = scales[idx];
-        for (opacities[(idx + 1)..], scales[(idx + 1)..]) |opacity, scale| {
-            try std.testing.expect(opacity + 0.0001 >= last_opacity);
-            try std.testing.expect(scale + 0.0001 >= last_scale);
-            last_opacity = opacity;
-            last_scale = scale;
-        }
+    var last_opacity = opacities[idx];
+    var last_scale = scales[idx];
+    for (opacities[(idx + 1)..], scales[(idx + 1)..]) |opacity, scale| {
+        try std.testing.expect(opacity + 0.0001 >= last_opacity);
+        try std.testing.expect(scale + 0.0001 >= last_scale);
+        last_opacity = opacity;
+        last_scale = scale;
     }
+    // The clock advanced: 160ms in, the enter is nearly settled, not stuck at its first step.
+    try std.testing.expect(opacities[9] > 0.9);
+    try std.testing.expect(scales[9] > 0.99);
 }
 
 test "a11y: DatePicker expanded/value 跟随开合与选择且可撤回" {
     const testing = std.testing;
-    var ctx = try Cx.init(testing.allocator);
+    var ctx = try Cx.init(testing.allocator, std.testing.io);
     defer ctx.deinit();
     ctx.setViewport(640, 480);
     const root = try box(ctx, .{ .width = .{ .px = 640 }, .height = .{ .px = 480 } }, .{});
@@ -745,57 +1034,57 @@ test "a11y: DatePicker expanded/value 跟随开合与选择且可撤回" {
     const scope = try Scope.init(testing.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    const result = try DatePicker(.{
-        .initial_year = 2026,
-        .initial_month = 3,
-    }).mount(scope, ctx);
+    const result = try DatePicker(.{}).mount(scope, ctx);
+    stateOf(result).calendar_month.set(calendar_mod.YearMonth{ .year = 2026, .month = 3 });
     try root.appendChild(testing.allocator, result.wrapper);
     ctx.layout();
     _ = ctx.render();
 
-    // 断言 a11y 树（真正送给 AT 的），不是 props 结构体。
-    const eid = core.ElementId.fromRaw(result.state.trigger_node.element_id_raw);
+    // Assert a11y tree (what really reaches AT), not props struct.
+    const eid = core.ElementId.fromRaw(stateOf(result).trigger_node.element_id_raw);
     {
-        const n = ctx.accessibility_tree.get(eid).?;
+        const n = ctx.accessibility_tree.getNode(eid).?;
         try testing.expectEqual(core.a11y_tree.Role.combobox, n.role);
         try testing.expect(n.state.haspopup);
         try testing.expect(n.state.expanded_present);
         try testing.expect(!n.state.expanded);
-        try testing.expectEqual(@as(u64, 0), n.text_hash); // 未选择 → 无 value
+        try testing.expectEqual(@as(u64, 0), n.text_hash); // unselected -> no value
     }
 
-    // 打开 -> expanded=true
-    result.state.is_open.set(true);
+    // open -> expanded=true
+    result.open.?.set(true);
     ctx.layout();
     _ = ctx.render();
-    try testing.expect(ctx.accessibility_tree.get(eid).?.state.expanded);
+    try testing.expect(ctx.accessibility_tree.getNode(eid).?.state.expanded);
 
-    // 选中日期 -> 面板关闭（expanded 撤回）+ value 播报可读日期
-    result.state.calendar_state.selectDate(.{ .year = 2026, .month = 3, .day = 22 });
+    // select date -> panel close (expanded revert) + readable date announced
+    stateOf(result).calendar_state.selectDate(.{ .year = 2026, .month = 3, .day = 22 });
     ctx.layout();
     _ = ctx.render();
     {
-        const n = ctx.accessibility_tree.get(eid).?;
+        const n = ctx.accessibility_tree.getNode(eid).?;
         try testing.expect(!n.state.expanded);
         try testing.expectEqual(std.hash.Wyhash.hash(0, "Mar 22, 2026"), n.text_hash);
     }
 
-    // 清空选择 -> value 必须撤回（不能一直播报旧日期）
-    result.state.clearSelection();
+    // clear selection -> value must revert (not keep announcing old date)
+    result.value.?.set(null);
     ctx.layout();
     _ = ctx.render();
-    try testing.expectEqual(@as(u64, 0), ctx.accessibility_tree.get(eid).?.text_hash);
+    try testing.expectEqual(@as(u64, 0), ctx.accessibility_tree.getNode(eid).?.text_hash);
 }
 
 test "DatePicker: trigger 主体槽吃满剩余宽度，chevron 贴右（与 Select content_slot 同合同）" {
-    // 回归：旧版主体槽 fit 宽度只包住「图标 + 文本」，与 chevron 之间留一段
-    // 不属于任何元素的空白（220 宽 trigger 空 ~88px）；长文本还会把 chevron 顶出 trigger。
+    // Regression: old version content slot fit width only held icon + text, leaving gap
+    // with chevron (220w trigger ~88px empty); long text pushed chevron out. Second set: narrow
+    // trigger cannot hold content -> content slot shrink-clip, chevron still right-attached.
     const testing = std.testing;
-    // 第二组：窄 trigger 放不下内容 -> 主体槽收缩裁剪，chevron 仍在 trigger 内贴右。
+    // Second group: narrow trigger undersized -> content slot shrinks-clip, chevron stays
+    // right-edge of trigger.
     inline for (.{ .{ "Pick a date", 220 }, .{ "A very long placeholder that cannot possibly fit inside", 120 } }) |case| {
         const placeholder = case[0];
         const w: f32 = case[1];
-        var ctx = try Cx.init(testing.allocator);
+        var ctx = try Cx.init(testing.allocator, std.testing.io);
         defer ctx.deinit();
         ctx.setViewport(640, 480);
         const root = try box(ctx, .{ .width = .{ .px = 640 }, .height = .{ .px = 480 } }, .{});
@@ -807,36 +1096,498 @@ test "DatePicker: trigger 主体槽吃满剩余宽度，chevron 贴右（与 Sel
         try root.appendChild(testing.allocator, result.wrapper);
         ctx.layout();
 
-        // 全部取全局 rect（chevron 在 append_slot 里，局部 rect 不同帧）；padding / gap
-        // 取 trigger 实际样式（ControlShell recipe 产出）。
-        const tn = result.state.trigger_node;
+        // All take global rect (chevron in append_slot, local rect differs frames); padding/gap
+        // from trigger actual style (ControlShell recipe product).
+        const tn = stateOf(result).trigger_node;
         const trigger = tn.globalRect();
         const icon_slot = tn.children.items[0].globalRect();
-        const slot = result.state.display_node.parent.?.globalRect();
-        const chevron = result.state.chevron_node.globalRect();
+        const slot = stateOf(result).display_node.parent.?.globalRect();
+        const chevron = stateOf(result).chevron_node.globalRect();
         const pad = tn.style.padding;
         const gap = tn.style.gap;
 
         try testing.expectApproxEqAbs(w, trigger.w, 0.5);
-        // chevron 贴右侧 padding 边
+        // chevron tight to right padding edge
         try testing.expectApproxEqAbs(trigger.x + trigger.w - pad.right, chevron.x + chevron.w, 0.5);
-        // 主体槽从图标槽后的 gap 一直延伸到 chevron 前的 gap，中间无空白
+        // content slot spans gap-after-icon through gap-before-chevron, no gap between
         try testing.expectApproxEqAbs(icon_slot.x + icon_slot.w + gap, slot.x, 0.5);
         try testing.expectApproxEqAbs(chevron.x - gap, slot.x + slot.w, 0.5);
     }
 }
 
-// styles.zig 的测试收集，这行是必需的，见 docs/STYLING.md
+// Test collection from styles.zig, this line required, see docs/STYLING.md
 test {
     _ = @import("styles.zig");
 }
 
-// 逐分配点 OOM sweep，见 src/ui/components/oom_sweep.zig
+test "DatePicker: bound value — external set updates the label; picking writes back, closes, reports the landed date" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .{ .px = 500 }, .height = .{ .px = 500 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+
+    const due = try scope.createSignal(?SimpleDate, null);
+    var changes: u32 = 0;
+    const result = try DatePicker(.{ .value = due, .on_change = ctx.on(u32, &changes, struct {
+        fn f(c: *u32, _: SimpleDate) void {
+            c.* += 1;
+        }
+    }.f) }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, result.wrapper);
+    const st = stateOf(result);
+
+    due.set(SimpleDate{ .year = 2025, .month = 6, .day = 15 });
+    try std.testing.expectEqualStrings("Jun 15, 2025", st.display_node.getText().?.content);
+    try std.testing.expectEqual(@as(u8, 6), st.calendar_state.view_month); // calendar follows
+    try std.testing.expectEqual(@as(u32, 0), changes);
+
+    result.open.?.set(true);
+    st.calendar_state.selectDate(.{ .year = 2025, .month = 6, .day = 20 });
+    try std.testing.expectEqual(@as(u8, 20), due.peek().?.day);
+    try std.testing.expect(!result.open.?.peek());
+    try std.testing.expectEqual(@as(u32, 1), changes);
+    try std.testing.expectEqualStrings("Jun 20, 2025", st.display_node.getText().?.content);
+}
+
+test "DatePicker: reopening shows the selected month even after navigating away" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(500, 500);
+    const root = try box(ctx, .{ .width = .{ .px = 500 }, .height = .{ .px = 500 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+
+    const result = try DatePicker(.{ .value = SimpleDate{ .year = 2025, .month = 6, .day = 15 } }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, result.wrapper);
+    ctx.layout();
+    const st = stateOf(result);
+    st.calendar_state.nextMonth();
+    st.calendar_state.nextMonth();
+    try std.testing.expectEqual(@as(u8, 8), st.calendar_state.view_month);
+    // user click trigger: view resets calendar month to follow selected date
+    _ = ctx.dispatcher.dispatch(.{ .click = .{ .x = 0, .y = 0, .button = .left, .click_count = 1 } }, st.trigger_node);
+    try std.testing.expect(result.open.?.peek());
+    try std.testing.expectEqual(@as(u8, 6), st.calendar_state.view_month);
+
+    // external open write likewise back to selected month
+    result.open.?.set(false);
+    st.calendar_state.nextMonth();
+    result.open.?.set(true);
+    try std.testing.expectEqual(@as(u8, 6), st.calendar_state.view_month);
+}
+
+test "DatePicker: disabled 来自 signal —— 禁用时点击不开合；open 可受控 / ui.split 拦截" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(500, 500);
+    const root = try box(ctx, .{ .width = .{ .px = 500 }, .height = .{ .px = 500 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const d = try scope.createSignal(bool, true);
+    const result = try DatePicker(.{ .disabled = d }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, result.wrapper);
+    ctx.layout();
+    const st = stateOf(result);
+    const click = core.Event{ .click = .{ .x = 0, .y = 0, .button = .left, .click_count = 1 } };
+    _ = ctx.dispatcher.dispatch(click, st.trigger_node);
+    try std.testing.expect(!result.open.?.peek());
+    try std.testing.expect(st.trigger_node.behavior.interaction.a11y.?.disabled);
+    d.set(false);
+    _ = ctx.dispatcher.dispatch(click, st.trigger_node);
+    try std.testing.expect(result.open.?.peek());
+    try std.testing.expect(!st.trigger_node.behavior.interaction.a11y.?.disabled);
+
+    const Parent = struct {
+        o: *Signal(bool),
+        fn write(_: *@This(), _: bool) void {}
+    };
+    var parent = Parent{ .o = try scope.createSignal(bool, false) };
+    const r2 = try DatePicker(.{ .open = reactive.split(parent.o, ctx.on(Parent, &parent, Parent.write)) }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, r2.wrapper);
+    ctx.layout();
+    try std.testing.expect(r2.open == null);
+    _ = ctx.dispatcher.dispatch(click, stateOf(r2).trigger_node);
+    try std.testing.expect(!stateOf(r2).shown_open);
+    parent.o.set(true);
+    try std.testing.expect(stateOf(r2).shown_open);
+}
+
+// OOM sweep at each allocation point, see src/ui/components/oom_sweep.zig
 test "date_picker: mount 在任意分配点失败时不泄漏（sweep）" {
     try @import("../oom_sweep.zig").sweepMount("date_picker", struct {
         fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
-            const r = try DatePicker(.{ .initial_year = 2026, .initial_month = 9 }).mount(scope, cx);
+            const r = try DatePicker(.{}).mount(scope, cx);
             return r.wrapper;
         }
     }.m);
+}
+
+test "date_picker: 受控值的 mount 在任意分配点失败时不泄漏（sweep）" {
+    try @import("../oom_sweep.zig").sweepMount("date_picker(bound)", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
+            const due = try scope.createSignal(?SimpleDate, SimpleDate{ .year = 2026, .month = 9, .day = 1 });
+            const r = try DatePicker(.{ .value = due }).mount(scope, cx);
+            return r.wrapper;
+        }
+    }.m);
+}
+
+test "date_time_picker: mount 在任意分配点失败时不泄漏（sweep）" {
+    try @import("../oom_sweep.zig").sweepMount("date_time_picker", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
+            const r = try DateTimePicker(.{
+                .value = @as(?DateTime, .{ .date = .{ .year = 2026, .month = 10, .day = 16 }, .time = .{ .hour = 14, .minute = 30 } }),
+            }).mount(scope, cx);
+            return r.wrapper;
+        }
+    }.m);
+}
+
+test "DateTimePicker: invalid time blocks Apply and cancel resets date/time draft" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .{ .px = 600 }, .height = .{ .px = 800 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const r = try DateTimePicker(.{
+        .value = @as(?DateTime, .{ .date = .{ .year = 2026, .month = 10, .day = 16 }, .time = .{ .hour = 14, .minute = 30 } }),
+    }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, r.wrapper);
+    const state = stateOf(r);
+    const dt = &state.model.datetime;
+    r.open.?.set(true);
+    dt.fields[1].set("60");
+    try std.testing.expect(dt.apply_disabled.peek());
+    DatePickerState.applyTime(state);
+    try std.testing.expect(r.open.?.peek());
+    try std.testing.expectEqual(@as(u8, 30), r.value.?.peek().?.time.minute);
+    state.pick(.{ .year = 2026, .month = 10, .day = 18 });
+    try std.testing.expectEqual(@as(u8, 16), r.value.?.peek().?.date.day);
+    DatePickerState.cancelTime(state);
+    try std.testing.expectEqualStrings("30", dt.fields[1].peek());
+    try std.testing.expectEqual(@as(u8, 16), dt.draft_date.peek().?.day);
+    r.open.?.set(true);
+    state.pick(.{ .year = 2026, .month = 10, .day = 18 });
+    dt.fields[1].set("45");
+    DatePickerState.applyTime(state);
+    try std.testing.expect(!r.open.?.peek());
+    try std.testing.expectEqual(@as(u8, 18), r.value.?.peek().?.date.day);
+    try std.testing.expectEqual(@as(u8, 45), r.value.?.peek().?.time.minute);
+}
+
+test "S7 regression: DateTimePicker local null and bound null enter identical single-value model" {
+    // Compile-time check: legacy split props are removed from both Props structs.
+    comptime {
+        if (@hasField(DatePickerProps, "show_time")) @compileError("show_time removed in S7");
+        if (@hasField(DatePickerProps, "time_value")) @compileError("time_value removed in S7");
+        if (@hasField(DatePickerProps, "datetime_value")) @compileError("datetime_value removed in S7");
+        if (@hasField(DateTimePickerProps, "show_time")) @compileError("show_time removed in S7");
+        if (@hasField(DateTimePickerProps, "time_value")) @compileError("time_value removed in S7");
+        if (@hasField(DateTimePickerProps, "datetime_value")) @compileError("datetime_value removed in S7");
+    }
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.root = try box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 800 } }, .{});
+    const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+
+    const Record = struct {
+        count: usize = 0,
+        last: ?DateTime = null,
+        fn onChange(self: *@This(), v: DateTime) void {
+            self.count += 1;
+            self.last = v;
+        }
+    };
+
+    // Case 1: local initial null
+    var rec_local: Record = .{};
+    const r_local = try DateTimePicker(.{
+        .value = @as(?DateTime, null),
+        .on_change = cx.on(Record, &rec_local, Record.onChange),
+    }).mount(scope, cx);
+    try cx.root.?.appendChild(std.testing.allocator, r_local.wrapper);
+
+    // Case 2: bound signal initialized to null
+    const bound_sig = try scope.createSignal(?DateTime, null);
+    var rec_bound: Record = .{};
+    const r_bound = try DateTimePicker(.{
+        .value = bound_sig,
+        .on_change = cx.on(Record, &rec_bound, Record.onChange),
+    }).mount(scope, cx);
+    try cx.root.?.appendChild(std.testing.allocator, r_bound.wrapper);
+
+    const expected = DateTime{
+        .date = .{ .year = 2026, .month = 11, .day = 5 },
+        .time = .{ .hour = 9, .minute = 15, .second = 30 },
+    };
+
+    for ([_]DateTimePickerResult{ r_local, r_bound }, [_]*Record{ &rec_local, &rec_bound }) |r, rec| {
+        const st = stateOf(r);
+        const dt = &st.model.datetime;
+        try std.testing.expectEqualStrings("DateTimePicker", r.wrapper.component_name.?);
+        try std.testing.expect(r.value.?.peek() == null);
+        try std.testing.expect(dt.apply_disabled.peek());
+        try std.testing.expectEqualStrings("Select date...", r.label.getText().?.content);
+
+        r.open.?.set(true);
+        st.pick(expected.date);
+        // Draft only — not committed until Apply
+        try std.testing.expect(r.value.?.peek() == null);
+        try std.testing.expect(!dt.apply_disabled.peek());
+        dt.fields[0].set("09");
+        dt.fields[1].set("15");
+        dt.fields[2].set("30");
+        DatePickerState.applyTime(st);
+
+        try std.testing.expect(!r.open.?.peek());
+        try std.testing.expectEqualDeep(@as(?DateTime, expected), r.value.?.peek());
+        try std.testing.expectEqual(@as(usize, 1), rec.count);
+        try std.testing.expectEqualDeep(@as(?DateTime, expected), rec.last);
+        try std.testing.expectEqualStrings("Nov 5, 2026 09:15:30", r.label.getText().?.content);
+        try std.testing.expectEqualStrings("Nov 5, 2026 09:15:30", r.trigger.behavior.interaction.a11y.?.value_text.?);
+    }
+    try std.testing.expectEqualDeep(@as(?DateTime, expected), bound_sig.peek());
+}
+
+test "S7 regression: DateTimePicker atomic split reject, observer atomicity, and parent proposal rewrite" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.root = try box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 800 } }, .{});
+    const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+
+    const Parent = struct {
+        value: *Signal(?DateTime),
+        reject: bool = false,
+        clamp_seconds_zero: bool = false,
+        writes: usize = 0,
+        changes: usize = 0,
+        last_change: ?DateTime = null,
+        observed_count: usize = 0,
+        saw_partial: bool = false,
+
+        fn write(self: *@This(), proposal: ?DateTime) void {
+            self.writes += 1;
+            var v = proposal orelse return;
+            if (self.reject) return;
+            if (self.clamp_seconds_zero) {
+                v.time.second = 0;
+                if (v.time.minute > 30) v.time.minute = 30;
+            }
+            self.value.set(v);
+        }
+
+        fn onChange(self: *@This(), v: DateTime) void {
+            self.changes += 1;
+            self.last_change = v;
+        }
+
+        fn observe(self: *@This()) void {
+            self.observed_count += 1;
+            if (self.value.get()) |dt| {
+                // If date updated to day 18, time must already reflect the atomic commit (not stale 14:30:00).
+                if (dt.date.day == 18 and dt.time.hour == 14 and dt.time.minute == 30) self.saw_partial = true;
+            }
+        }
+    };
+
+    const initial: DateTime = .{ .date = .{ .year = 2026, .month = 10, .day = 16 }, .time = .{ .hour = 14, .minute = 30, .second = 0 } };
+    var parent: Parent = .{
+        .value = try scope.createSignal(?DateTime, initial),
+        .reject = true,
+    };
+    try scope.createEffect(&parent, Parent.observe);
+    const r = try DateTimePicker(.{
+        .value = reactive.split(parent.value, cx.on(Parent, &parent, Parent.write)),
+        .on_change = cx.on(Parent, &parent, Parent.onChange),
+    }).mount(scope, cx);
+    try cx.root.?.appendChild(std.testing.allocator, r.wrapper);
+    try std.testing.expect(r.value == null);
+
+    const state = stateOf(r);
+    const dt = &state.model.datetime;
+    r.open.?.set(true);
+    state.pick(.{ .year = 2026, .month = 10, .day = 18 });
+    dt.fields[0].set("16");
+    dt.fields[1].set("45");
+    dt.fields[2].set("55");
+
+    // 1. Rejection preserves original value, keeps panel open, preserves draft, and does not fire on_change.
+    DatePickerState.applyTime(state);
+    try std.testing.expectEqualDeep(@as(?DateTime, initial), parent.value.peek());
+    try std.testing.expectEqual(@as(usize, 1), parent.writes);
+    try std.testing.expectEqual(@as(usize, 0), parent.changes);
+    try std.testing.expect(r.open.?.peek());
+    try std.testing.expectEqual(@as(u8, 18), dt.draft_date.peek().?.day);
+    try std.testing.expectEqualStrings("45", dt.fields[1].peek());
+
+    // 2. Parent rewrites/clamps proposal (16:45:55 -> 16:30:00):
+    //    component displays actual landed value, resets draft to landed value, closes, and reports landed DateTime.
+    parent.reject = false;
+    parent.clamp_seconds_zero = true;
+    const clamped: DateTime = .{ .date = .{ .year = 2026, .month = 10, .day = 18 }, .time = .{ .hour = 16, .minute = 30, .second = 0 } };
+    DatePickerState.applyTime(state);
+    try std.testing.expect(!r.open.?.peek());
+    try std.testing.expect(!parent.saw_partial);
+    try std.testing.expectEqualDeep(@as(?DateTime, clamped), parent.value.peek());
+    try std.testing.expectEqual(@as(usize, 1), parent.changes);
+    try std.testing.expectEqualDeep(@as(?DateTime, clamped), parent.last_change);
+    try std.testing.expectEqualStrings("Oct 18, 2026 16:30:00", r.label.getText().?.content);
+    try std.testing.expectEqualStrings("Oct 18, 2026 16:30:00", r.trigger.behavior.interaction.a11y.?.value_text.?);
+    try std.testing.expectEqualStrings("30", dt.fields[1].peek());
+    try std.testing.expectEqualStrings("00", dt.fields[2].peek());
+}
+
+test "S7 regression: DateTimePicker controlled mode updates via on_change and DatePicker commits immediately" {
+    var cx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    cx.root = try box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 800 } }, .{});
+    const scope = try Scope.init(std.testing.allocator, null, cx.owner);
+    defer scope.dispose();
+
+    // Controlled DateTimePicker: parent reads proposal in on_change and writes rewritten value into signal.
+    const Controlled = struct {
+        sig: *Signal(?DateTime),
+        fn onChange(self: *@This(), proposed: DateTime) void {
+            var rewritten = proposed;
+            rewritten.time.second = 0;
+            self.sig.set(rewritten);
+        }
+    };
+    const ctrl_sig = try scope.createSignal(?DateTime, null);
+    var ctrl: Controlled = .{ .sig = ctrl_sig };
+    const dtp = try DateTimePicker(.{
+        .value = Model(?DateTime){ .controlled = .{ .signal = ctrl_sig } },
+        .on_change = cx.on(Controlled, &ctrl, Controlled.onChange),
+    }).mount(scope, cx);
+    try cx.root.?.appendChild(std.testing.allocator, dtp.wrapper);
+    try std.testing.expect(dtp.value == null);
+
+    const st = stateOf(dtp);
+    dtp.open.?.set(true);
+    st.pick(.{ .year = 2026, .month = 12, .day = 1 });
+    st.model.datetime.fields[0].set("08");
+    st.model.datetime.fields[1].set("20");
+    st.model.datetime.fields[2].set("42");
+    DatePickerState.applyTime(st);
+    try std.testing.expect(!dtp.open.?.peek());
+    try std.testing.expectEqualStrings("Dec 1, 2026 08:20:00", dtp.label.getText().?.content);
+    try std.testing.expectEqual(@as(u8, 0), ctrl_sig.peek().?.time.second);
+
+    // DatePicker immediate commit: reports SimpleDate directly and closes panel.
+    var picked_date: ?SimpleDate = null;
+    const dp = try DatePicker(.{
+        .on_change = cx.on(?SimpleDate, &picked_date, struct {
+            fn f(dst: *?SimpleDate, d: SimpleDate) void {
+                dst.* = d;
+            }
+        }.f),
+    }).mount(scope, cx);
+    try cx.root.?.appendChild(std.testing.allocator, dp.wrapper);
+    dp.open.?.set(true);
+    stateOf(dp).calendar_state.selectDate(.{ .year = 2026, .month = 12, .day = 25 });
+    try std.testing.expect(!dp.open.?.peek());
+    try std.testing.expectEqualDeep(@as(?SimpleDate, .{ .year = 2026, .month = 12, .day = 25 }), picked_date);
+    try std.testing.expectEqualStrings("Dec 25, 2026", dp.label.getText().?.content);
+}
+
+fn findNodeByTestId(node: *Node, id: []const u8) ?*Node {
+    if (node.testId()) |tid| {
+        if (std.mem.eql(u8, tid, id)) return node;
+    }
+    for (node.children.items) |child| {
+        if (findNodeByTestId(child, id)) |found| return found;
+    }
+    return null;
+}
+
+test "S1 regression: DatePicker dynamic test_id overwritten by literal, dynamic, or null frees cleanly" {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer std.testing.expect(gpa.deinit() == .ok) catch @panic("S1 DebugAllocator leak or invalid free");
+    const a = gpa.allocator();
+
+    var cx = try Cx.init(a, std.testing.io);
+    defer cx.deinit();
+    cx.root = try box(cx, .{}, .{});
+    const scope = try Scope.init(a, null, cx.owner);
+    defer scope.dispose();
+
+    const r = try DatePicker(.{ .test_id = "picker", .open = true }).mount(scope, cx);
+    try cx.root.?.appendChild(a, r.wrapper);
+    const state = stateOf(r);
+    try std.testing.expectEqualStrings("picker.trigger", state.trigger_node.testId().?);
+    try std.testing.expect(state.trigger_node.hasOwnedTestId());
+    try std.testing.expect(findNodeByTestId(cx.root.?, "picker.trigger") == state.trigger_node);
+
+    // 1. Overwrite owned trigger id via declarative v.attrs literal (original P1 probe path).
+    const r2 = try DatePicker(.{ .test_id = "picker2", .open = true }).mount(scope, cx);
+    try cx.root.?.appendChild(a, r2.wrapper);
+    const st2 = stateOf(r2);
+    try std.testing.expect(st2.trigger_node.hasOwnedTestId());
+    const trigger_parent = st2.trigger_node.parent.?;
+    trigger_parent.removeChild(st2.trigger_node);
+    try view.mountScoped(scope, cx, trigger_parent, view.attrs(.{ .test_id = "literal.override" }, st2.trigger_node));
+    try std.testing.expectEqualStrings("literal.override", st2.trigger_node.testId().?);
+    try std.testing.expect(!st2.trigger_node.hasOwnedTestId());
+    try std.testing.expect(findNodeByTestId(cx.root.?, "picker2.trigger") == null);
+    try std.testing.expect(findNodeByTestId(cx.root.?, "literal.override") == st2.trigger_node);
+
+    // 2. Overwrite owned trigger id with another dynamic value, then with null.
+    try state.trigger_node.setTestIdFmt(a, "{s}.dynamic", .{"picker"});
+    try std.testing.expectEqualStrings("picker.dynamic", state.trigger_node.testId().?);
+    try std.testing.expect(state.trigger_node.hasOwnedTestId());
+    try std.testing.expect(findNodeByTestId(cx.root.?, "picker.dynamic") == state.trigger_node);
+
+    // 3. OOM during dynamic replacement preserves existing owned id intact.
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, state.trigger_node.setTestIdOwned(failing.allocator(), "oom.id"));
+    try std.testing.expectEqualStrings("picker.dynamic", state.trigger_node.testId().?);
+    try std.testing.expect(state.trigger_node.hasOwnedTestId());
+    try std.testing.expectError(error.OutOfMemory, state.trigger_node.setTestIdFmt(failing.allocator(), "{s}.oom", .{"x"}));
+    try std.testing.expectEqualStrings("picker.dynamic", state.trigger_node.testId().?);
+
+    // 4. Clear to null frees owned allocation cleanly and removes query match.
+    state.trigger_node.setTestId(null);
+    try std.testing.expect(state.trigger_node.testId() == null);
+    try std.testing.expect(!state.trigger_node.hasOwnedTestId());
+    try std.testing.expect(findNodeByTestId(cx.root.?, "picker.dynamic") == null);
+}
+
+test "S1 regression: widget test_id reactive source copy, mount rollback and OOM under DebugAllocator" {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer std.testing.expect(gpa.deinit() == .ok) catch @panic("S1 rollback DebugAllocator leak");
+    const a = gpa.allocator();
+
+    var cx = try Cx.init(a, std.testing.io);
+    defer cx.deinit();
+    cx.root = try box(cx, .{}, .{});
+    const scope = try Scope.init(a, null, cx.owner);
+    defer scope.dispose();
+
+    // Reactive createText source: mutating it after mount must not dangle node.testId().
+    const dyn_id = try scope.createText("dyn.initial", .{});
+    const wrapped = try view.render(scope, cx, view.attrs(.{ .test_id = dyn_id }, DatePicker(.{ .test_id = "dp" })));
+    try cx.root.?.appendChild(a, wrapped);
+    try std.testing.expectEqualStrings("dyn.initial", wrapped.testId().?);
+    try std.testing.expect(wrapped.hasOwnedTestId());
+    dyn_id.set("dyn.mutated.much.longer.string.forcing.reallocation");
+    try std.testing.expectEqualStrings("dyn.initial", wrapped.testId().?);
+
+    // Mount failure rollback after DatePicker created owned child test_ids: zero leaks.
+    const FailingComp = struct {
+        fn build(_: *Scope, _: *Cx) !*Node {
+            return error.OutOfMemory;
+        }
+    };
+    const err = view.mountScoped(scope, cx, cx.root.?, .{
+        view.attrs(.{ .test_id = "rolled.back" }, DatePicker(.{ .test_id = "rollback_dp", .open = true })),
+        view.component(FailingComp.build, {}),
+    });
+    try std.testing.expectError(error.OutOfMemory, err);
 }

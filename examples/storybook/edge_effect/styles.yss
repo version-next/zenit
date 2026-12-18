@@ -1,0 +1,22 @@
+//! Edge effect story styles.
+const ui = @import("ui");
+
+style root { direction: column; gap: space400; }
+style heading { font-size: lg; font-weight: 600; color: fg-primary; }
+style lede { font-size: sm; line-height: 1.4; color: fg-secondary; width: 560; }
+style caption { font-size: xs; color: fg-secondary; }
+
+/// The editor surface: content scrolls under the header and the band (positioned container).
+style stage { width: 560; height: 260; position: relative; overflow: hidden; corner-radius: 12; background: bg-primary; flex-shrink: 0; }
+/// The 32 pt glass top bar row (toolbar capsules are 36 pt; the row centres them in 52).
+style topbar { position: absolute; inset: {ui.Inset{ .top = .{ .px = 8 }, .left = .{ .px = 12 }, .right = .{ .px = 12 } }}; height: 36; direction: row; }
+
+style page { direction: column; gap: space300; padding: 16; }
+style line { font-size: md; color: fg-primary; }
+style stripes { direction: row; gap: space200; }
+style block { width: 120; height: 56; corner-radius: 8; padding: 8; }
+style red { background: #e5484d; }
+style blue { background: #3e63dd; }
+style green { background: #30a46c; }
+style amber { background: #ffc53d; }
+style block_label { font-size: sm; font-weight: 600; color: #ffffff; }

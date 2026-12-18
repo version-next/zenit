@@ -31,7 +31,7 @@ if [[ -z "$minimum_zig_version" ]]; then
   echo "build.zig.zon minimum_zig_version is missing" >&2
   exit 1
 fi
-if ! rg -q "^[[:space:]]+version: ${minimum_zig_version//./\.}$" .github/workflows/ci.yml; then
+if ! grep -Eq "^[[:space:]]+version: ${minimum_zig_version//./\.}$" .github/workflows/ci.yml; then
   echo "CI Zig version does not match build.zig.zon's $minimum_zig_version" >&2
   exit 1
 fi

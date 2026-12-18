@@ -1,6 +1,6 @@
-/// json_writer，轻量 JSON writer（无第三方依赖）
+/// json_writer, lightweight JSON writer (no third-party dependency)
 ///
-/// 支持 object/array/string/number/bool/null 的流式写入。
+/// Support streaming write of object/array/string/number/bool/null.
 const std = @import("std");
 
 pub const JsonWriter = struct {
@@ -8,10 +8,10 @@ pub const JsonWriter = struct {
     pos: usize = 0,
     overflow: bool = false,
 
-    // 用于跟踪逗号：每层 nesting 记录是否已写过第一个元素
+    // Track commas: each nesting level record if first element written
     depth: usize = 0,
-    needs_comma: [64]bool = [_]bool{false} ** 64,
-    // key 写完 ":" 后设为 true，下一个 value 写入时跳过逗号并重置
+    needs_comma: [64]bool = @as([64]bool, @splat(false)),
+    // Set true after ":" follow key, next value entry skip comma and reset
     after_key: bool = false,
 
     pub fn init(buf: []u8) JsonWriter {
@@ -26,7 +26,7 @@ pub const JsonWriter = struct {
         return self.overflow;
     }
 
-    // --- 写入原语 ---
+    // --- Write primitives ---
 
     fn writeRaw(self: *JsonWriter, data: []const u8) void {
         if (self.overflow) return;
@@ -51,15 +51,15 @@ pub const JsonWriter = struct {
         self.pos += 1;
     }
 
-    /// 在值之前插入逗号（如果需要的话）
-    /// key 后面紧跟的值不需要逗号（after_key=true 时跳过）
+    /// Insert comma before value (if needed); value following key needs no comma (after_key=true
+    /// skip)
     fn commaBeforeValue(self: *JsonWriter) void {
         if (self.after_key) {
-            // key 的 value：不需要逗号，清除标记
+            // Key value: no comma, clear flag
             self.after_key = false;
             return;
         }
-        // 普通值（array 元素 或 这是不可能的情况，object 中 value 总是跟在 key 后面）
+        // Normal value (array element or impossible: object value always follow key)
         if (self.depth > 0 and self.depth < 64) {
             if (self.needs_comma[self.depth]) {
                 self.writeByte(',');
@@ -84,9 +84,9 @@ pub const JsonWriter = struct {
         if (self.depth > 0) self.depth -= 1;
     }
 
-    /// 写入 key（自动处理逗号 + 引号）
+    /// Write key (auto handle comma + quotes)
     pub fn key(self: *JsonWriter, k: []const u8) void {
-        // key 之间需要逗号（第一个 key 除外）
+        // Comma needed between keys (skip first)
         if (self.depth > 0 and self.depth < 64) {
             if (self.needs_comma[self.depth]) {
                 self.writeByte(',');
@@ -97,7 +97,7 @@ pub const JsonWriter = struct {
         self.writeEscapedString(k);
         self.writeByte('"');
         self.writeByte(':');
-        // 标记下一个值是 key 的 value，不需要逗号
+        // Mark next value is key's value, no comma
         self.after_key = true;
     }
 
@@ -119,7 +119,7 @@ pub const JsonWriter = struct {
 
     // --- Values ---
 
-    /// 带逗号前缀的字符串（array 元素）
+    /// String with comma prefix (array element)
     pub fn string(self: *JsonWriter, s: []const u8) void {
         self.commaBeforeValue();
         self.writeByte('"');
@@ -127,7 +127,7 @@ pub const JsonWriter = struct {
         self.writeByte('"');
     }
 
-    /// 不带逗号的字符串值（key 的 value）
+    /// String without comma (key's value)
     pub fn stringValue(self: *JsonWriter, s: []const u8) void {
         self.commaBeforeValue();
         self.writeByte('"');
@@ -160,17 +160,30 @@ pub const JsonWriter = struct {
     }
 
     fn writeFloat(self: *JsonWriter, f: f32) void {
-        const i: i64 = @intFromFloat(f);
-        const diff = f - @as(f32, @floatFromInt(i));
-        if (diff == 0 and f >= -1e15 and f <= 1e15) {
-            var num_buf: [24]u8 = undefined;
-            const len = formatInt(i, &num_buf);
-            self.writeRaw(num_buf[0..len]);
-        } else {
-            var float_buf: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&float_buf, "{d:.3}", .{f}) catch "0";
-            self.writeRaw(s);
+        // JSON has no NaN/Infinity representation. Keep unknown geometry or
+        // metrics explicit; never turn it into a plausible zero or invalid JSON.
+        if (!std.math.isFinite(f)) {
+            self.writeRaw("null");
+            return;
         }
+        // Check the range before converting: ReleaseFast treats an out-of-range
+        // float-to-int conversion as illegal behavior too.
+        if (f >= -1e15 and f <= 1e15) {
+            const i: i64 = @intFromFloat(f);
+            if (f - @as(f32, @floatFromInt(i)) == 0) {
+                var num_buf: [24]u8 = undefined;
+                const len = formatInt(i, &num_buf);
+                self.writeRaw(num_buf[0..len]);
+                return;
+            }
+        }
+        // Preserve f32 values across the wire. Rounding to three decimals made
+        // a submitted entering opacity such as 0.000484 look fully hidden.
+        // Scientific notation also keeps large values JSON floating numbers
+        // rather than overflowing the parser's integer representation.
+        var float_buf: [64]u8 = undefined;
+        const s = std.fmt.bufPrint(&float_buf, "{e}", .{f}) catch unreachable;
+        self.writeRaw(s);
     }
 
     pub fn boolean(self: *JsonWriter, b: bool) void {
@@ -258,3 +271,47 @@ pub const JsonWriter = struct {
         return len;
     }
 };
+
+test "JSON floating values preserve small entering opacity and transition boundaries" {
+    for ([_]f32{ 0.022 * 0.022, 0.000001, -0.000001, 0.998999, 0.999999, 1.40129846e-45 }) |value| {
+        var buf: [256]u8 = undefined;
+        var writer = JsonWriter.init(&buf);
+        writer.floatValue(value);
+        var parsed = try std.json.parseFromSlice(f32, std.testing.allocator, writer.getWritten(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(value, parsed.value);
+    }
+}
+
+test "JSON floating values preserve unknown nonfinite values as null" {
+    var buf: [256]u8 = undefined;
+    var writer = JsonWriter.init(&buf);
+    writer.beginArray();
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |value| {
+        writer.float(value);
+        writer.floatValue(value);
+    }
+    writer.endArray();
+    try std.testing.expectEqualStrings("[null,null,null,null,null,null]", writer.getWritten());
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.getWritten(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 6), parsed.value.array.items.len);
+    for (parsed.value.array.items) |value| try std.testing.expect(value == .null);
+}
+
+test "JSON large finite floats stay numeric without integer conversion overflow" {
+    for ([_]f32{ std.math.floatMax(f32), -std.math.floatMax(f32), 1e30, -1e30, 1e18, -1e18, 1e15, -1e15 }) |value| {
+        var buf: [256]u8 = undefined;
+        var writer = JsonWriter.init(&buf);
+        writer.floatValue(value);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.getWritten(), .{});
+        defer parsed.deinit();
+        const observed: f64 = switch (parsed.value) {
+            .float => |v| v,
+            .integer => |v| @floatFromInt(v),
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expect(std.math.isFinite(observed));
+        try std.testing.expect(std.math.approxEqRel(f64, @as(f64, value), observed, 1e-6));
+    }
+}

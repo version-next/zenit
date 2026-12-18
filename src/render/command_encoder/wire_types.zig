@@ -13,41 +13,50 @@ pub fn gradientDirection(direction: u8) sdf.GradientDir {
     };
 }
 
-/// text_run.raster_policy 过线值（与 ui 侧 text_blob.TextRasterPolicy 对应）。
+/// text_run.raster_policy wire value (corresponds to ui-side text_blob.TextRasterPolicy).
 pub const TextRasterMode = enum(u8) {
-    /// 静态文本：nearest + subpixel 变体 + CPU/shader 双侧像素吸附（幂等组合）
+    /// Static text: nearest + subpixel variant + CPU/shader dual-side pixel snapping (idempotent
+    /// combination)
     static_crisp = 0,
-    /// 动画中直绘：CPU 与 shader 都保持连续浮点坐标。任一侧 round 都会让
-    /// 相邻 glyph 在不同帧跨越取整阈值，产生字距/基线跳动（抖动根因）。
+    /// Direct draw during animation: CPU and shader both maintain continuous float coords.
+    /// Rounding either side makes adjacent glyphs cross int boundary between frames,
+    /// causing kerning/baseline jitter (jitter root cause).
     direct_animated = 1,
-    /// 文本已光栅进 retained surface：坐标是稳定 owner-local，吸附安全。
+    /// Text rasterized into retained surface: coords are stable owner-local, snapping is safe.
     surface_cached = 2,
 };
 
 pub const TextRasterControls = struct {
-    /// linear 采样 + 禁 subpixel 变体 + 字体稳定选择 + CPU 不吸附
+    /// linear sampling + disable subpixel variant + stable font selection + CPU no snap
     force_linear: bool,
-    /// vertex shader 是否把 glyph position round 到物理像素
+    /// Whether vertex shader rounds glyph position to physical pixels
     shader_snap: bool,
 };
 
-/// 唯一的 policy -> 绘制控制推导点。exhaustive switch：新增模式必须显式决策，
-/// 禁止回退成 `policy != 0` 的布尔折叠。
+/// unique policy -> draw control derivation. exhaustive switch: new modes must
+/// decide explicitly, forbid collapse to bool `policy != 0`.
 pub fn textRasterControls(policy_byte: u8) TextRasterControls {
     const mode: TextRasterMode = switch (policy_byte) {
         0 => .static_crisp,
         1 => .direct_animated,
         2 => .surface_cached,
-        // 未知过线值走最保守的静态路径（不糊、不动）
+        // Unknown wire value takes the most conservative static path (no blur, no motion)
         else => .static_crisp,
     };
     return switch (mode) {
         .static_crisp => .{ .force_linear = false, .shader_snap = true },
         .direct_animated => .{ .force_linear = true, .shader_snap = false },
-        // P0 保持 surface 内现状（linear、CPU 不吸附）；shader 吸附与旧行为一致。
-        // P2 计划升级为 surface 内 static_crisp 光栅化。
-        .surface_cached => .{ .force_linear = true, .shader_snap = true },
+        // Rasterize crisp glyphs on the exact surface pixel grid. The downstream
+        // surface composite uses linear sampling for fractional placement.
+        .surface_cached => .{ .force_linear = false, .shader_snap = true },
     };
+}
+
+test "text raster policy: surface_cached snaps and samples glyphs crisply" {
+    const testing = @import("std").testing;
+    const cached = textRasterControls(@backingInt(TextRasterMode.surface_cached));
+    try testing.expect(!cached.force_linear);
+    try testing.expect(cached.shader_snap);
 }
 
 pub fn gradientExtendMode(mode: u8) sdf.GradientExtendMode {

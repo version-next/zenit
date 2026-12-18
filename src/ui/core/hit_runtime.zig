@@ -1,4 +1,6 @@
 const std = @import("std");
+const corner_radii = @import("zenit_corner_radii");
+const id_hash = @import("id_hash.zig");
 const node_dirty_gen = @import("node_dirty.zig");
 
 const types = @import("types.zig");
@@ -32,12 +34,11 @@ pub const PerfCounters = struct {
     hit_test_count: u32 = 0,
     cursor_hit_test_count: u32 = 0,
     registry_resolve_count: u32 = 0,
-    /// Nodes visited by `syncPaintToTable`, i.e. the size of the live node
-    /// tree. The remaining end-of-frame shadow-sync passes (paint, interaction,
-    /// a11y) are each an ungated full-tree recursion, so frame cost is O(this)
-    /// it is the number to watch when a frame gets slower without any single
-    /// stage getting slower. Reset and counted in the same function so the two
-    /// cannot drift apart.
+    /// Nodes visited by `syncPaintToTable` in this frame, i.e. the size of the
+    /// live node tree on frames that mirrored the World tables. The mirror runs
+    /// on demand (`Cx.ensureWorldTablesSynced`), so frames without a table
+    /// reader report 0. Reset and counted in the same function so the two cannot
+    /// drift apart.
     synced_node_count: u32 = 0,
     tick_before_render_count: u32 = 0,
     render_cache_hit: u32 = 0,
@@ -47,22 +48,60 @@ pub const PerfCounters = struct {
     display_list_subtree_replay_count: u32 = 0,
     display_list_subtree_prebuild_count: u32 = 0,
     display_list_self_effect_subtree_replay_count: u32 = 0,
-    /// 单点脏帧放大器修复（下游回归）：paint/prebuild 重录计数。
-    /// own_content_emit_count = appendNodeOwnContent 真实重录节点数（fresh emit）；
-    /// subtree_payload_splice_count = 干净子树跨帧 payload 直接 splice 命中数；
-    /// subtree_payload_cache_write_count = 本帧写入的跨帧 payload 缓存数。
+    /// single-frame dirty amplification fix (downstream regression): paint/prebuild re-record
+    /// count.
+    /// own_content_emit_count = appendNodeOwnContent true re-record node count (fresh emit);
+    /// subtree_payload_splice_count = clean subtree cross-frame payload direct splice hits;
+    /// subtree_payload_cache_write_count = cross-frame payload cache writes this frame.
     own_content_emit_count: u32 = 0,
     subtree_payload_splice_count: u32 = 0,
-    /// 下游回归：splice 时 header 帧内序号 (transform/clip/effect_id) 与本帧
-    /// scene_runtime 不一致而被**改写**的 item 条数（rewriteSplicedItemHeaders）。
-    /// 观测计数：非 0 表示本帧确有 id 平移发生且已被纠正，非错误。
+    /// downstream regression: splice time header frame-local id (transform/clip/effect_id) mismatch
+    /// with this frame
+    /// scene_runtime **rewritten** item count (rewriteSplicedItemHeaders).
+    /// observation count: non-zero means frame had id shift and already corrected, not error.
     subtree_payload_stale_header_count: u32 = 0,
-    /// splice 时 item 所属 node 在**本帧** scene_runtime 里不存在（典型：运行时
-    /// setOpacity(0) 后子树整支跳过遍历）而被**丢弃**的 item 条数。丢弃是语义
-    /// 正确的：没被遍历 = 不可见/已摘除，不该画；带 stale id 放行会索引到
-    /// 别的元素的 transform（下游应用 layers 残影：键画到行左）。
+    /// splice time item's node not in **this frame** scene_runtime (typical:
+    /// runtime setOpacity(0) skips child subtree traversal) **discarded** item count. discard
+    /// semantically correct:
+    /// not traversed = invisible/removed, should not draw; allowing stale id passes through indexes
+    /// to another
+    /// element's transform (downstream app layers ghost: key draws to row left).
     subtree_payload_absent_node_drop_count: u32 = 0,
     subtree_payload_cache_write_count: u32 = 0,
+    /// Simple subtrees prebuilt at the paint cursor after the paint-order prefix broke
+    /// (fresh record or cross-frame splice), see tryResumePrebuildAtPaintCursor.
+    subtree_payload_paint_resume_count: u32 = 0,
+    /// Cross-frame own-content cache (a clean node on a re-recorded path): replays / writes.
+    own_payload_cache_hit_count: u32 = 0,
+    own_payload_cache_write_count: u32 = 0,
+    /// Subtree payload splices refused because the root moved by translate alone and its cache
+    /// was recorded with a culled node inside (render_engine trySpliceSubtreePayloadCache).
+    translate_splice_culled_refusals: u32 = 0,
+    /// render_engine/raw_shadow.zig pass of this frame: nodes compared, nodes with an unmarked
+    /// change (marked), unverifiable nodes (marked every frame), passes skipped / aborted at the
+    /// node cap, hook subtrees verified, and its CPU time.
+    hook_verify_nodes: u32 = 0,
+    hook_verify_diffs: u32 = 0,
+    hook_verify_unverifiable: u32 = 0,
+    hook_verify_skipped_cap: u32 = 0,
+    /// Frames the hook verification skipped by its adaptive backoff (subset of skipped_cap).
+    hook_verify_skipped_backoff: u32 = 0,
+    hook_verify_hooks: u32 = 0,
+    hook_verify_us: u32 = 0,
+    /// Retained memos replayed although their root itself moved by a pure translation
+    /// (retained_memo.tryReplay self-translation branch).
+    rn_memo_self_translation_replays: u32 = 0,
+    /// Scroll clip scopes closed with nothing inside: push dropped instead of pop appended
+    /// (render_engine elideEmptyScrollClipScope).
+    empty_clip_scope_elided_count: u32 = 0,
+    /// Subtree payload caches dropped because the paint pass re-recorded their subtree fresh.
+    subtree_payload_rerecord_drop_count: u32 = 0,
+    /// Promoted / legacy overflow caches dropped because the inherited text raster state
+    /// (subtree_force_linear_text) differs from the one they were recorded under.
+    raster_state_cache_drop_count: u32 = 0,
+    /// ZENIT_VERIFY_INCREMENTAL: lowered items that differ between the cached path and the
+    /// reference full path this frame (0 = equivalent).
+    incremental_verify_mismatch_count: u32 = 0,
     descendant_scoped_promoted_rebuild_count: u32 = 0,
     descendant_scoped_promoted_cache_splice_count: u32 = 0,
     descendant_scoped_promoted_self_replay_count: u32 = 0,
@@ -78,39 +117,92 @@ pub const PerfCounters = struct {
     layout_us: u64 = 0,
     inner_layout_us: u64 = 0,
     render_node_us: u64 = 0,
+    /// Cx.layout split (renderer layout_us): layout engine + table sync, and the interaction /
+    /// order index rebuild; whether each ran this frame.
+    frame_layout_engine_us: u64 = 0,
+    frame_interaction_index_us: u64 = 0,
+    frame_layout_ran: u8 = 0,
+    frame_index_rebuild_ran: u8 = 0,
+    /// Thread-CPU time (preemption excluded) of Cx.render as a whole and of its before-render
+    /// tick; the renderer's render_us / before_render_us are wall-clock.
+    render_cpu_us: u64 = 0,
+    before_render_cpu_us: u64 = 0,
+    /// renderNode stages (ZENIT_PERF_TRACE, thread-CPU time): retained scene / property tree
+    /// build, layer plan + promoted sync, cache-boundary index, prebuild pass, paint pass.
+    rn_retained_us: u64 = 0,
+    rn_layer_plan_us: u64 = 0,
+    rn_boundary_index_us: u64 = 0,
+    rn_prebuild_us: u64 = 0,
+    rn_paint_us: u64 = 0,
+    /// ZENIT_PERF_TRACE: the same render stages (and the before-render tick, inner layout,
+    /// lowering and end-of-render sync) in thousands of retired instructions.
+    rni_retained_k: u64 = 0,
+    rni_layer_plan_k: u64 = 0,
+    rni_boundary_k: u64 = 0,
+    rni_prebuild_k: u64 = 0,
+    rni_paint_k: u64 = 0,
+    ri_before_render_k: u64 = 0,
+    ri_layout_k: u64 = 0,
+    ri_render_node_k: u64 = 0,
+    ri_lowering_k: u64 = 0,
+    ri_sync_k: u64 = 0,
+    /// Nodes visited by buildRetainedSubtree / given a scene runtime record this frame.
+    rn_retained_nodes: u32 = 0,
+    /// renderNodeTransform calls in the paint pass.
+    rn_paint_nodes: u32 = 0,
+    /// Paint-pass outcomes per visited node: culled (no scene record / offscreen), promoted or
+    /// legacy-overflow cache replay, subtree replay of a payload prebuilt or spliced this frame,
+    /// rebuild (records own content and visits children).
+    rn_paint_culled: u32 = 0,
+    rn_paint_cache_replays: u32 = 0,
+    rn_paint_subtree_replays: u32 = 0,
+    rn_paint_rebuilds: u32 = 0,
+    /// Of the subtree replays: spliced subtrees that skipped the execution state / plan.
+    rn_paint_splice_fast: u32 = 0,
+    /// Retained subtree memo (render_engine/retained_memo.zig): subtrees replayed, scene records
+    /// they covered, memos recorded.
+    rn_memo_replays: u32 = 0,
+    rn_memo_replay_nodes: u32 = 0,
+    rn_memo_records: u32 = 0,
+    /// Paint-pass execution states that reused the retained build's content state.
+    content_state_reuses: u32 = 0,
     render_us: u64 = 0,
     before_render_us: u64 = 0,
     tick_nodes: u32 = 0,
+    /// Subtrees the before-render tick skipped as quiet (tick.zig quiet-subtree skip).
+    tick_quiet_skips: u32 = 0,
     tick_hooks: u32 = 0,
     slow_hook_us: u64 = 0,
-    slow_hook_name: [64]u8 = [_]u8{0} ** 64,
+    slow_hook_name: [64]u8 = @as([64]u8, @splat(0)),
     slow_hook_name_len: u8 = 0,
 
-    /// Stage B-1/B-2: GpuDraw shadow encode 统计（debug build only）。
+    /// Stage B-1/B-2: GpuDraw shadow encode stats (debug build only).
     stage_b_shadow_display_items: u32 = 0,
     stage_b_shadow_drawable_commands: u32 = 0,
     stage_b_shadow_gpu_draws: u32 = 0,
     stage_b_shadow_count_mismatches: u32 = 0,
-    /// B-2: pipeline 序列等价检查，应永远 0；> 0 说明主路径 -> GpuDraw
-    /// 的 pipeline kind 序列不一致（lowering 漏 case 或主路径产了 shadow 没产的）
+    /// B-2: pipeline sequence equivalence check, should always 0; > 0 means main path -> GpuDraw
+    /// pipeline kind sequence inconsistent (lowering missed case or main path produced shadow
+    /// without it)
     stage_b_shadow_pipeline_mismatches: u32 = 0,
-    /// B-5: paint_table.DisplayItem.geom 字段值与 display_list 各 kind 的
-    /// (x,y,w,h) 字段值等价检查，应永远 0；> 0 说明 lowerDisplayItem 的
-    /// 几何字段映射有 bug。给 B-6 真切换 encoder 主路径前的强约束。
+    /// B-5: paint_table.DisplayItem.geom field value vs display_list per-kind (x,y,w,h) field
+    /// equivalence check, should always 0; > 0 means lowerDisplayItem geometry field mapping has
+    /// bug.
+    /// strong invariant before B-6 real encoder main path flip.
     stage_b_shadow_field_value_mismatches: u32 = 0,
-    /// B-2: 累计最大 batch run 长度（debug 观察 batcher 效果）
+    /// B-2: max batch run length accumulated (debug observation of batcher effectiveness)
     stage_b_shadow_max_batch_run: u32 = 0,
 
-    /// B-2 coverage probe: 按 lowered kind 累计 display_list item 数。
-    /// 与 stage_b_shadow_drawable_kind_* 对位，相等说明该 kind 在 shadow
-    /// 路径已 100% 覆盖，可作为下一步主路径 flip 候选。
+    /// B-2 coverage probe: display_list item count accumulated by lowered kind.
+    /// aligned with stage_b_shadow_drawable_kind_*, equal means kind 100% covered in shadow
+    /// path, candidate for next main path flip.
     stage_b_shadow_kind_rect: u32 = 0,
     stage_b_shadow_kind_text: u32 = 0,
     stage_b_shadow_kind_image: u32 = 0,
     stage_b_shadow_kind_path: u32 = 0,
     stage_b_shadow_kind_shadow: u32 = 0,
     stage_b_shadow_kind_gradient: u32 = 0,
-    /// B-2 coverage probe: 按 pipeline id 累计主路径 drawable command 数。
+    /// B-2 coverage probe: main path drawable command count accumulated by pipeline id.
     stage_b_shadow_drawable_kind_rect: u32 = 0,
     stage_b_shadow_drawable_kind_text: u32 = 0,
     stage_b_shadow_drawable_kind_image: u32 = 0,
@@ -129,17 +221,18 @@ pub const PerfCounters = struct {
     phase_prebuild_us: u64 = 0,
     phase_replay_us: u64 = 0,
     encode_us: u64 = 0,
-    /// GPU command buffer finish + submit + present 耗时（宿主填）。
+    /// GPU command buffer finish + submit + present latency (host fills).
     submit_us: u64 = 0,
-    /// 本帧 CPU 段之和（layout + render + encode + … ，不含 wait/acquire）。
-    /// 宿主填，用于喂 CPU-only 的百分位环，见 Cx.pushCpuFrameUs。
+    /// this frame CPU total (layout + render + encode + ..., not wait/acquire).
+    /// host fills, feeds CPU-only percentile loop, see Cx.pushCpuFrameUs.
     cpu_frame_us: u64 = 0,
-    /// 帧首的 deferred work 排空耗时（宿主填）。
+    /// deferred work drain latency at frame start (host fills).
     drain_us: u64 = 0,
-    /// 文本 atlas 预热（RenderCommandEncoder.prewarmDisplay）耗时。
-    /// 宿主填。滚动时可见文本每帧都在变，prewarm 的跳帧签名不命中，
-    /// 这一段会退化成"把所有可见文本再塑形一遍"，是帧里最贵的一段之一,
-    /// 不单独计时的话它会整段藏在 cpu_us 里，看起来像凭空多出来的开销。
+    /// text atlas prewarm (RenderCommandEncoder.prewarmDisplay) latency.
+    /// host fills. text visible every frame during scroll, prewarm skip-frame signature not hit,
+    /// this segment degrades to 'reshape all visible text again', one of frame's most expensive
+    /// pieces;
+    /// without separate timing it hides completely in cpu_us, looks like mysterious overhead.
     prewarm_us: u64 = 0,
     flush_us: u64 = 0,
     wait_us: u64 = 0,
@@ -160,9 +253,48 @@ pub const PerfCounters = struct {
 
     pub fn resetFrame(self: *PerfCounters) void {
         const carry_redraw = self.continuous_redraw_frames;
+        // Written by Cx.layout, which runs before Cx.render resets the counters.
+        const carry_layout = .{ self.frame_layout_engine_us, self.frame_interaction_index_us, self.frame_layout_ran, self.frame_index_rebuild_ran };
         self.* = .{};
         self.continuous_redraw_frames = carry_redraw;
+        self.frame_layout_engine_us = carry_layout[0];
+        self.frame_interaction_index_us = carry_layout[1];
+        self.frame_layout_ran = carry_layout[2];
+        self.frame_index_rebuild_ran = carry_layout[3];
     }
+};
+
+/// Input-side work between two traced frames (ZENIT_PERF_TRACE). Unlike PerfCounters these are
+/// not reset at render start: wheel/pointer events land between frames, so the host resets them
+/// right after emitting the frame's trace line.
+pub const InputPerfCounters = struct {
+    /// handleScroll calls (wheel / gesture / momentum events).
+    in_scroll_events: u32 = 0,
+    /// of those, latched gesture / momentum events dispatched without a hit test.
+    in_scroll_latched: u32 = 0,
+    /// handleMouseMove calls.
+    in_pointer_moves: u32 = 0,
+    /// ensureHitTestSceneFresh calls that found pending scene work.
+    in_hit_refresh_dirty: u32 = 0,
+    /// forceTickAndRebuildForHitTest runs (event-time scene refreshes).
+    in_hit_refresh_forced: u32 = 0,
+    in_hit_refresh_us: u64 = 0,
+    /// Split of in_hit_refresh_us: zero-dt before-render tick, layout passes, index rebuild.
+    in_hit_refresh_tick_us: u64 = 0,
+    in_hit_refresh_layout_us: u64 = 0,
+    in_hit_refresh_index_us: u64 = 0,
+    in_hit_refresh_tick_nodes: u32 = 0,
+    in_hit_refresh_layouts: u32 = 0,
+    /// Hit index nodes visited / proxies emitted by buildRecursive (frame + event refreshes).
+    in_hit_build_nodes: u32 = 0,
+    in_hit_build_proxies: u32 = 0,
+    in_hit_build_nodes_event: u32 = 0,
+    /// Hit-layer children rebuilt / kept unchanged (HitBlock) by layer node builds.
+    in_hit_build_blocks: u32 = 0,
+    in_hit_reused_blocks: u32 = 0,
+    in_hit_partial_rebuilds: u32 = 0,
+    in_hit_full_rebuilds: u32 = 0,
+    in_hit_queries: u32 = 0,
 };
 
 const RegistryEntry = struct {
@@ -177,14 +309,18 @@ const GenerationEntry = struct {
 
 pub const NodeRegistry = struct {
     allocator: Allocator,
-    entries: std.AutoHashMap(u32, RegistryEntry),
-    generations: std.AutoHashMap(u32, GenerationEntry),
+    entries: id_hash.U32HashMap(RegistryEntry),
+    generations: id_hash.U32HashMap(GenerationEntry),
+    /// Node ids are never reused; removals of freed nodes would otherwise
+    /// accumulate tombstones until every lookup scans the whole table.
+    entry_removals: id_hash.TombstoneBudget = .{},
+    generation_removals: id_hash.TombstoneBudget = .{},
 
     pub fn init(allocator: Allocator) NodeRegistry {
         return .{
             .allocator = allocator,
-            .entries = std.AutoHashMap(u32, RegistryEntry).init(allocator),
-            .generations = std.AutoHashMap(u32, GenerationEntry).init(allocator),
+            .entries = id_hash.U32HashMap(RegistryEntry).init(allocator),
+            .generations = id_hash.U32HashMap(GenerationEntry).init(allocator),
         };
     }
 
@@ -195,6 +331,12 @@ pub const NodeRegistry = struct {
 
     pub fn clear(self: *NodeRegistry) void {
         self.entries.clearRetainingCapacity();
+        self.entry_removals.reset();
+    }
+
+    fn removeEntry(self: *NodeRegistry, node_id: u32) void {
+        if (self.entries.remove(node_id) and self.entry_removals.noteRemoval(self.entries.count(), self.entries.capacity()))
+            self.entries.rehash();
     }
 
     pub fn rebuild(self: *NodeRegistry, root: ?*Node) !void {
@@ -211,23 +353,26 @@ pub const NodeRegistry = struct {
     }
 
     pub fn unregisterSubtree(self: *NodeRegistry, root: *Node) void {
-        _ = self.entries.remove(root.id);
+        self.removeEntry(root.id);
         if (self.generations.getPtr(root.id)) |entry| entry.last_ptr = null;
         for (root.children.items) |child| self.unregisterSubtree(child);
     }
 
     pub fn detachSubtree(self: *NodeRegistry, root: *Node) void {
-        _ = self.entries.remove(root.id);
+        self.removeEntry(root.id);
         for (root.children.items) |child| self.detachSubtree(child);
     }
 
-    /// 节点释放后整条移除（原来只把 last_ptr 置 null，generations 只增不减，
-    /// 长跑的列表型应用每建一个节点就永久多一行）。可以删的前提：生产路径
-    /// 的节点 id 全部来自 Cx.nextId（单调递增、不复用），释放后同 id 不会
-    /// 再出现，也就不需要保留代次去区分"同 id 的下一个节点"。
+    /// remove whole line after node freed (used to only clear last_ptr, generations only grow,
+    /// long-lived list-heavy apps permanently add line per node). deletable precondition:
+    /// production path
+    /// node ids all from Cx.nextId (monotone increasing, no reuse), after freed same id never
+    /// reappears,
+    /// no need to preserve generation to distinguish 'next node of same id'.
     pub fn noteNodeFreed(self: *NodeRegistry, node_id: u32) void {
-        _ = self.entries.remove(node_id);
-        _ = self.generations.remove(node_id);
+        self.removeEntry(node_id);
+        if (self.generations.remove(node_id) and self.generation_removals.noteRemoval(self.generations.count(), self.generations.capacity()))
+            self.generations.rehash();
     }
 
     pub fn handleFor(self: *const NodeRegistry, node: *Node) NodeHandle {
@@ -253,6 +398,16 @@ pub const NodeRegistry = struct {
         return entry.ptr;
     }
 
+    /// The node `handle` names while it is alive: a hit-indexed node, or any node whose
+    /// generation was tracked (`trackGeneration`) even if it never entered the hit index. Null
+    /// once it was freed, unregistered or its id recycled.
+    pub fn resolveTracked(self: *const NodeRegistry, handle: NodeHandle) ?*Node {
+        if (self.resolve(handle, null)) |node| return node;
+        const entry = self.generations.get(handle.id) orelse return null;
+        if (entry.generation != handle.generation) return null;
+        return entry.last_ptr;
+    }
+
     pub fn trackGeneration(self: *NodeRegistry, node: *Node) !u32 {
         const gop = try self.generations.getOrPut(node.id);
         if (!gop.found_existing) {
@@ -269,6 +424,7 @@ pub const NodeRegistry = struct {
 };
 
 pub const HitQueryKind = enum {
+    window_chrome,
     pointer,
     scroll,
     inspect,
@@ -278,6 +434,7 @@ pub const HitShapeKind = enum {
     none,
     rect,
     rounded_rect,
+    rounded_corners,
     circle,
     ellipse,
     ring_arc,
@@ -290,6 +447,9 @@ pub const HitQuery = struct {
     world_x: f32,
     world_y: f32,
     capture_override: ?NodeHandle = null,
+    /// Skip nodes in a wheel-transparent subtree (`NodeInteraction.wheel_transparent`): the
+    /// pointer query a wheel's routing makes to find what lies under such a node.
+    skip_wheel_transparent: bool = false,
 };
 
 pub const HitResult = struct {
@@ -306,18 +466,21 @@ pub const HitQueryCache = struct {
     mouse_down_result: ?HitResult = null,
     scroll_session_owner: ?HitResult = null,
     scroll_momentum_owner: ?HitResult = null,
-    recent_candidate_window: ?ComputedRect = null,
 };
 
 const ShapeRecord = struct {
     kind: HitShapeKind,
     radius: f32 = 0,
+    /// rounded_corners: [TL, TR, BR, BL]
+    radii: [4]f32 = .{ 0, 0, 0, 0 },
     ring_arc: RingArcHitSpec = .{},
     path_fill_rule: PathFillRule = .evenodd,
 };
 
 const ClipChainEntry = struct {
     parent_id: ?u32,
+    /// Hit space the geometry below is stored in (see HitLayer).
+    layer: u32 = root_layer,
     handle: NodeHandle,
     local_rect: ComputedRect,
     shape_id: u32,
@@ -325,17 +488,27 @@ const ClipChainEntry = struct {
     inverse_world_transform: Transform2D,
 };
 
-const HitFlags = packed struct(u2) {
+const HitFlags = packed struct(u3) {
     alive: bool = true,
     imprecise_shape: bool = false,
+    /// In `HitRuntime.blocks[block].proxies` (HitBlock).
+    listed: bool = false,
 };
 
 pub const HitProxy = struct {
     handle: NodeHandle,
     node_id: u32,
-    /// 命中优先级的唯一依据：与渲染逐位一致的绘制序（paint_order.zig 三带
-    /// 遍历的 DFS 前序）。z_index 只经由同级排序影响它，没有全局层级。
+    /// only basis for hit priority: paint order bitwise consistent with render (DFS preorder from
+    /// paint_order.zig three-band traversal). z_index only affects sibling order, no global layer.
+    /// Local to `block` (see HitBlock); `HitRuntime.proxySortsAbove` composes the full order.
     paint_order: u64,
+    /// Numbering scope of `paint_order` (HitBlock id, 0 = root block).
+    block: u32 = root_block,
+    /// Layer whose blocks `block` belongs to. Equal to `layer` except for a hit-layer node's own
+    /// proxies: they are stored in the node's own space but painted in its parent's order.
+    order_layer: u32 = root_layer,
+    /// Hit space true_aabb/fat_aabb are stored in (see HitLayer).
+    layer: u32 = root_layer,
     local_rect: ComputedRect,
     true_aabb: ComputedRect,
     fat_aabb: ComputedRect,
@@ -348,6 +521,78 @@ pub const HitProxy = struct {
 };
 
 const INVALID_INDEX = std.math.maxInt(u32);
+
+/// Hit space of nodes outside every hit layer: world coordinates.
+pub const root_layer: u32 = 0;
+
+/// A hit layer is the subtree of a node flagged `behavior.interaction.hit_layer` (a scroll
+/// container's content). Its proxies and clip entries are stored in the layer node's own local
+/// space instead of world space, and a query maps the world point into that space with the layer
+/// node's *current* world transform. Moving the layer node (scroll offset = translate, or any
+/// other change of its own transform or of its ancestors) therefore leaves the stored geometry
+/// valid: scrolling is a transform read at query time, not an index rebuild. Anything that
+/// changes geometry *inside* the layer (layout, mount/unmount, semantics) is still a rebuild of
+/// the affected subtree, exactly as in world space.
+const HitLayer = struct {
+    handle: NodeHandle,
+    tree: DynamicAabbTree,
+    /// world -> layer mapping cached for one query (`HitRuntime.query_serial`).
+    cached_serial: u64 = 0,
+    cached_to_layer: Transform2D = .{},
+    cached_mappable: bool = false,
+    /// Paint position of the whole layer subtree in the enclosing order: the slot the layer node
+    /// reserves right after its own proxies (`anchor_order` in block `anchor_block` of layer
+    /// `parent_layer`). `depth` = nesting depth (root layer 0).
+    parent_layer: u32 = root_layer,
+    depth: u32 = 1,
+    anchor_block: u32 = root_block,
+    anchor_order: u64 = 0,
+    /// Blocks of the layer node's children, in paint order.
+    child_blocks: std.ArrayList(u32) = .empty,
+
+    fn deinit(self: *HitLayer, allocator: Allocator) void {
+        self.tree.deinit();
+        self.child_blocks.deinit(allocator);
+    }
+};
+
+/// Paint-order numbering scope (`root_block` numbers everything outside hit layers densely in
+/// DFS preorder). Every child of a hit-layer node roots a block of its own: its subtree is
+/// numbered from 0 within the block, and the blocks of one layer are ordered by `key`, relabelled
+/// from the layer node's paint-ordered children. A layer node reserves one slot in its own
+/// numbering for its entire subtree (`HitLayer.anchor_*`). So a row of a scrolled list can be
+/// re-bound, grow, shrink, move or be re-ordered without renumbering anything else: rebuilding it
+/// costs its own subtree, and siblings whose inputs are unchanged keep their proxies (see
+/// `blockReusable`).
+pub const root_block: u32 = 0;
+
+const HitBlock = struct {
+    root_id: u32,
+    layer_node_id: u32,
+    key: u64 = 0,
+    /// Proxies numbered in this block since it was last rebuilt (dead ids are skipped). Kills the
+    /// proxies of nodes that left the block without a rebuild reaching them (freed rows).
+    proxies: std.ArrayList(u32) = .empty,
+    /// Layers opened by nodes numbered in this block (their child blocks die with this block).
+    nested_layers: std.ArrayList(u32) = .empty,
+    visit: u32 = 0,
+    /// Inputs of the last build of the block. While they are unchanged and nothing inside the
+    /// block is dirty (that is a partial root of its own, see cx_runtime_index), the stored
+    /// geometry is exact: the block root's layer-local transform and size, the clip entry and the
+    /// inspect flag it inherited, and the layer it was built into.
+    built: bool = false,
+    layer: u32 = root_layer,
+    matrix: Transform2D = .{},
+    w: f32 = 0,
+    h: f32 = 0,
+    parent_clip: ?u32 = null,
+    inspect_pick_disabled: bool = false,
+
+    fn deinit(self: *HitBlock, allocator: Allocator) void {
+        self.proxies.deinit(allocator);
+        self.nested_layers.deinit(allocator);
+    }
+};
 
 const DynamicAabbTree = struct {
     const TreeNode = struct {
@@ -372,7 +617,7 @@ const DynamicAabbTree = struct {
     fn init(allocator: Allocator) DynamicAabbTree {
         return .{
             .allocator = allocator,
-            .nodes = .{},
+            .nodes = .empty,
         };
     }
 
@@ -413,7 +658,8 @@ const DynamicAabbTree = struct {
             .height = 0,
             .proxy_id = proxy_id,
         };
-        // 失败时把刚分配的叶子还回 free_list，否则它会变成孤儿槽位滞留到整树销毁。
+        // on failure return freshly-allocated leaf to free_list, else becomes orphan slot lingering
+        // until whole tree destroyed.
         self.insertLeaf(leaf) catch |err| {
             self.freeNode(leaf);
             return err;
@@ -622,28 +868,77 @@ pub const HitRuntime = struct {
     /// before those append-only backing arrays turn per-frame work into O(age).
     live_proxy_count: usize = 0,
     query_cache: HitQueryCache = .{},
+    /// Hit layers (ids 1..), root layer 0 is `proxy_aabb_tree`. Append-only between full rebuilds
+    /// (a layer whose node left the tree keeps an empty tree until the next compaction).
+    layers: std.ArrayList(HitLayer) = .empty,
+    /// Dead proxy slots for reuse (popFreeProxy).
+    free_proxies: std.ArrayList(u32) = .empty,
+    /// Blocks (ids 1..; `root_block` 0 is implicit). Append-only between full rebuilds.
+    blocks: std.ArrayList(HitBlock) = .empty,
+    /// Blocks swept (their root left the layer); a full rebuild compacts them.
+    dead_blocks: usize = 0,
+    block_visit: u32 = 0,
+    /// Advanced per query; keys the per-layer world -> layer mapping cache.
+    query_serial: u64 = 0,
+    /// Advances on every mutation of the hit scene (clear, full rebuild, partial subtree
+    /// rebuild). Proxies bake world geometry at build time, so any change in what a fixed world
+    /// point resolves to (scroll offset, layout, transform, mount/unmount, hit semantics) is a
+    /// rebuild and bumps this. Consumers that cache a query result keyed on the scene (the
+    /// stationary-pointer hover in cx_hover.zig) compare epochs instead of re-querying each frame.
+    scene_epoch: u64 = 0,
+    /// Work counters for ZENIT_PERF_TRACE (cumulative; the tracer reads and resets them).
+    stat_build_nodes: u32 = 0,
+    stat_build_proxies: u32 = 0,
+    /// Blocks rebuilt / reused unchanged by a layer node's build.
+    stat_build_blocks: u32 = 0,
+    stat_reused_blocks: u32 = 0,
+    /// translateSubtree: nodes whose stored geometry was moved in place, proxies re-inserted into
+    /// their tree (they left their fat AABB), translated nodes handed back to the rebuild path.
+    stat_translation_moves: u32 = 0,
+    stat_translation_refits: u32 = 0,
+    stat_translation_fallbacks: u32 = 0,
+    /// Why the last rebuildSubtree (or caller) fell back to a full rebuild (ZENIT_HIT_SCENE_DEBUG).
+    fallback_reason: []const u8 = "?",
 
     pub fn init(allocator: Allocator) HitRuntime {
         return .{
             .allocator = allocator,
             .proxy_aabb_tree = DynamicAabbTree.init(allocator),
-            .proxies = .{},
-            .proxy_tree_nodes = .{},
-            .shapes = .{},
-            .clip_chain = .{},
+            .proxies = .empty,
+            .proxy_tree_nodes = .empty,
+            .shapes = .empty,
+            .clip_chain = .empty,
         };
     }
 
     pub fn deinit(self: *HitRuntime) void {
         self.proxy_aabb_tree.deinit();
+        for (self.layers.items) |*layer| layer.deinit(self.allocator);
+        self.layers.deinit(self.allocator);
+        for (self.blocks.items) |*block| block.deinit(self.allocator);
+        self.blocks.deinit(self.allocator);
+        self.free_proxies.deinit(self.allocator);
         self.proxies.deinit(self.allocator);
         self.proxy_tree_nodes.deinit(self.allocator);
         self.shapes.deinit(self.allocator);
         self.clip_chain.deinit(self.allocator);
     }
 
+    /// Scene identity for cached query results: advances on every rebuild and on every hit-layer
+    /// move (what a fixed world point resolves to may have changed).
+    pub fn sceneEpoch(self: *const HitRuntime) u64 {
+        return self.scene_epoch +% node_dirty_gen.g_hit_layer_motion_gen;
+    }
+
     pub fn clear(self: *HitRuntime) void {
+        self.scene_epoch +%= 1;
         self.proxy_aabb_tree.clear();
+        for (self.layers.items) |*layer| layer.deinit(self.allocator);
+        self.layers.clearRetainingCapacity();
+        for (self.blocks.items) |*block| block.deinit(self.allocator);
+        self.blocks.clearRetainingCapacity();
+        self.dead_blocks = 0;
+        self.free_proxies.clearRetainingCapacity();
         self.proxies.clearRetainingCapacity();
         self.proxy_tree_nodes.clearRetainingCapacity();
         self.shapes.clearRetainingCapacity();
@@ -661,22 +956,25 @@ pub const HitRuntime = struct {
         const r = root orelse return;
         clearNodeRangesRecursive(r);
         var paint_cursor: u64 = 0;
-        try assignPaintOrderRecursive(self.allocator, r, &paint_cursor);
-        try self.buildRecursive(r, registry, Transform2D.identity(), null, false);
+        try assignPaintOrderRecursive(self.allocator, r, &paint_cursor, root_block);
+        try self.buildRecursive(r, registry, Transform2D.identity(), null, false, root_layer);
     }
 
-    /// Partial rebuild 前刷新全部已烘焙 clip 条目的缓存几何。
+    /// Before a partial rebuild, flush all baked clip entry cached geometry.
     ///
-    /// clip_chain 条目在某次（可能早于本次布局收敛的）rebuild 里烘焙了当时的
-    /// world_aabb/local_rect。若此后祖先 clip 节点因内容变化被 reflow 长大/缩小，
-    /// 而它自身不在本次 partial 子树内（脏标记已被更早的 rebuild 消费），条目会
-    /// 永远停留在旧尺寸，子树内 proxy 刷新到新位置后落在旧 clip 边界外，
-    /// clipChainContains 拒绝命中（实测：Show 重挂载把兄弟按钮推出旧 clip 下缘，
-    /// 点击穿透到外层 ScrollArea）。条目数=场上 overflow_hidden 节点数，全量
-    /// 刷一遍是 O(几个) 的廉价操作。
+    /// A clip_chain entry bakes world_aabb/local_rect at some earlier rebuild. If an ancestor clip
+    /// node later reflows due to a content change outside this partial subtree (its dirty mark was
+    /// consumed by an earlier full rebuild), the entry keeps the old size; a proxy refreshed to its
+    /// new position falls outside it and clipChainContains rejects the hit (e.g. Show remount
+    /// pushes
+    /// a sibling button below the old clip edge, click punches through to the outer ScrollArea).
+    /// Entry count = on-screen overflow_hidden nodes, so a full flush is cheap.
     fn refreshClipEntriesFromLayout(self: *HitRuntime, registry: *const NodeRegistry) void {
         for (self.clip_chain.items) |*entry| {
             const node = registry.resolve(entry.handle, null) orelse continue;
+            // The node's stored matrix is in its hit space; an entry baked in another space
+            // (the node has since moved into or out of a layer) is replaced by the rebuild.
+            if (node.frame_state.frame_local.spatial.hit.layer != entry.layer) continue;
             const r = node.rectFromWorldOrFallback();
             entry.local_rect = ComputedRect.init(0, 0, r.w, r.h);
             entry.world_aabb = node.frame_state.frame_local.spatial.world.matrix.transformRect(entry.local_rect);
@@ -685,25 +983,282 @@ pub const HitRuntime = struct {
     }
 
     pub fn rebuildSubtree(self: *HitRuntime, root: *Node, registry: *const NodeRegistry) !bool {
+        // Bumped even when this returns false: the caller then full-rebuilds (bumps again).
+        self.scene_epoch +%= 1;
         const stale_proxy_count = self.proxies.items.len -| self.live_proxy_count;
         // A full rebuild is the compaction operation for all append-only hit
-        // metadata (proxies, shapes and clip chains). Without this bound, a
+        // metadata (proxies, shapes, clip chains and blocks). Without this bound, a
         // scrolling clipped subtree adds another generation every frame and
         // refreshClipEntriesFromLayout becomes linearly slower with gesture
         // length. Returning false asks the existing caller to full-rebuild.
-        if (stale_proxy_count > @max(self.live_proxy_count, 256)) return false;
+        if (stale_proxy_count > @max(self.live_proxy_count, 256) or
+            self.dead_blocks > @max(self.blocks.items.len / 2, 256))
+        {
+            self.fallback_reason = "compaction";
+            return false;
+        }
         self.refreshClipEntriesFromLayout(registry);
+
+        // Below an ancestor that takes no part in hit testing, a full rebuild never reaches the
+        // subtree (buildRecursive cuts it there): it holds nothing, whatever its own state says.
+        var ancestor = root.parent;
+        while (ancestor) |a| : (ancestor = a.parent) {
+            if (interaction_semantics.nodeParticipatesInHitTest(a)) continue;
+            self.removeProxyRangeRecursiveEx(root, true);
+            clearNodeRangesRecursive(root);
+            return true;
+        }
+
+        // A block root renumbers its own block from 0: any change of its proxy count is local.
+        if (blockLayerNode(root)) |layer_node| return self.rebuildBlockRoot(root, layer_node, registry);
+
+        // Below a block root (or in the root block): renumber in place. The numbering is dense,
+        // so a changed proxy count falls back to the enclosing block root, which is local to the
+        // enclosing layer; only the root block falls back to a full rebuild.
+        const block_root = enclosingBlockRoot(root);
+        const block: u32 = if (block_root) |br| (self.validBlockOf(br) orelse return self.rebuildBlockRootOf(br, registry)) else root_block;
+        if (root.frame_state.frame_local.spatial.hit.block != block) {
+            // Numbered in another scope at the last build (moved since): only its block root
+            // can place it.
+            if (block_root) |br| return self.rebuildBlockRootOf(br, registry);
+            self.fallback_reason = "block_moved";
+            return false;
+        }
         const previous_count = rangeCount(root.frame_state.frame_local.spatial.paint.subtree_min, root.frame_state.frame_local.spatial.paint.subtree_max);
-        removeProxyRangeRecursive(self, root);
+        self.removeProxyRangeRecursive(root);
 
         var paint_cursor = root.frame_state.frame_local.spatial.paint.subtree_min;
-        try assignPaintOrderRecursive(self.allocator, root, &paint_cursor);
+        try assignPaintOrderRecursive(self.allocator, root, &paint_cursor, block);
         const rebuilt_count = rangeCount(root.frame_state.frame_local.spatial.paint.subtree_min, root.frame_state.frame_local.spatial.paint.subtree_max);
-        if (previous_count != rebuilt_count) return false;
+        if (previous_count != rebuilt_count) {
+            if (block_root) |br| return self.rebuildBlockRootOf(br, registry);
+            if (@import("debug_env.zig").hitSceneDebugEnabled()) std.debug.print("[hit-scene]   count {d} -> {d}\n", .{ previous_count, rebuilt_count });
+            self.fallback_reason = "range_count_changed";
+            return false;
+        }
 
         const parent_state = computeParentBuildState(root.parent);
-        try self.buildRecursive(root, registry, parent_state.transform, parent_state.clip_chain_id, parent_state.inspect_pick_disabled);
+        // The enclosing layer must be the one the index holds for that node; otherwise the
+        // subtree cannot be placed in a consistent space and the caller full-rebuilds.
+        if (parent_state.layer != root_layer) {
+            self.fallback_reason = "layer_mismatch";
+            const layer_node = parent_state.layer_node orelse return false;
+            if (!self.layerMatches(parent_state.layer, layer_node, registry)) return false;
+        }
+        try self.buildRecursive(root, registry, parent_state.transform, parent_state.clip_chain_id, parent_state.inspect_pick_disabled, parent_state.layer);
         return true;
+    }
+
+    fn rebuildBlockRootOf(self: *HitRuntime, block_root: *Node, registry: *const NodeRegistry) !bool {
+        return self.rebuildBlockRoot(block_root, block_root.parent.?, registry);
+    }
+
+    /// Rebuild one child of a hit-layer node as its own block. Siblings are untouched: their
+    /// block keys are relabelled (the child may be new or have moved among them), nothing else.
+    fn rebuildBlockRoot(self: *HitRuntime, child: *Node, layer_node: *Node, registry: *const NodeRegistry) !bool {
+        const layer = layer_node.frame_state.frame_local.spatial.hit.own_layer;
+        if (!self.layerMatches(layer, layer_node, registry)) {
+            self.fallback_reason = "block_layer_unindexed";
+            return false;
+        }
+        try self.relabelLayerChildren(layer_node, layer);
+        const block = self.validBlockOf(child) orelse {
+            // Not painted (display none / hidden from hit testing): relabel swept its block.
+            clearNodeRangesRecursive(child);
+            return true;
+        };
+        const parent_state = computeParentBuildState(layer_node);
+        try self.rebuildBlock(block, child, registry, parent_state.clip_chain_id, parent_state.inspect_pick_disabled, layer);
+        return true;
+    }
+
+    pub const TranslateOutcome = enum {
+        /// The subtree's hit geometry now equals what a rebuild would store.
+        moved,
+        /// The node's placement already equals what the index holds (a rect written and written
+        /// back within one layout pass): nothing stored changed, the scene epoch stays.
+        unchanged,
+        /// Not movable exactly; the index is still consistent, but the moved node's subtree (in
+        /// its hit layer) must be rebuilt: the caller marks it interaction-dirty, whose partial
+        /// root covers that subtree. Geometry moved before the check failed is overwritten by
+        /// that rebuild.
+        fallback,
+        /// A proxy left the tree on an allocation failure: only a full rebuild is consistent.
+        failed,
+    };
+
+    /// Move the indexed hit geometry of `node`'s subtree after a change of `node`'s placement:
+    /// its translate (node_dirty.markTranslationDirty) or the rect layout gave it
+    /// (node_dirty.markLayoutPlacementDirty). Proxy count, order, roles, behavior, shape and
+    /// node-local rects, clip membership, layers and blocks are unchanged by a move, so a
+    /// rebuild would store the same records with new world matrices: recompute them exactly as
+    /// buildRecursive does (parent's stored matrix times buildNodeLocalTransform, then invert) for
+    /// the node and its descendants in the same hit space, re-derive each proxy's true AABB and
+    /// each owned clip entry's AABB / inverse, and re-insert a proxy into its AABB tree only when
+    /// it left its fat AABB (the tree is a broadphase: a query validates `true_aabb`, so a wider
+    /// leaf than a rebuild would store returns the same hits). A hit-layer descendant ends the
+    /// walk: its own proxies and everything below are stored in its own space and queried through
+    /// its live transform (HitLayer). Every record touched is checked to be the one a rebuild of
+    /// the current node state would keep; anything else is `.fallback` (a resize among them: a
+    /// node-sized record no longer matches). A hit-layer root moves nothing (its space follows
+    /// its live transform) once its own records match its size. A node whose placement equals
+    /// what the index holds is `.unchanged` and its subtree is not walked: a descendant placed
+    /// anew carries its own mark. Clears `translation` on every node it reconciled.
+    pub fn translateSubtree(self: *HitRuntime, node: *Node) TranslateOutcome {
+        const outcome = self.translateRoot(node);
+        if (outcome == .fallback) self.stat_translation_fallbacks +%= 1;
+        // What a fixed world point resolves to may have changed (as for a partial rebuild).
+        if (outcome == .moved) self.scene_epoch +%= 1;
+        return outcome;
+    }
+
+    fn translateRoot(self: *HitRuntime, node: *Node) TranslateOutcome {
+        // The placed node itself: no callback-produced hit geometry, only a translation in its
+        // own transform.
+        const hooks = &node.meta.per_frame.custom_hooks;
+        if (hooks.hit_proxy != null or hooks.hit_test != null or hooks.clip_meta.provider != null) return .fallback;
+        if (node.style.scale_x() != 1 or node.style.scale_y() != 1 or @abs(node.style.rotate()) > 0.0001) return .fallback;
+        const hit = &node.frame_state.frame_local.spatial.hit;
+        var parent_matrix = Transform2D.identity();
+        var block_root: ?u32 = null;
+        if (node.parent) |parent| {
+            if (parent.behavior.interaction.hit_layer and interaction_semantics.nodeParticipatesInHitTest(parent)) {
+                // A block root (rebuildBlock builds it from the identity in the layer's space).
+                const own = self.indexedOwnLayer(parent) orelse return .fallback;
+                if (hit.layer != own) return .fallback;
+                const id = self.validBlockOf(node) orelse return .fallback;
+                if (id != hit.block) return .fallback;
+                const block = self.blockPtr(id);
+                if (!block.built or block.layer != own) return .fallback;
+                // blockReusable's other inputs: a translate changes only the matrix.
+                const r = node.rectFromWorldOrFallback();
+                if (block.w != r.w or block.h != r.h) return .fallback;
+                block_root = id;
+            } else {
+                // Same hit space and numbering scope as the parent it was built under.
+                const parent_hit = parent.frame_state.frame_local.spatial.hit;
+                if (parent_hit.layer != hit.layer or parent_hit.block != hit.block) return .fallback;
+            }
+            parent_matrix = parent.frame_state.frame_local.spatial.world.matrix;
+        }
+        // Placement unchanged: the node's own records are still checked against its size, its
+        // subtree is relative to it and stays as stored.
+        const in_parent_space = !node.behavior.interaction.hit_layer;
+        const unchanged = in_parent_space and interaction_semantics.nodeParticipatesInHitTest(node) and
+            std.meta.eql(parent_matrix.mul(retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true })), node.frame_state.frame_local.spatial.world.matrix);
+        const outcome = self.translateNode(node, parent_matrix, hit.layer, !unchanged);
+        // The moved block's stored geometry matches its inputs again (blockReusable).
+        if (outcome == .moved) if (block_root) |id| {
+            self.blockPtr(id).matrix = retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true });
+        };
+        return if (outcome == .moved and unchanged) .unchanged else outcome;
+    }
+
+    /// `node`'s own proxy and clip entry as a rebuild at its current size would keep them in hit
+    /// space `space` (collectNodeProxySpecs / appendNodeProxies: one node-sized proxy, none when
+    /// the node is empty; buildRecursive / ownClipEntryCandidate: the clip entry updated in
+    /// place), or null when a rebuild would store something else.
+    fn ownRecordsAtSize(self: *HitRuntime, node: *Node, space: u32, local_rect: ComputedRect) ?struct { proxy: ?*HitProxy, entry: ?*ClipChainEntry } {
+        const hit = &node.frame_state.frame_local.spatial.hit;
+        const hooks = &node.meta.per_frame.custom_hooks;
+        if (hooks.hit_proxy != null or hooks.hit_test != null or hooks.clip_meta.provider != null) return null;
+        if (node.style.hit_shape() == .custom) return null;
+        var proxy: ?*HitProxy = null;
+        switch (hit.proxy_len) {
+            0 => if (local_rect.w > 0 and local_rect.h > 0 and interaction_semantics.nodeCreatesHitProxy(node)) return null,
+            1 => {
+                const id = hit.proxy_start;
+                if (id >= self.proxies.items.len) return null;
+                const p = &self.proxies.items[id];
+                if (!p.flags.alive or p.node_id != node.id or p.layer != space or p.block != hit.block) return null;
+                if (!std.meta.eql(p.local_rect, local_rect)) return null;
+                proxy = p;
+            },
+            else => return null,
+        }
+        var entry: ?*ClipChainEntry = null;
+        if (hit.clip_chain_id) |id| {
+            if (id >= self.clip_chain.items.len) return null;
+            const e = &self.clip_chain.items[id];
+            if (e.handle.id == node.id) {
+                if (!node.style.clipsOverflow() or e.layer != space or !std.meta.eql(e.local_rect, local_rect)) return null;
+                if (interaction_semantics.nodeHitClipShape(node) == .custom) return null;
+                entry = e;
+            }
+        }
+        return .{ .proxy = proxy, .entry = entry };
+    }
+
+    fn translateNode(self: *HitRuntime, node: *Node, parent_matrix: Transform2D, layer: u32, descend: bool) TranslateOutcome {
+        const d = node.frame_state.state_bits.dirty;
+        // Any other pending change of this node is a rebuild of its own.
+        if (d.runtime.dirty or d.core.layout or d.pipeline.interaction or d.pipeline.order or
+            d.hit.geometry or d.hit.semantics or d.hit.structure) return .fallback;
+        const hit = &node.frame_state.frame_local.spatial.hit;
+        if (!interaction_semantics.nodeParticipatesInHitTest(node)) {
+            // A rebuild leaves the subtree out of the index (clearNodeRangesRecursive): nothing
+            // stored below moves.
+            if (hit.proxy_len != 0 or hit.clip_chain_id != null) return .fallback;
+            node.frame_state.state_bits.dirty.hit.translation = false;
+            return .moved;
+        }
+        const r = node.rectFromWorldOrFallback();
+        const local_rect = ComputedRect.init(0, 0, r.w, r.h);
+        if (node.behavior.interaction.hit_layer) {
+            // Stored in its own space (identity matrix there): a move changes nothing stored, only
+            // how a world point maps into that space (its live transform, HitLayer). Its own
+            // records are node-sized: a resize is a rebuild.
+            const own = self.indexedOwnLayer(node) orelse return .fallback;
+            if (hit.layer != own) return .fallback;
+            const records = self.ownRecordsAtSize(node, own, local_rect) orelse return .fallback;
+            const has_clip = node.style.clipsOverflow() and r.w > 0 and r.h > 0;
+            if (has_clip != (records.entry != null)) return .fallback;
+            node.frame_state.state_bits.dirty.hit.translation = false;
+            return .moved;
+        }
+        if (hit.layer != layer) return .fallback;
+        const records = self.ownRecordsAtSize(node, layer, local_rect) orelse return .fallback;
+        const proxy = records.proxy;
+        const entry = records.entry;
+
+        const local_transform = retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true });
+        const matrix = parent_matrix.mul(local_transform);
+        const world_rect = matrix.transformRect(local_rect);
+        const has_clip = node.style.clipsOverflow() and world_rect.w > 0 and world_rect.h > 0;
+        // A clip entry would be created or dropped: membership of the subtree changes.
+        if (has_clip != (entry != null)) return .fallback;
+
+        node.frame_state.frame_local.spatial.world.matrix = matrix;
+        node.frame_state.frame_local.spatial.world.inverse = matrix.invert();
+        if (entry) |e| {
+            e.world_aabb = world_rect;
+            e.inverse_world_transform = node.frame_state.frame_local.spatial.world.inverse;
+        }
+        if (proxy) |p| {
+            const proxy_id = hit.proxy_start;
+            const true_rect = transformRect(matrix, p.local_rect);
+            p.true_aabb = true_rect;
+            if (!rectWithin(true_rect, p.fat_aabb)) {
+                const fat_rect = fattenRect(true_rect, 2);
+                const tree = self.layerTree(layer);
+                tree.remove(self.proxy_tree_nodes.items[proxy_id]);
+                p.fat_aabb = fat_rect;
+                self.proxy_tree_nodes.items[proxy_id] = tree.insert(proxy_id, fat_rect) catch {
+                    self.proxy_tree_nodes.items[proxy_id] = INVALID_INDEX;
+                    return .failed;
+                };
+                self.stat_translation_refits +%= 1;
+            }
+        }
+        node.frame_state.state_bits.dirty.hit.translation = false;
+        self.stat_translation_moves +%= 1;
+
+        if (!descend) return .moved;
+        for (node.children.items) |child| {
+            const outcome = self.translateNode(child, matrix, layer, true);
+            if (outcome != .moved) return outcome;
+        }
+        return .moved;
     }
 
     pub fn hitTest(self: *HitRuntime, x: f32, y: f32, perf: ?*PerfCounters) ?NodeHandle {
@@ -717,6 +1272,7 @@ pub const HitRuntime = struct {
 
     pub fn hitTestQuery(self: *HitRuntime, query: HitQuery, registry: ?*const NodeRegistry, perf: ?*PerfCounters) ?HitResult {
         if (perf) |p| p.hit_test_count += 1;
+        self.query_serial +%= 1;
 
         if (query.capture_override) |capture| {
             if (registry) |reg| {
@@ -729,9 +1285,295 @@ pub const HitRuntime = struct {
         }
 
         if (registry) |reg| {
-            if (self.queryBestInLayer(&self.proxy_aabb_tree, query, reg)) |hit| return hit;
+            var best = self.queryBestInLayer(&self.proxy_aabb_tree, root_layer, query, reg, null);
+            for (self.layers.items, 0..) |*layer, i| {
+                if (layer.tree.root == INVALID_INDEX) continue;
+                const layer_id: u32 = @intCast(i + 1);
+                const point = self.layerPoint(layer_id, query.world_x, query.world_y, reg) orelse continue;
+                if (!layer.tree.nodes.items[layer.tree.root].aabb.contains(point.x, point.y)) continue;
+                best = self.queryBestInLayer(&layer.tree, layer_id, query, reg, best);
+            }
+            return best;
         }
         return null;
+    }
+
+    /// Test aid: every proxy a query at the point accepts (no broadphase), topmost paint order
+    /// first. The first one is what hitTestQuery returns. Caller frees.
+    pub fn collectHitsForTest(self: *HitRuntime, allocator: Allocator, query: HitQuery, registry: *const NodeRegistry) ![]HitResult {
+        var out: std.ArrayList(HitResult) = .empty;
+        errdefer out.deinit(allocator);
+        self.query_serial +%= 1;
+        for (0..self.proxies.items.len) |i| {
+            if (self.validateProxy(@intCast(i), query, registry)) |hit| try out.append(allocator, hit);
+        }
+        std.sort.block(HitResult, out.items, self, struct {
+            fn above(rt: *HitRuntime, a: HitResult, b: HitResult) bool {
+                return rt.proxySortsAbove(a.proxy_id, b.proxy_id);
+            }
+        }.above);
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn layerTree(self: *HitRuntime, layer: u32) *DynamicAabbTree {
+        return if (layer == root_layer) &self.proxy_aabb_tree else &self.layers.items[layer - 1].tree;
+    }
+
+    fn layerMatches(self: *const HitRuntime, layer: u32, node: *Node, registry: *const NodeRegistry) bool {
+        if (layer == root_layer or layer > self.layers.items.len) return false;
+        const handle = self.layers.items[layer - 1].handle;
+        return registry.isCurrentIdentity(handle, node);
+    }
+
+    /// World point in the given hit space, through the layer node's current world transform.
+    /// Null when the layer node is gone or its transform is singular (nothing in it is visible).
+    fn layerPoint(self: *HitRuntime, layer_id: u32, world_x: f32, world_y: f32, registry: *const NodeRegistry) ?Point {
+        if (layer_id == root_layer) return .{ .x = world_x, .y = world_y };
+        if (layer_id > self.layers.items.len) return null;
+        const layer = &self.layers.items[layer_id - 1];
+        if (layer.cached_serial != self.query_serial) {
+            layer.cached_serial = self.query_serial;
+            layer.cached_mappable = false;
+            if (registry.resolve(layer.handle, null)) |node| {
+                const world = retained_scene.buildAncestorWorldTransform(node, .{ .include_rotation = true });
+                if (@abs(world.a * world.d - world.b * world.c) >= 0.000001) {
+                    layer.cached_to_layer = world.invert();
+                    layer.cached_mappable = true;
+                }
+            }
+        }
+        if (!layer.cached_mappable) return null;
+        return layer.cached_to_layer.applyPoint(world_x, world_y);
+    }
+
+    /// Layer for a hit-layer node: the one it already owns when the index still holds it (a
+    /// partial rebuild of a subtree containing it), else a new one.
+    fn layerForNode(self: *HitRuntime, node: *Node, registry: *const NodeRegistry) !u32 {
+        const previous = node.frame_state.frame_local.spatial.hit.own_layer;
+        if (previous != root_layer and self.layerMatches(previous, node, registry)) return previous;
+        try self.layers.append(self.allocator, .{ .handle = registry.handleFor(node), .tree = DynamicAabbTree.init(self.allocator) });
+        const id: u32 = @intCast(self.layers.items.len);
+        node.frame_state.frame_local.spatial.hit.own_layer = id;
+        return id;
+    }
+
+    // ---- Blocks (HitBlock) ----
+
+    fn blockPtr(self: *HitRuntime, id: u32) *HitBlock {
+        return &self.blocks.items[id - 1];
+    }
+
+    fn blockKey(self: *const HitRuntime, id: u32) u64 {
+        if (id == root_block or id > self.blocks.items.len) return 0;
+        return self.blocks.items[id - 1].key;
+    }
+
+    /// The block `node` roots in the current index, if any (it is a child of a hit-layer node and
+    /// was given a block there).
+    fn validBlockOf(self: *const HitRuntime, node: *const Node) ?u32 {
+        const id = node.frame_state.frame_local.spatial.hit.block;
+        if (id == root_block or id > self.blocks.items.len) return null;
+        const parent = node.parent orelse return null;
+        const block = self.blocks.items[id - 1];
+        if (block.root_id != node.id or block.layer_node_id != parent.id) return null;
+        return id;
+    }
+
+    /// The layer node's index entry when it still holds `node` (ids are never reused).
+    fn indexedOwnLayer(self: *const HitRuntime, node: *const Node) ?u32 {
+        const own = node.frame_state.frame_local.spatial.hit.own_layer;
+        if (own == root_layer or own > self.layers.items.len) return null;
+        if (self.layers.items[own - 1].handle.id != node.id) return null;
+        return own;
+    }
+
+    fn killProxy(self: *HitRuntime, proxy_id: u32) void {
+        if (proxy_id >= self.proxies.items.len) return;
+        const proxy = &self.proxies.items[proxy_id];
+        if (!proxy.flags.alive) return;
+        self.layerTree(proxy.layer).remove(self.proxy_tree_nodes.items[proxy_id]);
+        proxy.flags.alive = false;
+        self.live_proxy_count -|= 1;
+        // Best effort: without the slot the next proxy is appended instead.
+        self.free_proxies.append(self.allocator, proxy_id) catch {};
+    }
+
+    /// Drop everything a block holds: its proxies and, through the layers opened inside it, the
+    /// blocks nested below. The block entry stays (unbuilt) for its root to rebuild into.
+    fn killBlock(self: *HitRuntime, id: u32) void {
+        if (id == root_block or id > self.blocks.items.len) return;
+        {
+            const block = self.blockPtr(id);
+            for (block.proxies.items) |proxy_id| {
+                // A dead slot may since have been taken by a proxy of another block.
+                const proxy = &self.proxies.items[proxy_id];
+                if (proxy.block != id) continue;
+                proxy.flags.listed = false;
+                self.killProxy(proxy_id);
+            }
+            block.proxies.clearRetainingCapacity();
+            block.built = false;
+        }
+        var i: usize = 0;
+        while (i < self.blockPtr(id).nested_layers.items.len) : (i += 1) {
+            const layer = self.blockPtr(id).nested_layers.items[i];
+            if (layer == root_layer or layer > self.layers.items.len) continue;
+            var j: usize = 0;
+            while (j < self.layers.items[layer - 1].child_blocks.items.len) : (j += 1) {
+                self.killBlock(self.layers.items[layer - 1].child_blocks.items[j]);
+            }
+        }
+        self.blockPtr(id).nested_layers.clearRetainingCapacity();
+    }
+
+    fn killLayerBlocks(self: *HitRuntime, layer: u32) void {
+        var j: usize = 0;
+        while (j < self.layers.items[layer - 1].child_blocks.items.len) : (j += 1) {
+            const id = self.layers.items[layer - 1].child_blocks.items[j];
+            self.killBlock(id);
+            self.blockPtr(id).root_id = std.math.maxInt(u32);
+            self.dead_blocks += 1;
+        }
+        self.layers.items[layer - 1].child_blocks.clearRetainingCapacity();
+    }
+
+    fn noteNestedLayer(self: *HitRuntime, block: u32, layer: u32) !void {
+        if (block == root_block or block > self.blocks.items.len) return;
+        const list = &self.blockPtr(block).nested_layers;
+        if (std.mem.indexOfScalar(u32, list.items, layer) != null) return;
+        try list.append(self.allocator, layer);
+    }
+
+    /// Give every painted child of `layer_node` a block keyed by its paint position; sweep the
+    /// blocks of children that left. O(children): no child subtree is visited.
+    fn relabelLayerChildren(self: *HitRuntime, layer_node: *Node, layer: u32) !void {
+        self.block_visit +%= 1;
+        const stamp = self.block_visit;
+        const ordered = try paintOrderedChildren(self.allocator, layer_node);
+        defer ordered.deinit(self.allocator);
+        var list: std.ArrayList(u32) = .empty;
+        errdefer list.deinit(self.allocator);
+        try list.ensureTotalCapacity(self.allocator, ordered.items.len);
+        var key: u64 = 0;
+        for (paint_order.bands) |band| {
+            for (ordered.items) |child| {
+                if (paint_order.paintBand(child) != band) continue;
+                if (!interaction_semantics.nodeParticipatesInHitTest(child)) continue;
+                key += 1;
+                const id = self.validBlockOf(child) orelse blk: {
+                    try self.blocks.append(self.allocator, .{ .root_id = child.id, .layer_node_id = layer_node.id });
+                    const new_id: u32 = @intCast(self.blocks.items.len);
+                    child.frame_state.frame_local.spatial.hit.block = new_id;
+                    break :blk new_id;
+                };
+                const block = self.blockPtr(id);
+                block.key = key;
+                block.visit = stamp;
+                list.appendAssumeCapacity(id);
+            }
+        }
+        const info = &self.layers.items[layer - 1];
+        for (info.child_blocks.items) |old| {
+            if (self.blockPtr(old).visit == stamp) continue;
+            self.killBlock(old);
+            self.blockPtr(old).root_id = std.math.maxInt(u32);
+            self.dead_blocks += 1;
+        }
+        info.child_blocks.deinit(self.allocator);
+        info.child_blocks = list;
+    }
+
+    /// Whether the stored geometry of block `id` is still exact without visiting it: its inputs
+    /// are those of its last build. Changes inside the block are partial roots of their own.
+    fn blockReusable(self: *HitRuntime, id: u32, child: *Node, parent_clip: ?u32, inspect_pick_disabled: bool, layer: u32) bool {
+        const block = self.blockPtr(id);
+        if (!block.built or block.layer != layer or block.inspect_pick_disabled != inspect_pick_disabled) return false;
+        if (!std.meta.eql(block.parent_clip, parent_clip)) return false;
+        const r = child.rectFromWorldOrFallback();
+        // An empty block stays empty wherever it moves: a childless zero-area node emits neither
+        // proxies nor a clip entry (a parked list slot).
+        if (block.proxies.items.len == 0 and block.w * block.h == 0 and r.w * r.h == 0 and
+            child.children.items.len == 0 and child.meta.per_frame.custom_hooks.hit_proxy == null) return true;
+        if (block.w != r.w or block.h != r.h) return false;
+        return std.meta.eql(block.matrix, retained_scene.buildNodeLocalTransform(child, .{ .include_rotation = true }));
+    }
+
+    fn rebuildBlock(self: *HitRuntime, id: u32, child: *Node, registry: *const NodeRegistry, parent_clip: ?u32, inspect_pick_disabled: bool, layer: u32) anyerror!void {
+        self.killBlock(id);
+        // Proxies emitted before the node rooted this block (it was numbered elsewhere).
+        self.removeProxyRangeRecursive(child);
+        var cursor: u64 = 0;
+        try assignPaintOrderRecursive(self.allocator, child, &cursor, id);
+        try self.buildRecursive(child, registry, Transform2D.identity(), parent_clip, inspect_pick_disabled, layer);
+        self.stat_build_blocks +%= 1;
+        const r = child.rectFromWorldOrFallback();
+        const block = self.blockPtr(id);
+        block.built = true;
+        block.layer = layer;
+        block.matrix = retained_scene.buildNodeLocalTransform(child, .{ .include_rotation = true });
+        block.w = r.w;
+        block.h = r.h;
+        block.parent_clip = parent_clip;
+        block.inspect_pick_disabled = inspect_pick_disabled;
+    }
+
+    /// Children of a hit-layer node: one block each, rebuilt only when its inputs changed.
+    fn buildLayerChildren(self: *HitRuntime, layer_node: *Node, registry: *const NodeRegistry, clip_chain_id: ?u32, inspect_pick_disabled: bool, layer: u32) !void {
+        try self.relabelLayerChildren(layer_node, layer);
+        const ordered = try paintOrderedChildren(self.allocator, layer_node);
+        defer ordered.deinit(self.allocator);
+        for (paint_order.bands) |band| {
+            for (ordered.items) |child| {
+                if (paint_order.paintBand(child) != band) continue;
+                if (!interaction_semantics.nodeParticipatesInHitTest(child)) {
+                    clearNodeRangesRecursive(child);
+                    continue;
+                }
+                const id = self.validBlockOf(child) orelse unreachable;
+                if (self.blockReusable(id, child, clip_chain_id, inspect_pick_disabled, layer)) {
+                    self.stat_reused_blocks +%= 1;
+                    continue;
+                }
+                if (@import("debug_env.zig").hitSceneDebugEnabled()) {
+                    const blk = self.blockPtr(id);
+                    const r = child.rectFromWorldOrFallback();
+                    std.debug.print("[hit-scene]   block rebuild node={d} built={} layer={} clip={} size={} matrix={}\n", .{ child.id, blk.built, blk.layer == layer, std.meta.eql(blk.parent_clip, clip_chain_id), blk.w == r.w and blk.h == r.h, std.meta.eql(blk.matrix, retained_scene.buildNodeLocalTransform(child, .{ .include_rotation = true })) });
+                }
+                try self.rebuildBlock(id, child, registry, clip_chain_id, inspect_pick_disabled, layer);
+            }
+        }
+    }
+
+    /// Remove the proxies the index holds for `node`'s subtree, found through the nodes'
+    /// ranges. Stops at an indexed hit-layer node: its children's proxies live in their blocks,
+    /// which the layer node's build reuses or rebuilds. `deep` also drops those blocks (the
+    /// subtree leaves the index).
+    fn removeProxyRangeRecursive(self: *HitRuntime, node: *Node) void {
+        self.removeProxyRangeRecursiveEx(node, false);
+    }
+
+    fn removeProxyRangeRecursiveEx(self: *HitRuntime, node: *Node, deep: bool) void {
+        const hit = &node.frame_state.frame_local.spatial.hit;
+        if (hit.proxy_len > 0) {
+            const start: usize = hit.proxy_start;
+            const len: usize = hit.proxy_len;
+            var i: usize = 0;
+            while (i < len) : (i += 1) {
+                const proxy_id = start + i;
+                if (proxy_id >= self.proxies.items.len) continue;
+                // Ranges of a node outside the index (detached across a full rebuild) may point
+                // at other nodes' proxies.
+                if (self.proxies.items[proxy_id].node_id != node.id) continue;
+                self.killProxy(@intCast(proxy_id));
+            }
+        }
+        // clip_chain_id is kept: a rebuild of this node updates its own clip entry in place.
+        hit.proxy_len = 0;
+        if (self.indexedOwnLayer(node)) |layer| {
+            if (!deep) return;
+            self.killLayerBlocks(layer);
+        }
+        for (node.children.items) |child| self.removeProxyRangeRecursiveEx(child, deep);
     }
 
     pub fn setHoveredResult(self: *HitRuntime, result: ?HitResult) void {
@@ -752,19 +1594,56 @@ pub const HitRuntime = struct {
 
     fn resolveCachedQuery(self: *HitRuntime, query: HitQuery, registry: *const NodeRegistry) ?HitResult {
         const cached = switch (query.kind) {
-            // pointer 命中必须实时从空间索引查询最上层节点。
-            // 直接复用 hovered/mouse_down 缓存会把大面积祖先节点“粘住”，
-            // 导致子节点（如 button/input）hover/click 被吞掉。
+            // pointer hit must query from spatial index real-time topmost node.
+            // directly reusing hovered/mouse_down cache 'sticks' large ancestor node,
+            // child nodes (button/input) hover/click swallowed.
             .pointer => null,
-            // scroll 命中也需要实时查询：外层 ScrollArea 往往覆盖整屏，
-            // 若复用缓存会导致滚轮 owner 被“粘住”在祖先层，鼠标移到内层可滚动区域
-            // （如 Textarea/VirtualList）后仍无法接管滚动。
-            // 会话稳定性由 EventDispatcher 的 scroll_session_owner 维护。
+            // scroll hit also needs real-time query: outer ScrollArea often covers full screen,
+            // reusing cache leaves scroll owner 'stuck' at ancestor layer, mouse moves to inner
+            // scrollable area
+            // (e.g. Textarea/VirtualList) scroll still cannot take over.
+            // session stability maintained by EventDispatcher's scroll_session_owner.
             .scroll => @as(?HitResult, null),
-            .inspect => null,
+            .inspect, .window_chrome => null,
         };
         const result = cached orelse return null;
         return self.validateProxy(result.proxy_id, query, registry);
+    }
+
+    /// Host-resolved target (Web DOM host: the browser already hit-tested its CSS
+    /// boxes, honoring clip and stacking). Only the query's role/behavior filters
+    /// apply; geometry is the host's. Null when `handle` has no matching proxy.
+    pub fn hostTargetHit(self: *HitRuntime, handle: NodeHandle, query: HitQuery, registry: *const NodeRegistry) ?HitResult {
+        for (self.proxies.items, 0..) |proxy, i| {
+            if (!proxy.flags.alive) continue;
+            if (proxy.handle.id != handle.id or proxy.handle.generation != handle.generation) continue;
+            if (!roleAllowsQuery(proxy.roles, query.kind) or !behaviorAllowsQuery(proxy.behavior)) continue;
+            const node = registry.resolve(proxy.handle, null) orelse return null;
+            if (query.skip_wheel_transparent and interaction_semantics.nodeWheelTransparent(node)) return null;
+            const point = self.layerPoint(proxy.layer, query.world_x, query.world_y, registry) orelse Point{ .x = query.world_x, .y = query.world_y };
+            const local = node.frame_state.frame_local.spatial.world.inverse.applyPoint(point.x, point.y);
+            // The browser hit the element's box; non-rectangular hit shapes (path, ring,
+            // ellipse...) still decide whether this node takes the point.
+            switch (self.shapes.items[proxy.shape_id].kind) {
+                .none, .rect, .rounded_rect, .rounded_corners => {},
+                else => if (!self.shapeContains(proxy.shape_id, node, proxy.local_rect, local.x, local.y)) continue,
+            }
+            return .{
+                .handle = proxy.handle,
+                .proxy_id = @intCast(i),
+                .node_id = proxy.node_id,
+                .world_point = .{ .x = query.world_x, .y = query.world_y },
+                .local_point = local,
+                .shape_kind = self.shapes.items[proxy.shape_id].kind,
+            };
+        }
+        return null;
+    }
+
+    /// Whether a live proxy of `handle` answers pointer or scroll queries (Web DOM
+    /// host maps this to CSS pointer-events).
+    pub fn proxyAnswersInput(proxy: HitProxy) bool {
+        return proxy.flags.alive and (proxy.roles.pointer or proxy.roles.scroll) and behaviorAllowsQuery(proxy.behavior);
     }
 
     fn resolveHandleDirect(self: *HitRuntime, handle: NodeHandle, registry: *const NodeRegistry, query: HitQuery) ?HitResult {
@@ -776,20 +1655,21 @@ pub const HitRuntime = struct {
         return null;
     }
 
-    fn queryBestInLayer(self: *HitRuntime, tree: *DynamicAabbTree, query: HitQuery, registry: *const NodeRegistry) ?HitResult {
-        if (tree.root == INVALID_INDEX) return null;
+    fn queryBestInLayer(self: *HitRuntime, tree: *DynamicAabbTree, layer: u32, query: HitQuery, registry: *const NodeRegistry, current_best: ?HitResult) ?HitResult {
+        if (tree.root == INVALID_INDEX) return current_best;
+        const point = self.layerPoint(layer, query.world_x, query.world_y, registry) orelse return current_best;
 
         var stack: [256]u32 = undefined;
         var sp: usize = 0;
         stack[sp] = tree.root;
         sp += 1;
 
-        var best: ?HitResult = null;
+        var best: ?HitResult = current_best;
         while (sp > 0) {
             sp -= 1;
             const node_id = stack[sp];
             const tree_node = tree.nodes.items[node_id];
-            if (!tree_node.aabb.contains(query.world_x, query.world_y)) continue;
+            if (!tree_node.aabb.contains(point.x, point.y)) continue;
 
             if (tree_node.isLeaf()) {
                 if (self.validateProxy(tree_node.proxy_id, query, registry)) |candidate| {
@@ -805,18 +1685,13 @@ pub const HitRuntime = struct {
                 stack[sp + 1] = tree_node.right;
                 sp += 2;
             } else {
-                if (self.linearProbeSubtree(tree, node_id, query, registry, best)) |candidate| best = candidate;
+                if (self.linearProbeSubtree(tree, node_id, point, query, registry, best)) |candidate| best = candidate;
             }
         }
-
-        if (best) |result| {
-            self.query_cache.recent_candidate_window = self.proxies.items[result.proxy_id].true_aabb;
-            return result;
-        }
-        return null;
+        return best;
     }
 
-    fn linearProbeSubtree(self: *HitRuntime, tree: *DynamicAabbTree, node_id: u32, query: HitQuery, registry: *const NodeRegistry, current_best: ?HitResult) ?HitResult {
+    fn linearProbeSubtree(self: *HitRuntime, tree: *DynamicAabbTree, node_id: u32, point: Point, query: HitQuery, registry: *const NodeRegistry, current_best: ?HitResult) ?HitResult {
         var best = current_best;
         var stack: [256]u32 = undefined;
         var sp: usize = 0;
@@ -825,7 +1700,7 @@ pub const HitRuntime = struct {
         while (sp > 0) {
             sp -= 1;
             const current = tree.nodes.items[stack[sp]];
-            if (!current.aabb.contains(query.world_x, query.world_y)) continue;
+            if (!current.aabb.contains(point.x, point.y)) continue;
             if (current.isLeaf()) {
                 if (self.validateProxy(current.proxy_id, query, registry)) |candidate| {
                     if (best == null or self.proxySortsAbove(candidate.proxy_id, best.?.proxy_id)) {
@@ -847,12 +1722,29 @@ pub const HitRuntime = struct {
         if (!proxy.flags.alive) return null;
 
         if (!roleAllowsQuery(proxy.roles, query.kind)) return null;
-        if (query.kind != .inspect and !behaviorAllowsQuery(proxy.behavior)) return null;
-        if (!proxy.true_aabb.contains(query.world_x, query.world_y)) return null;
+        if (query.kind != .inspect and query.kind != .window_chrome and !behaviorAllowsQuery(proxy.behavior)) return null;
+        const point = self.layerPoint(proxy.layer, query.world_x, query.world_y, registry) orelse return null;
+        if (!proxy.true_aabb.contains(point.x, point.y)) return null;
         if (!self.clipChainContains(proxy.clip_chain_id, query.world_x, query.world_y, registry)) return null;
 
         const node = registry.resolve(proxy.handle, null) orelse return null;
-        const local = node.frame_state.frame_local.spatial.world.inverse.applyPoint(query.world_x, query.world_y);
+        if (query.skip_wheel_transparent and interaction_semantics.nodeWheelTransparent(node)) return null;
+        if (query.kind == .window_chrome and node.behavior.interaction.window_region == .inherit) {
+            if (node.style.hit_behavior()) |explicit| {
+                if (!behaviorAllowsQuery(explicit)) return null;
+            }
+        }
+        // Match DOM/Chrome DevTools `pointer-events: none` semantics: portal hosts,
+        // NotificationViewport, EdgeEffect, and other full-viewport pass-through / children_only
+        // shells never block DevTools Pick or Locate from reaching their floating children or the
+        // UI underneath (unless a node explicitly opts into `hit_roles.inspect = true`).
+        if (query.kind == .inspect and node.style.hit_roles().inspect == null) {
+            if (node.style.hit_behavior()) |explicit| {
+                if (!behaviorAllowsQuery(explicit)) return null;
+            }
+        }
+        // The node's stored inverse maps its hit space (the proxy's layer) to node-local.
+        const local = node.frame_state.frame_local.spatial.world.inverse.applyPoint(point.x, point.y);
         if (!self.shapeContains(proxy.shape_id, node, proxy.local_rect, local.x, local.y)) return null;
 
         return .{
@@ -865,12 +1757,14 @@ pub const HitRuntime = struct {
         };
     }
 
-    fn clipChainContains(self: *const HitRuntime, chain_id: ?u32, world_x: f32, world_y: f32, registry: *const NodeRegistry) bool {
+    fn clipChainContains(self: *HitRuntime, chain_id: ?u32, world_x: f32, world_y: f32, registry: *const NodeRegistry) bool {
         var current = chain_id;
         while (current) |clip_id| {
             const entry = self.clip_chain.items[clip_id];
-            if (!entry.world_aabb.contains(world_x, world_y)) return false;
-            const local = entry.inverse_world_transform.applyPoint(world_x, world_y);
+            // world_aabb / inverse_world_transform are in the entry's hit space.
+            const point = self.layerPoint(entry.layer, world_x, world_y, registry) orelse return false;
+            if (!entry.world_aabb.contains(point.x, point.y)) return false;
+            const local = entry.inverse_world_transform.applyPoint(point.x, point.y);
             const node = registry.resolve(entry.handle, null) orelse return false;
             if (!shapeContainsRecord(self.shapes.items[entry.shape_id], node, entry.local_rect, local.x, local.y)) return false;
             current = entry.parent_id;
@@ -883,60 +1777,112 @@ pub const HitRuntime = struct {
         return shapeContainsRecord(self.shapes.items[shape_id], node, local_rect, local_x, local_y);
     }
 
-    fn buildRecursive(self: *HitRuntime, node: *Node, registry: *const NodeRegistry, parent_transform: Transform2D, parent_clip_chain: ?u32, inherited_inspect_pick_disabled: bool) !void {
+    fn buildRecursive(self: *HitRuntime, node: *Node, registry: *const NodeRegistry, parent_transform: Transform2D, parent_clip_chain: ?u32, inherited_inspect_pick_disabled: bool, parent_layer: u32) !void {
         node.frame_state.frame_local.spatial.hit.proxy_start = 0;
         node.frame_state.frame_local.spatial.hit.proxy_len = 0;
+        self.stat_build_nodes +%= 1;
 
         if (!interaction_semantics.nodeParticipatesInHitTest(node)) {
+            // The subtree leaves the index, including the blocks of layers inside it.
+            self.removeProxyRangeRecursiveEx(node, true);
             clearNodeRangesRecursive(node);
             return;
         }
 
-        const local_transform = retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true });
-        node.frame_state.frame_local.spatial.world.matrix = parent_transform.mul(local_transform);
-        // 全局 hook 读 rect。
+        // A hit-layer node opens its own space: its matrix there is the identity and everything
+        // below is stored relative to it (see HitLayer).
+        const is_layer = node.behavior.interaction.hit_layer;
+        if (!is_layer) {
+            // Was a layer at the last build: its children's blocks go (they are rebuilt below).
+            if (self.indexedOwnLayer(node)) |old_layer| {
+                self.killLayerBlocks(old_layer);
+                node.frame_state.frame_local.spatial.hit.own_layer = root_layer;
+            }
+        }
+        const layer = if (is_layer) try self.layerForNode(node, registry) else parent_layer;
+        node.frame_state.frame_local.spatial.hit.layer = layer;
+        if (is_layer) {
+            const block = node.frame_state.frame_local.spatial.hit.block;
+            const info = &self.layers.items[layer - 1];
+            info.parent_layer = parent_layer;
+            info.depth = self.layerDepth(parent_layer) + 1;
+            info.anchor_block = block;
+            info.anchor_order = node.frame_state.frame_local.spatial.paint.subtree_max;
+            try self.noteNestedLayer(block, layer);
+        }
+        if (layer != parent_layer) {
+            node.frame_state.frame_local.spatial.world.matrix = Transform2D.identity();
+        } else {
+            const local_transform = retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true });
+            node.frame_state.frame_local.spatial.world.matrix = parent_transform.mul(local_transform);
+        }
+        // global hook reads rect.
         const r = node.rectFromWorldOrFallback();
         const world_rect = node.frame_state.frame_local.spatial.world.matrix.transformRect(ComputedRect.init(0, 0, r.w, r.h));
         node.frame_state.frame_local.spatial.world.inverse = node.frame_state.frame_local.spatial.world.matrix.invert();
+        if (node.frame_state.state_bits.dirty.hit.geometry or node.frame_state.state_bits.dirty.hit.semantics) node_dirty_gen.bumpLooseInteractionGen();
         node.frame_state.state_bits.dirty.hit.geometry = false;
         node.frame_state.state_bits.dirty.hit.semantics = false;
         node.frame_state.state_bits.dirty.hit.structure = false;
-        node_dirty_gen.bumpLooseInteractionGen();
 
-        // 裁剪归属只由祖先 overflow_hidden 链决定，与 z_index 无关（z>0 不再清空
-        // clip 链、也不再有全局 stacking_z）：命中与像素一致，滚出 ScrollArea 的
-        // z>0 节点不会再抢视口外的点击。z_index 只经 paintOrderedChildren 的同级
-        // 排序影响 paint_order；后代永远排在祖先之后（DFS 前序）。
+        // clip membership determined only by ancestor overflow_hidden chain, unrelated to z_index
+        // (z>0 no longer clears
+        // clip chain, no longer global stacking_z): hit matches pixels, z>0 node scrolled out of
+        // ScrollArea no longer steals click outside viewport. z_index only affects sibling order
+        // via paintOrderedChildren;
+        // descendants always paint after ancestor (DFS preorder).
         var clip_chain_id = parent_clip_chain;
-        if (node.style.overflow_hidden and world_rect.w > 0 and world_rect.h > 0) {
-            const clip_shape_id = try self.appendClipShape(node, interaction_semantics.nodeClipShape(node));
-            const entry_id: u32 = @intCast(self.clip_chain.items.len);
-            try self.clip_chain.append(self.allocator, .{
+        const previous_clip = node.frame_state.frame_local.spatial.hit.clip_chain_id;
+        if (node.style.clipsOverflow() and world_rect.w > 0 and world_rect.h > 0) {
+            const reused_entry: ?u32 = self.ownClipEntryCandidate(previous_clip, registry.handleFor(node), layer, clip_chain_id);
+            const clip_shape_id = try self.appendClipShape(node, interaction_semantics.nodeHitClipShape(node), if (reused_entry) |id| self.clip_chain.items[id].shape_id else null);
+            const entry: ClipChainEntry = .{
                 .parent_id = clip_chain_id,
+                .layer = layer,
                 .handle = registry.handleFor(node),
                 .local_rect = ComputedRect.init(0, 0, r.w, r.h),
                 .shape_id = clip_shape_id,
                 .world_aabb = world_rect,
                 .inverse_world_transform = node.frame_state.frame_local.spatial.world.inverse,
-            });
-            clip_chain_id = entry_id;
+            };
+            // Rebuilding a clip node keeps its entry id: descendants left in place (reused blocks
+            // of a layer below) keep referring to it, and it now carries the current geometry.
+            if (reused_entry) |entry_id| {
+                self.clip_chain.items[entry_id] = entry;
+                clip_chain_id = entry_id;
+            } else {
+                const entry_id: u32 = @intCast(self.clip_chain.items.len);
+                try self.clip_chain.append(self.allocator, entry);
+                clip_chain_id = entry_id;
+            }
         }
         node.frame_state.frame_local.spatial.hit.clip_chain_id = clip_chain_id;
 
         const inspect_pick_disabled = inherited_inspect_pick_disabled or node.frame_state.state_bits.flags.inspect_pick_disabled;
-        try self.appendNodeProxies(node, registry, clip_chain_id, inspect_pick_disabled);
+        try self.appendNodeProxies(node, registry, clip_chain_id, inspect_pick_disabled, layer, parent_layer);
+
+        if (is_layer) {
+            try self.buildLayerChildren(node, registry, clip_chain_id, inspect_pick_disabled, layer);
+            return;
+        }
 
         const ordered = try paintOrderedChildren(self.allocator, node);
         defer ordered.deinit(self.allocator);
         for (paint_order.bands) |band| {
             for (ordered.items) |child| {
                 if (paint_order.paintBand(child) != band) continue;
-                try self.buildRecursive(child, registry, node.frame_state.frame_local.spatial.world.matrix, clip_chain_id, inspect_pick_disabled);
+                try self.buildRecursive(child, registry, node.frame_state.frame_local.spatial.world.matrix, clip_chain_id, inspect_pick_disabled, layer);
             }
         }
     }
 
     fn appendHitShape(self: *HitRuntime, node: *Node, spec: HitShapeSpec) !u32 {
+        return self.writeHitShape(node, spec, null);
+    }
+
+    /// Hit shape record for `spec`, written into `slot` (a recycled proxy's own record) or
+    /// appended.
+    fn writeHitShape(self: *HitRuntime, node: *Node, spec: HitShapeSpec, slot: ?u32) !u32 {
         if (spec == .custom) {
             try node.ensureCustomClipGeometry(self.allocator);
         }
@@ -950,6 +1896,10 @@ pub const HitRuntime = struct {
             .rounded_rect => |radius| {
                 record.kind = .rounded_rect;
                 record.radius = radius;
+            },
+            .rounded_corners => |radii| {
+                record.kind = .rounded_corners;
+                record.radii = radii;
             },
             .circle => record.kind = .circle,
             .ellipse => record.kind = .ellipse,
@@ -964,10 +1914,9 @@ pub const HitRuntime = struct {
             .custom => {
                 record.kind = .custom;
                 if (node.meta.per_frame.custom_hooks.hit_test == null) {
-                    if (node.getLayoutOutput().vector.fill.custom_clip != null or node.getLayoutOutput().vector.fill.path != null) {
+                    const lo_fill_geometry = if (node.layoutOutput()) |lo| lo.vector.fill.custom_clip orelse lo.vector.fill.path else null;
+                    if (lo_fill_geometry) |geometry| {
                         record.kind = .path;
-                        const lo_fill = node.getLayoutOutput().vector.fill;
-                        const geometry = lo_fill.custom_clip orelse lo_fill.path.?;
                         record.path_fill_rule = geometry.fill_rule;
                     } else {
                         record.kind = .rect;
@@ -976,11 +1925,17 @@ pub const HitRuntime = struct {
             },
             .auto => unreachable,
         }
+        if (slot) |id| {
+            if (id < self.shapes.items.len) {
+                self.shapes.items[id] = record;
+                return id;
+            }
+        }
         try self.shapes.append(self.allocator, record);
         return shape_id;
     }
 
-    fn appendClipShape(self: *HitRuntime, node: *Node, spec: ClipShapeSpec) !u32 {
+    fn appendClipShape(self: *HitRuntime, node: *Node, spec: ClipShapeSpec, slot: ?u32) !u32 {
         if (spec == .custom) {
             try node.ensureCustomClipGeometry(self.allocator);
         }
@@ -995,6 +1950,10 @@ pub const HitRuntime = struct {
                 record.kind = .rounded_rect;
                 record.radius = radius;
             },
+            .rounded_corners => |radii| {
+                record.kind = .rounded_corners;
+                record.radii = radii;
+            },
             .ellipse => record.kind = .ellipse,
             .path => |path| {
                 record.kind = .path;
@@ -1003,10 +1962,9 @@ pub const HitRuntime = struct {
             .custom => {
                 record.kind = .custom;
                 if (node.meta.per_frame.custom_hooks.hit_test == null) {
-                    if (node.getLayoutOutput().vector.fill.custom_clip != null or node.getLayoutOutput().vector.fill.path != null) {
+                    const lo_fill_geometry = if (node.layoutOutput()) |lo| lo.vector.fill.custom_clip orelse lo.vector.fill.path else null;
+                    if (lo_fill_geometry) |geometry| {
                         record.kind = .path;
-                        const lo_fill = node.getLayoutOutput().vector.fill;
-                        const geometry = lo_fill.custom_clip orelse lo_fill.path.?;
                         record.path_fill_rule = geometry.fill_rule;
                     } else {
                         record.kind = .rect;
@@ -1015,21 +1973,53 @@ pub const HitRuntime = struct {
             },
             .auto => unreachable,
         }
+        if (slot) |id| {
+            if (id < self.shapes.items.len) {
+                self.shapes.items[id] = record;
+                return id;
+            }
+        }
         try self.shapes.append(self.allocator, record);
         return shape_id;
     }
 
-    fn appendNodeProxies(self: *HitRuntime, node: *Node, registry: *const NodeRegistry, clip_chain_id: ?u32, inspect_pick_disabled: bool) !void {
+    /// The clip entry `node` emitted at its last build when it can be updated in place: same node
+    /// (ids are never reused), same hit space and same parent entry.
+    fn ownClipEntryCandidate(self: *const HitRuntime, previous: ?u32, handle: NodeHandle, layer: u32, parent_id: ?u32) ?u32 {
+        const id = previous orelse return null;
+        if (id >= self.clip_chain.items.len) return null;
+        const old = self.clip_chain.items[id];
+        if (old.handle.id != handle.id or old.handle.generation != handle.generation) return null;
+        if (old.layer != layer or !std.meta.eql(old.parent_id, parent_id)) return null;
+        return id;
+    }
+
+    fn appendNodeProxies(self: *HitRuntime, node: *Node, registry: *const NodeRegistry, clip_chain_id: ?u32, inspect_pick_disabled: bool, layer: u32, order_layer: u32) !void {
         var specs_buf: [max_node_hit_proxies]HitProxySpec = undefined;
         const proxy_specs = collectNodeProxySpecs(node, specs_buf[0..]);
         if (proxy_specs.len == 0) return;
 
         const handle = registry.handleFor(node);
         const paint_base = node.frame_state.frame_local.spatial.paint.order;
-        const start_proxy: u32 = @intCast(self.proxies.items.len);
+        const block = node.frame_state.frame_local.spatial.hit.block;
+
+        var roles_buf: [max_node_hit_proxies]HitRoles = undefined;
+        var emit_count: usize = 0;
+        for (proxy_specs, 0..) |spec, i| {
+            var roles = spec.roles orelse interaction_semantics.nodeHitRoles(node);
+            if (inspect_pick_disabled) roles.inspect = false;
+            roles_buf[i] = roles;
+            if (spec.local_rect.w > 0 and spec.local_rect.h > 0 and roles.any()) emit_count += 1;
+        }
+        if (emit_count == 0) return;
+        // A single proxy (nearly every node) takes a dead slot back, with the slot's shape record,
+        // so rebuilding unchanged nodes leaves no garbage behind (no compaction while scrolling).
+        const recycled: ?u32 = if (emit_count == 1) self.popFreeProxy() else null;
+        const start_proxy: u32 = recycled orelse @intCast(self.proxies.items.len);
 
         for (proxy_specs, 0..) |spec, i| {
-            if (spec.local_rect.w <= 0 or spec.local_rect.h <= 0) continue;
+            const roles = roles_buf[i];
+            if (spec.local_rect.w <= 0 or spec.local_rect.h <= 0 or !roles.any()) continue;
 
             const world_rect = transformRect(node.frame_state.frame_local.spatial.world.matrix, spec.local_rect);
             const fat_rect = fattenRect(world_rect, 2);
@@ -1037,16 +2027,14 @@ pub const HitRuntime = struct {
                 .auto => interaction_semantics.nodeHitShape(node),
                 else => spec.shape,
             };
-            const shape_id = try self.appendHitShape(node, shape_spec);
-            var roles = spec.roles orelse interaction_semantics.nodeHitRoles(node);
-            if (inspect_pick_disabled) roles.inspect = false;
-            if (!roles.any()) continue;
-
-            const proxy_id: u32 = @intCast(self.proxies.items.len);
-            try self.proxies.append(self.allocator, .{
+            const shape_id = try self.writeHitShape(node, shape_spec, if (recycled) |id| self.proxies.items[id].shape_id else null);
+            const proxy: HitProxy = .{
                 .handle = handle,
                 .node_id = node.id,
                 .paint_order = paint_base + i,
+                .block = block,
+                .order_layer = order_layer,
+                .layer = layer,
                 .local_rect = spec.local_rect,
                 .true_aabb = world_rect,
                 .fat_aabb = fat_rect,
@@ -1055,33 +2043,88 @@ pub const HitRuntime = struct {
                 .roles = roles,
                 .behavior = spec.behavior orelse interaction_semantics.nodeHitBehavior(node),
                 .epoch = node.frame_state.frame_local.spatial.hit.epoch + 1,
-            });
-
-            const tree_node = try self.proxy_aabb_tree.insert(proxy_id, fat_rect);
-            try self.proxy_tree_nodes.append(self.allocator, tree_node);
+            };
+            if (recycled) |proxy_id| {
+                const listed = self.proxies.items[proxy_id].flags.listed and self.proxies.items[proxy_id].block == block;
+                self.proxies.items[proxy_id] = proxy;
+                self.proxies.items[proxy_id].flags.listed = listed;
+                self.proxy_tree_nodes.items[proxy_id] = try self.layerTree(layer).insert(proxy_id, fat_rect);
+                try self.listProxyInBlock(proxy_id, block);
+            } else {
+                const proxy_id: u32 = @intCast(self.proxies.items.len);
+                try self.proxies.append(self.allocator, proxy);
+                const tree_node = try self.layerTree(layer).insert(proxy_id, fat_rect);
+                try self.proxy_tree_nodes.append(self.allocator, tree_node);
+                try self.listProxyInBlock(proxy_id, block);
+            }
         }
 
-        const emitted = self.proxies.items.len - start_proxy;
-        if (emitted == 0) return;
-        self.live_proxy_count += emitted;
+        self.stat_build_proxies +%= @intCast(emit_count);
+        self.live_proxy_count += emit_count;
         node.frame_state.frame_local.spatial.hit.proxy_start = start_proxy;
-        node.frame_state.frame_local.spatial.hit.proxy_len = @intCast(emitted);
+        node.frame_state.frame_local.spatial.hit.proxy_len = @intCast(emit_count);
         node.frame_state.frame_local.spatial.hit.epoch +%= 1;
     }
 
+    fn listProxyInBlock(self: *HitRuntime, proxy_id: u32, block: u32) !void {
+        if (block == root_block) return;
+        const proxy = &self.proxies.items[proxy_id];
+        if (proxy.flags.listed) return;
+        try self.blockPtr(block).proxies.append(self.allocator, proxy_id);
+        proxy.flags.listed = true;
+    }
+
+    /// A dead proxy slot that nothing indexes any more (its tree leaf was removed when it died).
+    fn popFreeProxy(self: *HitRuntime) ?u32 {
+        while (self.free_proxies.pop()) |id| {
+            if (id < self.proxies.items.len and !self.proxies.items[id].flags.alive) return id;
+        }
+        return null;
+    }
+
+    fn layerDepth(self: *const HitRuntime, layer: u32) u32 {
+        if (layer == root_layer or layer > self.layers.items.len) return 0;
+        return self.layers.items[layer - 1].depth;
+    }
+
+    const PaintPos = struct { layer: u32, block: u32, order: u64 };
+
+    /// The position of a layer's whole subtree in its enclosing layer's order.
+    fn liftPaintPos(self: *const HitRuntime, pos: PaintPos) PaintPos {
+        if (pos.layer == root_layer or pos.layer > self.layers.items.len) return .{ .layer = root_layer, .block = root_block, .order = pos.order };
+        const info = self.layers.items[pos.layer - 1];
+        return .{ .layer = info.parent_layer, .block = info.anchor_block, .order = info.anchor_order };
+    }
+
+    /// Paint order (DFS preorder over paint-ordered children, as rendered) of two proxies: lift
+    /// both to the innermost layer holding them, then compare block keys and in-block order.
     fn proxySortsAbove(self: *const HitRuntime, candidate_proxy_id: u32, current_proxy_id: u32) bool {
         const candidate = self.proxies.items[candidate_proxy_id];
         const current = self.proxies.items[current_proxy_id];
-        return candidate.paint_order > current.paint_order;
+        var a: PaintPos = .{ .layer = candidate.order_layer, .block = candidate.block, .order = candidate.paint_order };
+        var b: PaintPos = .{ .layer = current.order_layer, .block = current.block, .order = current.paint_order };
+        while (a.layer != b.layer) {
+            const da = self.layerDepth(a.layer);
+            const db = self.layerDepth(b.layer);
+            if (da >= db) a = self.liftPaintPos(a);
+            if (db >= da) b = self.liftPaintPos(b);
+        }
+        const ka = self.blockKey(a.block);
+        const kb = self.blockKey(b.block);
+        if (ka != kb) return ka > kb;
+        return a.order > b.order;
     }
 };
 
 pub const InteractionIndex = HitRuntime;
 
 const ParentBuildState = struct {
+    /// In the hit space `layer` (world for the root layer).
     transform: Transform2D = .{},
     clip_chain_id: ?u32 = null,
     inspect_pick_disabled: bool = false,
+    layer: u32 = root_layer,
+    layer_node: ?*Node = null,
 };
 
 fn computeParentBuildState(node_opt: ?*Node) ParentBuildState {
@@ -1099,7 +2142,14 @@ fn computeParentBuildState(node_opt: ?*Node) ParentBuildState {
     while (i > 0) {
         i -= 1;
         const node = lineage[i];
-        state.transform = state.transform.mul(retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true }));
+        if (node.behavior.interaction.hit_layer and interaction_semantics.nodeParticipatesInHitTest(node)) {
+            // Same space buildRecursive gives this subtree: relative to the innermost layer node.
+            state.transform = Transform2D.identity();
+            state.layer = node.frame_state.frame_local.spatial.hit.own_layer;
+            state.layer_node = node;
+        } else {
+            state.transform = state.transform.mul(retained_scene.buildNodeLocalTransform(node, .{ .include_rotation = true }));
+        }
         if (node.frame_state.frame_local.spatial.hit.clip_chain_id) |clip_chain_id| {
             state.clip_chain_id = clip_chain_id;
         }
@@ -1130,6 +2180,13 @@ fn fattenRect(rect: ComputedRect, padding: f32) ComputedRect {
     };
 }
 
+/// `inner` lies inside `outer`, compared with the same sums ComputedRect.contains uses: every
+/// point `inner` contains, `outer` contains.
+fn rectWithin(inner: ComputedRect, outer: ComputedRect) bool {
+    return inner.x >= outer.x and inner.y >= outer.y and
+        inner.x + inner.w <= outer.x + outer.w and inner.y + inner.h <= outer.y + outer.h;
+}
+
 fn unionRect(a: ComputedRect, b: ComputedRect) ComputedRect {
     const x1 = @min(a.x, b.x);
     const y1 = @min(a.y, b.y);
@@ -1151,6 +2208,7 @@ fn roleAllowsQuery(roles: HitRoles, kind: HitQueryKind) bool {
         .pointer => roles.pointer,
         .scroll => roles.scroll,
         .inspect => roles.inspect,
+        .window_chrome => roles.window_chrome,
     };
 }
 
@@ -1328,7 +2386,7 @@ fn collectNodeProxySpecs(node: *const Node, out: []HitProxySpec) []const HitProx
     }
 
     if (!interaction_semantics.nodeCreatesHitProxy(node) or out.len == 0) return out[0..0];
-    // 全局 hook 读 rect。
+    // global hook reads rect.
     const r = node.rectFromWorldOrFallback();
     out[0] = .{
         .local_rect = ComputedRect.init(0, 0, r.w, r.h),
@@ -1347,7 +2405,7 @@ fn shapeContainsRecord(shape: ShapeRecord, node: ?*const Node, local_rect: Compu
         .rect => return shape_x >= 0 and shape_x < shape_w and shape_y >= 0 and shape_y < shape_h,
         .rounded_rect => {
             if (shape_x < 0 or shape_x >= shape_w or shape_y < 0 or shape_y >= shape_h) return false;
-            const radius = std.math.clamp(shape.radius, 0.0, @min(shape_w, shape_h) / 2.0);
+            const radius = corner_radii.normalize(@splat(shape.radius), shape_w, shape_h)[0];
             if (radius <= 0.01) return true;
 
             const left = radius;
@@ -1358,6 +2416,23 @@ fn shapeContainsRecord(shape: ShapeRecord, node: ?*const Node, local_rect: Compu
 
             const cx = if (shape_x < left) left else right;
             const cy = if (shape_y < top) top else bottom;
+            const dx = shape_x - cx;
+            const dy = shape_y - cy;
+            return dx * dx + dy * dy <= radius * radius;
+        },
+        .rounded_corners => {
+            if (shape_x < 0 or shape_x >= shape_w or shape_y < 0 or shape_y >= shape_h) return false;
+            // The quadrant picks the corner; outside that corner's square the rect is solid.
+            const left_half = shape_x < shape_w / 2.0;
+            const top_half = shape_y < shape_h / 2.0;
+            const corner: usize = if (top_half) (if (left_half) 0 else 1) else (if (left_half) 3 else 2);
+            const radius = corner_radii.normalize(shape.radii, shape_w, shape_h)[corner];
+            if (radius <= 0.01) return true;
+            const cx = if (left_half) radius else shape_w - radius;
+            const cy = if (top_half) radius else shape_h - radius;
+            const outside_x = if (left_half) shape_x < cx else shape_x > cx;
+            const outside_y = if (top_half) shape_y < cy else shape_y > cy;
+            if (!(outside_x and outside_y)) return true;
             const dx = shape_x - cx;
             const dy = shape_y - cy;
             return dx * dx + dy * dy <= radius * radius;
@@ -1394,8 +2469,8 @@ fn shapeContainsRecord(shape: ShapeRecord, node: ?*const Node, local_rect: Compu
         },
         .path => {
             const n = node orelse return false;
-            const n_lo_fill = n.getLayoutOutput().vector.fill;
-            const geometry = n_lo_fill.custom_clip orelse n_lo_fill.path orelse return shape_x >= 0 and shape_x < shape_w and shape_y >= 0 and shape_y < shape_h;
+            const n_lo = n.layoutOutput();
+            const geometry = (if (n_lo) |lo| lo.vector.fill.custom_clip orelse (if (lo.vector.shape) |own| own.fill else null) orelse lo.vector.fill.path else null) orelse return shape_x >= 0 and shape_x < shape_w and shape_y >= 0 and shape_y < shape_h;
             if (!geometry.bounds.contains(local_x, local_y)) return false;
             return pathContainsPoint(geometry, shape.path_fill_rule, local_x, local_y);
         },
@@ -1410,11 +2485,11 @@ fn shapeContainsRecord(shape: ShapeRecord, node: ?*const Node, local_rect: Compu
     }
 }
 
-/// 同级子节点的命中遍历顺序 = 绘制顺序：与 render_engine.sortSubtreeChildrenByZ 同规则
-/// （paint_order.siblingZ 稳定升序，0/负值保持插入序），调用方再按 paint_order.bands
-/// 三带（regular -> sticky -> positive_z）遍历，与渲染的 childPasses 逐位一致。
-/// 没有正 z 的兄弟直接借用原切片，否则返回排序副本。
-/// assignPaintOrderRecursive 与 buildRecursive 必须用同一顺序，paint_order 才与画面一致。
+/// Hit traversal order of sibling children = render order: same rules as
+/// render_engine.sortSubtreeChildrenByZ (paint_order.siblingZ stable ascending, 0/negative
+/// keeps insert order); the caller then traverses by paint_order.bands (regular -> sticky ->
+/// positive_z), consistent with render's childPasses. No positive z: original slice reused,
+/// else a sorted copy. assignPaintOrderRecursive and buildRecursive must use the same order.
 const OrderedChildren = struct {
     items: []const *Node,
     sorted: ?[]*Node,
@@ -1445,7 +2520,11 @@ fn paintOrderedChildren(allocator: std.mem.Allocator, node: *const Node) !Ordere
     return .{ .items = sorted, .sorted = sorted };
 }
 
-fn assignPaintOrderRecursive(allocator: std.mem.Allocator, node: *Node, cursor: *u64) !void {
+/// Number `node`'s subtree in `block` from `cursor`. A hit-layer node takes its own proxies plus
+/// one reserved slot (`paint.subtree_max`, the anchor of its whole subtree); its children are
+/// numbered in their own blocks when the layer node is built (HitRuntime.buildLayerChildren).
+fn assignPaintOrderRecursive(allocator: std.mem.Allocator, node: *Node, cursor: *u64, block: u32) !void {
+    node.frame_state.frame_local.spatial.hit.block = block;
     node.frame_state.frame_local.spatial.paint.subtree_min = cursor.*;
     if (!interaction_semantics.nodeParticipatesInHitTest(node)) {
         node.frame_state.frame_local.spatial.hit.proxy_len = 0;
@@ -1459,16 +2538,37 @@ fn assignPaintOrderRecursive(allocator: std.mem.Allocator, node: *Node, cursor: 
         cursor.* += proxy_count;
     }
 
-    const ordered = try paintOrderedChildren(allocator, node);
-    defer ordered.deinit(allocator);
-    for (paint_order.bands) |band| {
-        for (ordered.items) |child| {
-            if (paint_order.paintBand(child) != band) continue;
-            try assignPaintOrderRecursive(allocator, child, cursor);
+    if (node.behavior.interaction.hit_layer) {
+        cursor.* += 1;
+    } else {
+        const ordered = try paintOrderedChildren(allocator, node);
+        defer ordered.deinit(allocator);
+        for (paint_order.bands) |band| {
+            for (ordered.items) |child| {
+                if (paint_order.paintBand(child) != band) continue;
+                try assignPaintOrderRecursive(allocator, child, cursor, block);
+            }
         }
     }
 
     node.frame_state.frame_local.spatial.paint.subtree_max = if (cursor.* == 0) 0 else cursor.* - 1;
+}
+
+/// The hit-layer node whose block `node` roots: its participating hit-layer parent.
+fn blockLayerNode(node: *const Node) ?*Node {
+    const parent = node.parent orelse return null;
+    if (!parent.behavior.interaction.hit_layer) return null;
+    if (!interaction_semantics.nodeParticipatesInHitTest(parent)) return null;
+    return parent;
+}
+
+/// Nearest ancestor-or-self of `node` that roots a block (null: `node` is in the root block).
+fn enclosingBlockRoot(node: *Node) ?*Node {
+    var current: ?*Node = node;
+    while (current) |n| : (current = n.parent) {
+        if (blockLayerNode(n) != null) return n;
+    }
+    return null;
 }
 
 fn plannedProxyCount(node: *const Node) u64 {
@@ -1481,27 +2581,6 @@ fn clearNodeRangesRecursive(node: *Node) void {
     node.frame_state.frame_local.spatial.hit.proxy_len = 0;
     node.frame_state.frame_local.spatial.hit.clip_chain_id = null;
     for (node.children.items) |child| clearNodeRangesRecursive(child);
-}
-
-fn removeProxyRangeRecursive(runtime: *HitRuntime, node: *Node) void {
-    if (node.frame_state.frame_local.spatial.hit.proxy_len > 0) {
-        const start: usize = node.frame_state.frame_local.spatial.hit.proxy_start;
-        const len: usize = node.frame_state.frame_local.spatial.hit.proxy_len;
-        var i: usize = 0;
-        while (i < len) : (i += 1) {
-            const proxy_id = start + i;
-            if (proxy_id >= runtime.proxies.items.len) continue;
-            if (!runtime.proxies.items[proxy_id].flags.alive) continue;
-
-            const tree_node = runtime.proxy_tree_nodes.items[proxy_id];
-            runtime.proxy_aabb_tree.remove(tree_node);
-            runtime.proxies.items[proxy_id].flags.alive = false;
-            runtime.live_proxy_count -|= 1;
-        }
-    }
-    node.frame_state.frame_local.spatial.hit.proxy_len = 0;
-    node.frame_state.frame_local.spatial.hit.clip_chain_id = null;
-    for (node.children.items) |child| removeProxyRangeRecursive(runtime, child);
 }
 
 fn rangeCount(min_order: u64, max_order: u64) u64 {
@@ -1523,12 +2602,38 @@ fn testMultiProxyProvider(node: *const Node, _: ?*anyopaque, out: []HitProxySpec
     return 2;
 }
 
+test "NodeRegistry: freed node ids do not accumulate tombstones" {
+    var registry = NodeRegistry.init(std.testing.allocator);
+    defer registry.deinit();
+    // Node ids are monotonic: pages of nodes come and go next to long-lived ones.
+    for (1..301) |id| {
+        try registry.entries.put(@intCast(id), .{ .ptr = undefined, .generation = 1 });
+        try registry.generations.put(@intCast(id), .{});
+    }
+    var next: u32 = 1000;
+    for (0..200) |_| {
+        const first = next;
+        for (0..80) |_| {
+            try registry.entries.put(next, .{ .ptr = undefined, .generation = 1 });
+            try registry.generations.put(next, .{});
+            next += 1;
+        }
+        for (first..next) |id| {
+            registry.noteNodeFreed(@intCast(id));
+            try id_hash.expectFewTombstones(&registry.entries);
+            try id_hash.expectFewTombstones(&registry.generations);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 300), registry.entries.count());
+    try std.testing.expectEqual(@as(u32, 300), registry.generations.count());
+}
+
 test "HitRuntime: positive z does not escape clip for hit testing" {
-    // 方案 §9.2 第 11 条（替换旧的 "overlay escapes regular clip and wins by layer"）。
-    // z_index 只影响同级顺序：z>0 的节点照样被祖先 overflow_hidden 链裁剪命中；
-    // 在裁剪区内与兄弟重叠处，z 决定谁在上。overlay 故意先 append，证明赢是靠 z
-    // 排序而不是树序。全量 rebuild 与 partial rebuild（computeParentBuildState
-    // 推导祖先状态，旧实现会在 z>0 祖先处清空 clip 链）必须给出同一结论。
+    // z_index only affects sibling order: a z>0 node is still clipped by its ancestor
+    // overflow_hidden chain; within the clip region z decides who is on top. The overlay is
+    // intentionally appended first, proving the win is by z sort, not tree order. Full and partial
+    // rebuild (computeParentBuildState derives ancestor state) must agree; neither may clear the
+    // clip chain at a z>0 ancestor.
     const allocator = std.testing.allocator;
     var registry = NodeRegistry.init(allocator);
     defer registry.deinit();
@@ -1538,7 +2643,7 @@ test "HitRuntime: positive z does not escape clip for hit testing" {
     const root = try Node.create(allocator, 1, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } });
     defer root.destroy(allocator);
 
-    const clipper = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 80 }, .overflow_hidden = true });
+    const clipper = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 80 }, .overflow = .hidden });
     try root.appendChild(allocator, clipper);
 
     const overlay = try Node.create(allocator, 4, .button, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 } });
@@ -1563,18 +2668,19 @@ test "HitRuntime: positive z does not escape clip for hit testing" {
     try registry.rebuild(root);
     try runtime.rebuild(root, &registry);
 
-    // (120,40)：在 overlay/inner/under 的矩形内，但在 clipper(0..80) 之外 -> 谁都不命中。
+    // (120,40): inside overlay/inner/under rectangle but outside clipper(0..80) -> nobody hit.
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 120, .world_y = 40 }, &registry, null) == null);
-    // inspect 查询不要求事件角色：root 可被 inspect，但 clipper 链下的三者一个都不能中。
+    // inspect query does not require event role: root can be inspected, but all three under clipper
+    // chain cannot hit.
     const inspected = runtime.hitTestQuery(.{ .kind = .inspect, .world_x = 120, .world_y = 40 }, &registry, null);
     try std.testing.expect(inspected != null);
     try std.testing.expectEqual(@as(u32, 1), inspected.?.node_id);
-    // (70,40)：clipper 内三者重叠 -> z=10 的 overlay 子树在上，最深的 inner 命中。
+    // (70,40): all three overlap inside clipper -> z=10 overlay subtree on top, deepest inner hit.
     const inside = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 70, .world_y = 40 }, &registry, null);
     try std.testing.expect(inside != null);
     try std.testing.expectEqual(@as(u32, 5), inside.?.node_id);
 
-    // partial rebuild：inner 的祖先链上有 z>0 的 overlay。
+    // partial rebuild: z>0 overlay in inner's ancestor chain.
     try std.testing.expect(try runtime.rebuildSubtree(inner, &registry));
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 120, .world_y = 40 }, &registry, null) == null);
     const inside_again = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 70, .world_y = 40 }, &registry, null);
@@ -1583,10 +2689,12 @@ test "HitRuntime: positive z does not escape clip for hit testing" {
 }
 
 test "HitRuntime: hit order equals render band order for sticky vs positive-z siblings" {
-    // 方案 §9.2 第 12 条。渲染的同级顺序是 regular -> sticky(z<=0) -> positive_z：
-    // 先 append 的 regular z=5 画在后 append 的 sticky z=0 之上。旧命中侧按
-    // "先非 sticky、再 sticky" 分配 paint_order，把 z=5 排在 sticky 之下，靠全局
-    // stacking_z 才掩盖过去；现在 paint_order 本身必须与渲染逐位对齐。
+    // plan §9.2 item 12. render sibling order is regular -> sticky(z<=0) -> positive_z:
+    // earlier-appended regular z=5 paints above later-appended sticky z=0. old hit side allocated
+    // paint_order
+    // "non-sticky first, then sticky", put z=5 below sticky, masked by global stacking_z; now
+    // paint_order itself
+    // must align bitwise with render.
     const allocator = std.testing.allocator;
     var registry = NodeRegistry.init(allocator);
     defer registry.deinit();
@@ -1617,7 +2725,7 @@ test "HitRuntime: hit order equals render band order for sticky vs positive-z si
     try registry.rebuild(root);
     try runtime.rebuild(root, &registry);
 
-    // 与渲染同序：plain(regular) < sticky(sticky 带) < raised(positive_z 带)。
+    // same order as render: plain(regular) < sticky(sticky band) < raised(positive_z band).
     const plain_order = plain.frame_state.frame_local.spatial.paint.order;
     const sticky_order = sticky.frame_state.frame_local.spatial.paint.order;
     const raised_order = raised.frame_state.frame_local.spatial.paint.order;
@@ -1631,7 +2739,7 @@ test "HitRuntime: hit order equals render band order for sticky vs positive-z si
     try std.testing.expect(pointer != null);
     try std.testing.expectEqual(@as(u32, 62), pointer.?.node_id);
 
-    // 去掉 z 之后 raised 回到 regular 带（在 sticky 与 plain 之下）：最上面是 sticky。
+    // after removing z raised goes back to regular band (below sticky and plain): sticky on top.
     raised.style.ensureExtPanic(allocator).z_index = 0;
     try runtime.rebuild(root, &registry);
     const lowered = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 60, .world_y = 60 }, &registry, null);
@@ -1708,9 +2816,13 @@ test "HitRuntime: overlay descendants inherit ancestor z-order" {
 }
 
 test "HitRuntime: overlay descendant with its own z_index never sorts below its overlay ancestor" {
-    // 下游编辑器题注浮层实测：Popover 面板 z=142，里面 Input 聚焦后 focus_ring_host 置 z=1，
-    // 旧规则把该子树的 stacking_z 重置成 1 -> 面板（142）压过输入框，鼠标永远命中面板：
-    // 没有 I 形光标、双击选词/拖选全部失效。z_index 只有同级兄弟语义，后代永远画在祖先之上。
+    // downstream editor footnote popup tested: Popover panel z=142, Input inside focused sets
+    // focus_ring_host z=1,
+    // old rule reset subtree's stacking_z to 1 -> panel (142) presses above input, mouse forever
+    // hits panel:
+    // no I-cursor, double-click select-word / drag-select all fail. z_index only has sibling
+    // semantics, descendants
+    // always paint above ancestor.
     const allocator = std.testing.allocator;
     var registry = NodeRegistry.init(allocator);
     defer registry.deinit();
@@ -1733,7 +2845,8 @@ test "HitRuntime: overlay descendant with its own z_index never sorts below its 
     field.behavior.interaction.focusable = true;
     try ring_host.appendChild(allocator, field);
 
-    // setLayoutRect 是父节点局部坐标：field 的世界矩形 = (100,100,120,40)，面板 = (20,20,160,160)
+    // setLayoutRect is parent-local coordinate: field's world rect = (100,100,120,40), panel =
+    // (20,20,160,160)
     root.setLayoutRect(.{ .x = 0, .y = 0, .w = 220, .h = 220 });
     panel.setLayoutRect(.{ .x = 20, .y = 20, .w = 160, .h = 160 });
     ring_host.setLayoutRect(.{ .x = 40, .y = 40, .w = 120, .h = 40 });
@@ -1746,7 +2859,8 @@ test "HitRuntime: overlay descendant with its own z_index never sorts below its 
     try std.testing.expect(pointer != null);
     try std.testing.expectEqual(@as(u32, 44), pointer.?.node_id);
 
-    // 同一子树走 partial rebuild（computeParentBuildState 推导祖先状态）也必须得出同一结论
+    // same subtree partial rebuild (computeParentBuildState derives ancestor state) must reach same
+    // conclusion
     try std.testing.expect(try runtime.rebuildSubtree(ring_host, &registry));
     const again = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 110, .world_y = 110 }, &registry, null);
     try std.testing.expect(again != null);
@@ -1754,8 +2868,8 @@ test "HitRuntime: overlay descendant with its own z_index never sorts below its 
 }
 
 test "HitRuntime: nested siblings inside an overlay keep sibling z order over tree order" {
-    // render_engine.sortSubtreeChildrenByZ 在每一级都按 z 稳定排序：同一浮层内
-    // 先 append 的 z=5 画在后 append 的 z=3 之上，命中必须与绘制一致。
+    // render_engine.sortSubtreeChildrenByZ stably sorts by z at each level: in same float layer,
+    // earlier-appended z=5 paints above later-appended z=3, hit must match render.
     const allocator = std.testing.allocator;
     var registry = NodeRegistry.init(allocator);
     defer registry.deinit();
@@ -1814,6 +2928,121 @@ test "HitRuntime: rounded rect corner misses" {
 
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 2, .world_y = 2 }, &registry, null) == null);
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 20, .world_y = 20 }, &registry, null) != null);
+}
+
+test "HitRuntime: an explicit hit shape with an invalid radius hits where the renderer draws (acceptance)" {
+    // The renderer fits every radius with corner_radii.normalize: NaN and negative radii draw a
+    // square corner, +inf and oversized radii draw a half-side arc. The hit shape must agree
+    // corner by corner, or a visible corner is unclickable (NaN) or vice versa.
+    const allocator = std.testing.allocator;
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const Case = struct { shape: types.HitShapeSpec, corner_hits: [4]bool };
+    // 40 x 40 button at the origin; probe 1 pt inside each corner (TL, TR, BR, BL).
+    const cases = [_]Case{
+        .{ .shape = .{ .rounded_rect = nan }, .corner_hits = .{ true, true, true, true } },
+        .{ .shape = .{ .rounded_rect = -6 }, .corner_hits = .{ true, true, true, true } },
+        .{ .shape = .{ .rounded_rect = inf }, .corner_hits = .{ false, false, false, false } },
+        .{ .shape = .{ .rounded_rect = 9999 }, .corner_hits = .{ false, false, false, false } },
+        .{ .shape = .{ .rounded_corners = .{ nan, 12, -3, inf } }, .corner_hits = .{ true, false, true, false } },
+    };
+    const probes = [_][2]f32{ .{ 1, 1 }, .{ 39, 1 }, .{ 39, 39 }, .{ 1, 39 } };
+    for (cases) |case| {
+        var registry = NodeRegistry.init(allocator);
+        defer registry.deinit();
+        var runtime = HitRuntime.init(allocator);
+        defer runtime.deinit();
+        const root = try Node.create(allocator, 1, .box, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 } });
+        defer root.destroy(allocator);
+        const button = try Node.create(allocator, 2, .button, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } });
+        button.behavior.interaction.focusable = true;
+        (try button.style.ensureExtFallible(allocator)).hit_shape = case.shape;
+        try root.appendChild(allocator, button);
+        root.setLayoutRect(.{ .x = 0, .y = 0, .w = 100, .h = 100 });
+        button.setLayoutRect(.{ .x = 0, .y = 0, .w = 40, .h = 40 });
+        try registry.rebuild(root);
+        try runtime.rebuild(root, &registry);
+        for (probes, case.corner_hits) |p, want| {
+            const got = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = p[0], .world_y = p[1] }, &registry, null) != null;
+            if (got != want) std.debug.print("shape={any} probe=({d},{d}) want={} got={}\n", .{ case.shape, p[0], p[1], want, got });
+            try std.testing.expectEqual(want, got);
+        }
+        // The middle always hits.
+        try std.testing.expect(runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 20, .world_y = 20 }, &registry, null) != null);
+    }
+}
+
+test "HitRuntime: per-corner radii hit each corner by its own radius; clip uses the same corners" {
+    const allocator = std.testing.allocator;
+    var registry = NodeRegistry.init(allocator);
+    defer registry.deinit();
+    var runtime = HitRuntime.init(allocator);
+    defer runtime.deinit();
+
+    const root = try Node.create(allocator, 1, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } });
+    defer root.destroy(allocator);
+    // Group-first shape: rounded left corners, square right corners.
+    const first = try Node.create(allocator, 2, .button, .{ .width = .{ .px = 100 }, .height = .{ .px = 32 } });
+    first.behavior.interaction.focusable = true;
+    first.style.border.radius = 8;
+    (try first.style.ensureExtFallible(allocator)).corner_radius = .{ .each = .{ 8, 0, 0, 8 } };
+    try root.appendChild(allocator, first);
+
+    root.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 100 });
+    first.setLayoutRect(.{ .x = 0, .y = 0, .w = 100, .h = 32 });
+
+    try registry.rebuild(root);
+    try runtime.rebuild(root, &registry);
+
+    const hit = struct {
+        fn at(rt: *HitRuntime, reg: *const NodeRegistry, x: f32, y: f32) bool {
+            return rt.hitTestQuery(.{ .kind = .pointer, .world_x = x, .world_y = y }, reg, null) != null;
+        }
+    }.at;
+    try std.testing.expect(!hit(&runtime, &registry, 1, 1)); // rounded TL corner
+    try std.testing.expect(!hit(&runtime, &registry, 1, 31)); // rounded BL corner
+    try std.testing.expect(hit(&runtime, &registry, 99, 0.5)); // square TR corner
+    try std.testing.expect(hit(&runtime, &registry, 99, 31.5)); // square BR corner
+    try std.testing.expect(hit(&runtime, &registry, 4, 16)); // left edge mid
+    // The overflow clip follows the same per-corner shape as the hit shape.
+    try std.testing.expectEqual(ClipShapeSpec{ .rounded_corners = .{ 8, 0, 0, 8 } }, interaction_semantics.nodeClipShape(first));
+}
+
+test "HitRuntime: per-corner overflow clip trims descendants at rounded corners only" {
+    const allocator = std.testing.allocator;
+    var registry = NodeRegistry.init(allocator);
+    defer registry.deinit();
+    var runtime = HitRuntime.init(allocator);
+    defer runtime.deinit();
+
+    const root = try Node.create(allocator, 1, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } });
+    defer root.destroy(allocator);
+    // Clip owner (not itself a hit target) rounded TL/BR, square TR/BL; the child fills it.
+    const owner = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } });
+    owner.style.overflow = .hidden;
+    (try owner.style.ensureExtFallible(allocator)).corner_radius = .{ .each = .{ 12, 0, 12, 0 } };
+    try root.appendChild(allocator, owner);
+    const child = try Node.create(allocator, 3, .button, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } });
+    child.behavior.interaction.focusable = true;
+    try owner.appendChild(allocator, child);
+
+    root.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 100 });
+    owner.setLayoutRect(.{ .x = 0, .y = 0, .w = 100, .h = 40 });
+    child.setLayoutRect(.{ .x = 0, .y = 0, .w = 100, .h = 40 });
+
+    try registry.rebuild(root);
+    try runtime.rebuild(root, &registry);
+
+    const hits = struct {
+        fn at(rt: *HitRuntime, reg: *const NodeRegistry, x: f32, y: f32) bool {
+            return rt.hitTestQuery(.{ .kind = .pointer, .world_x = x, .world_y = y }, reg, null) != null;
+        }
+    }.at;
+    try std.testing.expect(!hits(&runtime, &registry, 1, 1)); // clipped: rounded TL
+    try std.testing.expect(!hits(&runtime, &registry, 99, 39)); // clipped: rounded BR
+    try std.testing.expect(hits(&runtime, &registry, 99, 0.5)); // kept: square TR
+    try std.testing.expect(hits(&runtime, &registry, 0.5, 39)); // kept: square BL
+    try std.testing.expect(hits(&runtime, &registry, 50, 20)); // interior
 }
 
 test "HitRuntime: explicit multi proxy extends thumb hit slop" {
@@ -1900,11 +3129,11 @@ test "HitRuntime: svg path importer supports cubic curves" {
     try registry.rebuild(root);
     try runtime.rebuild(root, &registry);
 
-    // 点在 bubble AABB 外 -> miss
+    // point outside bubble AABB -> miss
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 10, .world_y = 10 }, &registry, null) == null);
-    // 点在圆心附近（世界坐标 (40,40) -> 局部 (20,20) = 圆心）-> hit
+    // point near bubble center (world coords (40,40) -> local (20,20) = center) -> hit
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 40, .world_y = 40 }, &registry, null) != null);
-    // 点在 bubble AABB 内 -> hit（closed path 的 pointOnSegment 行为）
+    // point inside bubble AABB -> hit (closed path pointOnSegment behavior)
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 22, .world_y = 22 }, &registry, null) != null);
 }
 
@@ -1962,13 +3191,14 @@ test "HitRuntime: svg document importer merges multiple path tags" {
     try registry.rebuild(root);
     try runtime.rebuild(root, &registry);
 
-    // 第一个矩形区域内（世界 18,18 -> 局部 8,8 -> path1 (4..18) 内）-> hit
+    // inside first rectangle region (world 18,18 -> local 8,8 -> path1 (4..18) inside) -> hit
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .inspect, .world_x = 18, .world_y = 18 }, &registry, null) != null);
-    // 第二个矩形区域内（世界 40,40 -> 局部 30,30 -> path2 (22..36) 内）-> hit
+    // inside second rectangle region (world 40,40 -> local 30,30 -> path2 (22..36) inside) -> hit
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .inspect, .world_x = 40, .world_y = 40 }, &registry, null) != null);
-    // 点在 icon AABB 外 -> miss
+    // point outside icon AABB -> miss
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .inspect, .world_x = 5, .world_y = 5 }, &registry, null) == null);
-    // 两个矩形之间的间隙内（世界 30,20 -> 局部 20,10）-> hit（multi-subpath 的 pointOnSegment 行为）
+    // gap between two rectangles (world 30,20 -> local 20,10) -> hit (multi-subpath pointOnSegment
+    // behavior)
     try std.testing.expect(runtime.hitTestQuery(.{ .kind = .inspect, .world_x = 30, .world_y = 20 }, &registry, null) != null);
 }
 
@@ -2102,15 +3332,16 @@ test "HitRuntime: opaque island blocks pass-through to full-window canvas" {
     var runtime = HitRuntime.init(allocator);
     defer runtime.deinit();
 
-    // 下游应用布局：canvas_host 满窗打底，chrome 岛作为兄弟浮在其上。
+    // downstream app layout: canvas_host fills window bottom, chrome island floats as sibling on
+    // top.
     const root = try Node.create(allocator, 41, .box, .{});
     defer root.destroy(allocator);
 
     const canvas = try Node.create(allocator, 42, .box, .{});
-    canvas.behavior.interaction.focusable = true; // 画布自身可点
+    canvas.behavior.interaction.focusable = true; // canvas itself clickable
     try root.appendChild(allocator, canvas);
 
-    // 纯视觉岛壳：自身没有任何 handler。
+    // pure visual island shell: no handlers.
     const island = try Node.create(allocator, 43, .box, .{});
     try root.appendChild(allocator, island);
 
@@ -2125,26 +3356,26 @@ test "HitRuntime: opaque island blocks pass-through to full-window canvas" {
     try registry.rebuild(root);
     try runtime.rebuild(root, &registry);
 
-    // 修复前：点岛的空白处穿透到 canvas。
+    // before fix: click island blank space punches through to canvas.
     const leaked = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 150, .world_y = 90 }, &registry, null);
     try std.testing.expect(leaked != null);
     try std.testing.expectEqual(@as(u32, 42), leaked.?.node_id);
 
-    // 浮层根节点只需一个字段：拦截型 hit_behavior 自动隐含 pointer role。
+    // float layer root needs one field: interception hit_behavior implicitly implies pointer role.
     island.style.ensureExtPanic(allocator).hit_behavior = .@"opaque";
     try runtime.rebuild(root, &registry);
 
-    // 岛空白处 ⇒ 命中岛本身，不再是 canvas。
+    // island blank space => hit island itself, no longer canvas.
     const blocked = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 150, .world_y = 90 }, &registry, null);
     try std.testing.expect(blocked != null);
     try std.testing.expectEqual(@as(u32, 43), blocked.?.node_id);
 
-    // 岛内既有控件行为不变。
+    // existing controls in island behavior unchanged.
     const on_button = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 20, .world_y = 20 }, &registry, null);
     try std.testing.expect(on_button != null);
     try std.testing.expectEqual(@as(u32, 44), on_button.?.node_id);
 
-    // 画布空白处仍然命中 canvas。
+    // canvas blank space still hits canvas.
     const on_canvas = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 300, .world_y = 250 }, &registry, null);
     try std.testing.expect(on_canvas != null);
     try std.testing.expectEqual(@as(u32, 42), on_canvas.?.node_id);
@@ -2165,7 +3396,7 @@ test "HitRuntime: explicit opaque hit_behavior implies pointer role" {
     try root.appendChild(allocator, under);
 
     const panel = try Node.create(allocator, 53, .box, .{});
-    // 只设 hit_behavior，不设 hit_roles，应当独立生效。
+    // set hit_behavior only, no hit_roles, should work independently.
     panel.style.ensureExtPanic(allocator).hit_behavior = .@"opaque";
     try root.appendChild(allocator, panel);
 
@@ -2191,8 +3422,8 @@ test "HitRuntime: partial hit_roles override keeps unspecified roles at defaults
     const root = try Node.create(allocator, 71, .box, .{});
     defer root.destroy(allocator);
 
-    // 只覆盖 pointer。inspect 必须保持推导默认值（true），不能被静默归零,
-    // 否则该节点在 devtools 里选不中（HitRolesOverride 存在的理由）。
+    // pointer only. inspect must keep deriving default (true), cannot be silently zeroed,
+    // else node unselectable in devtools (reason HitRolesOverride exists).
     const panel = try Node.create(allocator, 72, .box, .{});
     panel.frame_state.state_bits.flags.inspectable = true;
     panel.style.ensureExtPanic(allocator).hit_roles = .{ .pointer = true };
@@ -2223,9 +3454,9 @@ test "HitRuntime: partial override lets scroll owner keep its derived scroll rol
     const root = try Node.create(allocator, 81, .box, .{});
     defer root.destroy(allocator);
 
-    // overlay_stack:509 的形状：dialog content 根只被加了 pointer role。
-    // 旧的全量覆盖会把 scroll 一并归零，滚轮事件因此不再路由到它；
-    // 逐 role 覆盖后 scroll 按"它本身是不是 scroll owner"推导。
+    // overlay_stack:509 shape: dialog content root only got pointer role added.
+    // old full override would zero scroll too, wheel events no longer route to it;
+    // per-role override after scroll derives from 'is it itself scroll owner'.
     const content = try Node.create(allocator, 82, .scroll, .{});
     content.style.ensureExtPanic(allocator).hit_roles = .{ .pointer = true };
     try root.appendChild(allocator, content);
@@ -2248,7 +3479,8 @@ test "HitRuntime: partial override lets scroll owner keep its derived scroll rol
 test "HitRuntime: every intercepting hit_behavior variant implies pointer role" {
     const allocator = std.testing.allocator;
 
-    // 文档声明三个拦截型变体都隐含 pointer，穿透型两个都不隐含，逐个钉死。
+    // doc declares three interception variants all imply pointer, pass-through both do not, pin
+    // each down.
     for ([_]HitBehavior{ .@"opaque", .self_only, .self_and_children }) |behavior| {
         const node = try Node.create(allocator, 91, .box, .{});
         defer node.destroy(allocator);
@@ -2278,8 +3510,8 @@ test "HitRuntime: explicit hit_roles beats hit_behavior implication" {
     under.behavior.interaction.focusable = true;
     try root.appendChild(allocator, under);
 
-    // 显式写出的 role 压过 hit_behavior 的隐含推导：这里显式 pointer = false，
-    // 即使 behavior 是拦截型，节点仍然穿透。
+    // explicit role overrides hit_behavior's implicit derivation: here explicit pointer = false,
+    // even if behavior interception, node still passes through.
     const panel = try Node.create(allocator, 63, .box, .{});
     const ext = panel.style.ensureExtPanic(allocator);
     ext.hit_behavior = .@"opaque";
@@ -2340,11 +3572,11 @@ test "HitRuntime: hidden hit-test ancestor removes entire subtree from pointer h
 }
 
 test "HitRuntime: partial rebuild 刷新祖先 clip 条目的陈旧尺寸（Show 重挂载类回归）" {
-    // 复现（CORE_REVIEW_2026-08-16 后续，storybook cleanup story 实测）：
-    // clip 祖先在旧布局下烘焙了 clip_chain 条目；内容变化把 clip 长高、按钮被
-    // 推到旧 clip 下缘之外；partial rebuild 根只覆盖内层子树（clip 祖先脏标记
-    // 已被更早的 full rebuild 消费）-> 按钮 proxy 位置刷新但祖先 clip 条目仍是
-    // 旧尺寸 -> 命中被 clipChainContains 拒绝，点击穿透到外层。
+    // Repro (storybook cleanup story): a clip ancestor baked its clip_chain entry at the old
+    // layout; content grew and pushed the button outside the old clip lower edge; the partial
+    // rebuild root covers only the inner subtree (ancestor dirty mark consumed by an earlier full
+    // rebuild) -> button proxy refreshed but ancestor clip entry stale -> hit rejected by
+    // clipChainContains, click punches through to the outer.
     const allocator = std.testing.allocator;
     var registry = NodeRegistry.init(allocator);
     defer registry.deinit();
@@ -2356,7 +3588,7 @@ test "HitRuntime: partial rebuild 刷新祖先 clip 条目的陈旧尺寸（Show
     root.frame_state.state_bits.flags.inspectable = false;
 
     const clipbox = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 150 } });
-    clipbox.style.overflow_hidden = true;
+    clipbox.style.overflow = .hidden;
     try root.appendChild(allocator, clipbox);
 
     const inner = try Node.create(allocator, 3, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 150 } });
@@ -2365,7 +3597,7 @@ test "HitRuntime: partial rebuild 刷新祖先 clip 条目的陈旧尺寸（Show
     const button = try Node.create(allocator, 4, .button, .{ .width = .{ .px = 80 }, .height = .{ .px = 30 } });
     try inner.appendChild(allocator, button);
 
-    // 初始布局：clip 高 150，按钮在 clip 内 (10,100)
+    // initial layout: clip height 150, button in clip (10,100)
     root.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 400 });
     clipbox.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 150 });
     inner.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 150 });
@@ -2378,22 +3610,98 @@ test "HitRuntime: partial rebuild 刷新祖先 clip 条目的陈旧尺寸（Show
     try std.testing.expect(hit_before != null);
     try std.testing.expectEqual(@as(u64, 4), hit_before.?.node_id);
 
-    // 内容变化：clip 长高到 300，按钮被推到 (10,200)，旧 clip 边界（150）之外。
-    // 模拟"祖先脏标记已被消费"：只对 inner 子树做 partial rebuild，clipbox 不在根内。
+    // content change: clip grows to height 300, button pushed to (10,200), outside old boundary
+    // (150).
+    // simulate 'ancestor dirty mark consumed': partial rebuild on inner subtree only, clipbox not
+    // in root.
     clipbox.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 300 });
     inner.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 300 });
     button.setLayoutRect(.{ .x = 10, .y = 200, .w = 80, .h = 30 });
 
     try std.testing.expect(try runtime.rebuildSubtree(inner, &registry));
 
-    // 修复前：按钮 proxy 在 (10,200) 但祖先 clip 条目缓存 h=150 -> miss（命中 null 或外层）。
+    // before fix: button proxy at (10,200) but ancestor clip entry caches h=150 -> miss (hit null
+    // or outer).
     const hit_after = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 20, .world_y = 210 }, &registry, null);
     try std.testing.expect(hit_after != null);
     try std.testing.expectEqual(@as(u64, 4), hit_after.?.node_id);
 
-    // 旧位置（clip 内但按钮已不在）不应再命中按钮。
+    // old position (inside clip but button gone) should not hit button.
     const hit_stale = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 20, .world_y = 110 }, &registry, null);
     try std.testing.expect(hit_stale == null or hit_stale.?.node_id != 4);
+}
+
+test "HitRuntime: partial rebuild below a hidden ancestor indexes nothing, like a full rebuild" {
+    // A full rebuild cuts the index at a node that takes no part in hit testing; a partial root
+    // below it (a node whose own interaction changed while the panel is hidden) must not put the
+    // node back.
+    const allocator = std.testing.allocator;
+    var registry = NodeRegistry.init(allocator);
+    defer registry.deinit();
+    var runtime = HitRuntime.init(allocator);
+    defer runtime.deinit();
+
+    const root = try Node.create(allocator, 1, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } });
+    defer root.destroy(allocator);
+    root.frame_state.state_bits.flags.inspectable = false;
+    const panel = try Node.create(allocator, 2, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } });
+    try root.appendChild(allocator, panel);
+    const inner = try Node.create(allocator, 3, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } });
+    try panel.appendChild(allocator, inner);
+    const button = try Node.create(allocator, 4, .button, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } });
+    try inner.appendChild(allocator, button);
+    for ([_]*Node{ root, panel, inner }) |n| n.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 200 });
+    button.setLayoutRect(.{ .x = 10, .y = 10, .w = 100, .h = 40 });
+
+    try registry.rebuild(root);
+    try runtime.rebuild(root, &registry);
+    const at = hit_runtime_test_point;
+    try std.testing.expectEqual(@as(u32, 4), runtime.hitTestQuery(at, &registry, null).?.node_id);
+
+    panel.frame_state.state_bits.flags.hit_test_visible = false;
+    try runtime.rebuild(root, &registry);
+    try std.testing.expect(runtime.hitTestQuery(at, &registry, null) == null);
+    for ([_]*Node{ button, inner }) |n| {
+        try std.testing.expect(try runtime.rebuildSubtree(n, &registry));
+        try std.testing.expect(runtime.hitTestQuery(at, &registry, null) == null);
+        try std.testing.expectEqual(@as(u16, 0), button.frame_state.frame_local.spatial.hit.proxy_len);
+    }
+
+    panel.frame_state.state_bits.flags.hit_test_visible = true;
+    try runtime.rebuild(root, &registry);
+    try std.testing.expectEqual(@as(u32, 4), runtime.hitTestQuery(at, &registry, null).?.node_id);
+}
+
+const hit_runtime_test_point: HitQuery = .{ .kind = .pointer, .world_x = 20, .world_y = 20 };
+
+test "HitRuntime: repeated partial rebuilds of an unchanged node leave no garbage" {
+    const allocator = std.testing.allocator;
+    var registry = NodeRegistry.init(allocator);
+    defer registry.deinit();
+    var runtime = HitRuntime.init(allocator);
+    defer runtime.deinit();
+
+    const root = try Node.create(allocator, 1, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } });
+    defer root.destroy(allocator);
+    root.frame_state.state_bits.flags.inspectable = false;
+
+    const button = try Node.create(allocator, 2, .button, .{ .width = .{ .px = 80 }, .height = .{ .px = 30 } });
+    try root.appendChild(allocator, button);
+    root.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 100 });
+    button.setLayoutRect(.{ .x = 10, .y = 10, .w = 80, .h = 30 });
+
+    try registry.rebuild(root);
+    try runtime.rebuild(root, &registry);
+    const proxies_after_build = runtime.proxies.items.len;
+    const shapes_after_build = runtime.shapes.items.len;
+
+    // A single-proxy node takes its dead slot (and shape record) back on every rebuild.
+    for (0..600) |_| try std.testing.expect(try runtime.rebuildSubtree(button, &registry));
+    try std.testing.expectEqual(proxies_after_build, runtime.proxies.items.len);
+    try std.testing.expectEqual(shapes_after_build, runtime.shapes.items.len);
+    const hit = runtime.hitTestQuery(.{ .kind = .pointer, .world_x = 20, .world_y = 20 }, &registry, null);
+    try std.testing.expect(hit != null);
+    try std.testing.expectEqual(@as(u64, 2), hit.?.node_id);
 }
 
 test "HitRuntime: repeated partial rebuilds compact append-only hit metadata" {
@@ -2407,7 +3715,9 @@ test "HitRuntime: repeated partial rebuilds compact append-only hit metadata" {
     defer root.destroy(allocator);
     root.frame_state.state_bits.flags.inspectable = false;
 
+    // Multi-proxy nodes append their contiguous range on every rebuild.
     const button = try Node.create(allocator, 2, .button, .{ .width = .{ .px = 80 }, .height = .{ .px = 30 } });
+    button.setHitProxyProvider(testMultiProxyProvider, null);
     try root.appendChild(allocator, button);
     root.setLayoutRect(.{ .x = 0, .y = 0, .w = 200, .h = 100 });
     button.setLayoutRect(.{ .x = 10, .y = 10, .w = 80, .h = 30 });

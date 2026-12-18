@@ -1,59 +1,46 @@
-//! Select Headless mount layer
+//! Select Headless mount layer.
+//! Rendering on top of the pure-logic navigation in state_machine.zig (arrow keys / PageUp/
+//! PageDown / Home/End / Esc / Enter / typeahead): Popover for trigger/content overlay;
+//! optional VirtualList pooling; recipe.zig styles; render_trigger / render_item custom slots.
 //!
-//! 在 mod.zig 的纯逻辑 state machine 之上加渲染挂载：
-//! 用 Popover 做 trigger/content 浮层；可选 VirtualList 池化大列表；
-//! 内置 keyboard/click 路由 + recipe.zig 样式接入。
+//! Data flow: `value: Model(?ValueT)`, `open: Model(bool)`, `options: Source(...)`,
+//! `disabled: Source(bool)`. Click / Enter / Esc only propose; the view refreshes from the data
+//! source. Trigger a11y: role=combobox + has_popup=listbox + aria-activedescendant follows
+//! highlight.
 //!
-//! v0.7 已 GA 能力:
-//! - 单值 select (multi-select 暂未支持，v0.8 候选)
-//! - SelectSlotRecipe 接入 recipe.zig，默认 base style 经 ConditionalStyle merge
-//!   出 (trigger / content / item) 三 slot 颜色
-//! - slot 化: caller 可注 render_trigger / render_item fn ptr 自定义节点 (mount
-//!   仍管 click/keyboard 路由)
-//! - virtualize=true 接 VirtualList, 1k+ options 不爆 Node (pool 复用 + ensureVisible
-//!   让键盘 highlight 自动滚到视口)
-//! - keyboard: typeahead / arrow up/down / PageUp/PageDown / Home/End / Esc / Enter
-//! - 提交回调 on_change(?ValueT), uncontrolled 模式下 caller 通过此 hook 监听
-//!
-//! v0.8 §2.1 已 land:
-//! - trigger a11y.role=combobox + has_popup=listbox
-//! - aria-activedescendant: highlight_index 变化 -> trigger.a11y.active_descendant_element_id
-//!   跟随 item.element_id_raw (virtualize 模式扫 pool_bindings)；不在可见区间则置 NULL。
-//!   下游 (a11y_tree.upsert -> router -> push) v0.7 #46 已闭环。
-//!
-//! 留 v0.8+ 候选: multi-select；focus restoration on rerender；IME 联想。
-//!
-//! 用法 (comptime ValueT):
+//! Usage (comptime ValueT):
 //! ```
 //! const SH = ui.select_headless;
-//! const result = try SH.mountSelectHeadless(i32, .{
+//! const fruit = try scope.createSignal(?i32, null);
+//! const result = try SH.SelectHeadless(i32, .{
 //!     .options = &.{
 //!         .{ .value = 1, .label = "Apple" },
 //!         .{ .value = 2, .label = "Banana" },
 //!     },
 //!     .placeholder = "Pick a fruit...",
-//!     .on_change = .{ .callback = onChange, .context = my_state },
+//!     .value = fruit,
 //!     // .virtualize = true,   // for 1k+ options
 //!     // .render_trigger = myTriggerFn,
 //!     // .render_item = myItemFn,
-//! }, scope, cx);
+//! }).mount(scope, cx);
 //! ```
 
 const std = @import("std");
 const icons = @import("zenit_system_icons");
-const sm = @import("mod.zig");
-const core = @import("../../core.zig");
+const sm = @import("state_machine.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const control_shell = @import("../control_shell/mod.zig");
 const popover_mod = @import("../popover/mod.zig");
 const virtual_list_mod = @import("../virtual_list/mod.zig");
-const recipe_mod = @import("../../recipe.zig");
-const theme = @import("../../theme.zig");
+const recipe_mod = @import("core").internal.recipe;
+const theme = @import("core").internal.theme;
+const reactive = @import("core").internal.reactive;
+const bind_mod = @import("core").internal.bind;
 
 pub const Option = sm.Option;
-pub const SelectProps = sm.SelectProps;
 pub const SelectState = sm.SelectState;
 pub const Action = sm.Action;
-pub const ControlledProp = sm.ControlledProp;
 
 const Allocator = std.mem.Allocator;
 const Cx = core.Cx;
@@ -65,28 +52,24 @@ const Event = core.Event;
 const EventResult = core.EventResult;
 const KeyCode = core.KeyCode;
 const Modifiers = core.Modifiers;
-const HandlerRef = core.HandlerRef;
+const Source = reactive.Source;
+const Model = reactive.Model;
+const Handler = core.Handler;
 const ConditionalStyle = recipe_mod.ConditionalStyle;
 const ThemeTokens = theme.ThemeTokens;
 
-// ============================================================================
-// v0.7 §2.1, SelectSlotRecipe
-// ============================================================================
-//
-// 三 slot：trigger / content / item
-// 通过 recipe.slotRecipe 定义。caller 可拿 SelectSlotRecipe.resolve(.{}, tokens)
-// 拿一组 ConditionalStyle 自行应用到 slot Node 上，或者通过 MountProps.recipe_override
-// 让 mount 函数走自定义 token。
-//
-// Phase 7 plan 退出标准之一: "recipe 在 select 接入，至少 trigger / item / content
-// 三处 token"。本 SlotRecipe 是 wire-up；具体 style 值参照 v0.5 期间硬编码的样式
-// (bg_primary / border / fg_primary / bg_hover / bg_active) 一比一迁过去。
+// SelectSlotRecipe: three slots (trigger / content / item), defined via recipe.slotRecipe.
+// Callers can use SelectSlotRecipe.resolve(.{}, tokens) to get the ConditionalStyle set to
+// apply to a slot Node.
+// Style values are the original hardcoded ones (bg_primary / border / fg_primary / bg_hover /
+// bg_active).
 
 pub const SelectVariant = enum { default };
-/// 与 Button / Input / Select / DatePicker 同一套 ControlSize（xs / sm / md / lg）。
-/// 注意：旧版私有枚举的 `.sm` 实际是 xs 几何（20 高）；统一后 `.sm` = 主题 sm（24），
-/// 要 20 请用 `.xs`。
-pub const SelectSize = core.theme.ControlSize;
+/// same ControlSize as Button / Input / Select / DatePicker (xs / sm / md / lg).
+/// note: old private enum `.sm` actually was xs geometry (20 height); unified `.sm` = theme sm
+/// (24),
+/// use `.xs` for 20.
+pub const SelectSize = control_shell.ControlSize;
 
 pub const SelectSlotRecipe = recipe_mod.slotRecipe(struct {
     pub const Slots = struct {
@@ -104,20 +87,21 @@ pub const SelectSlotRecipe = recipe_mod.slotRecipe(struct {
         return .{
             .trigger = .{
                 .base = .{
-                    .background = t.color.bg_primary,
-                    .text_color = t.color.fg_primary,
+                    .background = t.tokens.color.bg_primary,
+                    .text_color = t.tokens.color.fg_primary,
                 },
-                .focus = .{ .background = t.color.bg_primary },
-                .disabled = .{ .text_color = t.color.fg_disabled },
+                .focus = .{ .background = t.tokens.color.bg_primary },
+                .disabled = .{ .background = t.tokens.color.disabled_bg, .border_color = t.tokens.color.border, .text_color = t.tokens.color.fg_disabled },
             },
             .content = .{
-                .base = .{ .background = t.color.bg_primary },
+                .base = .{ .background = t.tokens.color.bg_primary },
             },
             .item = .{
-                .base = .{ .text_color = t.color.fg_primary },
-                .hover = .{ .background = t.color.bg_hover },
-                .active = .{ .background = t.color.bg_hover },
-                .disabled = .{ .text_color = t.color.fg_disabled },
+                .base = .{ .text_color = t.tokens.color.fg_primary },
+                .selected = .{ .background = t.tokens.color.list_selection_bg, .text_color = t.tokens.color.selection_fg },
+                .hover = .{ .background = t.tokens.color.bg_hover },
+                .active = .{ .background = t.tokens.color.bg_hover },
+                .disabled = .{ .text_color = t.tokens.color.fg_disabled },
             },
         };
     }
@@ -136,266 +120,570 @@ pub const SelectSlotRecipe = recipe_mod.slotRecipe(struct {
     };
 });
 
-// trigger 几何（高度 / padding / 圆角 / 字号 / 图标）全部来自 ControlShell recipe
-// （tokens.control.get(size)），不在这里写表。下拉列表行高是列表行度量，不是控件外框：
+// trigger geometry (height / padding / radius / font size / icon) all from ControlShell recipe
+// (control_shell.metrics(tokens, size)), not table here. dropdown row height is list measure, not
+// control frame:
 pub fn itemHeight(size: SelectSize) f32 {
-    return switch (size) {
-        .xs, .sm => 32,
-        .md => 36,
-        .lg => 40,
-    };
+    _ = size;
+    return 28; // RYMhT: menu row, independent of trigger size.
 }
 
 pub fn selectPanelRadius(t: *const ThemeTokens) f32 {
-    return t.radius.xl;
+    return t.tokens.radius.panel;
 }
 
-pub const select_panel_shadow: core.Shadow = .{
-    .color = core.Color.rgba(0, 0, 0, 18),
-    .blur = 12,
-    .offset_x = 0,
-    .offset_y = 4,
-};
+pub const select_panel_shadow: core.Shadow = theme.light.tokens.shadow.md;
 
-/// 用户提交回调签名：(?ValueT, ctx)
-/// 通过 HandlerRef.callback (*const fn (*anyopaque) void) 传入；context 由 caller 持有 ValueT。
-/// Stage 1 不暴露泛型 callback；caller 自己读 result.state.value（带 reactive）即可。
-/// mountSelectHeadless 返回值
-pub fn SelectHeadlessMount(comptime ValueT: type) type {
-    return struct {
-        /// 外层 Popover wrapper（caller append 到自己的 mount 点；除非 portaled=true）
-        wrapper: *Node,
-        /// 触发节点（点击切换 open/close）
-        trigger: *Node,
-        /// 标签节点（trigger 内部 label），caller 可改 .text.content 自定义当前选中显示
-        trigger_label: *Node,
-        /// 内容面板（item 列表父节点，caller 可遍历 children 取真实 item nodes）
-        content: *Node,
-        /// is_open signal（reactive 读，比如让 trigger 改 chevron 方向）
-        is_open: *Signal(bool),
-        /// 内部 state（包含 value / highlight_index / typeahead）
-        state: *SelectState(ValueT),
-        /// option 节点池（length == options.len；index 对齐 props.options[i]）
-        item_nodes: []*Node,
-        /// virtualize=true 时的 VirtualList 状态（测试与调用方按需 refreshRange / 观察重试）
-        vl_state: ?*virtual_list_mod.VirtualListState = null,
-    };
+fn eqlValue(comptime ValueT: type, a: ValueT, b: ValueT) bool {
+    return if (ValueT == []const u8) std.mem.eql(u8, a, b) else std.meta.eql(a, b);
 }
 
-/// 单 option click 上下文
-fn ItemClickContext(comptime ValueT: type) type {
+/// render slot context: slot fn receives fields here, can custom *Node per interaction state.
+pub fn TriggerSlotCtx(comptime ValueT: type) type {
     return struct {
-        state: *SelectState(ValueT),
-        options: []const Option(ValueT),
-        index: u32,
-        is_open_signal: *Signal(bool),
-        item_nodes: []*Node,
-        cx: *Cx,
-        tokens: *const core.theme.ThemeTokens,
-        /// 用户提交回调（可空）
-        on_change: ?HandlerRef = null,
-        /// caller 提供了 render_item slot 时不要覆盖 item.getBackground()；
-        /// 高亮可视化由 caller 自己管 (后续 v0.8 暴露 highlight_index Signal 让 caller reactive)。
-        custom_item_render: bool = false,
-        /// trigger node ref, click 改 highlight 后回写
-        /// trigger.a11y.active_descendant_element_id (aria-activedescendant)
-        trigger: *Node,
-    };
-}
-
-fn KeyContext(comptime ValueT: type) type {
-    return struct {
-        state: *SelectState(ValueT),
-        options: []const Option(ValueT),
-        is_open_signal: *Signal(bool),
-        item_nodes: []*Node,
-        tokens: *const core.theme.ThemeTokens,
-        on_change: ?HandlerRef = null,
-        custom_item_render: bool = false,
-        /// VirtualList state (开启 virtualize 时非空)；keyboard nav
-        /// 后 ensureVisible + refreshRange
-        vl_state: ?*virtual_list_mod.VirtualListState = null,
-        /// trigger node ref, keyboard 改 highlight 后回写
-        /// trigger.a11y.active_descendant_element_id (aria-activedescendant)
-        trigger: *Node,
-    };
-}
-
-/// VirtualList user_context, pool render_fn 通过它拿状态。
-/// 跟 ItemClickContext 字段大致重叠，但少了 index (pool 节点共享，binding 动态)。
-fn VirtRenderContext(comptime ValueT: type) type {
-    return struct {
-        state: *SelectState(ValueT),
-        options: []const Option(ValueT),
-        is_open_signal: *Signal(bool),
-        cx: *Cx,
-        tokens: *const core.theme.ThemeTokens,
-        on_change: ?HandlerRef = null,
+        /// label at mount (selected item's label, else placeholder)
+        label_text: []const u8,
+        has_selection: bool,
         size: SelectSize,
         variant: SelectVariant,
+        disabled: bool,
+        tokens: *const ThemeTokens,
+        width: f32,
+        /// current value (can build effect / bind on `scope` to follow with custom trigger)
+        value: Source(?ValueT),
+        /// custom trigger binding mounted here (component scope)
+        scope: *Scope,
+    };
+}
+
+pub fn ItemSlotCtx(comptime ValueT: type) type {
+    return struct {
+        option: Option(ValueT),
+        index: u32,
+        /// current highlight (keyboard / hover position)
+        is_highlighted: bool,
+        /// currently selected
+        is_selected: bool,
+        size: SelectSize,
+        variant: SelectVariant,
+        tokens: *const ThemeTokens,
+    };
+}
+
+/// SelectHeadless properties
+pub fn MountProps(comptime ValueT: type) type {
+    return struct {
+        /// options (can pass signal / derived: rebuild rows on content or address change, update
+        /// vlist row count).
+        /// static array shallow-copied; borrowed fields like label must stay valid while options
+        /// are current value
+        options: Source([]const Option(ValueT)) = .{ .value = &.{} },
+        placeholder: []const u8 = "Select...",
+        width: f32 = 240,
+        max_dropdown_height: f32 = 280,
+        /// current value (null = unselected)
+        value: Model(?ValueT) = .{ .local = null },
+        /// call after user selects and settled (settled value)
+        on_change: ?Handler(ValueT) = null,
+        open: Model(bool) = .{ .local = false },
+        on_open_change: ?Handler(bool) = null,
+        disabled: Source(bool) = .{ .value = false },
+        /// variant + size used for SelectSlotRecipe resolution
+        variant: SelectVariant = .default,
+        size: SelectSize = .md,
+        /// custom trigger node (mount still manages click toggle). to follow selected value, bind
+        /// ctx.value on ctx.scope
+        render_trigger: ?*const fn (ctx: TriggerSlotCtx(ValueT), cx: *Cx) anyerror!*Node = null,
+        /// custom per-option row (mount still attaches click / hover on returned node). selected /
+        /// highlight change
+        /// does not rewrite custom row, caller visualizes
+        render_item: ?*const fn (ctx: ItemSlotCtx(ValueT), cx: *Cx) anyerror!*Node = null,
+        /// enable VirtualList pooling (required for 1k+ options). when enabled row nodes are
+        /// pooled,
+        /// not one-to-one with options
+        virtualize: bool = false,
+    };
+}
+
+/// create SelectHeadless: `SH.SelectHeadless(i32, .{ .options = &opts, .value = picked })`
+pub fn SelectHeadless(comptime ValueT: type, props: anytype) Builder(ValueT) {
+    return .{ .props = reactive.props.coerce(MountProps(ValueT), props) };
+}
+
+pub fn Builder(comptime ValueT: type) type {
+    return struct {
+        props: MountProps(ValueT),
+
+        pub fn mount(self: @This(), scope: *Scope, cx: *Cx) !SelectHeadlessResult(ValueT) {
+            cx.owner.enterMount();
+            defer cx.owner.exitMount();
+            return mountImpl(ValueT, self.props, scope, cx);
+        }
+    };
+}
+
+/// mount result
+pub fn SelectHeadlessResult(comptime ValueT: type) type {
+    return struct {
+        /// outer Popover wrapper (caller appends to own mount point)
+        wrapper: *Node,
+        /// trigger node (click toggle; keyboard / a11y here too)
+        trigger: *Node,
+        /// default trigger's label node; when custom trigger this is caller's returned node
+        trigger_label: *Node,
+        /// content panel (portal)
+        content: *Node,
+        /// current value signal (null when `ui.split`)
+        value: ?*Signal(?ValueT),
+        /// toggle signal (null when `ui.split`)
+        open: ?*Signal(bool),
+    };
+}
+
+/// get runtime (test / bench use; fields are derived state, do not write)
+pub fn stateOf(comptime ValueT: type, r: SelectHeadlessResult(ValueT)) *Runtime(ValueT) {
+    return @ptrCast(@alignCast(r.wrapper.meta.ownership.debug_slots.state_ptrs[0].?));
+}
+
+/// SelectHeadless runtime (component scope-owned). view = f(value, open, disabled), refreshed by
+/// effect;
+/// option rows rebuilt per options (non-virt: `ui.rebuildOn`; virt: update row count).
+/// click / Enter / Esc only propose; highlight and typeahead are internal interaction state
+/// (`nav`).
+pub fn Runtime(comptime ValueT: type) type {
+    return struct {
+        const Self = @This();
+
+        cx: *Cx,
+        tokens: *const ThemeTokens,
+        size: SelectSize,
+        variant: SelectVariant,
+        placeholder: []const u8,
         item_h: f32,
         font_size: f32,
-        item_slot_recipe_base_text_color: Color,
+        line_height: f32,
+        item_text_color: Color,
+        trigger_text_color: Color,
+
+        value: reactive.Bound(?ValueT),
+        open: reactive.Bound(bool),
+        options_src: Source([]const Option(ValueT)),
+        disabled: Source(bool),
+        on_change: ?Handler(ValueT),
+        on_open_change: ?Handler(bool),
         render_item: ?*const fn (ctx: ItemSlotCtx(ValueT), cx: *Cx) anyerror!*Node,
-        /// 自引用，VL render_fn 用 vl_state.pool_bindings 推 highlight，
-        /// 但创建顺序: VirtRenderContext -> VL.mountWithContext -> 回填 vl_state
-        vl_state: ?*virtual_list_mod.VirtualListState = null,
-        /// pool node 上挂的 click context, render_fn 第一次见某 pool node 时
-        /// alloc 一个，存这个 list 里以便 scope dispose 时统一释放。
-        allocated_click_ctxs: std.ArrayListUnmanaged(*VirtItemClickContext(ValueT)) = .{},
-        allocator: std.mem.Allocator,
-        /// trigger node ref, virt click 改 highlight 后回写 aria-activedescendant
+
         trigger: *Node,
-    };
-}
+        /// default trigger's label and chevron (null when custom trigger)
+        label: ?*Node,
+        chevron: ?*Node,
+        frame: ?*Node,
+        /// Default trigger's expanded state (the frame shell's :expanded), mirrored from nav.open.
+        frame_expanded: ?*Signal(bool) = null,
+        content: *Node,
 
-/// 池 click handler context，通过 node + binding 查当前 option index
-fn VirtItemClickContext(comptime ValueT: type) type {
-    return struct {
-        vctx: *VirtRenderContext(ValueT),
-        /// 池 slot 的 node 引用，handler 拿到 event 时通过 vctx.vl_state.pool_nodes
-        /// 反查自己是哪个 slot，进而 pool_bindings[slot] 取当前 data index
-        slot_node: *Node,
-    };
-}
+        /// state machine nav state: open / value mirrored from data source via view, highlight /
+        /// typeahead owned by it
+        nav: SelectState(ValueT) = .{},
+        options: []const Option(ValueT) = &.{},
+        /// non-virt: one-to-one with options (in rebuild child scope, cleared when rebuild starts)
+        item_nodes: []*Node = &.{},
+        vl_state: ?*virtual_list_mod.VirtualListState = null,
+        /// virt: pooled node click context (per-pool-node reuse, component scope-owned)
+        virt_click_ctxs: std.ArrayListUnmanaged(*VirtClick) = .empty,
+        shown_disabled: bool = false,
 
-/// VirtualList render_fn，每次 pool 行进入可见区域时调
-/// 在 pool 预分配的 node 上 fill children + style + 挂 click handler
-fn virtRenderItemFn(comptime ValueT: type) virtual_list_mod.RenderItemWithContextFn {
-    const W = struct {
-        /// 回调是 void，失败只能 return，但要先向 VL 留痕，让它下一帧为这行重新取 slot 再调一次；
-        /// 不留痕就是"半截行 + 整行无 click handler，直到某次 refreshRange"（GLM 交叉审查指出）。
-        fn bail(node: *Node) void {
-            _ = virtual_list_mod.markPoolNodeRenderIncomplete(node);
+        const VirtClick = struct { rt: *Self, slot_node: *Node };
+        const ItemClick = struct { rt: *Self, index: u32 };
+
+        fn selectedIndex(self: *const Self) ?usize {
+            const v = self.nav.value orelse return null;
+            for (self.options, 0..) |o, i| {
+                if (eqlValue(ValueT, o.value, v)) return i;
+            }
+            return null;
         }
-        fn render(node: *Node, index: usize, cx: *Cx, user_ctx: ?*anyopaque) void {
-            const vctx: *VirtRenderContext(ValueT) = @ptrCast(@alignCast(user_ctx orelse return));
-            if (index >= vctx.options.len) return;
-            const opt = vctx.options[index];
-            const t = vctx.tokens;
 
-            // 计算当前 highlight / selected 状态
-            const is_highlighted = if (vctx.state.highlight_index) |hi| hi == index else false;
-            const is_selected = if (vctx.state.value) |v|
-                (if (ValueT == []const u8) std.mem.eql(u8, v, opt.value) else std.meta.eql(v, opt.value))
-            else
-                false;
+        fn isSelected(self: *const Self, opt: Option(ValueT)) bool {
+            const v = self.nav.value orelse return false;
+            return eqlValue(ValueT, opt.value, v);
+        }
 
-            // 设置 pool node 的样式 + click handler
-            // 注：pool node 已被 VL 清过 children；这里只填新 children/style
+        // ---- view ----
+
+        fn viewEffect(self: *Self) void {
+            self.applyView(true);
+        }
+
+        fn applyView(self: *Self, comptime tracked: bool) void {
+            const v = self.value.readAs(tracked);
+            const open = self.open.readAs(tracked);
+            const disabled = self.disabled.read(tracked);
+            self.nav.value = v;
+            if (self.nav.open and !open) self.nav.highlight_index = null;
+            self.nav.open = open;
+            if (disabled != self.shown_disabled) self.applyDisabled(disabled);
+            self.paintTrigger();
+            self.paintItems();
+        }
+
+        fn applyDisabled(self: *Self, disabled: bool) void {
+            self.shown_disabled = disabled;
+            self.trigger.setFocusable(!disabled);
+            self.trigger.style.cursor = if (disabled) .not_allowed else .pointer;
+            if (self.trigger.behavior.interaction.a11y) |*a| a.disabled = disabled;
+            // The default trigger's frame follows its shell's :disabled.
+            self.trigger.markRenderDirty();
+        }
+
+        /// default trigger: label = selected item or placeholder (old implementation never updated
+        /// label after select)
+        fn paintTrigger(self: *Self) void {
+            const label = self.label orelse return;
+            const index = self.selectedIndex();
+            const content = if (index) |i| self.options[i].label else self.placeholder;
+            if (label.getText()) |old| {
+                var txt = old;
+                txt.content = content;
+                txt.owned = false;
+                txt.inline_len = 0;
+                txt.color = if (self.shown_disabled) self.tokens.tokens.color.fg_disabled else if (index == null) self.tokens.tokens.color.fg_secondary else self.trigger_text_color;
+                label.setText(txt);
+            }
+            if (self.frame_expanded) |expanded| expanded.set(self.nav.open);
+            label.markLayoutDirty();
+            if (self.chevron) |ch| {
+                _ = ch.setTint(if (index == null) self.tokens.tokens.color.fg_tertiary else self.tokens.tokens.color.fg_secondary);
+                ch.markRenderDirty();
+            }
+            if (self.trigger.behavior.interaction.a11y) |*a| {
+                a.expanded = self.nav.open;
+                a.value_text = if (index) |i| self.options[i].label else null;
+            }
+        }
+
+        /// highlight / selected visual + aria-activedescendant
+        fn paintItems(self: *Self) void {
+            defer updateActiveDescendant(self.trigger, self.item_nodes, self.vl_state, self.nav.highlight_index);
+            if (self.vl_state) |vl| {
+                if (self.nav.highlight_index) |hi| virtual_list_mod.ensureVisible(vl, hi);
+                virtual_list_mod.refreshRange(vl, vl.prev_start, vl.prev_end);
+                return;
+            }
+            // custom row visualized by caller
+            if (self.render_item != null) return;
+            for (self.item_nodes, self.options, 0..) |n, opt, i| {
+                const is_highlight = self.nav.highlight_index == @as(u32, @intCast(i));
+                const is_selected = self.isSelected(opt);
+                const visual = @import("../combo_box/styles.zig").optionStyle(self.tokens, is_selected).resolve(.{ .is_selected = is_selected, .is_hovered = is_highlight, .is_disabled = opt.disabled });
+                n.setBackgroundRaw(visual.background.?);
+                if (self.render_item == null and n.children.items.len > 0) {
+                    const label = n.children.items[0];
+                    if (label.getText()) |old| {
+                        var text = old;
+                        text.color = visual.text_color.?;
+                        label.setText(text);
+                    }
+                }
+                // default option second child is selected-state check icon
+                if (n.children.items.len > 1) n.children.items[1].setOpacityRaw(if (is_selected) 1 else 0);
+                n.markRenderDirty();
+            }
+        }
+
+        // ---- interaction: propose-only ----
+
+        fn proposeOpen(self: *Self, v: bool) void {
+            const on_change = self.on_open_change;
+            const landed = self.open.commit(v) orelse return;
+            if (on_change) |h| h.call(landed);
+        }
+
+        /// commit item at index and close
+        fn choose(self: *Self, index: u32) void {
+            if (self.shown_disabled) return;
+            self.nav.highlight_index = index;
+            const picked = sm.commitSelection(ValueT, &self.nav, self.options);
+            if (picked) |v| {
+                const on_change = self.on_change;
+                if (self.value.commit(v)) |landed| {
+                    if (landed) |x| if (on_change) |h| h.call(x);
+                }
+            }
+            // commitSelection changed mirror value in nav state; use data source (current value
+            // after proposal)
+            self.nav.value = self.value.peek();
+            self.proposeOpen(false);
+            self.paintTrigger();
+            self.paintItems();
+        }
+
+        fn toggleFromTrigger(ptr: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (self.shown_disabled) return;
+            self.proposeOpen(!self.nav.open);
+        }
+
+        fn onKey(key: KeyCode, _: Modifiers, context: ?*anyopaque) EventResult {
+            const self: *Self = @ptrCast(@alignCast(context orelse return .ignored));
+            if (self.shown_disabled) return .ignored;
+            const action: Action = switch (key) {
+                .down => .arrow_down,
+                .up => .arrow_up,
+                .home => .home_key,
+                .end => .end_key,
+                .page_up => .page_up,
+                .page_down => .page_down,
+                .escape => .escape,
+                .@"return" => .enter,
+                else => return .ignored,
+            };
+            const was_open = self.nav.open;
+            const prev_highlight = self.nav.highlight_index;
+            sm.step(ValueT, &self.nav, self.options, action, 0);
+            // state machine only for nav state; toggle uses data source, here only propose
+            self.nav.open = was_open;
+            switch (action) {
+                .enter => if (self.nav.highlight_index) |hi| self.choose(hi) else self.proposeOpen(false),
+                .escape => {
+                    self.proposeOpen(false);
+                    // close rejected: panel still open, highlight cleared by state machine must
+                    // restore
+                    if (self.open.peek()) self.nav.highlight_index = prev_highlight;
+                },
+                else => if (!was_open) {
+                    self.proposeOpen(true);
+                    // open rejected: panel still closed, highlight cannot stay on invisible list
+                    // (nor write to aria)
+                    if (!self.open.peek()) self.nav.highlight_index = prev_highlight;
+                },
+            }
+            self.paintItems();
+            return .stop;
+        }
+
+        fn itemEvent(event: Event, context: ?*anyopaque) EventResult {
+            const ctx: *ItemClick = @ptrCast(@alignCast(context orelse return .ignored));
+            switch (event) {
+                .click => {
+                    ctx.rt.choose(ctx.index);
+                    return .stop;
+                },
+                .mouse_enter => {
+                    ctx.rt.nav.highlight_index = ctx.index;
+                    ctx.rt.paintItems();
+                    return .handled;
+                },
+                else => return .ignored,
+            }
+        }
+
+        fn virtItemEvent(event: Event, context: ?*anyopaque) EventResult {
+            const cctx: *VirtClick = @ptrCast(@alignCast(context orelse return .ignored));
+            const self = cctx.rt;
+            const vl = self.vl_state orelse return .ignored;
+            // reverse slot -> data index via pool_bindings
+            const si = for (vl.pool_nodes, 0..) |pn, i| {
+                if (pn == cctx.slot_node) break i;
+            } else return .ignored;
+            const data_idx = vl.pool_bindings[si] orelse return .ignored;
+            switch (event) {
+                .click => {
+                    self.choose(@intCast(data_idx));
+                    return .stop;
+                },
+                .mouse_enter => {
+                    self.nav.highlight_index = @intCast(data_idx);
+                    self.paintItems();
+                    return .handled;
+                },
+                else => return .ignored,
+            }
+        }
+
+        // ---- options (non-virt: ui.rebuildOn) ----
+
+        fn optionsKey(opts: []const Option(ValueT)) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(std.mem.asBytes(&opts.ptr));
+            h.update(std.mem.asBytes(&opts.len));
+            for (opts) |*o| {
+                h.update(std.mem.asBytes(o));
+                h.update(o.label);
+                if (ValueT == []const u8) h.update(o.value);
+            }
+            return h.final();
+        }
+
+        const Parts = struct {
+            nodes: []*Node = &.{},
+            clicks: []ItemClick = &.{},
+
+            fn destroy(ptr: *anyopaque, alloc: Allocator) void {
+                const p: *Parts = @ptrCast(@alignCast(ptr));
+                alloc.free(p.nodes);
+                alloc.free(p.clicks);
+                alloc.destroy(p);
+            }
+        };
+
+        fn buildItems(self: *Self, child: *Scope, container: *Node, opts: []const Option(ValueT)) !void {
+            // stop runtime from referencing old nodes / array
+            self.options = &.{};
+            self.item_nodes = &.{};
+            self.nav.highlight_index = null;
+            const cx = self.cx;
+            const a = child.allocator;
+            const parts = try a.create(Parts);
+            parts.* = .{};
+            try child.adoptResource(@ptrCast(parts), Parts.destroy);
+            parts.nodes = try a.alloc(*Node, opts.len);
+            parts.clicks = try a.alloc(ItemClick, opts.len);
+            const t = self.tokens;
+            const check_px: core.Sizing = .{ .px = 16 };
+            for (opts, 0..) |opt, i| {
+                var item: *Node = undefined;
+                if (self.render_item) |render_item_fn| {
+                    item = try render_item_fn(.{
+                        .option = opt,
+                        .index = @intCast(i),
+                        .is_highlighted = false,
+                        .is_selected = false,
+                        .size = self.size,
+                        .variant = self.variant,
+                        .tokens = t,
+                    }, cx);
+                    // caller-built *Node adopted via adoptChild (fail -> freeNode): view.mount
+                    // takes *Node,
+                    // rollback is clearNodeScopes + destroyDetached, release semantics differ from
+                    // adoptChild's
+                    _ = try core.adoptChild(cx, cx.allocator, container, item);
+                } else {
+                    // row = label (fills row width, push check to end) + selected-state check
+                    // (initially transparent).
+                    // row scope bound to row node (view.append), free row frees its scope
+                    item = try view.mountOwned(child, cx, container, view.box(.{ .style = core.BoxStyle{
+                        .direction = .row,
+                        .width = .{ .grow = .{} },
+                        .height = .{ .px = self.item_h },
+                        .padding = core.Padding.symmetric(0, 8),
+                        .justify = .space_between,
+                        .align_items = .center,
+                        .overflow = .hidden,
+                        .corner_radius = t.tokens.radius.md,
+                    } }, .{
+                        view.attrs(.{ .style = core.BoxStyle{ .width = .{ .grow = .{} } } }, view.text(.{ .style = core.TextStyle{
+                            .color = if (opt.disabled) t.tokens.color.fg_disabled else self.item_text_color,
+                            .font_size = self.font_size,
+                            .line_height = 1.2,
+                        } }, opt.label)),
+                        view.icon(.{ .style = .{ .width = check_px, .height = check_px, .opacity = 0 }, .tint = t.tokens.color.selection_fg }, icons.check),
+                    }));
+                }
+                parts.nodes[i] = item;
+                parts.clicks[i] = .{ .rt = self, .index = @intCast(i) };
+                item.behavior.events.event_context = @ptrCast(&parts.clicks[i]);
+                item.behavior.events.on_event = itemEvent;
+            }
+            self.options = opts;
+            self.item_nodes = parts.nodes;
+            self.applyView(false);
+        }
+
+        // ---- options (virt: update row count only) ----
+
+        fn virtOptionsEffect(self: *Self) void {
+            const opts = self.options_src.read(true);
+            self.options = opts;
+            self.nav.highlight_index = null;
+            if (self.vl_state) |vl| virtual_list_mod.updateItemCount(vl, opts.len);
+            // selected item label from options
+            self.paintTrigger();
+        }
+
+        /// VirtualList row render callback: fill row content on pool node and attach click
+        fn virtRender(node: *Node, index: usize, cx: *Cx, user_ctx: ?*anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(user_ctx orelse return));
+            if (index >= self.options.len) return;
+            const opt = self.options[index];
+            const t = self.tokens;
+            const is_highlighted = if (self.nav.highlight_index) |hi| hi == index else false;
+            const is_selected = self.isSelected(opt);
+
             node.style.direction = .row;
-            node.style.padding = core.Padding.symmetric(8, 12);
+            node.style.padding = core.Padding.symmetric(0, 8);
             node.style.justify = .space_between;
             node.style.align_items = .center;
-            node.style.overflow_hidden = true;
-            // height 由 VL pool 已设过；不要覆盖
-            // 背景先于任何可失败步骤写：pool node 是复用的，下面 ensureExt 失败提前返回时
-            // 不能把上一行的 bg_hover 留在这个 slot 上（GLM 交叉审查指出）
-            node.setBackgroundRaw(if (is_highlighted or is_selected) t.color.bg_hover else Color.TRANSPARENT);
-            // sweep：VL 回调是 void，OOM 下 ensureExtPanic 直接 abort；圆角是装饰，降级返回
-            //（本行之后的失败也都是 catch return，半截行靠 VL 下次 refreshRange 重画，见 vl 回调重试约定）
-            (node.style.ensureExtFallible(cx.allocator) catch return bail(node)).corner_radius = .{ .all = t.radius.lg };
+            node.style.overflow = .hidden;
+            // write background before any fallible step: pool node reused, early return on fail
+            // cannot leave previous row background
+            node.setBackgroundRaw(@import("../combo_box/styles.zig").optionStyle(t, is_selected).resolve(.{ .is_selected = is_selected, .is_hovered = is_highlighted, .is_disabled = opt.disabled }).background.?);
+            (node.style.ensureExtFallible(cx.allocator) catch return bail(node)).corner_radius = .{ .all = t.tokens.radius.md };
 
-            if (vctx.render_item) |render_item_fn| {
-                // caller-provided slot，让 caller 自己创建 child
-                const ictx = ItemSlotCtx(ValueT){
+            if (self.render_item) |render_item_fn| {
+                const child = render_item_fn(.{
                     .option = opt,
                     .index = @intCast(index),
                     .is_highlighted = is_highlighted,
                     .is_selected = is_selected,
-                    .size = vctx.size,
-                    .variant = vctx.variant,
+                    .size = self.size,
+                    .variant = self.variant,
                     .tokens = t,
-                };
-                const child = render_item_fn(ictx, cx) catch return bail(node);
+                }, cx) catch return bail(node);
                 _ = core.adoptChild(cx, cx.allocator, node, child) catch return bail(node);
             } else {
-                // Default: 一个 label 子节点
                 const label = core.adoptChild(cx, cx.allocator, node, core.box(cx, .{
                     .width = .{ .grow = .{} },
                     .height = .{ .grow = .{} },
                 }, .{}) catch return bail(node)) catch return bail(node);
                 label.setText(.{
                     .content = opt.label,
-                    .color = if (opt.disabled) t.color.fg_disabled else vctx.item_slot_recipe_base_text_color,
-                    .font_size = vctx.font_size,
+                    .color = @import("../combo_box/styles.zig").optionStyle(t, is_selected).resolve(.{ .is_selected = is_selected, .is_hovered = is_highlighted, .is_disabled = opt.disabled }).text_color.?,
+                    .font_size = self.font_size,
                     .line_height = 1.2,
                 });
-                const check_icon = core.adoptChild(cx, cx.allocator, node, core.iconTint(cx, icons.check, t.color.accent, .{
+                const check_icon = core.adoptChild(cx, cx.allocator, node, core.iconTint(cx, icons.check, t.tokens.color.selection_fg, .{
                     .width = .{ .px = 16 },
                     .height = .{ .px = 16 },
                 }) catch return bail(node)) catch return bail(node);
                 check_icon.setOpacityRaw(if (is_selected) 1 else 0);
             }
 
-            // pool node 的 click handler 用 VirtItemClickContext 关联到 vctx。
-            // 第一次见这个 pool node 时 alloc 一个 click_ctx，登记到 vctx.allocated_click_ctxs
-            // 让 scope dispose 时统一释放。后续 render 这个 node 时复用同一个 click_ctx。
-            const existing = node.behavior.events.event_context;
-            if (existing == null) {
-                const click_ctx = vctx.allocator.create(VirtItemClickContext(ValueT)) catch return bail(node);
-                click_ctx.* = .{ .vctx = vctx, .slot_node = node };
-                vctx.allocated_click_ctxs.append(vctx.allocator, click_ctx) catch {
-                    vctx.allocator.destroy(click_ctx);
+            // pool node click context: allocated first time this pool node seen, then reused
+            if (node.behavior.events.event_context == null) {
+                const a = self.cx.allocator;
+                const click_ctx = a.create(VirtClick) catch return bail(node);
+                click_ctx.* = .{ .rt = self, .slot_node = node };
+                self.virt_click_ctxs.append(a, click_ctx) catch {
+                    a.destroy(click_ctx);
                     return bail(node);
                 };
                 node.behavior.events.event_context = @ptrCast(click_ctx);
-                node.behavior.events.on_event = virtItemClickHandlerFor(ValueT);
+                node.behavior.events.on_event = virtItemEvent;
             }
         }
-    };
-    return W.render;
-}
 
-fn virtItemClickHandlerFor(comptime ValueT: type) fn (Event, ?*anyopaque) EventResult {
-    const W = struct {
-        fn handle(event: Event, context: ?*anyopaque) EventResult {
-            const cctx: *VirtItemClickContext(ValueT) = @ptrCast(@alignCast(context orelse return .ignored));
-            const vctx = cctx.vctx;
-            // 反查 slot -> data index via pool_bindings
-            const vl = vctx.vl_state orelse return .ignored;
-            var slot_idx: ?usize = null;
-            for (vl.pool_nodes, 0..) |pn, i| {
-                if (pn == cctx.slot_node) {
-                    slot_idx = i;
-                    break;
-                }
-            }
-            const si = slot_idx orelse return .ignored;
-            const data_idx = vl.pool_bindings[si] orelse return .ignored;
+        /// callback is void, fail only return, but leave trace with VL so it retakes slot and
+        /// retries next frame
+        fn bail(node: *Node) void {
+            _ = virtual_list_mod.markPoolNodeRenderIncomplete(node);
+        }
 
-            switch (event) {
-                .click => {
-                    vctx.state.highlight_index = @intCast(data_idx);
-                    _ = sm.commitSelection(ValueT, vctx.state, vctx.options);
-                    vctx.is_open_signal.set(false);
-                    if (vctx.on_change) |cb| cb.callback(cb.context);
-                    // refresh visible 让样式更新 (selected bg 切换)
-                    virtual_list_mod.refreshRange(vl, vl.prev_start, vl.prev_end);
-                    // 同步 aria-activedescendant
-                    updateActiveDescendant(vctx.trigger, &.{}, vl, vctx.state.highlight_index);
-                    return .stop;
-                },
-                .mouse_enter => {
-                    vctx.state.highlight_index = @intCast(data_idx);
-                    virtual_list_mod.refreshRange(vl, vl.prev_start, vl.prev_end);
-                    updateActiveDescendant(vctx.trigger, &.{}, vl, vctx.state.highlight_index);
-                    return .handled;
-                },
-                else => {},
-            }
-            return .ignored;
+        fn destroy(ptr: *anyopaque, alloc: Allocator) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            for (self.virt_click_ctxs.items) |c| self.cx.allocator.destroy(c);
+            self.virt_click_ctxs.deinit(self.cx.allocator);
+            alloc.destroy(self);
         }
     };
-    return W.handle;
 }
 
-/// 把当前 highlight_index 对应的 item 的 element_id 写到 trigger.a11y.active_descendant_element_id。
-/// - 非虚拟化路径：直接读 item_nodes[highlight_idx].element_id_raw
-/// - 虚拟化路径：扫 pool_bindings 找匹配 slot；若 highlight 不在可见区间则 active_descendant 置 NULL
-/// - highlight_index == null（关闭 / Esc 重置）-> 置 NULL
-/// markRenderDirty trigger 节点让 a11y projection 这一帧重发 (dirty flag -> router ->
-/// NSAccessibilitySelectedChildrenChanged)
+/// write element_id of item at current highlight_index to
+/// trigger.a11y.active_descendant_element_id.
+/// - non-virt path: directly read item_nodes[highlight_idx].element_id_raw
+/// - virt path: scan pool_bindings for matching slot; if highlight outside visible range set
+///   active_descendant NULL
+/// - highlight_index == null (closed / Esc reset) -> set NULL
 fn updateActiveDescendant(
     trigger: *Node,
     item_nodes: []*Node,
@@ -407,9 +695,7 @@ fn updateActiveDescendant(
         if (vl_state) |vl| {
             for (vl.pool_bindings, 0..) |b, slot| {
                 if (b) |bound| {
-                    if (bound == hi) {
-                        break :blk vl.pool_nodes[slot].element_id_raw;
-                    }
+                    if (bound == hi) break :blk vl.pool_nodes[slot].element_id_raw;
                 }
             }
             break :blk 0xFFFFFFFF;
@@ -426,535 +712,232 @@ fn updateActiveDescendant(
     trigger.markRenderDirty();
 }
 
-/// 应用 highlight 视觉：highlighted item bg = bg_hover；selected item bg = bg_active；其余 transparent
-fn applyItemStyles(comptime ValueT: type, ctx: *KeyContext(ValueT)) void {
-    // 不管哪个分支，都要写 trigger.a11y.active_descendant_element_id
-    // (custom_item_render / virtualize / 默认)，字段层 wire-up，与视觉路径正交
-    defer updateActiveDescendant(ctx.trigger, ctx.item_nodes, ctx.vl_state, ctx.state.highlight_index);
-
-    // 当 caller 用 render_item slot 自定义渲染时，mount 不要回写 background。
-    // 让 caller 自己决定如何可视化 highlight / selected (典型做法是读 state.highlight_index
-    // / state.value 后用 reactive 手动 setStyle)。
-    if (ctx.custom_item_render) return;
-    // virtualize 模式下 item_nodes 是空 slice，走 VL refreshRange 让
-    // pool 重新调 render_fn (render_fn 自己读 state.highlight_index + value 着色)。
-    if (ctx.vl_state) |vl| {
-        // 先 ensureVisible 让 highlight 进入可见区间，再 refresh 全部 visible
-        if (ctx.state.highlight_index) |hi| {
-            virtual_list_mod.ensureVisible(vl, hi);
-        }
-        virtual_list_mod.refreshRange(vl, vl.prev_start, vl.prev_end);
-        return;
-    }
-    const t = ctx.tokens;
-    for (ctx.item_nodes, 0..) |n, i| {
-        const idx: u32 = @intCast(i);
-        const is_highlight = ctx.state.highlight_index == idx;
-        const opt = ctx.options[i];
-        const is_selected = if (ctx.state.value) |v|
-            (if (ValueT == []const u8)
-                std.mem.eql(u8, v, opt.value)
-            else
-                std.meta.eql(v, opt.value))
-        else
-            false;
-        n.setBackgroundRaw(if (is_highlight or is_selected) t.color.bg_hover else Color.TRANSPARENT);
-        // 默认 option 的第二个 child 是 Pvnqs 选中态 check icon。
-        if (n.children.items.len > 1) {
-            n.children.items[1].setOpacity(if (is_selected) 1 else 0);
-        }
-        n.markRenderDirty();
-    }
-}
-
-/// 通用 keyboard handler，转 KeyCode -> state machine Action -> step()
-fn keyHandlerFor(comptime ValueT: type) fn (KeyCode, Modifiers, ?*anyopaque) EventResult {
-    const Wrapper = struct {
-        fn handle(key: KeyCode, _: Modifiers, context: ?*anyopaque) EventResult {
-            const ctx: *KeyContext(ValueT) = @ptrCast(@alignCast(context orelse return .ignored));
-            const action: ?Action = switch (key) {
-                .down => .arrow_down,
-                .up => .arrow_up,
-                .home => .home_key,
-                .end => .end_key,
-                .page_up => .page_up,
-                .page_down => .page_down,
-                .escape => .escape,
-                .@"return" => .enter,
-                else => null,
-            };
-            const a = action orelse return .ignored;
-            sm.step(ValueT, ctx.state, ctx.options, a, 0);
-            // Enter 提交
-            if (a == .enter) {
-                _ = sm.commitSelection(ValueT, ctx.state, ctx.options);
-                ctx.is_open_signal.set(false);
-                if (ctx.on_change) |cb| cb.callback(cb.context);
-            }
-            // Escape 关闭
-            if (a == .escape) ctx.is_open_signal.set(false);
-            applyItemStyles(ValueT, ctx);
-            return .stop;
-        }
-    };
-    return Wrapper.handle;
-}
-
-/// 单 item click handler，提交并关闭
-fn itemClickHandlerFor(comptime ValueT: type) fn (Event, ?*anyopaque) EventResult {
-    const Wrapper = struct {
-        fn handle(event: Event, context: ?*anyopaque) EventResult {
-            const ctx: *ItemClickContext(ValueT) = @ptrCast(@alignCast(context orelse return .ignored));
-            switch (event) {
-                .click => {
-                    ctx.state.highlight_index = ctx.index;
-                    _ = sm.commitSelection(ValueT, ctx.state, ctx.options);
-                    ctx.is_open_signal.set(false);
-                    var key_ctx = KeyContext(ValueT){
-                        .state = ctx.state,
-                        .options = ctx.options,
-                        .is_open_signal = ctx.is_open_signal,
-                        .item_nodes = ctx.item_nodes,
-                        .tokens = ctx.tokens,
-                        .on_change = ctx.on_change,
-                        .trigger = ctx.trigger,
-                    };
-                    applyItemStyles(ValueT, &key_ctx);
-                    if (ctx.on_change) |cb| cb.callback(cb.context);
-                    return .stop;
-                },
-                .mouse_enter => {
-                    ctx.state.highlight_index = ctx.index;
-                    var key_ctx = KeyContext(ValueT){
-                        .state = ctx.state,
-                        .options = ctx.options,
-                        .is_open_signal = ctx.is_open_signal,
-                        .item_nodes = ctx.item_nodes,
-                        .tokens = ctx.tokens,
-                        .on_change = ctx.on_change,
-                        .trigger = ctx.trigger,
-                    };
-                    applyItemStyles(ValueT, &key_ctx);
-                    return .handled;
-                },
-                else => {},
-            }
-            return .ignored;
-        }
-    };
-    return Wrapper.handle;
-}
-
-/// 渲染 slot 的上下文：每个 slot fn 收到这里的字段，可以根据交互态自定义 *Node。
-pub fn TriggerSlotCtx(comptime ValueT: type) type {
+fn OwnedOptions(comptime ValueT: type) type {
     return struct {
-        /// 当前选中的 label（无选中时是 placeholder）
-        label_text: []const u8,
-        /// 是否有选中值
-        has_selection: bool,
-        /// 当前 size / variant
-        size: SelectSize,
-        variant: SelectVariant,
-        disabled: bool,
-        /// 完整 tokens (caller 自取 colors)
-        tokens: *const ThemeTokens,
-        /// 默认尺寸 (caller 可不用，自己定)
-        width: f32,
-        /// 当前 state ref (caller 想做 reactive 可读 state.value / state.value_signal)
-        state: *SelectState(ValueT),
+        items: []Option(ValueT) = &.{},
+
+        fn destroy(ptr: *anyopaque, alloc: Allocator) void {
+            const h: *@This() = @ptrCast(@alignCast(ptr));
+            alloc.free(h.items);
+            alloc.destroy(h);
+        }
     };
 }
 
-pub fn ItemSlotCtx(comptime ValueT: type) type {
-    return struct {
-        option: Option(ValueT),
-        index: u32,
-        /// 当前高亮（键盘 / hover 当前位）
-        is_highlighted: bool,
-        /// 当前选中
-        is_selected: bool,
-        size: SelectSize,
-        variant: SelectVariant,
-        tokens: *const ThemeTokens,
-    };
-}
-
-/// mountSelectHeadless props（额外 fields，相对 sm.SelectProps）
-pub fn MountProps(comptime ValueT: type) type {
-    return struct {
-        options: []const Option(ValueT) = &.{},
-        placeholder: []const u8 = "Select...",
-        width: f32 = 240,
-        max_dropdown_height: f32 = 280,
-        disabled: bool = false,
-        /// uncontrolled 初始 value
-        initial_value: ?ValueT = null,
-        /// 提交回调；caller 在 callback 内读 state.value 取最终值
-        on_change: ?HandlerRef = null,
-        /// variant + size 用于 SelectSlotRecipe 解析
-        variant: SelectVariant = .default,
-        size: SelectSize = .md,
-        /// slot 自定义，null 时走默认 fallback 实现 (Phase 6 旧硬编码样式)。
-        /// render_trigger: caller 提供自己的 trigger 节点（含 label 子节点)；mount 函数
-        /// 不再创建 default trigger box。
-        render_trigger: ?*const fn (ctx: TriggerSlotCtx(ValueT), cx: *Cx) anyerror!*Node = null,
-        /// render_item: caller 自定义每个 option 行的渲染；mount 函数仍负责 click /
-        /// hover event handler 接入 (在 caller 返回的 node 上挂)。
-        render_item: ?*const fn (ctx: ItemSlotCtx(ValueT), cx: *Cx) anyerror!*Node = null,
-        /// 开启 VirtualList 池化渲染。1k+ options 必开 (典型 60 options 以下
-        /// 用默认 false 更省内存，pool overhead 不值得)。开启后:
-        /// - item_nodes 在 SelectHeadlessMount 结果里返空 slice (pool 复用，不持久)
-        /// - applyItemStyles 改走 refreshRange (VL 重 render 可见区间)
-        /// - keyboard navigation 自动 ensureVisible 让 highlight 滚到视口
-        /// - render_item slot 仍生效；mount 内部把它包到 VL render_fn 里
-        virtualize: bool = false,
-    };
-}
-
-/// mount headless Select with default rendering. v0.7 §2.1: 加 slot 化 +
-/// recipe 接入。caller 提供 render_trigger / render_item 时走自定义路径；
-/// null 时 fallback 到 default (recipe 解析后的硬编码样式)。
-pub fn mountSelectHeadless(
-    comptime ValueT: type,
-    props: MountProps(ValueT),
-    scope: *Scope,
-    cx: *Cx,
-) !SelectHeadlessMount(ValueT) {
+fn mountImpl(comptime ValueT: type, props: MountProps(ValueT), scope: *Scope, cx: *Cx) !SelectHeadlessResult(ValueT) {
+    const RT = Runtime(ValueT);
     const my_scope = try scope.childScope();
+    // On failure dispose my_scope only: it cascades into the Popover scope, which frees its
+    // still-detached wrapper (Popover mount_ctx cleanup). Freeing the wrapper here as well is a
+    // double free.
+    errdefer my_scope.dispose();
     const allocator = cx.allocator;
     const t = cx.tokens;
+    reactive.checkBorrow(my_scope, props.options);
+    reactive.checkBorrow(my_scope, props.disabled);
 
-    // recipe 解析，拿三 slot 的 ConditionalStyle
-    const slots = SelectSlotRecipe.resolve(
-        .{ .variant = props.variant, .size = props.size },
-        t,
-    );
-    const item_h = itemHeight(props.size);
-    const cm = t.control.get(props.size);
+    // resolve recipe, get ConditionalStyle for three slots
+    const slots = SelectSlotRecipe.resolve(.{ .variant = props.variant, .size = props.size }, t);
+    const cm = @import("../input/styles.zig").fieldMetrics(t, props.size);
+    const disabled0 = props.disabled.peek();
 
-    // ── Popover 基础设施 ────────────────────────────────────────────
-    var pop = try popover_mod.Popover(.{
+    const value = try reactive.resolveModel(?ValueT, my_scope, props.value);
+    const open = try reactive.resolveModel(bool, my_scope, props.open);
+    // Popover and component share same toggle data source: Esc / click outside proposed by Popover,
+    // click trigger / select by component
+    const pop_open: Model(bool) = open.toModel();
+
+    // static options shallow-copied into scope: runtime reads them in click / view
+    var options = props.options;
+    if (props.options == .value) {
+        const Owned = OwnedOptions(ValueT);
+        const holder = try my_scope.allocator.create(Owned);
+        holder.* = .{};
+        try my_scope.adoptResource(@ptrCast(holder), Owned.destroy);
+        holder.items = try my_scope.allocator.dupe(Option(ValueT), props.options.value);
+        options = .{ .value = holder.items };
+    }
+
+    const pop = try popover_mod.Popover(.{
         .position = .bottom_start,
-        .trigger = if (props.disabled) .manual else .click,
+        .trigger = .manual,
         .offset = .{ .static = 4 },
         .flip = false,
         .width = props.width,
         .match_trigger_width = true,
         .constrain_width_to_viewport = true,
         .max_height = props.max_dropdown_height,
+        .open = pop_open,
+        .on_open_change = props.on_open_change,
     }).mount(my_scope, cx);
-    // sweep：wrapper 守到 return；失败先 dispose my_scope（hook / resource 在节点存活期 destroy）再 freeNode；
-    // 下面所有子节点建好即 adopt
-    errdefer cx.freeNode(pop.wrapper);
-    errdefer my_scope.dispose();
+    pop.wrapper.component_name = "SelectHeadless";
 
-    pop.wrapper.meta.ownership.meta.component_name = "SelectHeadless";
-
-    // ── State (Scope-managed)，提到 trigger 之前，因为 TriggerSlotCtx 需要 state ref
-    const state = try my_scope.allocator.create(SelectState(ValueT));
-    state.* = SelectState(ValueT).init(.{
-        .options = props.options,
-        .value = .{ .uncontrolled = .{ .default = props.initial_value } },
-    });
-    try my_scope.adoptResource(@ptrCast(state), struct {
-        fn destroy(ptr: *anyopaque, alloc: Allocator) void {
-            const s: *SelectState(ValueT) = @ptrCast(@alignCast(ptr));
-            alloc.destroy(s);
-        }
-    }.destroy);
+    const rt = try my_scope.allocator.create(RT);
+    rt.* = .{
+        .cx = cx,
+        .tokens = t,
+        .size = props.size,
+        .variant = props.variant,
+        .placeholder = props.placeholder,
+        .item_h = itemHeight(props.size),
+        .font_size = t.tokens.font_size.md,
+        .line_height = cm.line_height,
+        .item_text_color = slots.item.resolve(.{}).text_color orelse t.tokens.color.fg_primary,
+        .trigger_text_color = slots.trigger.resolve(.{}).text_color orelse t.tokens.color.fg_primary,
+        .value = value,
+        .open = open,
+        .options_src = options,
+        .disabled = props.disabled,
+        .on_change = props.on_change,
+        .on_open_change = props.on_open_change,
+        .render_item = props.render_item,
+        .trigger = pop.trigger,
+        .label = null,
+        .chevron = null,
+        .frame = null,
+        .content = pop.content,
+    };
+    try my_scope.adoptResource(@ptrCast(rt), RT.destroy);
+    pop.wrapper.addDebugState(@ptrCast(rt));
 
     // ── Trigger ───────────────────────────────────────────────────
-    // 默认 trigger 的 label 文字：选中时显示对应 option.label，否则 placeholder
-    const initial_label_text = blk: {
-        if (props.initial_value) |v| {
-            for (props.options) |opt| {
-                const matches = if (ValueT == []const u8)
-                    std.mem.eql(u8, opt.value, v)
-                else
-                    std.meta.eql(opt.value, v);
-                if (matches) break :blk opt.label;
-            }
-        }
-        break :blk props.placeholder;
-    };
-
     var trigger_label: *Node = undefined;
     if (props.render_trigger) |render_trigger_fn| {
-        // caller-provided trigger slot
-        const tctx = TriggerSlotCtx(ValueT){
-            .label_text = initial_label_text,
-            .has_selection = props.initial_value != null,
+        const initial_label = blk: {
+            const v = value.peek() orelse break :blk props.placeholder;
+            for (options.peek()) |opt| {
+                if (eqlValue(ValueT, opt.value, v)) break :blk opt.label;
+            }
+            break :blk props.placeholder;
+        };
+        // custom trigger as child of pop.trigger (click toggle on pop.trigger)
+        trigger_label = try render_trigger_fn(.{
+            .label_text = initial_label,
+            .has_selection = value.peek() != null,
             .size = props.size,
             .variant = props.variant,
-            .disabled = props.disabled,
+            .disabled = disabled0,
             .tokens = t,
             .width = props.width,
-            .state = state,
-        };
-        // popover 已建 default trigger box，把 caller 的 trigger 作为 child 挂进去
-        // (这样 popover 的 click event handler 仍生效，因为它挂在 pop.trigger 上)
-        const custom_trigger = try core.adoptChild(cx, allocator, pop.trigger, try render_trigger_fn(tctx, cx));
-        // trigger_label fallback 到 custom_trigger（caller 内部应自己持有 label）
-        trigger_label = custom_trigger;
+            .value = value.read,
+            .scope = my_scope,
+        }, cx);
+        // caller-built *Node adopted via adoptChild (reason same as buildItems' render_item)
+        _ = try core.adoptChild(cx, allocator, pop.trigger, trigger_label);
     } else {
-        // Default trigger：与 Input / Select / DatePicker 同一个 ControlShell(.field)。
-        // content_slot = 标签（grow，可收缩），append_slot = chevron；几何来自 recipe，
-        // 外框高度 = padding_y × 2 + 行高。颜色仍取本组件 recipe 的 trigger slot。
-        const trigger_resolved = slots.trigger.resolve(.{});
+        // default trigger: same ControlShell(.field) as Input / Select / DatePicker.
+        // content_slot = label (grow, can shrink), append_slot = chevron; no leading icon (no icon
+        // slot).
+        // geometry from recipe, frame height = padding_y * 2 + line height. color from this
+        // component's recipe trigger slot.
         pop.trigger.style.width = .{ .px = props.width };
         pop.trigger.style.height = .{ .fit = .{} };
-        const shell = try control_shell.controlShell(.{
-            .size = props.size,
+        const chevron_px: core.Sizing = .{ .px = cm.icon_size };
+        // The frame is a ControlShell(.field): hover / expanded / disabled colors and cursor are its
+        // declarative states; geometry and the RYMhT xs shadow stack on it as an overlay.
+        const expanded = try my_scope.createSignal(bool, false);
+        rt.frame_expanded = expanded;
+        var shell: core.ViewParts = undefined;
+        var label_node: *Node = undefined;
+        try view.mountScoped(my_scope, cx, pop.trigger, view.attrs(.{ .style = core.BoxStyle{
+            .width = .{ .grow = .{} },
+            .align_self = .stretch,
+            .padding = core.Padding.symmetric(cm.padding_y, cm.padding_h),
+            .corner_radius = cm.radius,
+            .shadow = t.tokens.shadow.xs,
+        } }, view.with(control_shell.ControlShell(.{
             .variant = .field,
+            .size = props.size,
             .disabled = props.disabled,
-            .style = .{
-                .width = .{ .grow = .{} },
-                .background = trigger_resolved.background orelse t.color.bg_primary,
-                .border = .{ .width = 1, .color = t.color.input_border, .radius = cm.radius },
+            .expanded = expanded,
+            .cursor = .pointer,
+            .append_style = core.BoxStyle{ .min_height = cm.lineHeightPx() },
+            .content_style = core.BoxStyle{
+                .min_height = cm.lineHeightPx(),
+                .width = .{ .grow = .{ .min = 0 } },
+                .flex_shrink = 1,
+                .overflow = .hidden,
             },
-            .interactive = false,
-            .focus_ring = false,
-            .cursor = if (props.disabled) .not_allowed else .pointer,
-        }, my_scope, cx);
-        cx.freeNode(shell.icon_slot); // 默认 trigger 无前导图标；游离节点直接回收
-        var append_slot_detached = true;
-        errdefer if (append_slot_detached) cx.freeNode(shell.append_slot);
-        const shell_node = try core.adoptChild(cx, allocator, pop.trigger, shell.node);
-
-        trigger_label = shell.content_slot;
-        trigger_label.style.width = .{ .grow = .{ .min = 0 } };
-        trigger_label.style.flex_shrink = 1;
-        trigger_label.style.overflow_hidden = true;
-        trigger_label.setText(.{
-            .content = initial_label_text,
-            .color = if (props.initial_value == null)
-                t.color.fg_disabled
-            else
-                (trigger_resolved.text_color orelse t.color.fg_primary),
-            .font_size = cm.font_size,
-            .line_height = cm.line_height,
-        });
-        _ = try core.adoptChild(cx, allocator, shell.append_slot, try core.iconTint(cx, icons.chevron_down, if (props.initial_value == null)
-            t.color.fg_tertiary
-        else
-            t.color.fg_secondary, .{
-            .width = .{ .px = cm.icon_size },
-            .height = .{ .px = cm.icon_size },
-        }));
-        append_slot_detached = false;
-        _ = try core.adoptChild(cx, allocator, shell_node, shell.append_slot);
+        }), .{}).capture(&shell).slots(.{
+            // text and color follow the selected item (paintTrigger)
+            .content = view.capture(&label_node, view.text(.{ .style = core.TextStyle{
+                .color = t.tokens.color.fg_disabled,
+                .font_size = cm.font_size,
+                .line_height = cm.line_height,
+            } }, props.placeholder)),
+            .append = view.capture(&rt.chevron, view.icon(.{
+                .style = .{ .width = chevron_px, .height = chevron_px },
+                .tint = t.tokens.color.fg_tertiary,
+            }, icons.chevron_down)),
+        })));
+        rt.frame = shell.root.?;
+        trigger_label = label_node;
+        rt.label = trigger_label;
     }
 
-    // trigger a11y, combobox + has_popup=listbox + 初始无 active_descendant
+    // trigger: click toggle, keyboard, a11y (combobox + has_popup=listbox + initially no
+    // active_descendant)
+    pop.trigger.behavior.events.on_click = core.Cx.simpleHandler(RT.toggleFromTrigger, rt);
+    pop.trigger.behavior.events.key_context = @ptrCast(rt);
+    pop.trigger.behavior.events.on_key_down = RT.onKey;
+    pop.trigger.setFocusable(true);
     pop.trigger.behavior.interaction.a11y = .{
         .role = .combobox,
         .has_popup = .listbox,
-        .disabled = props.disabled,
+        .disabled = false,
         .active_descendant_element_id = 0xFFFFFFFF,
     };
+    rt.applyDisabled(disabled0);
+    try @import("core").internal.hooks.useFocusRing(my_scope, cx, pop.trigger, .{ .width = t.tokens.border_width.focus, .offset = t.tokens.size.focus_offset, .color = t.tokens.color.focus_ring });
 
-    // ── Items ─────────────────────────────────────────────────────
-    // Content panel, recipe 解析后的 content slot 颜色
+    // ── Content panel ───────────────────────────────────────────
     const content_resolved = slots.content.resolve(.{});
     pop.content.style.direction = .column;
-    pop.content.style.gap = 2;
+    pop.content.style.gap = 0;
     pop.content.style.padding = core.Padding.all(4);
-    pop.content.setBackgroundRaw(content_resolved.background orelse t.color.bg_primary);
+    pop.content.setBackgroundRaw(content_resolved.background orelse t.tokens.color.bg_primary);
     const panel_radius = selectPanelRadius(t);
-    pop.content.style.border = .{ .width = 1, .color = t.color.border, .radius = panel_radius };
+    pop.content.style.border = .{ .overlay = true, .width = 1, .color = t.tokens.color.border, .radius = panel_radius };
     const content_ext = try pop.content.style.ensureExtFallible(allocator);
     content_ext.corner_radius = .{ .all = panel_radius };
-    content_ext.setShadow(select_panel_shadow);
+    content_ext.setShadow(t.tokens.shadow.md);
     content_ext.hit_shape = .{ .rounded_rect = panel_radius };
     content_ext.clip_shape = .{ .rounded_rect = panel_radius };
+    // keyboard works on panel too
+    pop.content.behavior.events.key_context = @ptrCast(rt);
+    pop.content.behavior.events.on_key_down = RT.onKey;
 
-    var item_nodes: []*Node = &.{};
-    var vl_state: ?*virtual_list_mod.VirtualListState = null;
-
+    // content (portal) rebuild and view effect both in Popover's scope
     if (props.virtualize) {
-        // 走 VirtualList, pool 复用，1k+ options 不爆 Node 数
-        // VL context: render_fn / click handler 通过 user_context 拿到状态
-        const VirtCtx = VirtRenderContext(ValueT);
-        const vctx = try my_scope.allocator.create(VirtCtx);
-        vctx.* = .{
-            .state = state,
-            .options = props.options,
-            .is_open_signal = pop.is_open,
-            .cx = cx,
-            .tokens = t,
-            .on_change = props.on_change,
-            .size = props.size,
-            .variant = props.variant,
-            .item_h = item_h,
-            .font_size = cm.font_size,
-            .item_slot_recipe_base_text_color = (slots.item.resolve(.{}).text_color orelse t.color.fg_primary),
-            .render_item = props.render_item,
-            .vl_state = null, // 下一行赋值
-            .allocator = my_scope.allocator,
-            .trigger = pop.trigger,
-        };
-        try my_scope.adoptResource(@ptrCast(vctx), struct {
-            fn destroy(ptr: *anyopaque, alloc: Allocator) void {
-                const c: *VirtCtx = @ptrCast(@alignCast(ptr));
-                // 释放 render_fn 分配的所有 click_ctx
-                for (c.allocated_click_ctxs.items) |click_ctx| {
-                    alloc.destroy(click_ctx);
-                }
-                c.allocated_click_ctxs.deinit(alloc);
-                alloc.destroy(c);
-            }
-        }.destroy);
-
-        // 用 VirtualList mountWithContext，render fn = virtRenderItem(ValueT)
+        rt.options = options.peek();
         const vl_result = try virtual_list_mod.VirtualList(.{
-            .item_count = props.options.len,
-            .item_height = item_h,
+            .item_count = rt.options.len,
+            .item_height = rt.item_h,
             .width = props.width,
             .height = props.max_dropdown_height,
             .overscan = 5,
-        }).mountWithContext(my_scope, cx, @ptrCast(vctx), null, virtRenderItemFn(ValueT));
-        // VL 自己的 container 挂到 content
+        }).mountWithContext(pop.scope, cx, @ptrCast(rt), null, RT.virtRender);
+        // VirtualList's mountWithContext (pool row callback) not builder, container adopts via
+        // adoptChild:
+        // fail does freeNode (disposes VL scope bound to container), view.mount rollback only
+        // clearNodeScopes + destroyDetached,
+        // leaks VL scope (failed-alloc scan tested)
         _ = try core.adoptChild(cx, allocator, pop.content, vl_result.container);
-        vctx.vl_state = vl_result.state;
-        vl_state = vl_result.state;
-        // item_nodes 留空 slice；caller 不能依赖
+        rt.vl_state = vl_result.state;
+        if (!options.isStatic()) try pop.scope.createEffect(rt, RT.virtOptionsEffect);
+        rt.applyView(false);
     } else {
-        // 非虚拟化路径 (现有行为)，每 option 一个 persistent Node
-        const ItemNodesHolder = struct { nodes: []*Node };
-        const holder = try my_scope.allocator.create(ItemNodesHolder);
-        {
-            errdefer my_scope.allocator.destroy(holder);
-            holder.* = .{ .nodes = try my_scope.allocator.alloc(*Node, props.options.len) };
-        }
-        item_nodes = holder.nodes;
-        try my_scope.adoptResource(@ptrCast(holder), struct {
-            fn destroy(ptr: *anyopaque, alloc: Allocator) void {
-                const h: *ItemNodesHolder = @ptrCast(@alignCast(ptr));
-                alloc.free(h.nodes);
-                alloc.destroy(h);
-            }
-        }.destroy);
-
-        const ClickCtxHolder = struct { ctxs: []ItemClickContext(ValueT) };
-        const click_holder = try my_scope.allocator.create(ClickCtxHolder);
-        {
-            errdefer my_scope.allocator.destroy(click_holder);
-            click_holder.* = .{ .ctxs = try my_scope.allocator.alloc(ItemClickContext(ValueT), props.options.len) };
-        }
-        const click_ctxs = click_holder.ctxs;
-        try my_scope.adoptResource(@ptrCast(click_holder), struct {
-            fn destroy(ptr: *anyopaque, alloc: Allocator) void {
-                const h: *ClickCtxHolder = @ptrCast(@alignCast(ptr));
-                alloc.free(h.ctxs);
-                alloc.destroy(h);
-            }
-        }.destroy);
-
-        for (props.options, 0..) |opt, i| {
-            var item: *Node = undefined;
-            if (props.render_item) |render_item_fn| {
-                const ictx = ItemSlotCtx(ValueT){
-                    .option = opt,
-                    .index = @intCast(i),
-                    .is_highlighted = false,
-                    .is_selected = blk: {
-                        if (props.initial_value) |v| {
-                            if (ValueT == []const u8) break :blk std.mem.eql(u8, opt.value, v);
-                            break :blk std.meta.eql(opt.value, v);
-                        }
-                        break :blk false;
-                    },
-                    .size = props.size,
-                    .variant = props.variant,
-                    .tokens = t,
-                };
-                item = try core.adoptChild(cx, allocator, pop.content, try render_item_fn(ictx, cx));
-            } else {
-                const item_base = slots.item.resolve(.{});
-                item = try core.adoptChild(cx, allocator, pop.content, try core.box(cx, .{
-                    .direction = .row,
-                    .width = .{ .grow = .{} },
-                    .height = .{ .px = item_h },
-                    .padding = core.Padding.symmetric(8, 12),
-                    .justify = .space_between,
-                    .align_items = .center,
-                    .overflow_hidden = true,
-                    .corner_radius = t.radius.lg,
-                }, .{}));
-                const label = try core.adoptChild(cx, allocator, item, try core.box(cx, .{
-                    .width = .{ .grow = .{} },
-                    .height = .{ .fit = .{} },
-                }, .{}));
-                label.setText(.{
-                    .content = opt.label,
-                    .color = if (opt.disabled)
-                        t.color.fg_disabled
-                    else
-                        (item_base.text_color orelse t.color.fg_primary),
-                    .font_size = cm.font_size,
-                    .line_height = 1.2,
-                });
-                const is_selected = if (props.initial_value) |v|
-                    (if (ValueT == []const u8) std.mem.eql(u8, opt.value, v) else std.meta.eql(opt.value, v))
-                else
-                    false;
-                if (is_selected) item.setBackgroundRaw(t.color.bg_hover);
-                const check_icon = try core.adoptChild(cx, allocator, item, try core.iconTint(cx, icons.check, t.color.accent, .{
-                    .width = .{ .px = 16 },
-                    .height = .{ .px = 16 },
-                }));
-                check_icon.setOpacityRaw(if (is_selected) 1 else 0);
-            }
-            item_nodes[i] = item;
-
-            click_ctxs[i] = .{
-                .state = state,
-                .options = props.options,
-                .index = @intCast(i),
-                .is_open_signal = pop.is_open,
-                .item_nodes = item_nodes,
-                .cx = cx,
-                .tokens = t,
-                .on_change = props.on_change,
-                .custom_item_render = props.render_item != null,
-                .trigger = pop.trigger,
-            };
-            item.behavior.events.event_context = @ptrCast(&click_ctxs[i]);
-            item.behavior.events.on_event = itemClickHandlerFor(ValueT);
-        }
+        try bind_mod.rebuildOn(cx, pop.scope, options, pop.content, rt, RT.optionsKey, RT.buildItems);
     }
-
-    // ── Keyboard：挂在 content panel 上 ─────────────────────────
-    const key_ctx = try my_scope.allocator.create(KeyContext(ValueT));
-    key_ctx.* = .{
-        .state = state,
-        .options = props.options,
-        .is_open_signal = pop.is_open,
-        .item_nodes = item_nodes,
-        .tokens = t,
-        .on_change = props.on_change,
-        .custom_item_render = props.render_item != null,
-        .vl_state = vl_state,
-        .trigger = pop.trigger,
-    };
-    try my_scope.adoptResource(@ptrCast(key_ctx), struct {
-        fn destroy(ptr: *anyopaque, alloc: Allocator) void {
-            const k: *KeyContext(ValueT) = @ptrCast(@alignCast(ptr));
-            alloc.destroy(k);
-        }
-    }.destroy);
-    pop.content.behavior.events.event_context = @ptrCast(key_ctx);
-    pop.content.behavior.events.on_key_down = keyHandlerFor(ValueT);
+    try pop.scope.createEffect(rt, RT.viewEffect);
 
     return .{
         .wrapper = pop.wrapper,
         .trigger = pop.trigger,
         .trigger_label = trigger_label,
         .content = pop.content,
-        .is_open = pop.is_open,
-        .state = state,
-        .item_nodes = item_nodes,
-        .vl_state = vl_state,
+        .value = value.asSignal(),
+        .open = open.asSignal(),
     };
 }
 
@@ -962,127 +945,344 @@ pub fn mountSelectHeadless(
 // Tests
 // ============================================================================
 
-test "mountSelectHeadless: compiles for ValueT = i32" {
-    // Compile-time instantiation check; full mount needs a real Cx + scope
-    // which is tested in components/ integration tests. Here just verify
-    // the function instantiates for common ValueT.
-    _ = mountSelectHeadless;
-    const F = @TypeOf(mountSelectHeadless);
-    _ = F;
+const testing = std.testing;
+
+const TestEnv = struct {
+    cx: *Cx,
+    scope: *Scope,
+    root: *Node,
+
+    fn init() !TestEnv {
+        const cx = try Cx.init(testing.allocator, std.testing.io);
+        errdefer cx.deinit();
+        cx.setViewport(600, 400);
+        const root = try core.box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 400 } }, .{});
+        cx.root = root;
+        const scope = try Scope.init(testing.allocator, null, cx.owner);
+        return .{ .cx = cx, .scope = scope, .root = root };
+    }
+
+    fn deinit(self: TestEnv) void {
+        self.scope.dispose();
+        self.cx.deinit();
+    }
+
+    fn mount(self: TestEnv, props: anytype) !SelectHeadlessResult(i32) {
+        const r = try SelectHeadless(i32, props).mount(self.scope, self.cx);
+        try self.root.appendChild(testing.allocator, r.wrapper);
+        return r;
+    }
+};
+
+const abc = [_]Option(i32){
+    .{ .value = 1, .label = "Apple" },
+    .{ .value = 2, .label = "Banana" },
+    .{ .value = 3, .label = "Cherry" },
+};
+
+fn labelOf(r: SelectHeadlessResult(i32)) []const u8 {
+    return r.trigger_label.getText().?.content;
+}
+
+fn click(n: *Node) void {
+    _ = n.behavior.events.on_event.?(.{ .click = .{ .x = 0, .y = 0 } }, n.behavior.events.event_context);
 }
 
 test "MountProps default" {
-    const P = MountProps(i32);
-    const p = P{};
-    try std.testing.expectEqualStrings("Select...", p.placeholder);
-    try std.testing.expect(p.options.len == 0);
+    const p = MountProps(i32){};
+    try testing.expectEqualStrings("Select...", p.placeholder);
+    try testing.expect(p.options.peek().len == 0);
 }
 
-test "mountSelectHeadless: Pvnqs trigger panel and option geometry" {
-    const testing = std.testing;
-    var cx = try Cx.init(testing.allocator);
-    defer cx.deinit();
-    const root = try core.box(cx, .{
-        .width = .{ .px = 600 },
-        .height = .{ .px = 400 },
-    }, .{});
-    cx.root = root;
-    const scope = try Scope.init(testing.allocator, null, cx.owner);
-    defer scope.dispose();
-
+test "SelectHeadless: Pvnqs trigger panel and option geometry" {
+    const env = try TestEnv.init();
+    defer env.deinit();
     const options = [_]Option(i32){
         .{ .value = 1, .label = "Option 1" },
         .{ .value = 2, .label = "Option 2" },
     };
-    const mounted = try mountSelectHeadless(i32, .{
-        .options = &options,
-        .initial_value = 2,
-        .size = .md,
-    }, scope, cx);
-    try root.appendChild(testing.allocator, mounted.wrapper);
+    const mounted = try env.mount(.{ .options = &options, .value = @as(?i32, 2), .size = .md });
+    const rt = stateOf(i32, mounted);
 
-    // 外框 = pop.trigger 下的 ControlShell 节点；高度由 padding_y×2 + 行高 fit 撑出。
-    cx.layout();
-    const cm = cx.tokens.control.get(.md);
+    // frame = pop.trigger's ControlShell node below; height fit by padding_y*2 + line height.
+    env.cx.layout();
+    // RYMhT: field 32px, popup row 28px / radius 4 / inset 4.
+    const cm = @import("../input/styles.zig").fieldMetrics(env.cx.tokens, .md);
     try testing.expectEqual(@as(usize, 1), mounted.trigger.children.items.len);
     const frame = mounted.trigger.children.items[0];
     try testing.expectApproxEqAbs(@as(f32, 32), frame.rectFromWorldOrFallback().h, 0.01);
     try testing.expectEqual(cm.padding_y, frame.style.padding.top);
     try testing.expectEqual(cm.padding_h, frame.style.padding.left);
-    try testing.expectEqual(cm.radius, frame.style.border.radius);
+    try testing.expectEqual(cm.radius, frame.style.effectiveRadius());
     try testing.expectEqual(@as(usize, 2), frame.children.items.len); // content_slot + append_slot
 
-    try testing.expectEqual(@as(f32, 2), mounted.content.style.gap);
+    try testing.expectEqual(@as(f32, 0), mounted.content.style.gap);
     try testing.expectEqual(@as(f32, 4), mounted.content.style.padding.top);
-    try testing.expectEqual(@as(f32, 4), mounted.content.style.padding.left);
-    try testing.expectEqual(@as(f32, 8), mounted.content.style.border.radius);
+    try testing.expectEqual(@as(f32, 10), mounted.content.style.border.radius);
     try testing.expectEqual(@as(usize, 1), mounted.content.style.shadowSlice().len);
-    try testing.expectEqual(@as(f32, 12), mounted.content.style.shadowSlice()[0].blur);
-    try testing.expectEqual(@as(f32, 4), mounted.content.style.shadowSlice()[0].offset_y);
+    try testing.expectEqual(env.cx.tokens.tokens.shadow.md.blur, mounted.content.style.shadowSlice()[0].blur);
 
-    for (mounted.item_nodes) |item| {
-        try testing.expectEqual(@as(f32, 36), item.style.height.px);
-        try testing.expectEqual(@as(f32, 8), item.style.padding.top);
-        try testing.expectEqual(@as(f32, 12), item.style.padding.left);
-        try testing.expectEqual(@as(f32, 6), item.style.corner_radius().?.resolve());
-        try testing.expect(item.style.overflow_hidden);
+    for (rt.item_nodes) |item| {
+        try testing.expectEqual(@as(f32, 28), item.style.height.px);
+        try testing.expectEqual(@as(f32, 0), item.style.padding.top);
+        try testing.expectEqual(@as(f32, 8), item.style.padding.left);
+        try testing.expectEqual(@as(f32, 4), item.style.corner_radius().?.resolve());
         try testing.expectEqual(@as(usize, 2), item.children.items.len);
     }
-    try testing.expectEqual(@as(f32, 0), mounted.item_nodes[0].children.items[1].getOpacity());
-    try testing.expectEqual(@as(f32, 1), mounted.item_nodes[1].children.items[1].getOpacity());
-    try testing.expect(mounted.item_nodes[1].getBackground().eql(cx.tokens.color.bg_hover));
+    try testing.expectEqual(@as(f32, 0), rt.item_nodes[0].children.items[1].getOpacity());
+    try testing.expectEqual(@as(f32, 1), rt.item_nodes[1].children.items[1].getOpacity());
+    try testing.expect(rt.item_nodes[1].getBackground().eql(env.cx.tokens.tokens.color.list_selection_bg));
+    try testing.expectEqualStrings("Option 2", labelOf(mounted));
 }
 
-// 剩余未接 sweep 的组件（markdown render / form_field / select_headless）。
+test "SelectHeadless: 点选提议值并关闭；默认 trigger 的标签跟着变（旧实现从不更新）" {
+    const env = try TestEnv.init();
+    defer env.deinit();
+    const Spy = struct {
+        n: usize = 0,
+        last: i32 = 0,
+        fn f(self: *@This(), v: i32) void {
+            self.n += 1;
+            self.last = v;
+        }
+    };
+    var spy = Spy{};
+    const r = try env.mount(.{ .options = &abc, .placeholder = "Pick", .on_change = env.cx.on(Spy, &spy, Spy.f) });
+    const rt = stateOf(i32, r);
+    try testing.expectEqualStrings("Pick", labelOf(r));
+    RT_toggle(rt);
+    try testing.expect(r.open.?.peek());
+    click(rt.item_nodes[2]);
+    try testing.expectEqual(@as(?i32, 3), r.value.?.peek());
+    try testing.expectEqualStrings("Cherry", labelOf(r));
+    try testing.expect(!r.open.?.peek());
+    try testing.expectEqual(@as(usize, 1), spy.n);
+    try testing.expectEqual(@as(i32, 3), spy.last);
+    // external write
+    r.value.?.set(1);
+    try testing.expectEqualStrings("Apple", labelOf(r));
+    try testing.expectEqual(@as(f32, 1), rt.item_nodes[0].children.items[1].getOpacity());
+    try testing.expectEqual(@as(usize, 1), spy.n);
+}
+
+fn RT_toggle(rt: *Runtime(i32)) void {
+    Runtime(i32).toggleFromTrigger(@ptrCast(rt));
+}
+
+test "SelectHeadless: 键盘 —— 方向键打开并移动高亮，Enter 提交，Esc 关闭；ui.split 拒绝时不动" {
+    const env = try TestEnv.init();
+    defer env.deinit();
+    const Parent = struct {
+        v: *Signal(?i32),
+        allow: bool = false,
+        fn write(self: *@This(), x: ?i32) void {
+            if (self.allow) self.v.set(x);
+        }
+    };
+    var parent = Parent{ .v = try env.scope.createSignal(?i32, null) };
+    const r = try env.mount(.{ .options = &abc, .value = reactive.split(parent.v, env.cx.on(Parent, &parent, Parent.write)) });
+    const rt = stateOf(i32, r);
+    try testing.expect(r.value == null);
+    _ = Runtime(i32).onKey(.down, .{}, @ptrCast(rt));
+    try testing.expect(r.open.?.peek());
+    _ = Runtime(i32).onKey(.down, .{}, @ptrCast(rt));
+    try testing.expectEqual(@as(?u32, 1), rt.nav.highlight_index);
+    try testing.expectEqual(rt.item_nodes[1].element_id_raw, r.trigger.behavior.interaction.a11y.?.active_descendant_element_id);
+    _ = Runtime(i32).onKey(.@"return", .{}, @ptrCast(rt)); // rejected
+    try testing.expect(parent.v.peek() == null);
+    try testing.expect(!r.open.?.peek());
+    try testing.expectEqualStrings("Select...", labelOf(r));
+    parent.allow = true;
+    _ = Runtime(i32).onKey(.down, .{}, @ptrCast(rt));
+    _ = Runtime(i32).onKey(.@"return", .{}, @ptrCast(rt));
+    try testing.expectEqual(@as(?i32, 1), parent.v.peek());
+    try testing.expectEqualStrings("Apple", labelOf(r));
+    _ = Runtime(i32).onKey(.down, .{}, @ptrCast(rt));
+    _ = Runtime(i32).onKey(.escape, .{}, @ptrCast(rt));
+    try testing.expect(!r.open.?.peek());
+    try testing.expect(rt.nav.highlight_index == null);
+}
+
+test "SelectHeadless: 关闭时按方向键而打开被拒，高亮与 aria-activedescendant 不变" {
+    const env = try TestEnv.init();
+    defer env.deinit();
+    const Parent = struct {
+        o: *Signal(bool),
+        fn write(_: *@This(), _: bool) void {}
+    };
+    var parent = Parent{ .o = try env.scope.createSignal(bool, false) };
+    const r = try env.mount(.{ .options = &abc, .open = reactive.split(parent.o, env.cx.on(Parent, &parent, Parent.write)) });
+    const rt = stateOf(i32, r);
+    _ = Runtime(i32).onKey(.down, .{}, @ptrCast(rt));
+    try testing.expect(rt.nav.highlight_index == null);
+    try testing.expectEqual(@as(u32, 0xFFFFFFFF), r.trigger.behavior.interaction.a11y.?.active_descendant_element_id);
+}
+
+test "SelectHeadless: 值与开关都被父组件拒绝时，镜像值与标签保持数据源的值" {
+    const env = try TestEnv.init();
+    defer env.deinit();
+    const Parent = struct {
+        v: *Signal(?i32),
+        o: *Signal(bool),
+        fn writeV(_: *@This(), _: ?i32) void {}
+        fn writeO(_: *@This(), _: bool) void {}
+    };
+    var parent = Parent{ .v = try env.scope.createSignal(?i32, null), .o = try env.scope.createSignal(bool, true) };
+    const r = try env.mount(.{
+        .options = &abc,
+        .value = reactive.split(parent.v, env.cx.on(Parent, &parent, Parent.writeV)),
+        .open = reactive.split(parent.o, env.cx.on(Parent, &parent, Parent.writeO)),
+    });
+    const rt = stateOf(i32, r);
+    rt.choose(1);
+    try testing.expect(rt.nav.value == null);
+    try testing.expectEqualStrings("Select...", labelOf(r));
+    try testing.expectEqual(@as(f32, 0), rt.item_nodes[1].children.items[1].getOpacity());
+}
+
+test "SelectHeadless: 点选后本次重画就用新值（不等 effect）" {
+    const env = try TestEnv.init();
+    defer env.deinit();
+    const r = try env.mount(.{ .options = &abc });
+    const rt = stateOf(i32, r);
+    // click select in batch: effect deferred until batch end, check here is state painted by choose
+    // itself
+    env.cx.owner.beginBatch();
+    rt.choose(1);
+    try testing.expectEqual(@as(?i32, 2), rt.nav.value);
+    try testing.expectEqual(@as(f32, 1), rt.item_nodes[1].children.items[1].getOpacity());
+    try testing.expectEqualStrings("Banana", labelOf(r));
+    env.cx.owner.endBatch();
+}
+
+test "SelectHeadless: options 来自 signal —— 换选项重建行，标签按新选项重算" {
+    const env = try TestEnv.init();
+    defer env.deinit();
+    const opts = try env.scope.createSignal([]const Option(i32), abc[0..2]);
+    const r = try env.mount(.{ .options = opts, .value = @as(?i32, 3) });
+    const rt = stateOf(i32, r);
+    try testing.expectEqual(@as(usize, 2), rt.item_nodes.len);
+    try testing.expectEqualStrings("Select...", labelOf(r)); // 3 not in options: not display, not write back
+    opts.set(&abc);
+    try testing.expectEqual(@as(usize, 3), rt.item_nodes.len);
+    try testing.expectEqual(@as(usize, 3), r.content.children.items.len);
+    try testing.expectEqualStrings("Cherry", labelOf(r));
+    try testing.expectEqual(@as(?i32, 3), r.value.?.peek());
+}
+
+test "SelectHeadless(virtualize): options signal 更新行数，点池节点提议对应数据行" {
+    const env = try TestEnv.init();
+    defer env.deinit();
+    var many: [200]Option(i32) = undefined;
+    for (&many, 0..) |*o, i| o.* = .{ .value = @intCast(i), .label = "x" };
+    const opts = try env.scope.createSignal([]const Option(i32), many[0..100]);
+    const r = try env.mount(.{ .options = opts, .virtualize = true, .max_dropdown_height = 200 });
+    const rt = stateOf(i32, r);
+    const vl = rt.vl_state.?;
+    try testing.expectEqual(@as(usize, 100), vl.item_count);
+    opts.set(&many);
+    try testing.expectEqual(@as(usize, 200), vl.item_count);
+    r.open.?.set(true);
+    env.cx.layout();
+    _ = env.cx.render();
+    vl.updateVisibleItems();
+    const slot = for (vl.pool_bindings, 0..) |b, i| {
+        if (b != null and b.? == 2) break i;
+    } else return error.RowNotBound;
+    click(vl.pool_nodes[slot]);
+    try testing.expectEqual(@as(?i32, 2), r.value.?.peek());
+    try testing.expect(!r.open.?.peek());
+}
+
+test "SelectHeadless: disabled 来自 signal —— 禁用时点击 / 按键无效" {
+    const env = try TestEnv.init();
+    defer env.deinit();
+    const d = try env.scope.createSignal(bool, true);
+    const r = try env.mount(.{ .options = &abc, .disabled = d });
+    const rt = stateOf(i32, r);
+    RT_toggle(rt);
+    try testing.expect(!r.open.?.peek());
+    try testing.expectEqual(EventResult.ignored, Runtime(i32).onKey(.down, .{}, @ptrCast(rt)));
+    try testing.expect(r.trigger.behavior.interaction.a11y.?.disabled);
+    d.set(false);
+    try testing.expect(!r.trigger.behavior.interaction.a11y.?.disabled);
+    RT_toggle(rt);
+    try testing.expect(r.open.?.peek());
+}
+
+test "SelectHeadless: render_trigger 拿到 value Source 与 scope，可让自定义 trigger 跟随选中值" {
+    const env = try TestEnv.init();
+    defer env.deinit();
+    const Custom = struct {
+        fn render(ctx: TriggerSlotCtx(i32), c: *Cx) anyerror!*Node {
+            const n = try core.text(c, ctx.label_text, .{});
+            try bind_mod.bindText(c, ctx.scope, reactive.map(ctx.value.signal, struct {
+                fn f(v: ?i32) []const u8 {
+                    return if (v) |x| (if (x == 2) "two" else "other") else "none";
+                }
+            }.f), n);
+            return n;
+        }
+    };
+    const v = try env.scope.createSignal(?i32, null);
+    const r = try env.mount(.{ .options = &abc, .value = v, .render_trigger = Custom.render });
+    try testing.expectEqualStrings("none", labelOf(r));
+    v.set(2);
+    try testing.expectEqualStrings("two", labelOf(r));
+}
+
+// per-allocation-point OOM sweep, see src/ui/components/oom_sweep.zig
 const sweep_options = [_]Option(i32){ .{ .value = 1, .label = "Option 1" }, .{ .value = 2, .label = "Option 2" } };
 test "select_headless: mount 在任意分配点失败时不泄漏（sweep）" {
     const sw = @import("../oom_sweep.zig");
     try sw.sweepMount("select_headless", struct {
         fn m(scope: *sw.Scope, cx: *sw.Cx) anyerror!?*sw.Node {
-            return (try mountSelectHeadless(i32, .{ .options = &sweep_options, .initial_value = 2, .size = .md }, scope, cx)).wrapper;
+            return (try SelectHeadless(i32, .{ .options = &sweep_options, .value = @as(?i32, 2), .size = .md }).mount(scope, cx)).wrapper;
         }
     }.m);
 }
 
-test "select_headless(virtualize): mount 在任意分配点失败时不泄漏（sweep）" {
+test "select_headless(virtualize, dynamic): mount 在任意分配点失败时不泄漏（sweep）" {
     const sw = @import("../oom_sweep.zig");
     try sw.sweepMount("select_headless(virtualize)", struct {
         fn m(scope: *sw.Scope, cx: *sw.Cx) anyerror!?*sw.Node {
-            return (try mountSelectHeadless(i32, .{ .options = &sweep_options, .initial_value = 2, .virtualize = true }, scope, cx)).wrapper;
+            const opts = try scope.createSignal([]const Option(i32), &sweep_options);
+            const d = try scope.createSignal(bool, false);
+            return (try SelectHeadless(i32, .{ .options = opts, .value = @as(?i32, 2), .virtualize = true, .disabled = d }).mount(scope, cx)).wrapper;
         }
     }.m);
 }
 
-test "mountSelectHeadless(virtualize): VL 回调中途 OOM 后留痕重试，下一趟整行画全" {
-    var failing = testing_alloc_ns.FailingAllocator.init(testing_alloc_ns.allocator, .{});
+test "SelectHeadless(virtualize): VL 回调中途 OOM 后留痕重试，下一趟整行画全" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
     const a = failing.allocator();
-    var cx = try Cx.init(a);
+    var cx = try Cx.init(a, std.testing.io);
     defer cx.deinit();
     const root = try core.box(cx, .{ .width = .{ .px = 600 }, .height = .{ .px = 400 } }, .{});
     cx.root = root;
     const scope = try Scope.init(a, null, cx.owner);
     defer scope.dispose();
-    const mounted = try mountSelectHeadless(i32, .{ .options = &sweep_options, .virtualize = true }, scope, cx);
+    const mounted = try SelectHeadless(i32, .{ .options = &sweep_options, .virtualize = true }).mount(scope, cx);
     try root.appendChild(a, mounted.wrapper);
-    const vl = mounted.vl_state.?;
-    // 重画 index 0，让回调里的第一次分配（label box）失败：修复前 `catch return` 留下 0 子节点的半截行、
-    // rebind 不标、没人再画；现在回调经 markPoolNodeRenderIncomplete 留痕，该 slot 解绑
+    const vl = stateOf(i32, mounted).vl_state.?;
+    // repaint index 0, let first alloc in callback (label box) fail: callback traces via
+    // markPoolNodeRenderIncomplete,
+    // that slot unbound
     failing.fail_index = failing.alloc_index;
     virtual_list_mod.refreshRange(vl, 0, 1);
     failing.fail_index = std.math.maxInt(usize);
-    try testing_alloc_ns.expect(failing.has_induced_failure);
-    try testing_alloc_ns.expect(vl.rebind_incomplete);
-    for (vl.pool_bindings) |b| try testing_alloc_ns.expect(b != 0);
-    // 下一趟：重新取 slot、回调成功 -> label + check 两个子节点
+    try testing.expect(failing.has_induced_failure);
+    try testing.expect(vl.rebind_incomplete);
+    for (vl.pool_bindings) |b| try testing.expect(b != 0);
+    // next pass: retake slot, callback succeeds -> label + check two children
     vl.updateVisibleItems();
-    try testing_alloc_ns.expect(!vl.rebind_incomplete);
+    try testing.expect(!vl.rebind_incomplete);
     var found = false;
     for (vl.pool_bindings, 0..) |b, slot| {
         if (b == 0) {
             found = true;
-            try testing_alloc_ns.expectEqual(@as(usize, 2), vl.pool_nodes[slot].children.items.len);
+            try testing.expectEqual(@as(usize, 2), vl.pool_nodes[slot].children.items.len);
         }
     }
-    try testing_alloc_ns.expect(found);
+    try testing.expect(found);
 }
-const testing_alloc_ns = std.testing;

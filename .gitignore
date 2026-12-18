@@ -1,52 +1,71 @@
 # Zig build artifacts
-zig-out/
 zig-cache/
+zig-out/
 .zig-cache/
 .zig-global-cache/
-.zig-local-cache/
-.zig-lib-*/
 
-# Native / build outputs
+# macOS
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Editor
+.vscode/
+.idea/
+*.sublime-*
+
+# Build outputs
 dist/
+node_modules/
 *.o
 *.a
 *.so
 *.dylib
 *.dSYM/
 
-# macOS
-.DS_Store
-._*
-
-# Editors
-.vscode/
-.idea/
-*.sublime-*
-*.swp
-*.swo
-*~
-
-# E2E / tooling
-node_modules/
+# Logs
 *.log
+
+# Python (e2e helpers)
 __pycache__/
 *.pyc
 *.pyo
 
-# Scenario automation output (reports, golden candidates, screenshots/recordings)
+# Claude Code local state
+.claude/
+.bench-output/
+# Gate artifacts must not make a clean candidate appear dirty while evidence is
+# being recorded. These are uploaded/archived separately, never source inputs.
+.ci-evidence/
+release-evidence/
+# Internal documentation and research
+docs/internal/
+docs/reviews/
+docs/research/
+scripts/glass_native_model/
+.zig-lib-*/
+.zig-local-cache/
+.zig-global-cache/
+
+# agent worktrees
+.codex-worktrees/
+
+# Scenario automation artifacts (report + golden-candidate + screenshots / recordings)
 reports/
 golden-candidate/
 designs-cache/
 
-# Local gate / benchmark evidence (archived separately, never source inputs)
-.bench-output/
-.ci-evidence/
-release-evidence/
-
-# Local secrets and agent state
+# glmx batch agent-isolated worktree (temporary, don't commit)
+.glmwt-*/
+test-results/
+# Private assets, local secrets and developer state never belong in public commits.
+private/
 .env
 .env.*
-.claude/
+.codex/
+.agents/
+dist/
 
-# Optional licensed icon pack (paid license, never redistribute; see LICENSING.md)
-private/
+# Zig 0.17 dependency extraction cache.
+zig-pkg/

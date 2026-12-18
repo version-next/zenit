@@ -1,390 +1,278 @@
-/// ControlShell，统一基底布局函数
-///
-/// 为 Button / Input / Select 提供统一的三区域节点结构:
-///   root (row, border, background, padding)
-///   ├── icon_slot     (fit，调用者放 icon)
-///   ├── content_slot  (grow，调用者放 text / input / label; Button 会覆盖为 fit)
-///   └── append_slot   (fit，调用者放 chevron / spinner / clear)
-///
-/// 调用者通过返回的 ControlShellResult 拿到各 slot 引用，自行填充内容。
+//! ControlShell: the layout + style base Button / Input / Select / DatePicker / Chip compose.
+//!
+//!   root (row: frame, padding, radius, interaction colors)
+//!   +-- icon    (?View, fit: icon / spinner)
+//!   +-- content (?View, grows: label / editable surface)
+//!   +-- append  (?View, fit: chevron / clear / count)
+//!
+//! The component is control_shell.yix (structure, declarative states) + styles.yss (size recipe,
+//! Tone, geometry, slots). A slot the caller leaves out builds nothing. Caller-specific looks
+//! stack on the element's `style` (overlay layer); Group attaches through Node.frameNode().
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
-const Sizing = core.Sizing;
 const Padding = core.Padding;
-const Border = core.Border;
-const CursorShape = core.CursorShape;
-const StyleOverride = core.StyleOverride;
-const ConditionalStyle = core.ConditionalStyle;
 const Scope = core.Scope;
 const theme = core.theme;
-const hooks = @import("../../hooks.zig");
-const recipe_mod = @import("../../recipe.zig");
 
-/// 统一控件变体，按 UniPost 规格文档
-///
-/// | 风格       | 背景                 | 文字色              | 边框           | 字重 |
-/// |-----------|---------------------|--------------------|--------------:|-----:|
-/// | Primary   | $--text-primary     | $--text-inverse    | 无             | 600  |
-/// | Secondary | $--bg (#FFF)        | $--text-primary    | $--border 1px  | 500  |
-/// | Ghost     | 透明                 | $--text-secondary  | 无             | 500  |
-/// | Link      | 透明                 | $--primary         | 无             | 500  |
-pub const ControlVariant = enum {
-    primary,
-    secondary,
-    ghost,
-    danger,
-    link,
-    /// Input / Select 共享的输入框外观: 浅背景 + 边框
-    field,
-};
+pub const ControlVariant = styles.ControlVariant;
+pub const ControlSize = styles.ControlSize;
+/// Yix component (control_shell.yix).
+pub const ControlShell = @import("_control_shell.yix.zig").ControlShell;
+pub const ControlMetrics = styles.ControlMetrics;
+pub const metrics = styles.metrics;
+pub const glyphSize = styles.glyphSize;
+pub const iconOnlyGlyphSize = styles.iconOnlyGlyphSize;
+pub const geometryGap = styles.geometryGap;
+pub const IconFit = styles.IconFit;
 
-pub const ControlSize = theme.ControlSize;
+// Component style and size contract unified in styles.yss, exported at entry.
+const styles = @import("_styles.yss.zig");
 
-// 样式层（ControlShellRecipe）析出至 styles.zig；此处重导出保住
-// button/chip 等 `control_shell.ControlShellRecipe` 既有引用路径。
-const styles = @import("styles.zig");
-pub const ControlShellRecipe = styles.ControlShellRecipe;
+// ========== Tests ==========
 
-/// ControlShell 配置
-pub const ControlShellConfig = struct {
-    size: ControlSize = .md,
-    variant: ControlVariant = .secondary,
-    disabled: bool = false,
-    /// 是否有左侧 icon（影响 padding）
-    leading_icon: bool = false,
-    /// 是否仅图标、无文字（影响 padding）
-    icon_only: bool = false,
-
-    // ── 统一样式覆盖（新 API，推荐使用） ──
-    /// 默认态样式覆盖
-    style: StyleOverride = .{},
-    /// hover 态样式覆盖
-    hover_style: ?StyleOverride = null,
-    /// pressed 态样式覆盖
-    pressed_style: ?StyleOverride = null,
-    /// disabled 态样式覆盖
-    disabled_style: ?StyleOverride = null,
-
-    /// 是否启用 hover/pressed 背景动画
-    interactive: bool = true,
-    /// 是否启用 focus ring
-    focus_ring: bool = true,
-    /// 光标样式
-    cursor: CursorShape = .pointer,
-    /// pill 模式（全圆角 999）
-    pill: bool = false,
-
-    /// 解析完整的 ConditionalStyle:
-    /// ControlShellRecipe.resolve() 统一合并 variant × size × pill × icon_only × leading_icon
-    /// -> 外部 style/hover_style/pressed_style/disabled_style 最后 override
-    fn resolvedConditionalStyle(self: ControlShellConfig, t: *const theme.ThemeTokens) ConditionalStyle {
-        var cs = ControlShellRecipe.resolve(.{
-            .variant = self.variant,
-            .size = self.size,
-            .pill = self.pill,
-            .icon_only = self.icon_only,
-            .leading_icon = self.leading_icon,
-        }, t);
-
-        // 外部 prop 覆盖（优先级最高）
-        return cs.override(.{
-            .style = self.style,
-            .hover_style = self.hover_style,
-            .pressed_style = self.pressed_style,
-            .disabled_style = self.disabled_style,
-        });
-    }
-};
-
-/// ControlShell 返回值，调用者通过 slot 引用填充内容
-pub const ControlShellResult = struct {
-    /// 根节点 (带 border / background / padding 的容器)
-    node: *Node,
-    /// 左侧 icon slot
-    icon_slot: *Node,
-    /// 中间内容 slot
-    content_slot: *Node,
-    /// 右侧 append slot
-    append_slot: *Node,
-    /// scope
+const TestEnv = struct {
+    ctx: *Cx,
+    root: *Node,
     scope: *Scope,
-    /// AnimBgState 引用 (运行时可改颜色)
-    anim_bg: ?*hooks.AnimBgState,
+
+    fn init(allocator: std.mem.Allocator) !TestEnv {
+        const ctx = try Cx.init(allocator, std.testing.io);
+        errdefer ctx.deinit();
+        const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 400 } }, .{});
+        ctx.root = root;
+        const scope = try Scope.init(allocator, null, ctx.owner);
+        return .{ .ctx = ctx, .root = root, .scope = scope };
+    }
+
+    fn deinit(self: TestEnv) void {
+        self.scope.dispose();
+        self.ctx.deinit();
+    }
 };
 
-fn syncGroupedControlShell(node: *Node) void {
-    const scope = node.meta.ownership.scope.scope orelse return;
-    const corner = node.style.corner_radius() orelse return;
-    const radii = corner.resolve4();
-    const is_uniform = radii[0] == radii[1] and
-        radii[1] == radii[2] and
-        radii[2] == radii[3];
-    const ext = node.style.ensureExtPanic(scope.allocator);
-
-    node.style.border.radius = 0;
-    ext.hit_shape = .auto;
-    // Non-uniform attached corners should not re-enter the uniform rounded-clip path.
-    ext.clip_shape = if (is_uniform) .auto else .none;
-}
-
-/// 创建统一三区域控件基底
-pub fn controlShell(config: ControlShellConfig, scope: *Scope, cx: *Cx) !ControlShellResult {
-    const my_scope = try scope.childScope();
-    var scope_bound = false;
-    errdefer if (!scope_bound) my_scope.dispose();
-    const allocator = cx.allocator;
-    const sz = config.size;
-    const t = cx.tokens;
-
-    // ── Recipe resolve：统一合并 variant × size × pill × icon_only × leading_icon ──
-    // cs 包含 base/hover/active/disabled 全态声明，不再需要手动拼样式
-    const cs = config.resolvedConditionalStyle(t);
-    // 取初始渲染态（disabled 时用 disabled 态，否则 base 态）
-    const resolved = cs.resolve(.{ .is_disabled = config.disabled });
-
-    const metrics = t.control.get(sz);
-
-    // 几何字段（padding/radius/gap）全部由 recipe derived 产出；height/width 恒为 fit，
-    // 函数体只做：标量提取（hit/clip 需要 radius）+ 细粒度字段 fold 进 Border。
-    const radius: f32 = resolved.corner_radius orelse metrics.radius;
-    const pad: Padding = resolved.padding orelse Padding.symmetric(metrics.padding_y, metrics.padding_h);
-
-    // ── border fold：radius 标量 + 细粒度 border_color/border_width 折进 Border ──
-    // 这不是占位 patch：外部 override（style prop）与 hover/disabled 态走的是
-    // StyleOverride 的细粒度字段，在 derived 之后才 merge，只能在这里 fold。
-    var final_border: Border = resolved.border orelse Border{};
-    final_border.radius = radius;
-    if (resolved.border_color) |bc| final_border.color = bc;
-    if (resolved.border_width) |bw| final_border.width = bw;
-
-    const final_background = resolved.background orelse Color.TRANSPARENT;
-    const height_sizing: Sizing = resolved.height orelse .{ .fit = .{} };
-    const width_sizing: Sizing = resolved.width orelse .{ .fit = .{} };
-    const final_gap: f32 = resolved.gap orelse metrics.gap;
-
-    // root: row layout，所有样式来自 recipe resolve 结果
-    const node = try box(cx, .{
-        .width = width_sizing,
-        .height = height_sizing,
-        .background = final_background,
-        .border = final_border,
-        .padding = pad,
-        .direction = .row,
-        .align_items = .center,
-        .gap = final_gap,
-    }, .{});
-    errdefer cx.freeNode(node);
-    try core.bindScopeToNode(my_scope, node);
-    scope_bound = true;
-    node.meta.per_frame.hooks.before_render.main = syncGroupedControlShell;
-    // syncGroupedControlShell 只读写 **本节点自身** 的 style.border.radius /
-    // ext.hit_shape / ext.clip_shape（见其实现），一个后代都不碰，担保成立。
-    // 意义：控件基底遍布全 app（title bar/tab bar/toolbar/input 等），不声明
-    // 的话每一个都会打断整条 paint 前缀，让其后所有干净子树退回 fresh emit。
-    node.frame_state.state_bits.flags.before_render_hook_affects_self_only = true;
-
-    // 圆角 hit/clip shape 和 opacity 写入 ext
-    const hit_ext = try node.style.ensureExtFallible(allocator);
-    hit_ext.hit_shape = .{ .rounded_rect = radius };
-    hit_ext.clip_shape = .{ .rounded_rect = radius };
-    node.style.cursor = resolved.cursor orelse (if (config.disabled) .not_allowed else config.cursor);
-    if (resolved.opacity) |op| node.setOpacityRaw(op);
-
-    // ── 行盒（line box）──
-    // 外框高度合同：padding_y × 2 + 行高（font_size × line_height）。三个 slot 的最小
-    // 高度都是行高，控件高度由布局 fit 自然撑出，空 label / 纯 tag / 比行高矮的内容
-    // 也不会让外框塌矮；任何控件都不写死外框 height。
-    // icon_only：图标槽最小 icon_size 见方（配合 derived 的 icon_only padding）。
-    const line_box: f32 = metrics.lineHeightPx();
-
-    // icon_slot (fit)，调用者填入内容后再 appendChild 到 node，避免空节点占用 gap
-    const icon_slot = try box(cx, .{
-        .width = .{ .fit = .{} },
-        .height = .{ .fit = .{} },
-        .align_items = .center,
-        .justify = .center,
-    }, .{});
-
-    errdefer cx.freeNode(icon_slot);
-    {
-        const ext = try icon_slot.style.ensureExtFallible(allocator);
-        if (config.icon_only) {
-            ext.min_width = metrics.icon_size;
-            ext.min_height = metrics.icon_size;
-        } else {
-            ext.min_height = line_box;
-        }
-    }
-
-    // content_slot (grow, Button 会覆盖为 fit 以配合 justify 居中)
-    const content_slot = try box(cx, .{
-        .width = .{ .grow = .{} },
-        .height = .{ .fit = .{} },
-        .direction = .row,
-        .align_items = .center,
-    }, .{});
-    errdefer if (content_slot.parent == null) cx.freeNode(content_slot);
-    (try content_slot.style.ensureExtFallible(allocator)).min_height = line_box;
-    try node.appendChild(allocator, content_slot);
-
-    // append_slot (fit)，调用者填入内容后再 appendChild 到 node，避免空节点占用 gap
-    const append_slot = try box(cx, .{
-        .width = .{ .fit = .{} },
-        .height = .{ .fit = .{} },
-        .direction = .row,
-        .align_items = .center,
-        .gap = final_gap,
-    }, .{});
-
-    errdefer cx.freeNode(append_slot);
-    (try append_slot.style.ensureExtFallible(allocator)).min_height = line_box;
-
-    // hover/pressed 动画 + focus ring
-    var anim_bg: ?*hooks.AnimBgState = null;
-    if (config.interactive and !config.disabled) {
-        const colors = cs.bgColors();
-        _ = try hooks.useAnimatedBackground(my_scope, cx, node, .{
-            .normal = colors.normal,
-            .hover = colors.hover,
-            .pressed = colors.pressed,
-        });
-        if (node.meta.per_frame.hooks.slots.animated_bg_state) |state_ptr| {
-            anim_bg = @ptrCast(@alignCast(state_ptr));
-        }
-        if (config.focus_ring) {
-            try hooks.useFocusRing(my_scope, cx, node, .{});
-        }
-    }
-
-    return .{
-        .node = node,
-        .icon_slot = icon_slot,
-        .content_slot = content_slot,
-        .append_slot = append_slot,
-        .scope = my_scope,
-        .anim_bg = anim_bg,
-    };
-}
-
-// ========== 测试 ==========
-
-test "ControlShell: basic structure" {
-    const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
-    defer ctx.deinit();
-
-    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 400 } }, .{});
-    ctx.root = root;
-
-    const scope = try Scope.init(allocator, null, ctx.owner);
-    defer scope.dispose();
-
-    const result = try controlShell(.{}, scope, ctx);
-    try root.appendChild(allocator, result.node);
-
-    // root 默认只有 1 个子节点 content_slot；icon_slot/append_slot 由调用者按需 appendChild
-    try std.testing.expectEqual(@as(usize, 1), result.node.children.items.len);
-    try std.testing.expect(result.node == result.content_slot.parent.?);
-    // icon_slot / append_slot 尚未挂载，parent 为 null
-    try std.testing.expect(result.icon_slot.parent == null);
-    try std.testing.expect(result.append_slot.parent == null);
-    // 清理未挂载的孤立 slot，避免内存泄漏
-    result.icon_slot.destroy(allocator);
-    result.append_slot.destroy(allocator);
-}
-
-test "ControlShell: disabled skips interaction" {
-    const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
-    defer ctx.deinit();
-
-    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 400 } }, .{});
-    ctx.root = root;
-
-    const scope = try Scope.init(allocator, null, ctx.owner);
-    defer scope.dispose();
-
-    const result = try controlShell(.{ .disabled = true }, scope, ctx);
-    try root.appendChild(allocator, result.node);
-
-    // disabled -> no anim_bg, no hover handler
-    try std.testing.expect(result.anim_bg == null);
-    try std.testing.expect(result.node.behavior.events.on_hover == null);
-    result.icon_slot.destroy(allocator);
-    result.append_slot.destroy(allocator);
-}
-
-test "ControlShell: interactive has anim_bg" {
-    const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
-    defer ctx.deinit();
-
-    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 400 } }, .{});
-    ctx.root = root;
-
-    const scope = try Scope.init(allocator, null, ctx.owner);
-    defer scope.dispose();
-
-    const result = try controlShell(.{ .interactive = true }, scope, ctx);
-    try root.appendChild(allocator, result.node);
-
-    try std.testing.expect(result.anim_bg != null);
-    try std.testing.expect(result.node.behavior.events.on_hover != null);
-    result.icon_slot.destroy(allocator);
-    result.append_slot.destroy(allocator);
-}
-
-test "ControlShell: grouped non-uniform radii disable uniform clip" {
-    const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
-    defer ctx.deinit();
-
-    const root = try box(ctx, .{ .width = .{ .px = 240 }, .height = .{ .px = 120 } }, .{});
-    ctx.root = root;
-
-    const scope = try Scope.init(allocator, null, ctx.owner);
-    defer scope.dispose();
-
-    const result = try controlShell(.{}, scope, ctx);
-    try root.appendChild(allocator, result.node);
-
-    const ext = try result.node.style.ensureExtFallible(allocator);
-    ext.corner_radius = .{ .each = .{ 8, 0, 0, 8 } };
-
-    if (result.node.meta.per_frame.hooks.before_render.main) |hook| {
-        hook(result.node);
-    }
-
-    try std.testing.expectEqual(@as(f32, 0), result.node.style.border.radius);
-    try std.testing.expect(result.node.style.hit_shape() == .auto);
-    try std.testing.expect(result.node.style.clip_shape() == .none);
-    result.icon_slot.destroy(allocator);
-    result.append_slot.destroy(allocator);
-}
-
-// styles.zig 的测试收集，这行是必需的，见 docs/STYLING.md
 test {
-    _ = @import("styles.zig");
+    _ = @import("_styles.yss.zig");
 }
 
-// 逐分配点 OOM sweep，见 src/ui/components/oom_sweep.zig
+// Per-allocation OOM sweep (see src/ui/components/oom_sweep.zig): all three slots filled, states
+// from signals; covers slot boxes + caller content + style runtimes rolling back.
 test "control_shell: mount 在任意分配点失败时不泄漏（sweep）" {
     const sw = @import("../oom_sweep.zig");
     try sw.sweepMount("control_shell", struct {
         fn m(scope: *sw.Scope, cx: *sw.Cx) anyerror!?*sw.Node {
-            const r = try controlShell(.{}, scope, cx);
-            // icon/append slot 由调用方按需挂；夹具全部挂上，成功路径才不会把孤儿当泄漏
-            errdefer {
-                if (r.icon_slot.parent == null) r.icon_slot.destroy(cx.allocator);
-                if (r.append_slot.parent == null) r.append_slot.destroy(cx.allocator);
-            }
-            try r.node.appendChild(cx.allocator, r.icon_slot);
-            try r.node.appendChild(cx.allocator, r.append_slot);
-            return r.node;
+            const invalid = try scope.createSignal(bool, false);
+            return try view.render(scope, cx, view.col(.{}, view.with(ControlShell(.{ .variant = .field, .invalid = invalid, .focus_ring = @as(?@import("core").internal.hooks.FocusRingConfig, .{}) }), .{}).slots(.{
+                .icon = view.box(.{ .style = .{ .width = .{ .px = 12 } } }, {}),
+                .content = view.text(.{}, "Label"),
+                .append = view.text(.{}, "x"),
+            })));
         }
     }.m);
+}
+
+// Reference-checked OOM sweep (see oom_sweep.zig): a mount that reports success must look exactly
+// like the uninjected mount; `check` also pins the states the reference was given.
+test "control_shell(states+overlay): mount 成功即外观完整，任意分配点失败不假成功（sweep）" {
+    const sw = @import("../oom_sweep.zig");
+    try sw.sweepMountVerified("control_shell(states+overlay)", struct {
+        fn m(scope: *sw.Scope, cx: *sw.Cx) anyerror!?*sw.Node {
+            const invalid = try scope.createSignal(bool, true);
+            const disabled = try scope.createSignal(bool, false);
+            return try view.render(scope, cx, view.attrs(.{ .style = core.BoxStyle{ .padding = Padding.all(6) } }, view.with(ControlShell(.{ .variant = .field, .invalid = invalid, .disabled = disabled, .focus_ring = @as(?@import("core").internal.hooks.FocusRingConfig, .{}) }), .{}).slots(.{
+                .icon = view.box(.{ .style = .{ .width = .{ .px = 12 } } }, {}),
+                .content = view.text(.{}, "Label"),
+            })));
+        }
+    }.m, struct {
+        fn check(root: *Node) anyerror!void {
+            const t = &theme.dark;
+            try std.testing.expect(Color.eql(t.tokens.color.danger, root.style.border.color));
+            try std.testing.expect(root.style.border.width > 0);
+            try std.testing.expect(root.style.effectiveRadii()[0] > 0);
+            try std.testing.expectEqual(Padding.all(6), root.style.padding);
+            try std.testing.expect(root.frame_state.frame_local.runtime.transitions.?.find(.border_color) != null);
+        }
+    }.check);
+}
+
+// ========== Yix ControlShell (control_shell.yix) ==========
+
+fn mountYix(env: TestEnv, element: anytype) !*Node {
+    const node = try view.render(env.scope, env.ctx, element);
+    try env.root.appendChild(env.ctx.allocator, node);
+    env.ctx.layout();
+    _ = env.ctx.render();
+    return node;
+}
+
+/// Settled value of a color the shell eases (transition target while animating).
+fn borderTarget(n: *Node) Color {
+    if (n.frame_state.frame_local.runtime.transitions) |slots| if (slots.find(.border_color)) |slot| if (slot.active) return slot.to_color;
+    return n.style.border.color;
+}
+fn backgroundTarget(n: *Node) Color {
+    if (n.frame_state.frame_local.runtime.transitions) |slots| if (slots.find(.background)) |slot| if (slot.active) return slot.to_color;
+    return n.getBackground();
+}
+
+test "ControlShell: variant × size × iconOnly × leadingIcon 的框、padding、圆角、gap、高度取自 recipe 与 metrics" {
+    const env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const t = env.ctx.tokens;
+    const sizes = [_]ControlSize{ .xs, .sm, .md, .lg };
+    inline for (@import("zenit_reflection").fields(ControlVariant)) |vf| {
+        const variant: ControlVariant = @field(ControlVariant, vf.name);
+        for (sizes) |size| for ([_]bool{ false, true }) |icon_only| for ([_]bool{ false, true }) |leading| {
+            const m = metrics(t, size);
+            const shell = try mountYix(env, view.with(ControlShell(.{ .variant = variant, .size = size, .icon_only = icon_only, .leading_icon = leading }), .{}).slots(.{
+                .icon = view.box(.{ .style = .{ .width = .{ .px = m.icon_size }, .height = .{ .px = m.icon_size } } }, {}),
+                .content = if (icon_only) null else view.text(.{ .style = core.TextStyle{ .font_size = m.font_size, .line_height = m.line_height } }, "Label"),
+            }));
+            const recipe = styles.Tone.resolve(.{ .kind = variant }, t).resolve(.{});
+            try std.testing.expectEqual(styles.geometryPadding(t, size, icon_only, leading, .line_box), shell.style.padding);
+            try std.testing.expectEqual(m.radius, shell.style.effectiveRadius());
+            try std.testing.expectEqual(m.gap, shell.style.gap);
+            try std.testing.expectApproxEqAbs(m.derivedHeight(), shell.rectFromWorldOrFallback().h, 0.01);
+            try std.testing.expect(Color.eql(recipe.background orelse Color.TRANSPARENT, shell.getBackground()));
+            const border = recipe.border orelse core.Border{};
+            try std.testing.expect(Color.eql(recipe.border_color orelse border.color, shell.style.border.color));
+            try std.testing.expectEqual(recipe.border_width orelse border.width, shell.style.border.width);
+        };
+    }
+}
+
+test "ControlShell (Yix): 缺席的槽不建节点；三槽按 icon / content / append 排序" {
+    const env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const only = try mountYix(env, view.with(ControlShell(.{}), .{}).slots(.{ .content = view.text(.{}, "x") }));
+    try std.testing.expectEqual(@as(usize, 1), only.children.items.len);
+    var ic: *Node = undefined;
+    var tx: *Node = undefined;
+    var ap: *Node = undefined;
+    const full = try mountYix(env, view.with(ControlShell(.{}), .{}).slots(.{
+        .append = view.capture(&ap, view.text(.{}, "a")),
+        .content = view.capture(&tx, view.text(.{}, "c")),
+        .icon = view.capture(&ic, view.box(.{}, {})),
+    }));
+    try std.testing.expectEqual(@as(usize, 3), full.children.items.len);
+    try std.testing.expect(ic.parent == full.children.items[0]);
+    try std.testing.expect(tx.parent == full.children.items[1]);
+    try std.testing.expect(ap.parent == full.children.items[2]);
+}
+
+test "ControlShell (Yix): field 的 hover / focus / expanded 为 accent，invalid 压过它们，disabled 短路；状态可来自信号" {
+    const env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const t = env.ctx.tokens.tokens.color;
+    const invalid = try env.scope.createSignal(bool, false);
+    const expanded = try env.scope.createSignal(bool, false);
+    const disabled = try env.scope.createSignal(bool, false);
+    const shell = try mountYix(env, view.with(ControlShell(.{ .variant = .field, .invalid = invalid, .expanded = expanded, .disabled = disabled }), .{}).slots(.{ .content = view.text(.{}, "x") }));
+    try std.testing.expect(Color.eql(t.border_strong, borderTarget(shell)));
+    try std.testing.expect(Color.eql(t.input_bg, backgroundTarget(shell)));
+    const enter = shell.behavior.events.on_hover.?;
+    enter.callback(enter.context);
+    try std.testing.expect(Color.eql(t.accent, borderTarget(shell)));
+    const leave = shell.behavior.events.on_leave.?;
+    leave.callback(leave.context);
+    try std.testing.expect(Color.eql(t.border_strong, borderTarget(shell)));
+    expanded.set(true);
+    try std.testing.expect(Color.eql(t.accent, borderTarget(shell)));
+    invalid.set(true);
+    try std.testing.expect(Color.eql(t.danger, borderTarget(shell)));
+    disabled.set(true);
+    try std.testing.expect(Color.eql(t.disabled_bg, backgroundTarget(shell)));
+    try std.testing.expect(Color.eql(t.border, borderTarget(shell)));
+    try std.testing.expectEqual(core.CursorShape.not_allowed, shell.style.cursor);
+}
+
+test "ControlShell (Yix): focusRing 为 null 不装焦点环；给配置按配置画，信号更新配置；Button 的 focusRing 透传到外壳" {
+    const hooks = @import("core").internal.hooks;
+    const env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const red = Color.hex(0xFF0000);
+    const blue = Color.hex(0x0000FF);
+    const config = try env.scope.createSignal(?hooks.FocusRingConfig, .{ .color = red, .width = 3 });
+    const Button = @import("../button/mod.zig").Button;
+    const root = try mountYix(env, view.col(.{}, .{
+        view.with(ControlShell(.{}), .{}).slots(.{ .content = view.text(.{}, "none") }),
+        view.with(ControlShell(.{ .focusable = true, .focus_ring = config }), .{}).slots(.{ .content = view.text(.{}, "ring") }),
+        Button(.{ .label = "b", .focus_ring = .{ .color = blue } }),
+    }));
+    const kids = root.children.items;
+    try std.testing.expect(kids[0].meta.per_frame.hooks.slots.focus_ring_anim == null);
+    const ring: *hooks.FocusRingAnimState = @ptrCast(@alignCast(kids[1].meta.per_frame.hooks.slots.focus_ring_anim.?));
+    try std.testing.expect(Color.eql(red, ring.focus_color));
+    try std.testing.expectEqual(@as(f32, 3), ring.focus_width);
+    config.set(.{ .color = blue, .width = 2 });
+    try std.testing.expect(Color.eql(blue, ring.focus_color));
+    try std.testing.expectEqual(@as(f32, 2), ring.focus_width);
+    const button_ring: *hooks.FocusRingAnimState = @ptrCast(@alignCast(kids[2].meta.per_frame.hooks.slots.focus_ring_anim.?));
+    try std.testing.expect(Color.eql(blue, button_ring.focus_color));
+}
+
+test "ControlShell (Yix): pins 钉住 hover / pressed（不随指针、不走过渡），null 仍由节点驱动，disabled 压过钉住" {
+    const env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const tone = styles.Tone.resolve(.{ .kind = .primary }, env.ctx.tokens);
+    const rest = tone.resolve(.{}).background.?;
+    const hover = tone.resolve(.{ .is_hovered = true }).background.?;
+    const pressed = tone.resolve(.{ .is_hovered = true, .is_pressed = true }).background.?;
+    const disabled = tone.resolve(.{ .is_disabled = true }).background.?;
+    try std.testing.expect(!Color.eql(rest, hover) and !Color.eql(hover, pressed));
+    const root = try mountYix(env, view.col(.{}, .{
+        view.with(ControlShell(.{ .variant = .primary, .pins = .{ .hover = true } }), .{}).slots(.{ .content = view.text(.{}, "h") }),
+        view.with(ControlShell(.{ .variant = .primary, .pins = .{ .hover = true, .active = true } }), .{}).slots(.{ .content = view.text(.{}, "p") }),
+        view.with(ControlShell(.{ .variant = .primary, .pins = .{ .hover = false } }), .{}).slots(.{ .content = view.text(.{}, "off") }),
+        view.with(ControlShell(.{ .variant = .primary }), .{}).slots(.{ .content = view.text(.{}, "free") }),
+        view.with(ControlShell(.{ .variant = .primary, .disabled = true, .pins = .{ .hover = true } }), .{}).slots(.{ .content = view.text(.{}, "d") }),
+    }));
+    const kids = root.children.items;
+    try std.testing.expect(Color.eql(hover, kids[0].getBackground()));
+    try std.testing.expect(Color.eql(pressed, kids[1].getBackground()));
+    try std.testing.expect(Color.eql(rest, kids[2].getBackground()));
+    try std.testing.expect(Color.eql(disabled, kids[4].getBackground()));
+    for (kids[0..4]) |k| {
+        k.behavior.events.on_hover.?.invoke();
+    }
+    try std.testing.expect(Color.eql(hover, backgroundTarget(kids[0])));
+    try std.testing.expect(Color.eql(rest, backgroundTarget(kids[2])));
+    try std.testing.expect(Color.eql(hover, backgroundTarget(kids[3])));
+    for (kids[0..4]) |k| k.behavior.events.on_leave.?.invoke();
+    try std.testing.expect(Color.eql(hover, backgroundTarget(kids[0])));
+    try std.testing.expect(Color.eql(pressed, backgroundTarget(kids[1])));
+    try std.testing.expect(Color.eql(rest, backgroundTarget(kids[3])));
+}
+
+test "ControlShell (Yix): 换主题时框与底色跟随" {
+    const env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const shell = try mountYix(env, view.with(ControlShell(.{ .variant = .secondary }), .{}).slots(.{ .content = view.text(.{}, "x") }));
+    try std.testing.expect(Color.eql(env.ctx.tokens.tokens.color.bg_primary, backgroundTarget(shell)));
+    env.ctx.setTheme(&theme.modes.dark);
+    try std.testing.expect(Color.eql(theme.modes.dark.tokens.color.bg_primary, backgroundTarget(shell)));
+    try std.testing.expect(Color.eql(theme.modes.dark.tokens.color.border, borderTarget(shell)));
+}
+
+test "ControlShell (Yix): embedded 去掉框（无边框、无 padding、透明底），任何状态都不画底" {
+    const env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const disabled = try env.scope.createSignal(bool, false);
+    const shell = try mountYix(env, view.with(ControlShell(.{ .variant = .field, .embedded = true, .disabled = disabled }), .{}).slots(.{ .content = view.text(.{}, "x") }));
+    try std.testing.expectEqual(@as(f32, 0), shell.style.border.width);
+    try std.testing.expectEqual(Padding.ZERO, shell.style.padding);
+    try std.testing.expect(Color.eql(Color.TRANSPARENT, shell.getBackground()));
+    disabled.set(true);
+    try std.testing.expect(Color.eql(Color.TRANSPARENT, shell.getBackground()));
+}
+
+test "review regression 6: existing variant ordinals are stable" {
+    inline for (.{ "primary", "secondary", "ghost", "danger", "link", "field" }, 0..) |name, i| {
+        try std.testing.expectEqual(i, @backingInt(@field(ControlVariant, name)));
+    }
 }

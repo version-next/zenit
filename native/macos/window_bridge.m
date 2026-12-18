@@ -1,20 +1,160 @@
+#include "automation_environment.h"
+#include "zenit_once.h"
+#include "../window_chrome.h"
 #import <Cocoa/Cocoa.h>
+#include "clipboard_pasteboard.h"
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #import <CoreVideo/CVDisplayLink.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <limits.h>
+#include <pthread.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_statistics.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <malloc/malloc.h>
+#include <sys/mman.h>
+#include <pthread.h>
+#include <mach/vm_page_size.h>
+#include <dlfcn.h>
+#include <os/lock.h>
+#import <ImageIO/ImageIO.h>
+static void zenitDebugScheduleWindowCaptures(NSWindow *window);
 #include <string.h>
+#include "pooled_present.inc"
+#include "missing_pools_cursor.h"
+#include "zenit_native_event_filter.h"
 
 // RPC acceptance runs keep native windows renderable without taking over the desktop.
 static BOOL zenitBackgroundE2E(void) {
-    const char *value = getenv("ZENIT_E2E_BACKGROUND");
+    const char *value = zenitAutomationEnvironment("ZENIT_E2E_BACKGROUND");
     return value && strcmp(value, "1") == 0;
 }
 
 static NSInteger g_requested_key_window = 0;
+static _Atomic uint64_t g_header_updates = 0, g_header_work_updates = 0;
+static _Atomic uint64_t g_live_wrappers=0, g_live_windows=0, g_live_metal_views=0;
+static _Atomic uint64_t g_loop_updates=0,g_loop_work=0,g_last_loop_updates=0,g_last_loop_work=0,g_max_loop_updates=0;
+static _Atomic BOOL g_memory_loop_seen=NO;
+static NSHashTable<CAMetalLayer *> *g_body_layers,*g_header_layers;
+static BOOL zenitMemoryVMProbeEnabled(void) {
+    static BOOL enabled;
+    static zenit_once_t once;
+    zenitOnce(&once, ^{enabled=zenitAutomationEnvironment("ZENIT_MEMORY_VM_PROBE")!=NULL;});
+    return enabled;
+}
+static const char *zenitMemoryMissingPoolsLogPath(void) {
+    static char *path;
+    static zenit_once_t once;
+    zenitOnce(&once, ^{
+        const char *value=zenitAutomationEnvironment("ZENIT_MEMORY_MISSING_POOLS_LOG");
+        if(value) path=strdup(value);
+    });
+    return path;
+}
+static void zenitTrackMetalLayer(CAMetalLayer *layer,BOOL header) {
+    if(!zenitMemoryVMProbeEnabled()) return;
+    if(header) {if(!g_header_layers) g_header_layers=[NSHashTable weakObjectsHashTable];[g_header_layers addObject:layer];}
+    else {if(!g_body_layers) g_body_layers=[NSHashTable weakObjectsHashTable];[g_body_layers addObject:layer];}
+}
+/// Idle trim: hand free malloc pages in every zone back to the system so the
+/// footprint reflects live data after a burst of frame-time allocations.
+// Stack pages the calling thread dirtied in deep calls (layout recursion)
+// below the current frame hold dead data. Mark them reusable, as malloc does
+// for free pages: they leave the footprint and are faulted back on demand.
+static void zenitReleaseIdleStack(void) {
+    const uintptr_t page = (uintptr_t)vm_page_size;
+    pthread_t self = pthread_self();
+    const uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(self);
+    const uintptr_t size = (uintptr_t)pthread_get_stacksize_np(self);
+    volatile char marker = 0;
+    const uintptr_t sp = (uintptr_t)&marker;
+    if (size == 0 || sp > top || sp < top - size) return;
+    // Keep a margin for this call chain and signal delivery; skip the guard page.
+    const uintptr_t end = (sp - 256 * 1024) & ~(page - 1);
+    const uintptr_t start = ((top - size) + 2 * page) & ~(page - 1);
+    if (end <= start || sp < 256 * 1024) return;
+    (void)madvise((void *)start, end - start, MADV_FREE_REUSABLE);
+}
+
+void zenit_memory_idle_relief(void) {
+    malloc_zone_pressure_relief(NULL, 0);
+    zenitReleaseIdleStack();
+}
+
+void zenit_memory_loop_begin(void) {
+    if(g_memory_loop_seen) {
+        g_last_loop_updates=g_header_updates-g_loop_updates;g_last_loop_work=g_header_work_updates-g_loop_work;
+        g_max_loop_updates=MAX(g_max_loop_updates,g_last_loop_updates);
+    }
+    g_memory_loop_seen=YES;g_loop_updates=g_header_updates;g_loop_work=g_header_work_updates;
+}
+// Diagnostic sampling is opt-in and never intercepts ObjC ownership operations.
+// libobjc's MISSING POOLS record identifies pthread_self(), not the Mach tid.
+void zenit_memory_native_stats(uint64_t *out) {
+    @autoreleasepool {
+        out[0]=g_header_updates;out[1]=g_header_work_updates;out[2]=(uint64_t)pthread_self();
+        out[3]=0;out[4]=g_live_wrappers;out[5]=g_live_windows;out[6]=g_live_metal_views;
+        out[7]=g_last_loop_updates;out[8]=g_last_loop_work;out[9]=g_max_loop_updates;
+        out[15]=g_body_layers.allObjects.count;out[16]=g_header_layers.allObjects.count;
+        for(int i=10;i<15;i++) out[i]=0;
+        if(zenitMemoryVMProbeEnabled()) {
+            struct task_vm_info vm={0};mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
+            if(task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&vm,&count)==KERN_SUCCESS && count>=TASK_VM_INFO_REV3_COUNT) {
+                out[10]=vm.ledger_tag_graphics_footprint;out[11]=vm.ledger_tag_graphics_footprint_compressed;
+            }
+            mach_vm_address_t address=0;mach_vm_size_t size=0;natural_t depth=0;
+            vm_region_submap_info_data_64_t region;
+            while(YES) {
+                count=VM_REGION_SUBMAP_INFO_COUNT_64;
+                kern_return_t result=mach_vm_region_recurse(mach_task_self(),&address,&size,&depth,(vm_region_recurse_info_t)&region,&count);
+                if(result!=KERN_SUCCESS) break;
+                if(region.is_submap) {depth++;continue;}
+                uint64_t resident=(uint64_t)region.pages_resident*vm_page_size;
+                if(region.user_tag==VM_MEMORY_IOSURFACE) out[12]+=resident;
+                if(region.user_tag==VM_MEMORY_IOACCELERATOR) out[13]+=resident;
+                if(region.user_tag==VM_MEMORY_MALLOC_SMALL) out[14]+=resident;
+                if(!size || address+size<=address) break;
+                address+=size;
+            }
+        }
+        const char *path=zenitMemoryMissingPoolsLogPath();
+        if(path) {
+            static _Thread_local ZenitMissingPoolsCursor cursor;
+            out[3]=zenitReadMissingPools(&cursor,path,out[2]);
+        }
+    }
+}
+
+
+// Background e2e must not take over the desktop, but it must still run as a UI
+// application. `Prohibited` marks the process non-UI: the kernel then drops
+// the main thread - which builds, lays out and encodes every frame - from the
+// user-interactive band (pri 46, what any app launched as Regular or Accessory
+// gets, even hidden and inactive) to plain timeshare (pri 31). Under load that
+// thread loses its core and lands on efficiency cores; md_scroll_perf measured
+// every frame phase ~3x slower (render p50 3.6ms -> 11.9ms), i.e. the perf
+// gates were timing a scheduling class no shipped app runs in. `Accessory`
+// keeps the Dock icon, menu bar and app switcher out of the way exactly like
+// `Prohibited`; the app still never activates or orders a window front
+// because zenitActivateApplication/zenitPresentWindow skip both here.
+static NSApplicationActivationPolicy zenitActivationPolicy(void) {
+    return zenitBackgroundE2E() ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular;
+}
+
+
+// All malloc zones, including Tree-sitter/native framework allocations.
+// This is a process total and cannot be added to per-owner Zig ledgers.
+void zenit_memory_malloc_stats(uint64_t *out) {
+    malloc_statistics_t stats = {0};
+    malloc_zone_statistics(NULL, &stats);
+    out[0] = stats.blocks_in_use; out[1] = stats.size_in_use;
+    out[2] = stats.max_size_in_use; out[3] = stats.size_allocated;
+
+}
 
 static void zenitActivateApplication(void) {
     if (!zenitBackgroundE2E()) [NSApp activateIgnoringOtherApps:YES];
@@ -26,43 +166,138 @@ static void zenitPresentWindow(NSWindow *window) {
 }
 
 @class WindowWrapper;
+@interface ZenitFullscreenHeaderHost : NSObject
+// Main-thread publication epoch, independent of drawable acquisition.
+@property (nonatomic) NSUInteger presentationEpoch;
+@property (nonatomic, weak) WindowWrapper *owner;
+@property (nonatomic, strong) NSView *header;
+@property (nonatomic) CGFloat height;
+@property (nonatomic) NSInteger policy;
+@property (nonatomic) BOOL active;
+@property (nonatomic) BOOL exiting;
+@property (nonatomic) BOOL locked;
+@property (nonatomic) CGFloat bodyReserve;
+@property (nonatomic) BOOL bodyReserveCommitted;
+@property (nonatomic) BOOL pendingFullscreen;
+@property (nonatomic) CFTimeInterval pendingDeadline;
+@property (nonatomic) BOOL frameRequested;
+@property (nonatomic) BOOL enterWithoutPaint;
+- (void)requestFrame;
+- (void)completePreparationWithoutPaint:(BOOL)fallback;
+- (void)recoverFailedExit;
+- (void)start;
+- (void)prepare;
+- (void)stop;
+- (void)quiesceForClose;
+- (void)discardClosedPresentation;
+- (void)update;
+- (void)commitBodyLayout;
+- (void)finishExit;
+- (void)beginExit;
+- (void)encodeTexture:(id<MTLTexture>)source commandBuffer:(id<MTLCommandBuffer>)buffer revision:(uint64_t)revision;
+@end
 static WindowWrapper* wrapperForWindow(NSWindow *window);
+static BOOL zenitPrepareFullscreen(NSWindow *window);
+static BOOL zenitDeferFullscreenUntilDeminiaturized(NSWindow *window,id sender);
+static void zenitPrepareFullscreenExit(NSWindow *window);
+static NSRect zenitLogicalScreenRect(WindowWrapper *owner,CGFloat x,CGFloat y,CGFloat width,CGFloat height);
+static NSPoint zenitLogicalScreenPoint(WindowWrapper *owner,NSPoint screen);
+static BOOL zenitLogicalHeaderHidden(WindowWrapper *owner,CGFloat y,CGFloat height);
 static BOOL windowCanAcceptPointerInput(WindowWrapper *wrapper);
 static BOOL viewCanPresentCursor(NSView *view);
+static void zenitPointerTrackingEvent(NSView *view, BOOL entered);
 static id<MTLDevice> createBestMetalDevice(void);
 static void pumpAppEventsWithTimeout(uint32_t timeout_ms);
 void macos_update_window_mouse(void *window_ptr);
 void macos_post_empty_event(void);
+// macos_post_empty_event's marker. Such an event only ends the pump's wait
+// (display link tick, cross-thread wake); AppKit has nothing to do with it.
+#define ZENIT_WAKE_EVENT_SUBTYPE ((short)0x5a57)
+#define ZENIT_WAKE_EVENT_DATA1 ((NSInteger)0x7a656e6974)
+static BOOL zenitIsWakeEvent(NSEvent *event) {
+    return event.type == NSEventTypeApplicationDefined && event.subtype == ZENIT_WAKE_EVENT_SUBTYPE &&
+        event.data1 == ZENIT_WAKE_EVENT_DATA1 && event.windowNumber == 0;
+}
+
+// Application event filters (zenit_native_event_filter.h). Fixed storage so
+// registration never allocates; main-thread only like the pump itself.
+typedef struct { ZenitMacEventFilter fn; void *ctx; } ZenitEventFilterEntry;
+static ZenitEventFilterEntry g_event_filters[ZENIT_MAC_EVENT_FILTER_CAPACITY];
+static NSUInteger g_event_filter_count;
+
+static BOOL zenitEventFilterRegistered(ZenitMacEventFilter fn, void *ctx) {
+    for (NSUInteger i = 0; i < g_event_filter_count; i++) {
+        if (g_event_filters[i].fn == fn && g_event_filters[i].ctx == ctx) return YES;
+    }
+    return NO;
+}
+
+int macos_add_native_event_filter(ZenitMacEventFilter fn, void *ctx) {
+    if (!fn || !NSThread.isMainThread) return 0;
+    if (zenitEventFilterRegistered(fn, ctx)) return 1;
+    if (g_event_filter_count >= ZENIT_MAC_EVENT_FILTER_CAPACITY) return 0;
+    g_event_filters[g_event_filter_count++] = (ZenitEventFilterEntry){ fn, ctx };
+    return 1;
+}
+
+void macos_remove_native_event_filter(ZenitMacEventFilter fn, void *ctx) {
+    if (!fn || !NSThread.isMainThread) return;
+    for (NSUInteger i = 0; i < g_event_filter_count; i++) {
+        if (g_event_filters[i].fn != fn || g_event_filters[i].ctx != ctx) continue;
+        memmove(&g_event_filters[i], &g_event_filters[i + 1],
+                (g_event_filter_count - i - 1) * sizeof(ZenitEventFilterEntry));
+        g_event_filter_count--;
+        g_event_filters[g_event_filter_count] = (ZenitEventFilterEntry){ NULL, NULL };
+        return;
+    }
+}
+
+// Iterate a snapshot so callbacks may mutate the registry; re-check each
+// entry so one removed mid-dispatch (and possibly its ctx freed) is skipped.
+static BOOL zenitEventFiltersConsume(NSEvent *event) {
+    if (g_event_filter_count == 0) return NO;
+    ZenitEventFilterEntry snapshot[ZENIT_MAC_EVENT_FILTER_CAPACITY];
+    const NSUInteger count = g_event_filter_count;
+    memcpy(snapshot, g_event_filters, count * sizeof(ZenitEventFilterEntry));
+    for (NSUInteger i = 0; i < count; i++) {
+        if (!zenitEventFilterRegistered(snapshot[i].fn, snapshot[i].ctx)) continue;
+        if (snapshot[i].fn(snapshot[i].ctx, (__bridge void *)event)) return YES;
+    }
+    return NO;
+}
 void macos_ime_discard(void* window_ptr);
 static BOOL input_debug_enabled(void) {
-    const char *v = getenv("ZENIT_INPUT_DEBUG");
+    const char *v = zenitAutomationEnvironment("ZENIT_INPUT_DEBUG");
     return v && v[0] != '\0' && v[0] != '0';
 }
 
-// 拖放桥接层排障开关：ZENIT_DEBUG_DRAG=1 时把 NSDraggingDestination
-// 四个回调（kind 0/1/2/3）逐条打到 stderr。kind=3 才带 paths。
-// 真机验证（从 Finder 拖文件进窗口）唯一可信判据就是这里出现 kind=3。
+// Drag debug switch: ZENIT_DEBUG_DRAG=1 logs NSDraggingDestination
+// four callbacks (kind 0/1/2/3) to stderr. kind=3 only carries paths.
+// Real machine truth (drag file from Finder) is kind=3 appearing.
 static BOOL drag_debug_enabled(void) {
-    const char *v = getenv("ZENIT_DEBUG_DRAG");
+    const char *v = zenitAutomationEnvironment("ZENIT_DEBUG_DRAG");
     return v && v[0] != '\0' && v[0] != '0';
 }
 
-// ==== IME ↔ a11y 文档文本查询（NSTextInputClient 补全用） ====
+// ==== IME <-> a11y document text query (NSTextInputClient) ====
 //
-// NSTextInputClient 的 range/point 查询都以"聚焦文本框的文档内容"为参照，
-// 桥接层自己不持文本 —— 复用 a11y 桥接（zenit_a11y_focused / _value /
-// _text_range_at_point）从 Zig 侧按需拉取。声明前置：实现在 a11y 节
-// （zenitA11yUTF16OffsetForUTF8 等），MetalView 实现在它们之前。
+// NSTextInputClient range/point queries are relative to the focused text box document.
+// The bridge holds no text; it pulls from Zig on demand through the a11y bridge
+// (zenit_a11y_focused / _value / _text_range_at_point). Forward declared: the impls
+// (zenitA11yUTF16OffsetForUTF8 etc) live in the a11y node, after MetalView.
+// AX element identity matches Zig a11y.tree.AXId.raw() (64-bit {payload, kind}). Node handle is
+// value-equal to ElementId zero-extended; collection items use a separate kind namespace.
+typedef uint64_t ZenitAXHandle;
 static uint32_t zenitA11yWindowIdForView(NSView *view);
-static NSString *zenitA11yCopyString(int (*fetch)(uint32_t, uint32_t, char *, int),
-                                     uint32_t window_id, uint32_t handle);
+static NSString *zenitA11yCopyString(int (*fetch)(uint32_t, ZenitAXHandle, char *, int),
+                                     uint32_t window_id, ZenitAXHandle handle);
 static NSUInteger zenitA11yUTF16OffsetForUTF8(NSString *text, uint32_t utf8Offset);
 static NSString *zenitA11yStringFromUTF8(const void *bytes, NSUInteger len);
 static uint32_t zenitA11yUTF8OffsetForUTF16(NSString *text, NSUInteger utf16Offset);
-extern uint32_t zenit_a11y_focused(uint32_t window_id);
-extern int zenit_a11y_value(uint32_t window_id, uint32_t handle, char *buf, int buf_len);
-extern int zenit_a11y_text_selection(uint32_t window_id, uint32_t handle, uint32_t *start, uint32_t *end, uint32_t *caret);
-extern int zenit_a11y_text_range_at_point(uint32_t window_id, uint32_t handle, float x, float y, uint32_t *start_utf8, uint32_t *end_utf8);
+extern ZenitAXHandle zenit_a11y_focused(uint32_t window_id);
+extern int zenit_a11y_value(uint32_t window_id, ZenitAXHandle handle, char *buf, int buf_len);
+extern int zenit_a11y_text_selection(uint32_t window_id, ZenitAXHandle handle, uint32_t *start, uint32_t *end, uint32_t *caret);
+extern int zenit_a11y_text_range_at_point(uint32_t window_id, ZenitAXHandle handle, float x, float y, uint32_t *start_utf8, uint32_t *end_utf8);
 extern uint64_t zenit_text_input_length(uint32_t window_id);
 extern int zenit_text_input_copy(uint32_t window_id, uint64_t start_utf8, char *buf, int buf_len);
 extern int zenit_text_input_selection(uint32_t window_id, uint32_t *start, uint32_t *end, uint32_t *caret);
@@ -71,6 +306,12 @@ extern int zenit_text_input_range_at_point(uint32_t window_id, float x, float y,
 extern uint64_t zenit_text_input_utf16_for_utf8(uint32_t window_id, uint64_t utf8_offset);
 extern uint64_t zenit_text_input_utf8_for_utf16(uint32_t window_id, uint64_t utf16_offset);
 #define ZENIT_IME_NO_REPLACEMENT ((uint32_t)0xFFFFFFFFu)
+// Reserved key chord modifier mask (macos_set_reserved_key_chords); must
+// match `ReservedChordMask` in src/platform/macos/window.zig.
+#define ZENIT_CHORD_SHIFT   1u
+#define ZENIT_CHORD_CONTROL 2u
+#define ZENIT_CHORD_OPTION  4u
+#define ZENIT_CHORD_COMMAND 8u
 #define ZENIT_TEXT_OFFSET_INVALID ((uint64_t)UINT64_MAX)
 #define ZENIT_MAX_IME_PREEDIT_QUEUE ((NSUInteger)256)
 #define ZENIT_MOUSE_MOVE_SOFT_LIMIT ((NSUInteger)256)
@@ -181,8 +422,9 @@ static void zenitEnqueueImeCommit(id wrapper, NSString *text,
     [wrapper setValue:@(YES) forKey:@"hasImeCommit"];
 }
 
-// replacementRange（UTF-16，相对文档）→ UTF-8 字节区间。
-// 直接查询实时 TextInputClient，不依赖上一次 render 的 a11y 快照。
+// replacementRange (UTF-16, relative document) -> UTF-8 byte
+// range. Query live TextInputClient directly, not dependent on last
+// render's a11y snapshot.
 static BOOL zenitImeConvertReplacementRange(NSView *view, NSRange range,
                                             uint32_t *out_start, uint32_t *out_end) {
     *out_start = ZENIT_IME_NO_REPLACEMENT;
@@ -296,7 +538,7 @@ static id<MTLDevice> createBestMetalDevice(void) {
 // 1280x800pt window. Ignored on-screen, where the layer must match the display.
 static CGFloat zenitRenderScaleOverride(void) {
     if (!zenitBackgroundE2E()) return 0;
-    const char *value = getenv("ZENIT_RENDER_SCALE");
+    const char *value = zenitAutomationEnvironment("ZENIT_RENDER_SCALE");
     if (!value) return 0;
     double scale = atof(value);
     return (scale >= 1.0 && scale <= 4.0) ? (CGFloat)scale : 0;
@@ -341,13 +583,18 @@ static BOOL isPointerEventType(NSEventType type) {
     }
 }
 
-// Metal 视图 - 在 live resize 时保持渲染
+// Metal view - continue rendering during live resize
 typedef void (*RenderCallback)(void* ctx);
 static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
 
 @interface MetalView : NSView <NSTextInputClient, NSDraggingSource>
 @property (nonatomic, strong) NSCursor *zenitDesiredCursor;
 @property (nonatomic, strong) NSTrackingArea *zenitCursorTrackingArea;
+// Hover presence: is the pointer over this view's visible part (window server truth, so another
+// window covering it counts as an exit)? activeAlways like AppKit's own hover controls
+// (NSButton showsBorderOnlyWhileMouseInside, the window's title-bar buttons): hover keeps
+// tracking in inactive windows. Measured: tools/macos_hover_probe.swift.
+@property (nonatomic, strong) NSTrackingArea *zenitPointerTrackingArea;
 - (void)presentDesiredCursor;
 @property (nonatomic, strong) CAMetalLayer *metalLayer;
 @property (nonatomic, strong) id<MTLDevice> device;
@@ -356,11 +603,18 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
 @property (nonatomic, strong) NSTextInputContext *zenitInputContext;
 @property (nonatomic, assign) RenderCallback renderCallback;
 @property (nonatomic, assign) void* renderContext;
-// live resize 期间 AppKit 在自己的 tracking loop 里跑，应用主循环不转；只有
-// setFrameSize: 触发渲染，拖动停住（按住未松）就一帧都没有 —— 所有动画冻结。
-// 这个 ticker 挂在 NSRunLoopCommonModes（含 tracking mode）上持续驱动渲染回调；
-// Zig 侧按 wantsFrame 门控，静止内容不重画。
+// Live-resize ticker; NULL uses renderCallback. Separate so the host can tell
+// a setFrameSize: frame (mandatory) from a ticker frame (per-period only).
+@property (nonatomic, assign) RenderCallback tickCallback;
+@property (nonatomic, assign) void* tickContext;
+// During live resize AppKit runs in own tracking loop, app main
+// loop doesn't; only setFrameSize: triggers render, drag pause leaves
+// no frame - all animations freeze. Ticker runs on
+// NSRunLoopCommonModes (includes tracking) to drive render; Zig gates
+// on wantsFrame, static content doesn't redraw.
 @property (nonatomic, strong) NSTimer *liveResizeTicker;
+@property (nonatomic, assign) uint64_t liveResizeGeneration;
+- (void)renderFinalResize;
 @property (nonatomic, strong) NSMutableAttributedString *markedTextStorage;
 @property (nonatomic, assign) BOOL discardingMarkedText;
 - (void)discardMarkedTextFromInputContext;
@@ -368,7 +622,7 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
 // NSTextInputClient ranges are UTF-16 offsets in the complete client document,
 // not offsets local to the marked string.
 @property (nonatomic, assign) NSRange markedDocumentRange;
-// 拖放事件队列：kind 0..3=destination, 4=source completion.
+// Drag event queue: kind 0..3 = destination, 4 = source completion.
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *dragEventQueue;
 @property (nonatomic, strong) NSOperationQueue *filePromiseQueue;
 @property (nonatomic, assign) BOOL zenitDragSessionActive;
@@ -378,11 +632,82 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
 // AppKit requires the vendor of virtual NSAccessibilityElement objects to
 // retain them for as long as the represented UI exists.
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, id> *zenitA11yElementCache;
-- (id)zenitA11yElementForHandle:(uint32_t)handle accessibilityParent:(id)parent;
-- (id)zenitA11yElementForHandle:(uint32_t)handle;
+// Per-window pending LayoutChanged targets this flush
+// (deduplicated by object identity). Attached to host view, cohabits
+// element cache: windows don't interfere, destroy releases with it.
+@property (nonatomic, strong) NSMutableArray *zenitA11yPendingLayoutTargets;
+- (id)zenitA11yElementForHandle:(ZenitAXHandle)handle accessibilityParent:(id)parent;
+- (id)zenitA11yElementForHandle:(ZenitAXHandle)handle;
 @end
 
+static BOOL zenitAcceptsTitlebarFirstMouse(NSWindow *window, NSEvent *event);
+static BOOL zenitTakePendingWindowDrag(NSWindow *window, NSEvent *event);
+static BOOL zenitHasChromeHitCallback(NSWindow *window);
+static BOOL g_window_drag_active = NO;
+static __weak NSWindow *g_window_drag_window = nil;
+static __weak NSWindow *g_window_drag_parent = nil;
+static void zenitFinishWindowDrag(void) {
+    NSWindow *child = g_window_drag_window;
+    NSWindow *parent = g_window_drag_parent;
+    g_window_drag_active = NO;
+    g_window_drag_window = nil;
+    g_window_drag_parent = nil;
+    if (child && parent && child.isVisible && parent.isVisible && child.parentWindow == nil) {
+        [parent addChildWindow:child ordered:NSWindowAbove];
+    }
+}
+static void zenitClearWindowDragForWindow(NSWindow *window) {
+    if (!window) return;
+    if (g_window_drag_window == window || g_window_drag_parent == window) {
+        g_window_drag_active = NO;
+        g_window_drag_window = nil;
+        g_window_drag_parent = nil;
+    }
+}
+static BOOL zenitWindowDragInProgress(void) {
+    if (!g_window_drag_active) return NO;
+    if (([NSEvent pressedMouseButtons] & 1) == 0) {
+        zenitFinishWindowDrag();
+        return NO;
+    }
+    return YES;
+}
+static void zenitBeginWindowDrag(NSWindow *window, NSEvent *event) {
+    if (!window || !event) return;
+    if (g_window_drag_active) zenitFinishWindowDrag();
+    // Detach an owned child window from its parent's WindowServer movement
+    // group for the duration of the drag so WindowServer tracks the cursor
+    // directly without fighting parent-child constraints, then re-attach on
+    // release.
+    NSWindow *parent = window.parentWindow;
+    if (parent) {
+        [parent removeChildWindow:window];
+        g_window_drag_window = window;
+        g_window_drag_parent = parent;
+    }
+    g_window_drag_active = YES;
+    [window performWindowDragWithEvent:event];
+    if (([NSEvent pressedMouseButtons] & 1) == 0) zenitFinishWindowDrag();
+}
+// A double click on titlebar blank space performs the user's system action
+// (System Settings > Desktop & Dock), like a standard NSWindow titlebar.
+// zoom: consults windowShouldZoom:, so a non-maximizable window refuses it.
+static void zenitPerformTitlebarDoubleClick(NSWindow *window) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *action = [defaults stringForKey:@"AppleActionOnDoubleClick"];
+    if (!action && [defaults objectForKey:@"AppleMiniaturizeOnDoubleClick"])
+        action = [defaults boolForKey:@"AppleMiniaturizeOnDoubleClick"] ? @"Minimize" : @"Maximize";
+    if ([action isEqualToString:@"None"]) return;
+    if ([action isEqualToString:@"Minimize"]) {
+        if (window.styleMask & NSWindowStyleMaskMiniaturizable) [window miniaturize:nil];
+        return;
+    }
+    // Maximize, Fill (macOS 15) and the unset default zoom/restore; AppKit
+    // retains the restore frame.
+    [window zoom:nil];
+}
 @implementation MetalView
+- (void)dealloc { atomic_fetch_sub_explicit(&g_live_metal_views,1,memory_order_relaxed); }
 
 - (NSTextInputContext *)inputContext {
     if (!_zenitInputContext) {
@@ -394,7 +719,8 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
     if (self) {
-        // 创建 Metal 设备
+        atomic_fetch_add_explicit(&g_live_metal_views,1,memory_order_relaxed);
+        // Create Metal device
         self.device = createBestMetalDevice();
         if (!self.device) {
             NSLog(@"[MetalView] Metal device creation failed (mainThread=%@, screen=%@)",
@@ -403,7 +729,7 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
             return nil;
         }
 
-        // 拖放：接收文件 / 图片 / URL 拖入（Finder、浏览器）
+        // Drag: receive file/image/URL drag (Finder, browser)
         self.dragEventQueue = [NSMutableArray array];
         self.zenitDropAllowedOperations = NSDragOperationCopy;
         self.filePromiseQueue = [[NSOperationQueue alloc] init];
@@ -418,46 +744,75 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
         [dragTypes addObjectsFromArray:NSFilePromiseReceiver.readableDraggedTypes];
         [self registerForDraggedTypes:dragTypes];
 
-        // 创建 Metal layer 并设置为 view 的 layer
+        // Create Metal layer and set as view's layer
         self.wantsLayer = YES;
-        // 关键：live resize 时不要缩放旧内容，而是允许持续重绘
+        // Critical: during live resize don't scale old content, allow
+        // continuous redraw
         self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
 
         CAMetalLayer *layer = [CAMetalLayer layer];
+        zenitTrackMetalLayer(layer,NO);
         layer.device = self.device;
-        layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        // Blending on sRGB encoded values, consistent with
+        // AppKit/Core Animation (docs/SRGB_BLENDING_PLAN.md): non-_sRGB
+        // format + explicit sRGB colorspace (omit = sRGB values treated as
+        // P3 native on P3 screen).
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        CGColorSpaceRef srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        layer.colorspace = srgb_space;
+        CGColorSpaceRelease(srgb_space);
 
-        // 性能优化（参考 wgpu-hal surface.rs）
-        layer.framebufferOnly = YES;  // 纯渲染，不读取纹理（性能更好）
+        // Performance optimization (reference wgpu-hal surface.rs) initial
+        // value; Surface.configure overrides by usage. App uses
+        // color_target_and_read (framebufferOnly = NO): glass reads drawable
+        // backdrop, framebufferOnly can't blit-source or sample.
+        layer.framebufferOnly = YES;
 
-        // 防止 drawable 超时阻塞（关键！解决拖拽黑屏问题）
-        // 参考: https://github.com/gfx-rs/wgpu/blob/trunk/wgpu-hal/src/metal/surface.rs#L101-104
+        // Prevents drawable timeout blocking (fixes black screen while dragging). Reference:
+        // https://github.com/gfx-rs/wgpu/blob/trunk/wgpu-hal/src/metal/surface.rs#L101-104
         //
-        // ⚠️ 别改成 YES。2026-08-07 实测：允许超时会让重 blur 场景
-        // （storybook glasslab）反复吃 ~1s 超时并跳帧，e2e 87/87 → 78/87。
-        // 完整理由见 src/gpu/metal/surface.zig 的同名配置注释。
+        // WARNING: do not change to YES. With timeouts allowed, heavy-blur scenes (storybook
+        // glasslab)
+        // repeatedly eat the ~1s timeout and skip frames. Full rationale in the same-name config
+        // comment in src/gpu/metal/surface.zig.
         if (@available(macOS 10.13, *)) {
             layer.allowsNextDrawableTimeout = NO;
         }
 
-        // 控制帧缓冲队列深度（典型值 2-3）
+        // Control framebuffer queue depth (typical 2-3)
         layer.maximumDrawableCount = 3;
 
-        // 启用 VSync（流畅渲染）
+        // Enable VSync (smooth rendering)
         if (@available(macOS 10.13, *)) {
             layer.displaySyncEnabled = YES;
         }
 
         CGSize drawableSize = frameRect.size;
         CGFloat scale = currentScreenScale(nil);
-        drawableSize.width *= scale;
-        drawableSize.height *= scale;
+        layer.contentsScale=scale;
+        // Truncated like setFrameSize: and macos_get_drawable_size, so the first frames agree.
+        drawableSize.width = (CGFloat)(int)(drawableSize.width * scale);
+        drawableSize.height = (CGFloat)(int)(drawableSize.height * scale);
         layer.drawableSize = drawableSize;
+        // Until a frame of the new size is presented, CA shows the previous
+        // one. Pin it to the top-left (zenit lays out from there) instead of
+        // the default kCAGravityResize stretch, and fill whatever the old frame
+        // no longer covers with the content background: the layer is opaque,
+        // so uncovered pixels are otherwise undefined (black on most GPUs).
+        // backgroundColor follows the renderer clear color via
+        // macos_set_surface_background.
+        layer.contentsGravity = kCAGravityTopLeft;
+        layer.backgroundColor = CGColorGetConstantColor(kCGColorWhite);
 
         self.layer = layer;
+        // Layer-backed view: AppKit owns contentsGravity and derives it from
+        // this placement (mapping top/bottom for the layer's flippedness).
+        self.layerContentsPlacement = NSViewLayerContentsPlacementTopLeft;
         self.metalLayer = layer;
         self.renderCallback = NULL;
         self.renderContext = NULL;
+        self.tickCallback = NULL;
+        self.tickContext = NULL;
         self.markedTextStorage = [[NSMutableAttributedString alloc] initWithString:@""];
         self.markedTextSelectedRange = NSMakeRange(0, 0);
         self.markedDocumentRange = NSMakeRange(NSNotFound, 0);
@@ -479,22 +834,46 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
               newSize.width, newSize.height);
     }
 
-    // 更新 Metal layer 尺寸
+    // Update Metal layer size. Truncate exactly like macos_get_drawable_size:
+    // the presentation size check compares the drawable with that value, and
+    // a fractional drawableSize here would disagree with it by a pixel.
     CGSize drawableSize = self.bounds.size;
     CGFloat scale = currentScreenScale(self.window);
-    drawableSize.width *= scale;
-    drawableSize.height *= scale;
-    self.metalLayer.drawableSize = drawableSize;
+    drawableSize.width = (CGFloat)(int)(drawableSize.width * scale);
+    drawableSize.height = (CGFloat)(int)(drawableSize.height * scale);
+    self.metalLayer.contentsScale=scale;
+    if (!CGSizeEqualToSize(self.metalLayer.drawableSize,drawableSize))
+        self.metalLayer.drawableSize = drawableSize;
 
-    // 直接调用渲染回调，不依赖 drawRect（layer-backed view 不触发 drawRect）
-    if (self.renderCallback != NULL) {
+    // Direct render callback invocation, not drawRect-dependent
+    // (layer-backed view doesn't trigger drawRect)
+    if (self.inLiveResize && self.renderCallback != NULL) {
         self.renderCallback(self.renderContext);
+    } else if (!self.inLiveResize) {
+        // A resize AppKit started itself (display change, Dock, zoom, fullscreen frames) has
+        // no event for the pump to return with; the new drawable size must be picked up.
+        macos_post_empty_event();
     }
+}
+
+- (void)renderFinalResize {
+    [CATransaction begin];[CATransaction setDisableActions:YES];
+    BOOL transactional=self.metalLayer.presentsWithTransaction;
+    self.metalLayer.presentsWithTransaction=YES;
+    [self setFrameSize:self.frame.size];
+    if(!self.inLiveResize && self.renderCallback) self.renderCallback(self.renderContext);
+    self.metalLayer.presentsWithTransaction=transactional;
+    [CATransaction commit];
+    // Called from main-queue blocks inside the pump's wait: deadlines, redraws and animations
+    // the frame just created are only seen once the pump returns.
+    macos_post_empty_event();
 }
 
 - (void)viewWillStartLiveResize {
     [super viewWillStartLiveResize];
-    // 关键：resize 期间启用同步 present，避免 CoreAnimation 拉伸旧帧
+    self.liveResizeGeneration++;
+    // Critical: enable sync present during resize, prevent
+    // CoreAnimation from stretching old frame
     self.metalLayer.presentsWithTransaction = YES;
 
     [self.liveResizeTicker invalidate];
@@ -510,7 +889,8 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
             [timer invalidate];
             return;
         }
-        if (strongSelf.renderCallback != NULL) strongSelf.renderCallback(strongSelf.renderContext);
+        if (strongSelf.tickCallback != NULL) strongSelf.tickCallback(strongSelf.tickContext);
+        else if (strongSelf.renderCallback != NULL) strongSelf.renderCallback(strongSelf.renderContext);
     }];
     [[NSRunLoop currentRunLoop] addTimer:ticker forMode:NSRunLoopCommonModes];
     self.liveResizeTicker = ticker;
@@ -518,32 +898,35 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
 
 - (void)viewDidEndLiveResize {
     [super viewDidEndLiveResize];
+    uint64_t generation = ++self.liveResizeGeneration;
     [self.liveResizeTicker invalidate];
     self.liveResizeTicker = nil;
 
-    // 恢复异步 present（延迟一帧，确保最后一帧也同步呈现）
-    // 使用 weak 引用避免窗口关闭后 block 访问已释放的对象
+    // Restore async present after the final frame. A new resize can start
+    // before this main-queue completion drains; its transaction belongs to
+    // the newer generation and must not be reset by this old completion.
+    // Keep a weak reference so closing the window remains safe.
     __weak MetalView *weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         MetalView *strongSelf = weakSelf;
-        if (strongSelf) {
+        if (strongSelf && strongSelf.liveResizeGeneration == generation) {
             strongSelf.metalLayer.presentsWithTransaction = NO;
 
-            // setFrameSize: 的回调发生在 AppKit live-resize tracking loop 内。
-            // retained UI 的外层布局与依赖其 rect 的子组件会相差一个 layout
-            // pass；最后一次 resize 后若没有新输入，就没有下一帧来消费最终
-            // contentView bounds，画面会一直停在倒数一个尺寸，直到 hover/click。
-            // 回到主队列后 bounds 已提交，直接补交最终帧（单纯 post 空事件并
-            // 不会把任一 WindowContext 标成 needs_redraw，因此不足以修复）。
-            if (strongSelf.renderCallback != NULL) {
-                strongSelf.renderCallback(strongSelf.renderContext);
-            }
+            // setFrameSize: callback in AppKit live-resize tracking loop.
+            // Retained UI outer layout and child components depending on rect
+            // differ by one layout pass; after final resize without new input, no
+            // next frame consumes final bounds, screen stays at penultimate size
+            // until hover/click. Back to main queue, bounds committed, directly
+            // flush final frame (post-empty-event won't mark WindowContext
+            // needs_redraw, insufficient).
+            [strongSelf renderFinalResize];
         }
     });
 }
 
 - (BOOL)preservesContentDuringLiveResize {
-    // 禁止系统缩放旧内容，避免“先变形后恢复”
+    // Don't allow system to scale old content, avoid scale-then-
+    // recover visual.
     return NO;
 }
 
@@ -555,6 +938,26 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
         options:NSTrackingCursorUpdate | NSTrackingInVisibleRect | NSTrackingActiveInActiveApp
         owner:self userInfo:nil];
     [self addTrackingArea:self.zenitCursorTrackingArea];
+    // No NSTrackingEnabledDuringMouseDrag: a button sequence owns the pointer; its release
+    // re-evaluates presence (zenitApplyPointerPresence). Reinstalling over the pointer makes
+    // AppKit send mouseEntered again; a reinstall that leaves the pointer outside sends nothing,
+    // which the pump-boundary sample catches.
+    if (self.zenitPointerTrackingArea) [self removeTrackingArea:self.zenitPointerTrackingArea];
+    self.zenitPointerTrackingArea = [[NSTrackingArea alloc]
+        initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.zenitPointerTrackingArea];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    if (event.trackingArea == self.zenitPointerTrackingArea) zenitPointerTrackingEvent(self, YES);
+    else [super mouseEntered:event];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    if (event.trackingArea == self.zenitPointerTrackingArea) zenitPointerTrackingEvent(self, NO);
+    else [super mouseExited:event];
 }
 
 - (void)viewDidMoveToWindow {
@@ -578,7 +981,7 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
 - (void)presentDesiredCursor {
     const BOOL eligible = self.zenitDesiredCursor && viewCanPresentCursor(self);
     if (eligible) [self.zenitDesiredCursor set];
-    const char *debug = getenv("ZENIT_CURSOR_DEBUG");
+    const char *debug = zenitAutomationEnvironment("ZENIT_CURSOR_DEBUG");
     if (debug && debug[0] && debug[0] != '0') {
         NSLog(@"[cursor-native] window=%ld desired=%@ status=%@", (long)self.window.windowNumber,
               self.zenitDesiredCursor, !self.zenitDesiredCursor ? @"handoff" : eligible ? @"applied" : @"deferred");
@@ -596,13 +999,25 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
     return YES;
 }
 
-// NSView 的默认实现对非 opaque 视图返回 YES，于是 movableByWindowBackground
-// 会把落在"背景"上的 mouseDown 转成窗口拖拽。但 zenit 的控件全部由 Metal 绘制
-// 在这一个视图里，没有任何 NSView 子视图 —— AppKit 无从知道指针底下是不是
-// 输入框，只能把整面板当背景，导致输入框内的按下-拖动变成拖窗口，文本选不中。
-//
-// 窗口拖拽改由 titlebarDragHeight + titlebarHitCallback 那条链负责：它会回调
-// Zig 侧做真实 hit-test，点在控件上正常下发事件，只有空白才拖窗。
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    return zenitAcceptsTitlebarFirstMouse(self.window, event);
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    // AppKit hit-tests the window's resize border before routing a press to
+    // the content view. Starting the drag here instead of in the pump keeps a
+    // corner resize from also moving the window.
+    if (zenitTakePendingWindowDrag(self.window, event)) {
+        if (event.clickCount == 2) zenitPerformTitlebarDoubleClick(self.window);
+        else zenitBeginWindowDrag(self.window, event);
+        return;
+    }
+    // Client presses are already queued by the pump. Keep them from bubbling
+    // into AppKit's titlebar frame, which can start its own window drag.
+    if (zenitHasChromeHitCallback(self.window)) return;
+    [super mouseDown:event];
+}
+
 - (BOOL)mouseDownCanMoveWindow {
     return NO;
 }
@@ -633,7 +1048,8 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
     }
 
     id wrapper = wrapperForWindow(self.window);
-    if (!wrapper || ![[wrapper valueForKey:@"textInputEnabled"] boolValue]) {
+    if (!wrapper || [[wrapper valueForKey:@"keyboardIsolated"] boolValue] ||
+        ![[wrapper valueForKey:@"textInputEnabled"] boolValue]) {
         if (input_debug_enabled()) {
             NSLog(@"[bridge-input] insertText ignored without active text editor");
         }
@@ -698,8 +1114,9 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
                                ZENIT_IME_NO_REPLACEMENT);
     }
     if (hadMarkedText || hasReplacement) {
-        // 带 replacement 的直接 insertText（无 marked text 的再変換提交）也走
-        // commit 通道 —— text_input 事件没有 replacement 语义。
+        // A direct insertText with a replacement range (a reconversion commit
+        // without marked text) also goes through the commit channel - text_input
+        // events have no replacement semantics.
         zenitEnqueueImeCommit(wrapper, text_copy,
                               replace_start_utf8,
                               replace_end_utf8);
@@ -732,7 +1149,8 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
     }
     if (!text) text = @"";
     id wrapper = wrapperForWindow(self.window);
-    if (!wrapper || ![[wrapper valueForKey:@"textInputEnabled"] boolValue]) {
+    if (!wrapper || [[wrapper valueForKey:@"keyboardIsolated"] boolValue] ||
+        ![[wrapper valueForKey:@"textInputEnabled"] boolValue]) {
         if (input_debug_enabled()) {
             NSLog(@"[bridge-input] setMarkedText ignored without active text editor");
         }
@@ -847,7 +1265,8 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
 }
 
 - (void)doCommandBySelector:(SEL)selector {
-    // 按键命令由 Zig 侧 key event 处理；这里吞掉系统默认命令，避免 NSBeep。
+    // Key commands handled by Zig side key event; swallow system
+    // default command here, avoid NSBeep.
     if (input_debug_enabled()) {
         NSLog(@"[bridge-input] doCommandBySelector %@", NSStringFromSelector(selector));
     }
@@ -858,25 +1277,26 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
 }
 
 - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
-    // 系统词典查询 (Ctrl-Cmd-D) / 日文再変換都靠这里读文档文本。
-    // 文档内容从聚焦节点的实时 TextInputClient 拉取；NSRange 是 UTF-16
-    // 单位，桥接层按 Unicode scalar 边界钳制并映射到 UTF-8 模型。
+    // System dictionary lookup (Ctrl-Cmd-D) and Japanese reconversion (saihenkan)
+    // both read the document text through this method. Content from live TextInputClient of
+    // focused node; NSRange UTF-16 units, bridge clamps to Unicode
+    // scalar boundary and maps to UTF-8 model.
     return zenitImeCopyAttributedRange(self, range, actualRange);
 }
 
 - (NSUInteger)characterIndexForPoint:(NSPoint)point {
-    // point 是屏幕坐标（左下原点）。屏幕 → 窗口 → 视图 → zenit 内容坐标
-    // （左上原点，与 accessibilityHitTest 同一换算），再走实时文本客户端
-    // 命中拿 UTF-8 offset，换算回 UTF-16 返回。
+    // point is screen coordinate (lower-left origin). Screen ->
+    // window -> view -> zenit content (upper-left origin, same as
+    // accessibilityHitTest), then live text client hit for UTF-8 offset,
+    // convert back UTF-16 to return.
     if (!self.window) return NSNotFound;
     const uint32_t wid = zenitA11yWindowIdForView(self);
-    NSPoint window_point = [self.window convertPointFromScreen:point];
-    NSPoint local = [self convertPoint:window_point fromView:nil];
+    NSPoint local = zenitLogicalScreenPoint(wrapperForWindow(self.window),point);
     uint32_t start_utf8 = 0;
     uint32_t end_utf8 = 0;
     if (!zenit_text_input_range_at_point(wid,
                                          (float)local.x,
-                                         (float)(self.bounds.size.height - local.y),
+                                         (float)local.y,
                                          &start_utf8, &end_utf8)) {
         return NSNotFound;
     }
@@ -921,8 +1341,7 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
                                         contentView.bounds.size.height - live_y - h,
                                         live_w > 0 ? live_w : 1,
                                         h);
-        NSRect windowRect = [contentView convertRect:contentRect toView:nil];
-        return [self.window convertRectToScreen:windowRect];
+        return zenitLogicalScreenRect(wrapperForWindow(self.window),live_x,live_y,live_w>0?live_w:1,h);
     }
     if (actualRange) *actualRange = range;
     id wrapper = wrapperForWindow(self.window);
@@ -938,7 +1357,8 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
         const CGFloat caret_h = raw_h > 0 ? raw_h : 18;
         const CGFloat caret_x = [[wrapper valueForKey:@"imeCursorX"] floatValue];
         const CGFloat caret_y = [[wrapper valueForKey:@"imeCursorY"] floatValue];
-        // Zig/UI 侧坐标是左上原点；Cocoa contentView 是左下原点
+        // Zig/UI coordinates upper-left origin; Cocoa contentView lower-
+        // left origin
         NSRect content_rect = NSMakeRect(
             caret_x,
             content_bounds.size.height - caret_y - caret_h,
@@ -946,7 +1366,7 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
             caret_h
         );
         NSRect window_rect = [window.contentView convertRect:content_rect toView:nil];
-        NSRect screen_rect = [window convertRectToScreen:window_rect];
+        NSRect screen_rect = zenitLogicalScreenRect(wrapper,caret_x,caret_y,caret_w,caret_h);
         if (input_debug_enabled()) {
             NSLog(@"[bridge-input] firstRect caret=(%.1f,%.1f %.1fx%.1f) content_h=%.1f screen=(%.1f,%.1f %.1fx%.1f)",
                   caret_x, caret_y, caret_w, caret_h,
@@ -961,7 +1381,7 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
     return [self.window convertRectToScreen:window_rect];
 }
 
-// ==== 拖放（NSDraggingDestination）====
+// ==== Drag and drop (NSDraggingDestination) ====
 
 - (void)enqueueDragEventAtX:(float)x
                           y:(float)y
@@ -981,11 +1401,27 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
         @"paths": [paths copy] ?: @"",
         @"payloadKind": @(payloadKind),
     }];
+    // Destination callbacks and file-promise completions can run without an NSEvent for the
+    // pump to return: wake it so the queued drag event is read.
+    macos_post_empty_event();
+}
+
+// One `.file_or_url` list entry for a resolved file URL. The list is
+// newline-separated and macOS permits newlines in filenames, so such a name is
+// sent as its percent-encoded file:// URL (one entry, no forged extra entries)
+// instead of being dropped. Every other path is sent unchanged.
+static NSString *zenitDragFileEntry(NSURL *fileURL) {
+    NSString *path = fileURL.path;
+    if (path.length == 0) return nil;
+    if ([path rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound) return path;
+    NSString *url = fileURL.absoluteString;
+    if (url.length == 0 || [url rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) return nil;
+    return url;
 }
 
 - (void)pushDragEvent:(id<NSDraggingInfo>)sender kind:(uint8_t)kind withPaths:(BOOL)withPaths {
     NSPoint loc = [sender draggingLocation];
-    // 左下原点 → 左上原点
+    // lower-left origin -> upper-left origin
     float x = (float)loc.x;
     float y = (float)(self.bounds.size.height - loc.y);
     NSString *paths = @"";
@@ -995,19 +1431,14 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
         NSPasteboard *pb = [sender draggingPasteboard];
         NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[ [NSURL class] ] options:nil];
         for (NSURL *url in urls) {
-            // file promise 等来源 url.path 可能为 nil，addObject:nil 会抛
-            // NSInvalidArgumentException 取消整个拖拽会话（下游回归）
+            // file promise source url.path may be nil, addObject:nil throws
+            // NSInvalidArgumentException canceling entire drag session
+            // (downstream regression)
             if (url.isFileURL) {
                 // Finder may vend a file-reference URL (`/.file/id=...`).
                 // filePathURL resolves it to the usable filesystem URL.
-                NSURL *fileURL = url.filePathURL;
-                NSString *path = fileURL.path;
-                // The ABI serializes file lists with newlines. macOS permits
-                // newlines in filenames, so a hostile drag source could forge
-                // extra list entries unless such names fail closed.
-                if (path.length > 0 && [path rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound) {
-                    [entries addObject:path];
-                }
+                NSString *entry = zenitDragFileEntry(url.filePathURL);
+                if (entry) [entries addObject:entry];
             } else if (url.absoluteString.length > 0) {
                 [entries addObject:url.absoluteString];
             }
@@ -1075,11 +1506,10 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
                 }
                 return;
             }
-            NSURL *resolvedURL = fileURL.filePathURL;
-            NSString *path = resolvedURL.path;
-            if (path.length == 0 || [path rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) return;
+            NSString *entry = zenitDragFileEntry(fileURL.filePathURL);
+            if (!entry) return;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [receivedPaths addObject:path];
+                [receivedPaths addObject:entry];
             });
         }];
     }
@@ -1179,71 +1609,76 @@ static NSString * const ZenitInternalDragType = @"dev.zenit.internal-drag";
     self.zenitDragSessionActive = NO;
     self.zenitDragToken = 0;
     self.zenitDragAllowedOperations = NSDragOperationNone;
+    macos_post_empty_event();
 }
 
 @end
 
-// ========================================================================
-// v0.6 §2.1: NSAccessibility 真接管
-// ------------------------------------------------------------------------
-// zig 端 src/ui/a11y/macos_bridge.zig exports the retained-tree pull ABI;
-// 本节用 ObjC 实装 NSAccessibilityElement 子类 ZenitA11yElement，每个对应
-// zig 侧 a11y_tree.A11yNode (持 element_handle u32 = ElementId.raw())。
+// ==== NSAccessibility implementation (retained-tree pull ABI)
 //
-// MetalView 实现 accessibilityChildren 协议返回顶级 ZenitA11yElement 数组；
-// 子层级递归走 ZenitA11yElement.accessibilityChildren。VoiceOver 因此能
-// navigate 整个 zenit widget 树。
+// Zig side exports from src/ui/a11y/macos_bridge.zig; ObjC implements the NSAccessibilityElement
+// subclass ZenitA11yElement corresponding to zig a11y_tree.A11yNode (holds element_handle u32
+// = ElementId.raw()).
 //
-// 生命周期: ObjC autorelease 池管理；每次 VoiceOver 拉 children 重新生成
-// 代理对象。代理只持 u32 handle 不持 zig 内存，过时调用 zenit_a11y_role
-// 等会拿不到节点（返 0）—— 这正是 generational handle 的设计目的。
+// MetalView implements accessibilityChildren, returning the top-level ZenitA11yElement array;
+// child levels recurse via the element's accessibilityChildren.
+//
+// Lifecycle: the ObjC autorelease pool manages proxies; each VoiceOver fetch regenerates them.
+// A proxy holds a u32 handle, not zig memory; a stale call to zenit_a11y_role returns 0
+// (generational handle by design).
 
-// zig 端 export 声明
-// 每个 export 的首参是 window_id —— zig 端按它路由到该窗口自己的 a11y 树。
-// window_id 与 zig 侧 Cx.window_id / macos_window_id() 同源 = NSWindow.windowNumber。
-// 传 0 (ZENIT_A11Y_ANY_WINDOW) 退化成"第一个已注册窗口"。
+// Zig exports (first param window_id - zig routes to that
+// window's a11y tree). window_id matches Zig Cx.window_id /
+// macos_window_id() = NSWindow.windowNumber. Pass 0
+// (ZENIT_A11Y_ANY_WINDOW) degrades to first registered window.
 #define ZENIT_A11Y_ANY_WINDOW ((uint32_t)0)
 extern int zenit_a11y_root_count(uint32_t window_id);
-extern uint32_t zenit_a11y_root_at(uint32_t window_id, int idx);
-extern int zenit_a11y_exists(uint32_t window_id, uint32_t handle);
-extern int zenit_a11y_children_count(uint32_t window_id, uint32_t parent_raw);
-extern uint32_t zenit_a11y_children_at(uint32_t window_id, uint32_t parent_raw, int idx);
-extern int zenit_a11y_role(uint32_t window_id, uint32_t handle);
-extern uint32_t zenit_a11y_state(uint32_t window_id, uint32_t handle);
-extern int zenit_a11y_label(uint32_t window_id, uint32_t handle, char *buf, int buf_len);
-extern int zenit_a11y_description(uint32_t window_id, uint32_t handle, char *buf, int buf_len);
-extern int zenit_a11y_value(uint32_t window_id, uint32_t handle, char *buf, int buf_len);
-extern int zenit_a11y_numeric_value(uint32_t window_id, uint32_t handle, float *now, float *min, float *max);
-extern int zenit_a11y_frame(uint32_t window_id, uint32_t handle, float *x, float *y, float *width, float *height);
-extern uint8_t zenit_a11y_actions(uint32_t window_id, uint32_t handle);
-extern int zenit_a11y_perform_action(uint32_t window_id, uint32_t handle, uint8_t action);
-extern int zenit_a11y_text_selection(uint32_t window_id, uint32_t handle, uint32_t *start, uint32_t *end, uint32_t *caret);
-extern uint8_t zenit_a11y_text_capabilities(uint32_t window_id, uint32_t handle);
-extern int zenit_a11y_set_text_selection(uint32_t window_id, uint32_t handle, uint32_t start_utf8, uint32_t end_utf8);
-extern int zenit_a11y_set_focus(uint32_t window_id, uint32_t handle, int focused);
-extern int zenit_a11y_set_text_value(uint32_t window_id, uint32_t handle, const char *bytes, int len);
-extern int zenit_a11y_text_visible_range(uint32_t window_id, uint32_t handle, uint32_t *start, uint32_t *end);
-extern int zenit_a11y_text_frame(uint32_t window_id, uint32_t handle, uint32_t start_utf8, uint32_t end_utf8, float *x, float *y, float *width, float *height);
-extern int zenit_a11y_text_range_at_point(uint32_t window_id, uint32_t handle, float x, float y, uint32_t *start_utf8, uint32_t *end_utf8);
-extern int zenit_a11y_set_numeric_value(uint32_t window_id, uint32_t handle, float value);
-extern uint8_t zenit_a11y_numeric_capabilities(uint32_t window_id, uint32_t handle);
-extern uint32_t zenit_a11y_parent(uint32_t window_id, uint32_t handle);
-extern uint32_t zenit_a11y_focused(uint32_t window_id);
-extern uint32_t zenit_a11y_active_descendant(uint32_t window_id, uint32_t handle);
-extern uint32_t zenit_a11y_hit_test(uint32_t window_id, float x, float y);
-extern uint8_t zenit_a11y_orientation(uint32_t window_id, uint32_t handle);
-extern uint8_t zenit_a11y_sort_direction(uint32_t window_id, uint32_t handle);
-extern uint16_t zenit_a11y_level(uint32_t window_id, uint32_t handle);
-extern int zenit_a11y_row_index_range(uint32_t window_id, uint32_t handle, uint32_t *index, uint32_t *span);
-extern int zenit_a11y_column_index_range(uint32_t window_id, uint32_t handle, uint32_t *index, uint32_t *span);
-extern int zenit_a11y_placeholder(uint32_t window_id, uint32_t handle, char *buf, int buf_len);
-extern int zenit_a11y_identifier(uint32_t window_id, uint32_t handle, char *buf, int buf_len);
+extern ZenitAXHandle zenit_a11y_root_at(uint32_t window_id, int idx);
+extern int zenit_a11y_exists(uint32_t window_id, ZenitAXHandle handle);
+extern int zenit_a11y_children_count(uint32_t window_id, ZenitAXHandle parent_raw);
+extern ZenitAXHandle zenit_a11y_children_at(uint32_t window_id, ZenitAXHandle parent_raw, int idx);
+extern int zenit_a11y_role(uint32_t window_id, ZenitAXHandle handle);
+extern uint32_t zenit_a11y_state(uint32_t window_id, ZenitAXHandle handle);
+extern int zenit_a11y_label(uint32_t window_id, ZenitAXHandle handle, char *buf, int buf_len);
+extern int zenit_a11y_description(uint32_t window_id, ZenitAXHandle handle, char *buf, int buf_len);
+extern int zenit_a11y_value(uint32_t window_id, ZenitAXHandle handle, char *buf, int buf_len);
+extern int zenit_a11y_numeric_value(uint32_t window_id, ZenitAXHandle handle, float *now, float *min, float *max);
+extern int zenit_a11y_frame(uint32_t window_id, ZenitAXHandle handle, float *x, float *y, float *width, float *height);
+extern uint8_t zenit_a11y_actions(uint32_t window_id, ZenitAXHandle handle);
+extern int zenit_a11y_perform_action(uint32_t window_id, ZenitAXHandle handle, uint8_t action);
+extern int zenit_a11y_text_selection(uint32_t window_id, ZenitAXHandle handle, uint32_t *start, uint32_t *end, uint32_t *caret);
+extern uint8_t zenit_a11y_text_capabilities(uint32_t window_id, ZenitAXHandle handle);
+extern int zenit_a11y_set_text_selection(uint32_t window_id, ZenitAXHandle handle, uint32_t start_utf8, uint32_t end_utf8);
+extern int zenit_a11y_set_focus(uint32_t window_id, ZenitAXHandle handle, int focused);
+extern int zenit_a11y_set_text_value(uint32_t window_id, ZenitAXHandle handle, const char *bytes, int len);
+extern int zenit_a11y_text_visible_range(uint32_t window_id, ZenitAXHandle handle, uint32_t *start, uint32_t *end);
+extern int zenit_a11y_text_frame(uint32_t window_id, ZenitAXHandle handle, uint32_t start_utf8, uint32_t end_utf8, float *x, float *y, float *width, float *height);
+extern int zenit_a11y_text_range_at_point(uint32_t window_id, ZenitAXHandle handle, float x, float y, uint32_t *start_utf8, uint32_t *end_utf8);
+extern int zenit_a11y_set_numeric_value(uint32_t window_id, ZenitAXHandle handle, float value);
+extern uint8_t zenit_a11y_numeric_capabilities(uint32_t window_id, ZenitAXHandle handle);
+extern ZenitAXHandle zenit_a11y_parent(uint32_t window_id, ZenitAXHandle handle);
+extern ZenitAXHandle zenit_a11y_focused(uint32_t window_id);
+extern ZenitAXHandle zenit_a11y_active_descendant(uint32_t window_id, ZenitAXHandle handle);
+extern ZenitAXHandle zenit_a11y_hit_test(uint32_t window_id, float x, float y);
+extern uint8_t zenit_a11y_orientation(uint32_t window_id, ZenitAXHandle handle);
+extern uint8_t zenit_a11y_sort_direction(uint32_t window_id, ZenitAXHandle handle);
+extern uint16_t zenit_a11y_level(uint32_t window_id, ZenitAXHandle handle);
+extern uint32_t zenit_a11y_set_size(uint32_t window_id, ZenitAXHandle handle);
+extern int zenit_a11y_row_index_range(uint32_t window_id, ZenitAXHandle handle, uint32_t *index, uint32_t *span);
+extern int zenit_a11y_column_index_range(uint32_t window_id, ZenitAXHandle handle, uint32_t *index, uint32_t *span);
+extern int zenit_a11y_placeholder(uint32_t window_id, ZenitAXHandle handle, char *buf, int buf_len);
+extern int zenit_a11y_identifier(uint32_t window_id, ZenitAXHandle handle, char *buf, int buf_len);
+// Semantic collection (docs/A11Y_ARCHITECTURE.md section 12).
+extern int zenit_a11y_collection_info(uint32_t window_id, ZenitAXHandle handle, uint32_t *count, uint32_t *first_visible, uint32_t *visible_len);
+extern ZenitAXHandle zenit_a11y_collection_row_at(uint32_t window_id, ZenitAXHandle handle, uint32_t index);
+extern int zenit_a11y_commit_scroll_to_visible(uint32_t window_id, ZenitAXHandle handle);
 
 enum {
     ZenitA11yActionPress = 0,
     ZenitA11yActionToggle = 1,
     ZenitA11yActionIncrement = 2,
     ZenitA11yActionDecrement = 3,
+    ZenitA11yActionScrollToVisible = 4,
 };
 
 enum {
@@ -1253,10 +1688,18 @@ enum {
     ZenitA11yActionBitDecrement = 1 << 3,
 };
 
-// zig 端"永不命中"的哨兵（macos_bridge.INVALID/NO_RETAINED 同族 maxInt(u32)，
-// 但 a11y 表的键域是 windowNumber，任何真实窗口都不会是 maxInt）。
+// Zig never-hit sentinel (macos_bridge.INVALID/NO_RETAINED same
+// family maxInt(u32), but a11y table key domain is windowNumber, no
+// real window is maxInt).
 #define ZENIT_A11Y_DEAD_WINDOW ((uint32_t)0xFFFFFFFFu)
-#define ZENIT_A11Y_INVALID_HANDLE ((uint32_t)0xFFFFFFFFu)
+#define ZENIT_A11Y_INVALID_HANDLE ((ZenitAXHandle)0xFFFFFFFFu)
+
+// AXId kind in 8 bits above payload (Zig a11y.tree.AXId uses
+// comptime assert pinning this). Non-zero = semantic collection item
+// element (row/cell/compound text), not Node projection.
+static inline BOOL zenitA11yIsItemHandle(ZenitAXHandle handle) {
+    return ((handle >> 32) & 0xFFu) != 0;
+}
 
 enum {
     ZenitA11yDirtyRole = 1 << 0,
@@ -1269,6 +1712,7 @@ enum {
     ZenitA11yDirtyActiveDescendant = 1 << 7,
     ZenitA11yDirtyGeometry = 1 << 8,
     ZenitA11yDirtySelection = 1 << 9,
+    ZenitA11yDirtyRowCount = 1 << 10,
 };
 
 enum {
@@ -1293,21 +1737,20 @@ enum {
     ZenitA11yStateExpandedPresent = 1u << 18,
 };
 
-// NSView → 所属窗口的 a11y 路由键。
-//
-// window == nil 时返回 DEAD 哨兵而**不是** ANY_WINDOW 通配（2026-07-30 审查
-// 修正）：窗口关闭后 VoiceOver 可能仍持有该窗口的 ZenitA11yElement 代理
-// （它 retain 了 parentView），通配会让这些残留代理去读**另一个仍存活窗口**
-// 的树 —— handle raw 值在别人的树里还会假匹配（ElementId 不含 world 标识），
-// VoiceOver 读到完全无关的 role/label。正确语义是"元素已失效"→ 全部查空。
+// NSView -> owning window's a11y routing key. When window == nil return the DEAD sentinel,
+// NOT ANY_WINDOW: after a window closes VoiceOver may still hold its ZenitA11yElement proxy,
+// and a wildcard would read another live window's tree, where the handle raw value
+// false-matches (ElementId lacks world identity) and VoiceOver sees an unrelated role/label.
+// Correct behavior is element invalid -> queries empty.
 static uint32_t zenitA11yWindowIdForView(NSView *view) {
     NSWindow *win = view.window;
     if (!win) return ZENIT_A11Y_DEAD_WINDOW;
     return (uint32_t)((NSInteger)[win windowNumber]);
 }
 
-// a11y_tree.Role enum 值（与 src/ui/a11y/tree.zig pub const Role 顺序对齐；
-// 改 zig 端 enum 顺序需同步这里。）
+// a11y_tree.Role enum values (aligned with
+// src/ui/a11y/tree.zig pub const Role order; changing zig enum needs
+// sync here).
 typedef NS_ENUM(int, ZenitA11yTreeRole) {
     ZenitA11yTreeRoleNone = 0,
     ZenitA11yTreeRoleApplication = 1,
@@ -1361,6 +1804,9 @@ typedef NS_ENUM(int, ZenitA11yTreeRole) {
     ZenitA11yTreeRoleBanner = 49,
     ZenitA11yTreeRoleContentinfo = 50,
     ZenitA11yTreeRoleGeneric = 51,
+    ZenitA11yTreeRoleStaticText = 52,
+    ZenitA11yTreeRoleSwitchControl = 53,
+    ZenitA11yTreeRoleScrollArea = 54,
 };
 
 static NSAccessibilityRole zenitA11yMapRoleToNS(int role_int) {
@@ -1392,20 +1838,29 @@ static NSAccessibilityRole zenitA11yMapRoleToNS(int role_int) {
         case ZenitA11yTreeRoleMenuitem: return NSAccessibilityMenuItemRole;
         case ZenitA11yTreeRoleMenuitemcheckbox: return NSAccessibilityMenuItemRole;
         case ZenitA11yTreeRoleMenuitemradio: return NSAccessibilityMenuItemRole;
-        case ZenitA11yTreeRoleDialog: return NSAccessibilitySheetRole;
-        case ZenitA11yTreeRoleAlertdialog: return NSAccessibilitySheetRole;
-        case ZenitA11yTreeRoleAlert: return NSAccessibilityStaticTextRole;
-        case ZenitA11yTreeRoleStatus: return NSAccessibilityStaticTextRole;
-        case ZenitA11yTreeRoleLog: return NSAccessibilityListRole;
+        // Dialog/alert/status/log: AXGroup + AXApplication* subrole (see
+        // zenitA11ySubroleForRole). AXSheet is window-docked; alert/status
+        // mapped to AXStaticText lose live region and can't hold subelements.
+        case ZenitA11yTreeRoleDialog: return NSAccessibilityGroupRole;
+        case ZenitA11yTreeRoleAlertdialog: return NSAccessibilityGroupRole;
+        case ZenitA11yTreeRoleAlert: return NSAccessibilityGroupRole;
+        case ZenitA11yTreeRoleStatus: return NSAccessibilityGroupRole;
+        case ZenitA11yTreeRoleLog: return NSAccessibilityGroupRole;
         case ZenitA11yTreeRoleTabs: return NSAccessibilityTabGroupRole;
-        case ZenitA11yTreeRoleTab: return NSAccessibilityRadioButtonRole; // tab 在 AX 用 radio
+        case ZenitA11yTreeRoleTab: return NSAccessibilityRadioButtonRole; // tab uses radio in AX
         case ZenitA11yTreeRoleTabpanel: return NSAccessibilityGroupRole;
+        case ZenitA11yTreeRoleSwitchControl: return NSAccessibilityCheckBoxRole;
+        case ZenitA11yTreeRoleScrollArea: return NSAccessibilityScrollAreaRole;
         case ZenitA11yTreeRoleTooltip: return NSAccessibilityHelpTagRole;
-        case ZenitA11yTreeRoleHeading: return NSAccessibilityStaticTextRole;
+        // AXHeading: macOS 26 SDK public NSAccessibilityHeadingRole, but
+        // string value WebKit/Chromium use, old VoiceOver title rotor
+        // recognizes it.
+        case ZenitA11yTreeRoleHeading: return @"AXHeading";
         case ZenitA11yTreeRoleParagraph: return NSAccessibilityStaticTextRole;
         case ZenitA11yTreeRoleImage: return NSAccessibilityImageRole;
         case ZenitA11yTreeRoleList: return NSAccessibilityListRole;
         case ZenitA11yTreeRoleSeparator: return NSAccessibilitySplitterRole;
+        case ZenitA11yTreeRoleStaticText: return NSAccessibilityStaticTextRole;
         case ZenitA11yTreeRoleGeneric:
         case ZenitA11yTreeRoleGroup:
         case ZenitA11yTreeRoleRegion:
@@ -1422,8 +1877,9 @@ static NSAccessibilityRole zenitA11yMapRoleToNS(int role_int) {
     }
 }
 
-// initWithBytes 会吃掉开头的 UTF-8 BOM（U+FEFF），而 Zig 侧的 a11y 偏移按
-// 原始 UTF-8 字节计 —— 少了 U+FEFF 所有 UTF-8↔UTF-16 换算整体错 3 字节。
+// initWithBytes strips leading UTF-8 BOM (U+FEFF), but Zig a11y
+// offsets count original UTF-8 bytes - missing U+FEFF throws all
+// UTF-8<->UTF-16 conversion off by 3 bytes.
 static NSString *zenitA11yStringFromUTF8(const void *bytes, NSUInteger len) {
     NSString *s = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
     const unsigned char *b = (const unsigned char *)bytes;
@@ -1434,8 +1890,8 @@ static NSString *zenitA11yStringFromUTF8(const void *bytes, NSUInteger len) {
     return s;
 }
 
-static NSString *zenitA11yCopyString(int (*fetch)(uint32_t, uint32_t, char *, int),
-                                     uint32_t window_id, uint32_t handle) {
+static NSString *zenitA11yCopyString(int (*fetch)(uint32_t, ZenitAXHandle, char *, int),
+                                     uint32_t window_id, ZenitAXHandle handle) {
     int needed = fetch(window_id, handle, NULL, 0);
     if (needed <= 0) return nil;
     char stack_buf[256];
@@ -1494,8 +1950,8 @@ static NSRange zenitA11yClampedRange(NSRange range, NSUInteger length) {
     return NSMakeRange(range.location, MIN(range.length, length - range.location));
 }
 
-static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_t ancestor) {
-    uint32_t cursor = handle;
+static BOOL zenitA11yHandleIsWithin(uint32_t window_id, ZenitAXHandle handle, ZenitAXHandle ancestor) {
+    ZenitAXHandle cursor = handle;
     // A valid retained tree is acyclic. The bound keeps malformed application
     // data from hanging an AppKit accessibility callback.
     for (NSUInteger depth = 0; depth < 4096 && cursor != ZENIT_A11Y_INVALID_HANDLE; depth++) {
@@ -1505,18 +1961,114 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     return NO;
 }
 
+// Subroles: match Chromium ax_platform_node_cocoa table. Landmark
+// subroles let VoiceOver landmark rotor jump to navigation/main/
+// footer.
+static NSAccessibilitySubrole zenitA11ySubroleForRole(int role) {
+    switch (role) {
+        case ZenitA11yTreeRoleSearchbox: return NSAccessibilitySearchFieldSubrole;
+        case ZenitA11yTreeRoleTreeitem: return NSAccessibilityOutlineRowSubrole;
+        case ZenitA11yTreeRoleRow: return NSAccessibilityTableRowSubrole;
+        case ZenitA11yTreeRoleSwitchControl: return NSAccessibilitySwitchSubrole;
+        case ZenitA11yTreeRoleTab: return NSAccessibilityTabButtonSubrole;
+        case ZenitA11yTreeRoleTabpanel: return @"AXTabPanel";
+        case ZenitA11yTreeRoleDialog: return @"AXApplicationDialog";
+        case ZenitA11yTreeRoleAlertdialog: return @"AXApplicationAlertDialog";
+        case ZenitA11yTreeRoleAlert: return @"AXApplicationAlert";
+        case ZenitA11yTreeRoleStatus: return @"AXApplicationStatus";
+        case ZenitA11yTreeRoleLog: return @"AXApplicationLog";
+        case ZenitA11yTreeRoleNavigation: return @"AXLandmarkNavigation";
+        case ZenitA11yTreeRoleMain: return @"AXLandmarkMain";
+        case ZenitA11yTreeRoleBanner: return @"AXLandmarkBanner";
+        case ZenitA11yTreeRoleContentinfo: return @"AXLandmarkContentInfo";
+        case ZenitA11yTreeRoleRegion: return @"AXLandmarkRegion";
+        case ZenitA11yTreeRoleForm: return @"AXLandmarkForm";
+        case ZenitA11yTreeRoleArticle: return @"AXDocumentArticle";
+        default: return nil;
+    }
+}
+
+// AppKit NSAccessibilityRoleDescription doesn't recognize WebKit
+// subroles (AXHeading, AXApplicationDialog, landmarks), returns empty
+// so VoiceOver only speaks name. Provide fallback descriptions here;
+// AppKit-recognized combos use system localization.
+static NSString *zenitA11yFallbackRoleDescription(int role) {
+    switch (role) {
+        case ZenitA11yTreeRoleHeading: return @"heading";
+        case ZenitA11yTreeRoleDialog: return @"dialog";
+        case ZenitA11yTreeRoleAlertdialog: return @"alert dialog";
+        case ZenitA11yTreeRoleAlert: return @"alert";
+        case ZenitA11yTreeRoleStatus: return @"status";
+        case ZenitA11yTreeRoleLog: return @"log";
+        case ZenitA11yTreeRoleTabpanel: return @"tab panel";
+        case ZenitA11yTreeRoleNavigation: return @"navigation";
+        case ZenitA11yTreeRoleMain: return @"main";
+        case ZenitA11yTreeRoleBanner: return @"banner";
+        case ZenitA11yTreeRoleContentinfo: return @"content information";
+        case ZenitA11yTreeRoleRegion: return @"region";
+        case ZenitA11yTreeRoleForm: return @"form";
+        case ZenitA11yTreeRoleArticle: return @"article";
+        case ZenitA11yTreeRoleSwitchControl: return @"switch";
+        default: return nil;
+    }
+}
+
+// AX in-frame service (metal_bridge.m): main thread waiting drawable
+// only turns AX run loop mode. Frame not ended, AX actions
+// (press/focus/value/range) can't sync, queue to g_zenit_ax_deferred,
+// next pump start (zenitDrainDeferredA11yMutations, before event
+// dispatch) executes in order. Don't use dispatch_async(main):
+// continuous render pump enters nextEventMatchingMask, gets display-
+// link immediately returns, run loop doesn't turn, main queue starves.
+// Read-only queries sync-answer.
+extern int zenit_ax_in_frame_service(void);
+static NSMutableArray *g_zenit_ax_deferred;
+
+// Defer returns YES immediately: accepted semantics, matching AppKit
+// press contract; actual execution next pump after frame end.
+static BOOL zenitA11yRunMutation(BOOL (^mutation)(void)) {
+    if (zenit_ax_in_frame_service()) {
+        if (!g_zenit_ax_deferred) g_zenit_ax_deferred = [NSMutableArray array];
+        [g_zenit_ax_deferred addObject:[mutation copy]];
+        // Wake possible nextEventMatchingMask-blocked pump (idle has no
+        // display-link).
+        macos_post_empty_event();
+        return YES;
+    }
+    // No post needed: measured 2026-11-23 (cursor-still AXPress, no idle poll) AppKit ends
+    // nextEventMatchingMask after an AX request, so the handler's needs_redraw is seen at once.
+    return mutation();
+}
+
+// Non-reentrant: nested event loop (press opens file dialog etc) may
+// run nested pump, later-queued action runs before batch remainder
+// (cross review spotted). Leave to outer next turn; don't drain in-
+// frame service (action must run outside frame).
+static void zenitDrainDeferredA11yMutations(void) {
+    static BOOL draining = NO;
+    if (draining || zenit_ax_in_frame_service() || g_zenit_ax_deferred.count == 0) return;
+    draining = YES;
+    @try {
+        NSArray *pending = g_zenit_ax_deferred;
+        g_zenit_ax_deferred = nil;
+        for (BOOL (^mutation)(void) in pending) (void)mutation();
+    } @finally {
+        draining = NO;
+    }
+}
+
 @interface ZenitA11yElement : NSAccessibilityElement
-@property (nonatomic, assign) uint32_t handle;
+@property (nonatomic, assign) ZenitAXHandle handle;
 @property (nonatomic, weak) NSView *parentView;
 @property (nonatomic, weak) id accessibilityParentObject;
-+ (instancetype)elementForHandle:(uint32_t)handle
++ (instancetype)elementForHandle:(ZenitAXHandle)handle
                       parentView:(NSView *)parentView
              accessibilityParent:(id)accessibilityParent;
 @end
 
 @implementation ZenitA11yElement
 
-+ (instancetype)elementForHandle:(uint32_t)handle
++ (instancetype)elementForHandle:(ZenitAXHandle)handle
                       parentView:(NSView *)parentView
              accessibilityParent:(id)accessibilityParent {
     ZenitA11yElement *el = [[ZenitA11yElement alloc] init];
@@ -1528,12 +2080,14 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 
 - (BOOL)isAccessibilityElement {
     uint32_t wid = [self zenitWindowId];
+    float x=0,y=0,width=0,height=0;
+    if(zenit_a11y_frame(wid,self.handle,&x,&y,&width,&height) && zenitLogicalHeaderHidden(wrapperForWindow(self.parentView.window),y,height)) return NO;
     return zenit_a11y_exists(wid, self.handle) &&
         (zenit_a11y_state(wid, self.handle) & ZenitA11yStateHidden) == 0;
 }
 
-// 代理只持 handle + parentView，window_id 每次从 parentView 现取 —— 窗口关闭或
-// view 换窗口时不会留下过时的 id。
+// Proxy holds handle + parentView, window_id live-fetched each from
+// parentView - stale id not left when window closes or view switches.
 - (uint32_t)zenitWindowId {
     return zenitA11yWindowIdForView(self.parentView);
 }
@@ -1543,15 +2097,10 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 }
 
 - (NSAccessibilitySubrole)accessibilitySubrole {
-    int role = zenit_a11y_role([self zenitWindowId], self.handle);
-    if ((zenit_a11y_state([self zenitWindowId], self.handle) & ZenitA11yStateSecure) != 0)
+    uint32_t wid = [self zenitWindowId];
+    if ((zenit_a11y_state(wid, self.handle) & ZenitA11yStateSecure) != 0)
         return NSAccessibilitySecureTextFieldSubrole;
-    if (role == ZenitA11yTreeRoleSearchbox) return NSAccessibilitySearchFieldSubrole;
-    if (role == ZenitA11yTreeRoleTreeitem) return NSAccessibilityOutlineRowSubrole;
-    if (role == ZenitA11yTreeRoleRow) return NSAccessibilityTableRowSubrole;
-    if (role == ZenitA11yTreeRoleDialog || role == ZenitA11yTreeRoleAlertdialog)
-        return NSAccessibilityDialogSubrole;
-    return nil;
+    return zenitA11ySubroleForRole(zenit_a11y_role(wid, self.handle));
 }
 
 - (NSString *)accessibilityLabel {
@@ -1571,13 +2120,22 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 }
 
 - (NSString *)accessibilityRoleDescription {
-    return NSAccessibilityRoleDescription([self accessibilityRole], [self accessibilitySubrole]);
+    NSString *system = NSAccessibilityRoleDescription([self accessibilityRole], [self accessibilitySubrole]);
+    NSString *fallback = zenitA11yFallbackRoleDescription(zenit_a11y_role([self zenitWindowId], self.handle));
+    // AppKit falls back unrecognized subrole to parent role
+    // description (dialog becomes group), so roles with fallback use it.
+    if (fallback) return fallback;
+    return system;
 }
 
 - (id)accessibilityValue {
     uint32_t wid = [self zenitWindowId];
     int role = zenit_a11y_role(wid, self.handle);
-    if (role == ZenitA11yTreeRoleCheckbox || role == ZenitA11yTreeRoleRadio ||
+    if (role == ZenitA11yTreeRoleTab) {
+        // Tab value is selected (AppKit tab button matches Chromium).
+        return @((zenit_a11y_state(wid, self.handle) & ZenitA11yStateSelected) != 0 ? 1 : 0);
+    }
+    if (role == ZenitA11yTreeRoleCheckbox || role == ZenitA11yTreeRoleSwitchControl || role == ZenitA11yTreeRoleRadio ||
         role == ZenitA11yTreeRoleMenuitemcheckbox || role == ZenitA11yTreeRoleMenuitemradio) {
         // AppKit check controls publish 0=off, 1=on, 2=mixed.
         uint32_t state = zenit_a11y_state(wid, self.handle);
@@ -1609,12 +2167,17 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     uint8_t textCaps = zenit_a11y_text_capabilities(wid, self.handle);
     if ((textCaps & 0x4) != 0 && [value isKindOfClass:[NSString class]]) {
         NSData *bytes = [(NSString *)value dataUsingEncoding:NSUTF8StringEncoding];
+        ZenitAXHandle handle = self.handle;
         if (bytes.length <= INT_MAX)
-            (void)zenit_a11y_set_text_value(wid, self.handle, bytes.bytes, (int)bytes.length);
+            (void)zenitA11yRunMutation(^BOOL {
+                return zenit_a11y_set_text_value(wid, handle, bytes.bytes, (int)bytes.length) != 0;
+            });
         return;
     }
     if ([value isKindOfClass:[NSNumber class]]) {
-        (void)zenit_a11y_set_numeric_value(wid, self.handle, [(NSNumber *)value floatValue]);
+        ZenitAXHandle handle = self.handle;
+        float number = [(NSNumber *)value floatValue];
+        (void)zenitA11yRunMutation(^BOOL { return zenit_a11y_set_numeric_value(wid, handle, number) != 0; });
     }
 }
 
@@ -1629,7 +2192,9 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 }
 
 - (void)setAccessibilityFocused:(BOOL)focused {
-    (void)zenit_a11y_set_focus([self zenitWindowId], self.handle, focused ? 1 : 0);
+    uint32_t wid = [self zenitWindowId];
+    ZenitAXHandle handle = self.handle;
+    (void)zenitA11yRunMutation(^BOOL { return zenit_a11y_set_focus(wid, handle, focused ? 1 : 0) != 0; });
 }
 
 - (BOOL)isAccessibilitySelected {
@@ -1689,7 +2254,7 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     if (n <= 0) return @[];
     NSMutableArray *kids = [NSMutableArray arrayWithCapacity:(NSUInteger)n];
     for (int i = 0; i < n; i++) {
-        uint32_t h = zenit_a11y_children_at(wid, self.handle, i);
+        ZenitAXHandle h = zenit_a11y_children_at(wid, self.handle, i);
         if (h == ZENIT_A11Y_INVALID_HANDLE) continue;
         MetalView *host = (MetalView *)self.parentView;
         [kids addObject:[host zenitA11yElementForHandle:h accessibilityParent:self]];
@@ -1702,12 +2267,17 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 }
 
 - (NSArray *)accessibilityVisibleChildren {
+    // Collection table: only rows intersecting viewport (full rows in
+    // AXChildren/AXRows fetched by segment).
+    uint32_t count = 0, first = 0, len = 0;
+    if ([self zenitCollectionCount:&count first:&first visible:&len])
+        return [self zenitCollectionRowsFrom:first count:len];
     return [self accessibilityChildren];
 }
 
 - (NSArray *)accessibilitySelectedChildren {
     uint32_t wid = [self zenitWindowId];
-    uint32_t active = zenit_a11y_active_descendant(wid, self.handle);
+    ZenitAXHandle active = zenit_a11y_active_descendant(wid, self.handle);
     MetalView *host = (MetalView *)self.parentView;
     if (active != ZENIT_A11Y_INVALID_HANDLE)
         return @[[host zenitA11yElementForHandle:active]];
@@ -1720,10 +2290,10 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 
 - (id)accessibilityFocusedUIElement {
     uint32_t wid = [self zenitWindowId];
-    uint32_t active = zenit_a11y_active_descendant(wid, self.handle);
+    ZenitAXHandle active = zenit_a11y_active_descendant(wid, self.handle);
     if (active != ZENIT_A11Y_INVALID_HANDLE)
         return [(MetalView *)self.parentView zenitA11yElementForHandle:active];
-    uint32_t focused = zenit_a11y_focused(wid);
+    ZenitAXHandle focused = zenit_a11y_focused(wid);
     if (focused == ZENIT_A11Y_INVALID_HANDLE ||
         !zenitA11yHandleIsWithin(wid, focused, self.handle)) return nil;
     if (focused == self.handle) return self;
@@ -1740,12 +2310,77 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     return result;
 }
 
+// Semantic collection (docs/A11Y_ARCHITECTURE.md section 12):
+// table exposes all rows (matches NSTableView: AXRows/AXChildren =
+// all, offscreen have real frame). Items materialize on fetch;
+// segment fetch only materializes requested segment.
+
+- (BOOL)zenitCollectionCount:(uint32_t *)count first:(uint32_t *)first visible:(uint32_t *)len {
+    return zenit_a11y_collection_info([self zenitWindowId], self.handle, count, first, len) != 0;
+}
+
+- (NSArray *)zenitCollectionRowsFrom:(uint32_t)first count:(uint32_t)n {
+    uint32_t wid = [self zenitWindowId];
+    MetalView *host = (MetalView *)self.parentView;
+    NSMutableArray *rows = [NSMutableArray arrayWithCapacity:n];
+    for (uint32_t i = 0; i < n; i++) {
+        ZenitAXHandle h = zenit_a11y_collection_row_at(wid, self.handle, first + i);
+        if (h == ZENIT_A11Y_INVALID_HANDLE) break;
+        [rows addObject:[host zenitA11yElementForHandle:h accessibilityParent:self]];
+    }
+    return rows;
+}
+
+static BOOL zenitA11yIsRowListAttribute(NSAccessibilityAttributeName attribute) {
+    return [attribute isEqualToString:NSAccessibilityRowsAttribute] ||
+        [attribute isEqualToString:NSAccessibilityChildrenAttribute] ||
+        [attribute isEqualToString:NSAccessibilityChildrenInNavigationOrderAttribute];
+}
+
+- (NSUInteger)accessibilityArrayAttributeCount:(NSAccessibilityAttributeName)attribute {
+    uint32_t count = 0;
+    if (zenitA11yIsRowListAttribute(attribute) && [self zenitCollectionCount:&count first:NULL visible:NULL])
+        return count;
+    return [super accessibilityArrayAttributeCount:attribute];
+}
+
+- (NSArray *)accessibilityArrayAttributeValues:(NSAccessibilityAttributeName)attribute
+                                          index:(NSUInteger)index
+                                       maxCount:(NSUInteger)maxCount {
+    uint32_t count = 0;
+    if (zenitA11yIsRowListAttribute(attribute) && [self zenitCollectionCount:&count first:NULL visible:NULL]) {
+        if (index >= count) return @[];
+        NSUInteger n = MIN(maxCount, (NSUInteger)count - index);
+        return [self zenitCollectionRowsFrom:(uint32_t)index count:(uint32_t)n];
+    }
+    return [super accessibilityArrayAttributeValues:attribute index:index maxCount:maxCount];
+}
+
+- (NSUInteger)accessibilityIndexOfChild:(id)child {
+    uint32_t count = 0;
+    if ([child isKindOfClass:[ZenitA11yElement class]] &&
+        [self zenitCollectionCount:&count first:NULL visible:NULL]) {
+        uint32_t index = 0, span = 0;
+        ZenitA11yElement *element = child;
+        if (zenit_a11y_parent([self zenitWindowId], element.handle) == self.handle &&
+            zenit_a11y_row_index_range([self zenitWindowId], element.handle, &index, &span))
+            return index;
+        return NSNotFound;
+    }
+    return [super accessibilityIndexOfChild:child];
+}
+
 - (NSArray *)accessibilityRows {
+    uint32_t count = 0;
+    if ([self zenitCollectionCount:&count first:NULL visible:NULL])
+        return [self zenitCollectionRowsFrom:0 count:count];
     uint32_t wid = [self zenitWindowId];
     NSMutableArray *rows = [NSMutableArray array];
     for (ZenitA11yElement *child in [self accessibilityChildren]) {
         int role = zenit_a11y_role(wid, child.handle);
-        if (role == ZenitA11yTreeRoleTreeitem) {
+        // listitem on macOS is AXRow: if not counted, list AXRowCount = 0,
+        // VoiceOver speaks 0 items (VirtualList measured).
+        if (role == ZenitA11yTreeRoleTreeitem || role == ZenitA11yTreeRoleListitem) {
             [rows addObject:child];
             continue;
         }
@@ -1763,6 +2398,8 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 }
 
 - (NSArray *)accessibilitySelectedRows {
+    // Collection has no selection model: don't iterate all rows.
+    if ([self zenitCollectionCount:NULL first:NULL visible:NULL]) return @[];
     NSMutableArray *rows = [NSMutableArray array];
     for (ZenitA11yElement *row in [self accessibilityRows])
         if ([row isAccessibilitySelected]) [rows addObject:row];
@@ -1770,6 +2407,8 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 }
 
 - (NSArray *)accessibilityColumns {
+    // Collection is single column, no header: don't iterate all rows.
+    if ([self zenitCollectionCount:NULL first:NULL visible:NULL]) return @[];
     NSMutableArray *columns = [NSMutableArray array];
     for (ZenitA11yElement *child in [self accessibilityChildren]) {
         int role = zenit_a11y_role([self zenitWindowId], child.handle);
@@ -1785,9 +2424,20 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     return columns;
 }
 
-- (NSArray *)accessibilityVisibleRows { return [self accessibilityRows]; }
+- (NSArray *)accessibilityVisibleRows {
+    uint32_t count = 0, first = 0, len = 0;
+    if ([self zenitCollectionCount:&count first:&first visible:&len])
+        return [self zenitCollectionRowsFrom:first count:len];
+    return [self accessibilityRows];
+}
 - (NSArray *)accessibilityVisibleColumns { return [self accessibilityColumns]; }
-- (NSInteger)accessibilityRowCount { return (NSInteger)[[self accessibilityRows] count]; }
+- (NSInteger)accessibilityRowCount {
+    // Virtualized collection declares logical total, report total (tree
+    // has only visible rows).
+    uint32_t declared = zenit_a11y_set_size([self zenitWindowId], self.handle);
+    if (declared > 0) return (NSInteger)declared;
+    return (NSInteger)[[self accessibilityRows] count];
+}
 - (NSInteger)accessibilityColumnCount { return (NSInteger)[[self accessibilityColumns] count]; }
 
 - (NSInteger)accessibilityIndex {
@@ -1803,7 +2453,9 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 - (NSArray *)accessibilityVisibleCells {
     NSMutableArray *cells = [NSMutableArray array];
     uint32_t wid = [self zenitWindowId];
-    for (ZenitA11yElement *row in [self accessibilityRows]) {
+    uint32_t count = 0;
+    BOOL collection = [self zenitCollectionCount:&count first:NULL visible:NULL];
+    for (ZenitA11yElement *row in (collection ? [self accessibilityVisibleRows] : [self accessibilityRows])) {
         for (ZenitA11yElement *cell in [row accessibilityChildren]) {
             int role = zenit_a11y_role(wid, cell.handle);
             if (role == ZenitA11yTreeRoleCell || role == ZenitA11yTreeRoleRowheader)
@@ -1815,6 +2467,12 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 
 - (id)accessibilityCellForColumn:(NSInteger)column row:(NSInteger)row {
     if (column < 0 || row < 0) return nil;
+    uint32_t count = 0;
+    if ([self zenitCollectionCount:&count first:NULL visible:NULL]) {
+        if (column != 0 || (uint64_t)row >= count) return nil;
+        ZenitA11yElement *rowElement = [[self zenitCollectionRowsFrom:(uint32_t)row count:1] firstObject];
+        return [[rowElement accessibilityChildren] firstObject];
+    }
     uint32_t wid = [self zenitWindowId];
     for (ZenitA11yElement *rowElement in [self accessibilityRows]) {
         uint32_t rowIndex = 0, rowSpan = 0;
@@ -1829,6 +2487,12 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
         }
     }
     return nil;
+}
+
+// AXScrollArea AXContents (NSScrollView reports documentView):
+// scroll content is subelements.
+- (NSArray *)accessibilityContents {
+    return [self accessibilityChildren];
 }
 
 - (NSArray *)accessibilityTabs {
@@ -1849,8 +2513,7 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     if (!zenit_a11y_frame([self zenitWindowId], self.handle, &x, &y, &width, &height)) return NSZeroRect;
     // Zenit layout is top-left/y-down; AppKit views are bottom-left/y-up.
     NSRect local = NSMakeRect(x, v.bounds.size.height - y - height, width, height);
-    NSRect window_rect = [v convertRect:local toView:nil];
-    return [v.window convertRectToScreen:window_rect];
+    return zenitLogicalScreenRect(wrapperForWindow(v.window),x,y,width,height);
 }
 
 - (NSPoint)accessibilityActivationPoint {
@@ -1862,7 +2525,64 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     return [(MetalView *)self.parentView accessibilityHitTest:point];
 }
 
+// Cull attributes by role. NSAccessibilityElement reports all
+// implemented accessors as attributes, pre-refactor text box had
+// AXRows/AXTabs/AXCellForColumnAndRow (axprobe measured), assistive
+// tech asks as table/tab group. Gate by role like AccessKit.
+- (BOOL)zenitAllowsStructuralSelector:(SEL)selector handled:(BOOL *)handled {
+    *handled = YES;
+    uint32_t wid = [self zenitWindowId];
+    int role = zenit_a11y_role(wid, self.handle);
+    NSAccessibilityRole nsRole = [self accessibilityRole];
+    BOOL isTable = [nsRole isEqualToString:NSAccessibilityTableRole];
+    BOOL isCollection = isTable || [nsRole isEqualToString:NSAccessibilityListRole] ||
+        [nsRole isEqualToString:NSAccessibilityOutlineRole];
+    if (selector == @selector(accessibilityRows) || selector == @selector(accessibilityVisibleRows) ||
+        selector == @selector(accessibilitySelectedRows) || selector == @selector(accessibilityRowCount))
+        return isCollection;
+    if (selector == @selector(accessibilityColumns) || selector == @selector(accessibilityVisibleColumns) ||
+        selector == @selector(accessibilityColumnCount) || selector == @selector(accessibilityColumnHeaderUIElements) ||
+        selector == @selector(accessibilityVisibleCells) || selector == @selector(accessibilityCellForColumn:row:))
+        return isTable;
+    if (selector == @selector(accessibilityTabs))
+        return [nsRole isEqualToString:NSAccessibilityTabGroupRole];
+    if (selector == @selector(accessibilityContents))
+        return [nsRole isEqualToString:NSAccessibilityScrollAreaRole];
+    if (selector == @selector(accessibilitySelectedChildren))
+        return isCollection || role == ZenitA11yTreeRoleTabs || role == ZenitA11yTreeRoleRadioGroup ||
+            role == ZenitA11yTreeRoleMenu || role == ZenitA11yTreeRoleMenubar || role == ZenitA11yTreeRoleCombobox;
+    if (selector == @selector(accessibilityIndex)) {
+        uint32_t index = 0, span = 0;
+        return [nsRole isEqualToString:NSAccessibilityRowRole] ||
+            zenit_a11y_row_index_range(wid, self.handle, &index, &span) ||
+            zenit_a11y_column_index_range(wid, self.handle, &index, &span);
+    }
+    if (selector == @selector(accessibilityRowIndexRange)) {
+        uint32_t index = 0, span = 0;
+        return zenit_a11y_row_index_range(wid, self.handle, &index, &span) != 0;
+    }
+    if (selector == @selector(accessibilityColumnIndexRange)) {
+        uint32_t index = 0, span = 0;
+        return zenit_a11y_column_index_range(wid, self.handle, &index, &span) != 0;
+    }
+    if (selector == @selector(accessibilitySortDirection))
+        return role == ZenitA11yTreeRoleColumnheader || role == ZenitA11yTreeRoleRowheader;
+    if (selector == @selector(accessibilityDisclosureLevel))
+        return role == ZenitA11yTreeRoleTreeitem || role == ZenitA11yTreeRoleRow || role == ZenitA11yTreeRoleHeading;
+    if (selector == @selector(accessibilityMinValue) || selector == @selector(accessibilityMaxValue))
+        return zenit_a11y_numeric_value(wid, self.handle, NULL, NULL, NULL) != 0;
+    if (selector == @selector(isAccessibilityModal))
+        return role == ZenitA11yTreeRoleDialog || role == ZenitA11yTreeRoleAlertdialog;
+    if (selector == @selector(accessibilityPlaceholderValue))
+        return (zenit_a11y_text_capabilities(wid, self.handle) & 0x1) != 0 || role == ZenitA11yTreeRoleCombobox;
+    *handled = NO;
+    return NO;
+}
+
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
+    BOOL handled = NO;
+    BOOL allowed = [self zenitAllowsStructuralSelector:selector handled:&handled];
+    if (handled) return allowed;
     uint8_t actions = zenit_a11y_actions([self zenitWindowId], self.handle);
     if (selector == @selector(accessibilityPerformPress))
         return (actions & (ZenitA11yActionBitPress | ZenitA11yActionBitToggle)) != 0;
@@ -1907,19 +2627,146 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     return [super isAccessibilitySelectorAllowed:selector];
 }
 
+// New accessor coverage gaps: invalid/busy/haspopup, macOS 26
+// heading level. Use old property interface, other attributes via
+// AppKit from new accessors (Chromium AXPlatformNodeCocoa mixes).
+static NSString *const kZenitAXInvalid = @"AXInvalid";
+static NSString *const kZenitAXElementBusy = @"AXElementBusy";
+static NSString *const kZenitAXHasPopup = @"AXHasPopup";
+
+- (NSArray *)accessibilityAttributeNames {
+    NSMutableArray *names = [[super accessibilityAttributeNames] mutableCopy] ?: [NSMutableArray array];
+    uint32_t wid = [self zenitWindowId];
+    uint32_t state = zenit_a11y_state(wid, self.handle);
+    if ((state & ZenitA11yStateInvalid) != 0) [names addObject:kZenitAXInvalid];
+    if ((state & ZenitA11yStateBusy) != 0) [names addObject:kZenitAXElementBusy];
+    if ((state & ZenitA11yStateHasPopup) != 0) [names addObject:kZenitAXHasPopup];
+    if (@available(macOS 26.0, *)) {
+        if (zenit_a11y_role(wid, self.handle) == ZenitA11yTreeRoleHeading && zenit_a11y_level(wid, self.handle) > 0)
+            [names addObject:NSAccessibilityHeadingLevelAttribute];
+    }
+    if ([self zenitExposesScrollToVisibleAttribute]) [names addObject:@"AXScrollToVisible"];
+    return names;
+}
+
+// Parameterized attribute names skip isAccessibilitySelectorAllowed:,
+// separately filter table-specific items.
+- (NSArray *)accessibilityParameterizedAttributeNames {
+    NSArray *names = [super accessibilityParameterizedAttributeNames] ?: @[];
+    if ([[self accessibilityRole] isEqualToString:NSAccessibilityTableRole]) return names;
+    return [names filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *name, NSDictionary *bindings) {
+        (void)bindings;
+        return ![name isEqualToString:NSAccessibilityCellForColumnAndRowParameterizedAttribute];
+    }]];
+}
+
+static BOOL zenitAXTraceEnabled(void) {
+    static int on = -1;
+    if (on < 0) on = zenitAutomationEnvironment("ZENIT_DEBUG_AXTRACE") ? 1 : 0;
+    return on == 1;
+}
+
+- (id)accessibilityAttributeValue:(NSAccessibilityAttributeName)attribute forParameter:(id)parameter {
+    if (zenitAXTraceEnabled())
+        fprintf(stderr, "[AXTRACE] %.3f h=%llu param %s\n", CACurrentMediaTime(), (unsigned long long)self.handle, attribute.UTF8String);
+    return [super accessibilityAttributeValue:attribute forParameter:parameter];
+}
+
+- (id)accessibilityAttributeValue:(NSAccessibilityAttributeName)attribute {
+    if (zenitAXTraceEnabled()) {
+        NSString *label = [self accessibilityLabel] ?: ([[self accessibilityValue] isKindOfClass:[NSString class]] ? [self accessibilityValue] : @"");
+        fprintf(stderr, "[AXTRACE] %.3f h=%llu role=%s name=%s attr %s\n", CACurrentMediaTime(), (unsigned long long)self.handle,
+                [[self accessibilityRole] UTF8String], label.UTF8String, attribute.UTF8String);
+    }
+    uint32_t wid = [self zenitWindowId];
+    if ([attribute isEqualToString:kZenitAXInvalid])
+        return (zenit_a11y_state(wid, self.handle) & ZenitA11yStateInvalid) != 0 ? @"true" : @"false";
+    if ([attribute isEqualToString:kZenitAXElementBusy])
+        return @((zenit_a11y_state(wid, self.handle) & ZenitA11yStateBusy) != 0);
+    if ([attribute isEqualToString:kZenitAXHasPopup])
+        return @((zenit_a11y_state(wid, self.handle) & ZenitA11yStateHasPopup) != 0);
+    if (@available(macOS 26.0, *)) {
+        if ([attribute isEqualToString:NSAccessibilityHeadingLevelAttribute]) {
+            uint16_t level = zenit_a11y_level(wid, self.handle);
+            return level > 0 ? @(level) : nil;
+        }
+    }
+    return [super accessibilityAttributeValue:attribute];
+}
+
+// AXScrollToVisible: VoiceOver calls when cursor to offscreen
+// element. macOS 26 SDK public NSAccessibilityScrollToVisibleAction,
+// string value valid old systems. New protocol no method, use old
+// action interface. Any element supports (static text, disabled).
+static NSString *const kZenitAXScrollToVisible = @"AXScrollToVisible";
+
+- (NSArray *)accessibilityActionNames {
+    NSArray *names = [super accessibilityActionNames] ?: @[];
+    return [names arrayByAddingObject:kZenitAXScrollToVisible];
+}
+
+- (void)accessibilityPerformAction:(NSAccessibilityActionName)action {
+    if ([action isEqualToString:kZenitAXScrollToVisible]) {
+        [self zenitScrollToVisible];
+        return;
+    }
+    [super accessibilityPerformAction:action];
+}
+
+// Collection items: offset committed here (AX callback) to a11y
+// layer, same service window frame/visible row reads immediately
+// reflect new position; component scroll state in deferred
+// perform_action. Normal nodes: commit returns 0, deferred scroll.
+- (void)zenitScrollToVisible {
+    uint32_t wid = [self zenitWindowId];
+    ZenitAXHandle handle = self.handle;
+    (void)zenit_a11y_commit_scroll_to_visible(wid, handle);
+    (void)zenitA11yRunMutation(^BOOL {
+        return zenit_a11y_perform_action(wid, handle, ZenitA11yActionScrollToVisible) != 0;
+    });
+}
+
+// NSTableView cell exposes AXScrollToVisible as settable property,
+// VoiceOver each step sets it (lldb breakpoint measured, docs
+// section 12.2). Collection items expose same; other properties back
+// to AppKit.
+- (BOOL)zenitExposesScrollToVisibleAttribute {
+    return zenitA11yIsItemHandle(self.handle) &&
+        zenit_a11y_role([self zenitWindowId], self.handle) == ZenitA11yTreeRoleCell;
+}
+
+- (BOOL)accessibilityIsAttributeSettable:(NSAccessibilityAttributeName)attribute {
+    if ([attribute isEqualToString:kZenitAXScrollToVisible] && [self zenitExposesScrollToVisibleAttribute])
+        return YES;
+    return [super accessibilityIsAttributeSettable:attribute];
+}
+
+- (void)accessibilitySetValue:(id)value forAttribute:(NSAccessibilityAttributeName)attribute {
+    if ([attribute isEqualToString:kZenitAXScrollToVisible] && [self zenitExposesScrollToVisibleAttribute]) {
+        [self zenitScrollToVisible];
+        return;
+    }
+    [super accessibilitySetValue:value forAttribute:attribute];
+}
+
 - (BOOL)accessibilityPerformPress {
     uint32_t wid = [self zenitWindowId];
     uint8_t actions = zenit_a11y_actions(wid, self.handle);
     uint8_t action = (actions & ZenitA11yActionBitToggle) ? ZenitA11yActionToggle : ZenitA11yActionPress;
-    return zenit_a11y_perform_action(wid, self.handle, action) != 0;
+    ZenitAXHandle handle = self.handle;
+    return zenitA11yRunMutation(^BOOL { return zenit_a11y_perform_action(wid, handle, action) != 0; });
 }
 
 - (BOOL)accessibilityPerformIncrement {
-    return zenit_a11y_perform_action([self zenitWindowId], self.handle, ZenitA11yActionIncrement) != 0;
+    uint32_t wid = [self zenitWindowId];
+    ZenitAXHandle handle = self.handle;
+    return zenitA11yRunMutation(^BOOL { return zenit_a11y_perform_action(wid, handle, ZenitA11yActionIncrement) != 0; });
 }
 
 - (BOOL)accessibilityPerformDecrement {
-    return zenit_a11y_perform_action([self zenitWindowId], self.handle, ZenitA11yActionDecrement) != 0;
+    uint32_t wid = [self zenitWindowId];
+    ZenitAXHandle handle = self.handle;
+    return zenitA11yRunMutation(^BOOL { return zenit_a11y_perform_action(wid, handle, ZenitA11yActionDecrement) != 0; });
 }
 
 - (NSRange)accessibilitySelectedTextRange {
@@ -1940,7 +2787,8 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     if (safe.location == NSNotFound) return;
     uint32_t start = zenitA11yUTF8OffsetForUTF16(text, safe.location);
     uint32_t end = zenitA11yUTF8OffsetForUTF16(text, NSMaxRange(safe));
-    (void)zenit_a11y_set_text_selection(wid, self.handle, start, end);
+    ZenitAXHandle handle = self.handle;
+    (void)zenitA11yRunMutation(^BOOL { return zenit_a11y_set_text_selection(wid, handle, start, end) != 0; });
 }
 
 - (NSString *)accessibilitySelectedText {
@@ -2071,11 +2919,29 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 @end
 
 @interface MetalView (ZenitA11y)
+- (id)zenitA11yRootParent;
 @end
 
 @implementation MetalView (ZenitA11y)
 
-- (id)zenitA11yElementForHandle:(uint32_t)handle accessibilityParent:(id)parent {
+// Debug switch ZENIT_DEBUG_AXTRACE=1: each property/parameterized
+// request from assistive tech to stderr. Real machine VoiceOver
+// debug (2026-10-01 confirmed 'only reach first' is host grouping
+// structure not data). No env var = one static check.
+- (id)accessibilityAttributeValue:(NSAccessibilityAttributeName)attribute {
+    if (zenitAXTraceEnabled())
+        fprintf(stderr, "[AXTRACE] %.3f HOST attr %s\n", CACurrentMediaTime(), attribute.UTF8String);
+    return [super accessibilityAttributeValue:attribute];
+}
+
+- (id)accessibilityAttributeValue:(NSAccessibilityAttributeName)attribute forParameter:(id)parameter {
+    if (zenitAXTraceEnabled())
+        fprintf(stderr, "[AXTRACE] %.3f HOST param %s %s\n", CACurrentMediaTime(), attribute.UTF8String,
+                [[parameter description] UTF8String]);
+    return [super accessibilityAttributeValue:attribute forParameter:parameter];
+}
+
+- (id)zenitA11yElementForHandle:(ZenitAXHandle)handle accessibilityParent:(id)parent {
     if (handle == ZENIT_A11Y_INVALID_HANDLE) return nil;
     NSNumber *key = @(handle);
     ZenitA11yElement *element = self.zenitA11yElementCache[key];
@@ -2091,17 +2957,17 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     return element;
 }
 
-- (id)zenitA11yElementForHandle:(uint32_t)handle {
+- (id)zenitA11yElementForHandle:(ZenitAXHandle)handle {
     if (handle == ZENIT_A11Y_INVALID_HANDLE) return nil;
     uint32_t wid = zenitA11yWindowIdForView(self);
     if (!zenit_a11y_exists(wid, handle)) return nil;
-    uint32_t parentHandle = zenit_a11y_parent(wid, handle);
-    id parent = self;
+    ZenitAXHandle parentHandle = zenit_a11y_parent(wid, handle);
+    id parent = [self zenitA11yRootParent];
     if (parentHandle != ZENIT_A11Y_INVALID_HANDLE) {
         // Prefer an already retained parent; recursive creation is bounded by
         // the valid retained tree and gives focus notifications the right AX
         // ancestry even before VoiceOver has pulled children.
-        parent = [self zenitA11yElementForHandle:parentHandle] ?: self;
+        parent = [self zenitA11yElementForHandle:parentHandle] ?: [self zenitA11yRootParent];
     }
     return [self zenitA11yElementForHandle:handle accessibilityParent:parent];
 }
@@ -2111,20 +2977,20 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
     // Retain live virtual elements, but never let handles from an earlier tree
     // accumulate or alias a later generational handle.
     for (NSNumber *key in [self.zenitA11yElementCache.allKeys copy]) {
-        if (!zenit_a11y_exists(wid, key.unsignedIntValue)) {
+        if (!zenit_a11y_exists(wid, (ZenitAXHandle)key.unsignedLongLongValue)) {
             [self.zenitA11yElementCache removeObjectForKey:key];
         }
     }
     int n = zenit_a11y_root_count(wid);
     if (n <= 0) {
-        // 没注册 a11y_tree (test mode 或 cx 未挂)，落 super 行为
+        // No registered a11y_tree (test mode or cx unhooked), fall to super.
         return [super accessibilityChildren];
     }
     NSMutableArray *kids = [NSMutableArray arrayWithCapacity:(NSUInteger)n];
     for (int i = 0; i < n; i++) {
-        uint32_t h = zenit_a11y_root_at(wid, i);
+        ZenitAXHandle h = zenit_a11y_root_at(wid, i);
         if (h == ZENIT_A11Y_INVALID_HANDLE) continue;
-        [kids addObject:[self zenitA11yElementForHandle:h accessibilityParent:self]];
+        [kids addObject:[self zenitA11yElementForHandle:h accessibilityParent:[self zenitA11yRootParent]]];
     }
     return kids;
 }
@@ -2142,34 +3008,33 @@ static BOOL zenitA11yHandleIsWithin(uint32_t window_id, uint32_t handle, uint32_
 }
 
 - (id)accessibilityFocusedUIElement {
-    uint32_t focused = zenit_a11y_focused(zenitA11yWindowIdForView(self));
+    ZenitAXHandle focused = zenit_a11y_focused(zenitA11yWindowIdForView(self));
     return focused == ZENIT_A11Y_INVALID_HANDLE ? nil : [self zenitA11yElementForHandle:focused];
 }
 
 - (id)accessibilityHitTest:(NSPoint)point {
-    if (!self.window) return self;
-    NSPoint windowPoint = [self.window convertPointFromScreen:point];
-    NSPoint local = [self convertPoint:windowPoint fromView:nil];
-    uint32_t handle = zenit_a11y_hit_test(
+    if (!self.window) return [self zenitA11yRootParent];
+    NSPoint local = zenitLogicalScreenPoint(wrapperForWindow(self.window),point);
+    ZenitAXHandle handle = zenit_a11y_hit_test(
         zenitA11yWindowIdForView(self),
         (float)local.x,
-        (float)(self.bounds.size.height - local.y)
+        (float)local.y
     );
-    return handle == ZENIT_A11Y_INVALID_HANDLE ? self : [self zenitA11yElementForHandle:handle];
+    return handle == ZENIT_A11Y_INVALID_HANDLE ? [self zenitA11yRootParent] : [self zenitA11yElementForHandle:handle];
 }
 
+// Host view is transparent to assistive tech (ignored): AppKit elevates accessibilityChildren
+// directly to the window, like a native AppKit content view. Exposing it as an AXGroup would
+// make VoiceOver at window level see only the group + traffic lights (needing VO+Shift+Down
+// to enter), and add a meaningless nesting level with a hardcoded English name.
 - (BOOL)isAccessibilityElement {
-    // Virtual Zenit children are not NSView descendants, so keep the hosting
-    // view in the AX hierarchy as their explicit group parent.
-    return YES;
+    return NO;
 }
 
-- (NSAccessibilityRole)accessibilityRole {
-    return NSAccessibilityGroupRole;
-}
-
-- (NSString *)accessibilityLabel {
-    return @"Zenit content";
+/// Virtual subelements parent after transparency: nearest non-
+/// transparent ancestor (usually window).
+- (id)zenitA11yRootParent {
+    return NSAccessibilityUnignoredAncestor(self) ?: self.window;
 }
 
 @end
@@ -2181,6 +3046,10 @@ typedef struct {
     float dx;
     float dy;
     uint32_t modifiers;
+    // Presence marker in the ordered motion stream: the pointer is no longer over this window's
+    // visible content (x/y repeat the last position). The SDK reports it as `pointer_left`.
+    // Never coalesced with a move.
+    uint8_t left;
 } MouseMovePacket;
 
 typedef struct {
@@ -2189,9 +3058,10 @@ typedef struct {
     float y;
     int button;  // 0=left, 1=right, 2=middle
     BOOL pressed;
-    // 原始 NSEventModifierFlags。⇧ 加选、⌘ 深选、ctrl 框选这类交互全靠它，
-    // 少了这个字段，修饰键在真机上永远读到 false（合成事件路径反而正常，
-    // 因为它绕过本桥——这正是"自动化测试全绿、真机全废"的成因）。
+    // Original NSEventModifierFlags. Shift-add-select, Cmd-deep-select,
+    // Ctrl-frame-select depend; missing reads false on real machine
+    // (synthetic path works bypasses bridge - why e2e all green, real
+    // broken).
     uint32_t modifiers;
 } MouseButtonPacket;
 
@@ -2206,8 +3076,9 @@ typedef struct {
     uint32_t modifiers;
 } ScrollEventPacket;
 
-// 与 system_sdk.events.ScrollPhase 对齐：0 none, 1 may_begin, 2 began,
-// 3 changed, 4 ended, 5 cancelled。惯性事件的 phase 是 None（由 momentumPhase 标记）。
+// Align with system_sdk.events.ScrollPhase: 0 none, 1 may_begin,
+// 2 began, 3 changed, 4 ended, 5 cancelled. Momentum phase none
+// (marked by momentumPhase).
 static uint8_t zenitScrollPhaseCode(NSEvent *event) {
     switch (event.phase) {
         case NSEventPhaseNone: return 0;
@@ -2217,21 +3088,35 @@ static uint8_t zenitScrollPhaseCode(NSEvent *event) {
         case NSEventPhaseStationary: return 3;
         case NSEventPhaseEnded: return 4;
         case NSEventPhaseCancelled: return 5;
-        // NSEventPhase 是位掩码：组合位或新值仍表示手势进行中，不能当成鼠标滚轮
+        // NSEventPhase bitmask: OR combined bits still in-gesture, not
+        // mouse wheel.
         default: return 3;
     }
 }
 
-// 与 system_sdk.events.MomentumPhase 对齐：0 none, 1 began, 2 changed, 3 ended。
+// Align with system_sdk.events.MomentumPhase: 0 none, 1 began,
+// 2 changed, 3 ended.
 static uint8_t zenitMomentumPhaseCode(NSEvent *event) {
     switch (event.momentumPhase) {
         case NSEventPhaseNone: return 0;
         case NSEventPhaseBegan: return 1;
         case NSEventPhaseEnded:
         case NSEventPhaseCancelled: return 3;
-        // Changed / Stationary / 未知组合：惯性仍在进行
+        // Changed/Stationary/unknown combo: momentum still ongoing
         default: return 2;
     }
+}
+
+// Scroll deltas are logical px (scroll_area applies the offset in px). AppKit reports
+// line units for non-precise wheels (~0.1 per detent, up to ~15 on fast flicks) -
+// convert with 40 px/line, shared by Chromium kScrollbarPixelsPerCocoaTick,
+// WebKit Scrollbar::pixelsPerLineStep, Flutter pixelsPerLine ("to match Chromium").
+// Precise devices (trackpads, Magic Mouse) already report points: pass through 1:1.
+// Logical points only - do not multiply by display scale (HiDPI would double speed).
+static void zenitScrollDeltas(NSEvent *event, float *out_dx, float *out_dy) {
+    const double scale = event.hasPreciseScrollingDeltas ? 1.0 : 40.0;
+    *out_dx = (float)(event.scrollingDeltaX * scale);
+    *out_dy = (float)(event.scrollingDeltaY * scale);
 }
 
 typedef struct {
@@ -2251,10 +3136,68 @@ typedef struct {
     BOOL pressed;
 } KeyEventPacket;
 
-// 窗口包装器 (同时作为 NSWindowDelegate 处理关闭事件)
-@interface WindowWrapper : NSObject <NSWindowDelegate>
+// window wrapper (also NSWindowDelegate for close event)
+// Borderless application windows remain keyboard/focus-capable.
+@interface ZenitWindow : NSWindow
+@end
+@implementation ZenitWindow
+- (instancetype)initWithContentRect:(NSRect)rect styleMask:(NSWindowStyleMask)mask backing:(NSBackingStoreType)backing defer:(BOOL)defer {
+    self=[super initWithContentRect:rect styleMask:mask backing:backing defer:defer];
+    if(self) atomic_fetch_add_explicit(&g_live_windows,1,memory_order_relaxed);return self;
+}
+- (void)dealloc { atomic_fetch_sub_explicit(&g_live_windows,1,memory_order_relaxed); }
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+- (void)toggleFullScreen:(id)sender {
+    if(!(self.styleMask & NSWindowStyleMaskFullScreen) && zenitDeferFullscreenUntilDeminiaturized(self,sender)) return;
+    if (!(self.styleMask & NSWindowStyleMaskFullScreen) && !zenitPrepareFullscreen(self)) return;
+    if(self.styleMask & NSWindowStyleMaskFullScreen) zenitPrepareFullscreenExit(self);
+    [super toggleFullScreen:sender];
+}
+@end
+
+@interface ZenitPanel : NSPanel
+@end
+@implementation ZenitPanel
+- (instancetype)initWithContentRect:(NSRect)rect styleMask:(NSWindowStyleMask)mask backing:(NSBackingStoreType)backing defer:(BOOL)defer {
+    self = [super initWithContentRect:rect styleMask:mask backing:backing defer:defer];
+    if (self) atomic_fetch_add_explicit(&g_live_windows, 1, memory_order_relaxed);
+    return self;
+}
+- (void)dealloc { atomic_fetch_sub_explicit(&g_live_windows, 1, memory_order_relaxed); }
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+@interface WindowWrapper : NSObject <NSWindowDelegate> {
+@public
+    // One CVDisplayLink writer, main-thread cadence/timing snapshots.
+    _Atomic(uint64_t) displayTickSequence;
+    _Atomic(uint64_t) displayTickCallbackHostTime;
+    _Atomic(uint64_t) displayTickTargetHostTime;
+    // -[NSWindow isZoomed] recomputes the standard frame through the window
+    // server on every call (~60-80 us); the chrome state reads it on every
+    // loop iteration. The answer is a function of the inputs below, so it is
+    // recomputed only when one of them changed (see zenitWindowIsZoomed).
+    BOOL zoomCacheValid;
+    BOOL zoomCached;
+    // onActiveSpace is a window-server round trip; see zenitWindowOnActiveSpace.
+    BOOL spaceCacheValid;
+    BOOL spaceCached;
+    uint64_t spaceCacheScreenEpoch;
+    NSUInteger spaceCacheOcclusion;
+    NSUInteger spaceCacheGeneration;
+    uint32_t zoomCacheGeneration;
+    NSWindowStyleMask zoomCacheStyle;
+    uint64_t zoomCacheScreenEpoch;
+    NSRect zoomCacheFrame;
+    NSSize zoomCacheMinSize;
+    NSSize zoomCacheMaxSize;
+    __unsafe_unretained NSScreen *zoomCacheScreen;
+}
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) MetalView *metalView;
+@property (nonatomic, strong) ZenitFullscreenHeaderHost *fullscreenHeader;
 @property (nonatomic) BOOL shouldClose;
 // Closing is a two-phase operation. The first user attempt is surfaced to Zig
 // through shouldClose so it can resolve dirty documents. Once Zig commits, the
@@ -2262,24 +3205,33 @@ typedef struct {
 // animation's retention boundary.
 @property (nonatomic) BOOL closeCommitted;
 @property (nonatomic) BOOL nativeCloseStarted;
+// Ordered out by macos_hide_window; Dock reopen restores it when nothing
+// else is visible and no App handles reopen itself.
+@property (nonatomic) BOOL hiddenByApplication;
+// A delayed resign callback belongs to one transition, not to the window forever.
+@property (nonatomic) NSUInteger keyTransitionGeneration;
+/// Bumped on every NSWindowDidChangeOcclusionStateNotification; the runtime
+/// re-reads occlusion only when it changes.
+@property (nonatomic) NSUInteger occlusionGeneration;
 @property (nonatomic) BOOL nativeCloseObserved;
 @property (nonatomic) BOOL nativeCloseRetentionElapsed;
 @property (nonatomic) BOOL nativeCloseCompleted;
-// 鼠标状态
+// mouse state
 @property (nonatomic) NSPoint mouseLocation;
 @property (nonatomic) BOOL leftButtonPressed;
 @property (nonatomic) BOOL rightButtonPressed;
 @property (nonatomic) BOOL middleButtonPressed;
-// 键盘状态
+// keyboard state
 @property (nonatomic, strong) NSMutableArray<NSValue *> *keyEventQueue;
 @property (nonatomic, strong) NSString *inputText;
 @property (nonatomic, strong) NSMutableArray<ZenitTextEventPacket *> *inputTextQueue;
-// IME 状态
+// IME state
 @property (nonatomic, strong) NSString *imePreeditText;
 @property (nonatomic) uint32_t imePreeditCursorUtf16;
 @property (nonatomic, strong) NSMutableArray<ZenitTextEventPacket *> *imePreeditQueue;
-// preedit/commit 的 replacementRange（UTF-8 字节区间，相对文档）。
-// ZENIT_IME_NO_REPLACEMENT 哨兵 = 本次无 replacement。
+// preedit/commit replacementRange (UTF-8 byte range, relative
+// document). ZENIT_IME_NO_REPLACEMENT sentinel = no replacement this
+// time.
 @property (nonatomic) uint32_t imePreeditReplaceStartUtf8;
 @property (nonatomic) uint32_t imePreeditReplaceEndUtf8;
 @property (nonatomic) BOOL hasImePreedit;
@@ -2296,6 +3248,11 @@ typedef struct {
 // Whether the focused zenit node is an editable text control. This gates only
 // NSTextInputContext; raw keyDown/keyUp packets remain enabled for every UI.
 @property (nonatomic) BOOL textInputEnabled;
+@property (nonatomic) BOOL keyboardIsolated;
+// Reserved key chords (macos_set_reserved_key_chords): packed uint32
+// entries `keycode | (chord modifier mask << 16)`. Replaced as a whole
+// (immutable NSData) under g_reserved_chord_lock; read by the pump.
+@property (nonatomic, strong) NSData *reservedKeyChords;
 // Source bound at the last AppKit responder activation. InputMethodKit can
 // otherwise expose a new source ID while continuing to emit literal ASCII.
 @property (nonatomic, copy) NSString *lastKeyboardInputSource;
@@ -2305,58 +3262,203 @@ typedef struct {
 @property (nonatomic) unsigned long long lastInsertKeyDispatchSeq;
 @property (nonatomic, strong) NSString *lastInsertText;
 @property (nonatomic) BOOL lastInsertHadMarked;
-// 原生 mouse moved/dragged 队列；压力下只合并相邻 move。
+// native mouse moved/dragged queue; under pressure only merge
+// adjacent moves.
 @property (nonatomic, strong) NSMutableArray<NSValue *> *mouseMoveQueue;
-// 鼠标按键事件队列（避免轮询 miss 同帧按下+松开）
+// mouse button event queue (avoid polling miss same-frame press+
+// release)
 @property (nonatomic, strong) NSMutableArray<NSValue *> *mouseButtonQueue;
-// 滚轮状态
+// scroll wheel state
 @property (nonatomic, strong) NSMutableArray<NSValue *> *scrollEventQueue;
 @property (nonatomic, strong) NSMutableArray<NSValue *> *magnifyEventQueue;
-// Inspector pick 模式：非 key window 时也接受鼠标移动（用于跨窗口 hover）
+// Inspector pick mode: let a non-key window present its cursor. Hover motion itself follows
+// pointerOverContent in every window (active or not), like AppKit's activeAlways hover.
 @property (nonatomic) BOOL acceptsMouseMovedWhileInactive;
-// 自定义 TitleBar 拖拽区域高度（逻辑像素，从窗口顶部算起）
-// 设为 > 0 时，mouseDown 落在此区域内会触发 performWindowDragWithEvent
-@property (nonatomic) float titlebarDragHeight;
-// TitleBar 右侧排除拖拽的宽度（逻辑像素）。用于让 titlebar 右侧的 action buttons
-// 正常接收 click，而不是被 performWindowDragWithEvent 吃掉。
-@property (nonatomic) float titlebarDragRightInset;
-// 命中驱动拖拽区：mouseDown 落入拖拽带时先问 Zig 侧该点是否有交互控件；
-// 返回非 0 = 有控件，事件正常下发不触发窗口拖拽。NULL = 退回矩形模型。
-@property (nonatomic, assign) int (*titlebarHitCallback)(void* ctx, float x, float y);
-@property (nonatomic, assign) void* titlebarHitContext;
-// 失焦回调：窗口从 key 变为非 key 时触发（附带新 key window 是否属于本进程）。
-// 浮窗（find/palette）用它实现"点回宿主窗口就关掉自己，点到别的 app 则保留"。
+// The pointer is over this window's visible content (zenitApplyPointerPresence). Moves are
+// delivered as hover positions only while it holds (or while a button sequence owns the pointer).
+@property (nonatomic) BOOL pointerOverContent;
+// Press that hit a client drag region. The pump hands it to AppKit first; the
+// window drag starts only if AppKit routes it to the content view, so presses
+// on the native resize border stay resizes (see MetalView mouseDown:).
+@property (nonatomic, strong) NSEvent *pendingWindowDragEvent;
+// Presses the title-bar policy took from the client (drag or double-click
+// action), counted where MetalView claims them. Read by test builds only.
+@property (nonatomic) uint64_t titlebarPressesTaken;
+@property (nonatomic, assign) int (*chromeHitCallback)(void*, float, float);
+@property (nonatomic, assign) void* chromeHitContext;
+@property (nonatomic) BOOL chromeHideControls;
+// Zoom/maximize refused; windowShouldZoom: consults this so green button,
+// title-bar double-click and performZoom: stay consistent. Zero default =
+// maximizable, matching an out-of-box NSWindow.
+@property (nonatomic) BOOL zoomDisabled;
+@property (nonatomic) BOOL chromeFullscreenTransition;
+@property (nonatomic) BOOL nativeFullscreenEntering;
+// Query hooks are speculative: only entries without a will/did are timed,
+// independent of the header host (which may not have been configured yet).
+@property (nonatomic) NSUInteger fullscreenEntryEpoch;
+@property (nonatomic) CFTimeInterval fullscreenEntryDeadline;
+@property (nonatomic) BOOL fullscreenEntryStarted;
+@property (nonatomic) BOOL waitingForDeminiaturize;
+- (void)beginFullscreenEntry:(BOOL)entering;
+- (void)finishFullscreenEntry;
+- (void)cancelFullscreenRestoration:(NSNotification *)notification;
+- (void)reconcileFullscreenEntryEpoch:(NSUInteger)epoch atTime:(CFTimeInterval)now;
+@property (nonatomic) uint32_t chromeStateGeneration;
+// Resign-key callback: fires when the window goes from key to non-key, and
+// reports whether the new key window belongs to this process. Floating (find/palette) closes when host
+// focused, keeps when other app focused.
 @property (nonatomic, assign) void (*resignKeyCallback)(void* ctx, int new_key_is_owner);
 @property (nonatomic, assign) void* resignKeyContext;
-// 归属窗口（addChildWindow 的 parent）。仅用于 resignKey 时判断新 key window
-// 是不是自己的宿主 —— 子窗口关系本身由 AppKit 维护。
+// owner window (addChildWindow parent). Only for resignKey checking
+// new key window is own host - child maintained by AppKit.
 @property (nonatomic, weak) NSWindow* ownerWindow;
+// When set, this child window is window-modal over `self`: `self` ignores
+// pointer/scroll/key input and keeps `modalChild` in front and key until closed.
+@property (nonatomic, weak) WindowWrapper* modalChild;
 // CVDisplayLink for vsync-driven frame scheduling (C6)
 @property (nonatomic) CVDisplayLinkRef displayLink;
 @property (nonatomic) BOOL displayLinkRunning;
-// 自定义 traffic lights 位置：AppKit 在 resize/全屏切换时会重排 titlebar
-// 按钮，需要记住 inset 并在 windowDidResize 等时机重新应用
+// Windowed inset follows AppKit frame notifications synchronously, including
+// when the renderer is idle. Prepared fullscreen hosts own their native layout.
 @property (nonatomic) BOOL hasTrafficLightsInset;
 @property (nonatomic) float trafficLightsInsetX;
 @property (nonatomic) float trafficLightsInsetY;
+@property (nonatomic) BOOL applyingTrafficLightsInset;
+// macos_set_traffic_lights_layout: trafficLightsInsetX is the first button's
+// center, and a positive diameter overrides the native button size. The
+// native size is remembered so clearing the override restores it.
+@property (nonatomic) BOOL trafficLightsInsetXIsCenter;
+@property (nonatomic) CGFloat trafficLightsDiameter;
+@property (nonatomic) NSSize trafficLightsNativeSize;
+@property (nonatomic, strong) NSArray<NSView *> *trafficLightsObservedViews;
+@property (nonatomic, strong) NSArray<NSNumber *> *trafficLightsPreviousFrameNotifications;
 - (void)applyTrafficLightsInset;
+- (void)stopObservingTrafficLights;
 @end
+// System buttons must win over application drag regions.
+static BOOL chromePointInNativeButton(WindowWrapper *w, NSPoint p) {
+    for (NSWindowButton kind=NSWindowCloseButton; kind<=NSWindowZoomButton; kind++) {
+        NSButton *b=[w.window standardWindowButton:kind];
+        if (b && !b.hidden && NSPointInRect(p,[w.window.contentView convertRect:b.bounds fromView:b])) return YES;
+    }
+    return NO;
+}
+
+// Both event pumps share one titlebar decision. A blank-area press is held
+// for MetalView mouseDown, which only receives it when AppKit has not claimed
+// the press for a resize edge; it then drags or, on a double click, performs
+// the titlebar action. Native buttons and published control hits keep their
+// clicks; fullscreen and fullscreen transitions never drag or zoom.
+static BOOL zenitArmTitlebarMouseDown(WindowWrapper *target, NSEvent *event) {
+    if (target.chromeFullscreenTransition || (target.window.styleMask & NSWindowStyleMaskFullScreen)) return NO;
+    if (!target.chromeHitCallback) return NO;
+    NSPoint p=[target.window.contentView convertPoint:event.locationInWindow fromView:nil];
+    float y=(float)(target.window.contentView.bounds.size.height-p.y);
+    if (chromePointInNativeButton(target,p) || target.chromeHitCallback(target.chromeHitContext,(float)p.x,y)!=2) return NO;
+    target.pendingWindowDragEvent = event;
+    return YES;
+}
+
+
+// Opt-in native lifecycle journal. No project/document text.
+// Global notification logging survives delegate removal during a hard destroy.
+static const char *zenitFullscreenTracePath(void) {
+    const char *path=zenitAutomationEnvironment("ZENIT_FSH_TRACE_FILE");
+    return path && path[0]=='/' ? path : NULL;
+}
+static void zenitTraceFullscreenWindow(NSWindow *window,WindowWrapper *w,const char *event) {
+    const char *path=zenitFullscreenTracePath();if(!path || !window) return;
+    FILE *file=fopen(path,"a");if(!file) {perror("[fullscreen-trace]");return;}
+    static _Atomic uint64_t sequence=0;
+    fprintf(file,"{\"seq\":%llu,\"time\":%.6f,\"pid\":%d,\"window\":%ld,\"event\":\"%s\",\"tracked\":%d,\"fullscreen\":%d,\"entering\":%d,\"transition\":%d,\"closed\":%d,\"host_active\":%d,\"content_view\":\"%p\",\"metal_parent\":\"%p\",\"header\":\"%p\",\"toolbar\":\"%p\",\"accessories\":%lu}\n",
+        (unsigned long long)(atomic_fetch_add_explicit(&sequence,1,memory_order_relaxed)+1),CACurrentMediaTime(),getpid(),(long)window.windowNumber,event,w!=nil,
+        !!(window.styleMask&NSWindowStyleMaskFullScreen),w.nativeFullscreenEntering,w.chromeFullscreenTransition,
+        w.nativeCloseObserved,w.fullscreenHeader.active,(__bridge void *)window.contentView,
+        (__bridge void *)w.metalView.superview,(__bridge void *)w.fullscreenHeader.header,
+        (__bridge void *)window.toolbar,(unsigned long)window.titlebarAccessoryViewControllers.count);
+    fclose(file);
+}
+static void zenitTraceFullscreen(WindowWrapper *w,const char *event) {
+    zenitTraceFullscreenWindow(w.window,w,event);
+}
+static void zenitInstallFullscreenTrace(void) {
+    if(!zenitFullscreenTracePath()) return;
+    static zenit_once_t once;
+    zenitOnce(&once,^{
+        for(NSNotificationName name in @[NSWindowWillCloseNotification,NSWindowWillEnterFullScreenNotification,
+            NSWindowDidEnterFullScreenNotification,NSWindowWillExitFullScreenNotification,NSWindowDidExitFullScreenNotification]) {
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+                NSWindow *window=note.object;
+                if (!([window isKindOfClass:ZenitWindow.class] || [window isKindOfClass:ZenitPanel.class])) return;
+                NSString *event=[@"notification." stringByAppendingString:note.name];
+                zenitTraceFullscreenWindow(window,wrapperForWindow(window),event.UTF8String);
+            }];
+        }
+    });
+}
+
+static WindowWrapper *zenitActiveModalChild(WindowWrapper *w) {
+    if (!w) return nil;
+    WindowWrapper *child = w.modalChild;
+    if (!child || !child.window || child.closeCommitted || child.nativeCloseStarted || !child.window.isVisible) {
+        return nil;
+    }
+    return child;
+}
+static void zenitClearModalChildRelation(WindowWrapper *child) {
+    if (!child) return;
+    NSWindow *ownerWin = child.ownerWindow;
+    if (ownerWin) {
+        WindowWrapper *owner = wrapperForWindow(ownerWin);
+        if (owner && owner.modalChild == child) owner.modalChild = nil;
+    }
+}
 
 @implementation WindowWrapper
+- (instancetype)init {
+    self=[super init];if(self) {
+        atomic_fetch_add_explicit(&g_live_wrappers,1,memory_order_relaxed);
+        zenitInstallFullscreenTrace();
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cancelFullscreenRestoration:)
+            name:NSApplicationDidResignActiveNotification object:nil];
+    }return self;
+}
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self name:NSApplicationDidResignActiveNotification object:nil];[self stopObservingTrafficLights];atomic_fetch_sub_explicit(&g_live_wrappers,1,memory_order_relaxed); }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     NSLog(@"[windowShouldClose] window=%@ title=%@", sender, sender.title);
     if (self.closeCommitted) {
         return YES;
     }
+    if (zenitActiveModalChild(self)) {
+        return NO;
+    }
     self.shouldClose = YES;
-    return NO;  // 先让 Zig 处理 dirty tabs；确认后会再次走 performClose:
+    // A close requested by accessibility or AppleScript arrives without an input event.
+    macos_post_empty_event();
+    return NO; // let Zig handle dirty tabs; will retry performClose after confirm
+}
+
+- (BOOL)windowShouldZoom:(NSWindow *)sender toFrame:(NSRect)frame {
+    (void)sender;(void)frame;
+    // Every zoom entry point funnels through this delegate question.
+    return !self.zoomDisabled;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     NSLog(@"[windowWillClose] window=%@ title=%@", self.window, self.window.title);
+    zenitClearWindowDragForWindow(self.window);
+    zenitClearModalChildRelation(self);
+    zenitTraceFullscreen(self,"windowWillClose.before");
     self.nativeCloseObserved = YES;
+    // A direct NSWindow close can bypass the consumer's deferred destroy pump.
+    // Release entry flags and native observers at the actual close boundary;
+    // destroy repeats this idempotently when the ARC retention period ends.
+    [self finishFullscreenEntry];[self.fullscreenHeader quiesceForClose];
+    [self stopObservingTrafficLights];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:NSApplicationDidResignActiveNotification object:nil];
+    zenitTraceFullscreen(self,"windowWillClose.quiesced");
     self.shouldClose = NO;
     if (self.nativeCloseRetentionElapsed) {
         self.nativeCloseCompleted = YES;
@@ -2367,7 +3469,8 @@ typedef struct {
 }
 
 - (void)windowDidChangeScreen:(NSNotification *)notification {
-    // 拖到另一块显示器（60Hz↔120Hz）时把 display link 重绑到新屏，刷新率跟随
+    // drag to different monitor (60Hz<->120Hz) rebind display link to
+    // new screen, refresh rate follows
     if (self.displayLink) {
         CGDirectDisplayID did = (CGDirectDisplayID)[self.window.screen
             .deviceDescription[@"NSScreenNumber"] unsignedIntValue];
@@ -2378,70 +3481,294 @@ typedef struct {
     }
 }
 
+- (void)stopObservingTrafficLights {
+    for(NSUInteger i=0;i<self.trafficLightsObservedViews.count;i++) {
+        NSView *view=self.trafficLightsObservedViews[i];
+        [NSNotificationCenter.defaultCenter removeObserver:self name:NSViewFrameDidChangeNotification object:view];
+        view.postsFrameChangedNotifications=self.trafficLightsPreviousFrameNotifications[i].boolValue;
+    }
+    self.trafficLightsObservedViews=nil;self.trafficLightsPreviousFrameNotifications=nil;
+}
+- (void)observeTrafficLights {
+    NSView *views[9];NSUInteger count=0;
+    for(NSWindowButton kind=NSWindowCloseButton;kind<=NSWindowZoomButton;kind++) {
+        NSView *view=[self.window standardWindowButton:kind];
+        // Parent geometry can change without changing a button's local frame.
+        for(int level=0;view && level<3;level++,view=view.superview) {
+            BOOL found=NO;
+            for(NSUInteger i=0;i<count;i++) if(views[i]==view) { found=YES;break; }
+            if(!found) views[count++]=view;
+        }
+    }
+    BOOL unchanged=self.trafficLightsObservedViews.count==count;
+    for(NSUInteger i=0;unchanged && i<count;i++) unchanged=self.trafficLightsObservedViews[i]==views[i];
+    if(unchanged) return; // No observer arrays/allocations on the poll fallback.
+    [self stopObservingTrafficLights];
+    NSMutableArray<NSView *> *observed=[NSMutableArray new];
+    NSMutableArray<NSNumber *> *previous=[NSMutableArray new];
+    for(NSUInteger i=0;i<count;i++) {
+        NSView *view=views[i];[observed addObject:view];
+        [previous addObject:@(view.postsFrameChangedNotifications)];
+        view.postsFrameChangedNotifications=YES;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(trafficLightsFrameChanged:) name:NSViewFrameDidChangeNotification object:view];
+    }
+    self.trafficLightsObservedViews=observed;self.trafficLightsPreviousFrameNotifications=previous;
+}
+- (void)trafficLightsFrameChanged:(NSNotification *)notification {
+    // NSView posts synchronously from setFrameOrigin:/setFrameSize:, including
+    // AppKit's _updateButtonPositions path. No dispatch, poll or render wakeup:
+    // correct before returning to AppKit and before its CA transaction commits.
+    [self applyTrafficLightsInset];
+}
 - (void)applyTrafficLightsInset {
-    if (!self.hasTrafficLightsInset) return;
+    // The prepared fullscreen accessory owns the buttons during the handoff.
+    // The legacy client-titlebar inset must not reset their positions during
+    // the fullscreen resize animation (20-point vs native 23-point spacing).
+    if (self.nativeCloseObserved || !self.hasTrafficLightsInset || (self.fullscreenHeader.header && !self.fullscreenHeader.pendingFullscreen) || self.applyingTrafficLightsInset) return;
     NSWindow *window = self.window;
     NSButton *closeButton = [window standardWindowButton:NSWindowCloseButton];
     NSButton *miniButton = [window standardWindowButton:NSWindowMiniaturizeButton];
     NSButton *zoomButton = [window standardWindowButton:NSWindowZoomButton];
     if (!closeButton || !miniButton || !zoomButton) return;
 
-    // 全屏下 titlebar 自动隐藏，交给系统摆放
+    // fullscreen titlebar auto-hides, system arranges
     if (window.styleMask & NSWindowStyleMaskFullScreen) return;
 
     NSView *titlebarView = closeButton.superview;
     if (!titlebarView) return;
 
-    CGFloat button_size = closeButton.frame.size.height;
-    CGFloat inset_x = self.trafficLightsInsetX;
+    self.applyingTrafficLightsInset=YES;
+    // The chrome poll calls this on every loop iteration. Open the
+    // transaction only for an actual frame change: an empty explicit commit
+    // still costs a render-server round trip each time.
+    __block BOOL transactionOpen=NO;
+    void (^beginChange)(void)=^{
+        if(transactionOpen) return;
+        transactionOpen=YES;
+        [CATransaction begin];[CATransaction setDisableActions:YES];
+    };
+    @try {
+        [self observeTrafficLights];
+        // Size is only touched while a diameter override is (or was) active:
+        // the native size is captured before the first override and restored
+        // once when it is cleared. Without an override AppKit's size stands.
+        const BOOL overrideSize = self.trafficLightsDiameter > 0;
+        const BOOL restoreSize = !overrideSize && !NSEqualSizes(self.trafficLightsNativeSize, NSZeroSize);
+        if (overrideSize && NSEqualSizes(self.trafficLightsNativeSize, NSZeroSize)) self.trafficLightsNativeSize = closeButton.frame.size;
+        const NSSize button_frame_size = overrideSize
+            ? NSMakeSize(self.trafficLightsDiameter, self.trafficLightsDiameter)
+            : (restoreSize ? self.trafficLightsNativeSize : closeButton.frame.size);
+        CGFloat button_size = button_frame_size.height;
+        CGFloat inset_x = self.trafficLightsInsetXIsCenter
+            ? self.trafficLightsInsetX - button_frame_size.width / 2.0
+            : self.trafficLightsInsetX;
 
-    // NSTitlebarContainerView 会**裁剪**子树：按钮画得出去（layer 不受
-    // 裁剪约束），但 hit-test 出不去。系统默认容器只有 ~32px 高，往下摆
-    // inset_y=36 的按钮时 origin.y 会算成负数，14px 的按钮只剩顶部 3px
-    // 落在容器内——用户看到完整的红绿灯，却只有最上面一条能点中/hover
-    // （实测：按钮画在 window-y 795..809，hit 只在 806..808 成立）。
-    // 所以先把容器撑到"能装下按钮"，再在容器内摆位；不能只挪按钮。
-    NSView *containerView = titlebarView.superview;
-    CGFloat needed_h = self.trafficLightsInsetY + button_size / 2.0;
-    if (containerView && [containerView isKindOfClass:NSClassFromString(@"NSTitlebarContainerView")]) {
-        NSRect cf = containerView.frame;
-        if (needed_h > cf.size.height) {
-            // 容器在 NSThemeFrame 里是**顶对齐**的（origin.y 越大越靠上），
-            // 长高要同时下移 origin，否则整条会顶出窗口外。
-            CGFloat delta = needed_h - cf.size.height;
-            cf.origin.y -= delta;
-            cf.size.height = needed_h;
-            containerView.frame = cf;
-            // titlebarView 自身也要跟着填满容器，否则按钮仍会掉出它的 bounds
-            NSRect tf = titlebarView.frame;
-            tf.origin.y = 0;
-            tf.size.height = needed_h;
-            titlebarView.frame = tf;
+        // NSTitlebarContainerView clips subviews: buttons drawn outside
+        // (layer escapes clip), hit-test doesn't. System default ~32px high,
+        // placing inset_y=36 button makes origin.y negative, so the 14px button has
+        // only its top 3px inside the container: the user sees the full traffic
+        // lights but only the topmost strip is clickable/hoverable (measured: buttons
+        // drawn at window-y 795..809, hit only works in 806..808).
+        // Expand container to fit button, place inside; can't just move button.
+        NSView *containerView = titlebarView.superview;
+        CGFloat needed_h = self.trafficLightsInsetY + button_size / 2.0;
+        if (containerView && [containerView isKindOfClass:NSClassFromString(@"NSTitlebarContainerView")]) {
+            NSRect cf = containerView.frame;
+            if (needed_h > cf.size.height) {
+                // Container in NSThemeFrame top-aligned (higher origin.y higher),
+                // growing height must shift origin down or whole thing tops outside
+                // window.
+                CGFloat delta = needed_h - cf.size.height;
+                cf.origin.y -= delta;
+                cf.size.height = needed_h;
+                beginChange();
+                containerView.frame = cf;
+                // titlebarView itself fills container or buttons drop out bounds
+                NSRect tf = titlebarView.frame;
+                tf.origin.y = 0;
+                tf.size.height = needed_h;
+                titlebarView.frame = tf;
+            }
         }
-    }
 
-    // 此时 titlebarView 的高度已 >= needed_h，button_y 保证非负
-    CGFloat button_y = titlebarView.frame.size.height - self.trafficLightsInsetY - button_size / 2.0;
-    if (button_y < 0) button_y = 0;
+        // titlebarView height now >= needed_h, button_y guaranteed non-
+        // negative
+        CGFloat button_y = titlebarView.frame.size.height - self.trafficLightsInsetY - button_size / 2.0;
+        if (button_y < 0) button_y = 0;
 
-    NSButton *buttons[3] = { closeButton, miniButton, zoomButton };
-    for (int i = 0; i < 3; i++) {
-        NSRect f = buttons[i].frame;
-        f.origin.x = inset_x + i * 20;
-        f.origin.y = button_y;
-        buttons[i].frame = f;
+        NSButton *buttons[3] = { closeButton, miniButton, zoomButton };
+        for (int i = 0; i < 3; i++) {
+            NSRect f = buttons[i].frame;
+            if (overrideSize || restoreSize) f.size = button_frame_size;
+            f.origin.x = inset_x + i * 20;
+            f.origin.y = button_y;
+            if (!NSEqualRects(buttons[i].frame, f)) {
+                beginChange();
+                buttons[i].frame = f;
+            }
+        }
+        if (restoreSize) self.trafficLightsNativeSize = NSZeroSize;
+    } @finally {
+        if(transactionOpen) [CATransaction commit];
+        self.applyingTrafficLightsInset=NO;
     }
 }
 
 - (void)windowDidResize:(NSNotification *)notification {
+    self.chromeStateGeneration++;
     [self applyTrafficLightsInset];
+    macos_post_empty_event();
+}
+
+// Only speculative queries are timed. After will-enter AppKit owns completion
+// through did-enter/did-fail; a slow animation must never be dismantled by time.
+// An expired query cannot lend its epoch/deadline to a new request.
+- (void)beginFullscreenEntry:(BOOL)entering {
+    self.nativeFullscreenEntering=self.nativeFullscreenEntering || entering;self.chromeFullscreenTransition=YES;
+    CFTimeInterval now=CACurrentMediaTime();
+    if(self.fullscreenEntryStarted || self.fullscreenEntryDeadline>now) return;
+    // Share an unexpired deadline without shortening it. Once expired, advance
+    // the epoch even if its old main-queue block has not been able to run.
+    NSUInteger epoch=++self.fullscreenEntryEpoch;
+    self.fullscreenEntryDeadline=now+10;
+    __weak WindowWrapper *owner=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        [owner reconcileFullscreenEntryEpoch:epoch atTime:CACurrentMediaTime()];
+    });
+}
+- (void)finishFullscreenEntry {
+    self.fullscreenEntryEpoch++;self.fullscreenEntryDeadline=0;self.fullscreenEntryStarted=NO;
+    self.waitingForDeminiaturize=NO;
+    self.nativeFullscreenEntering=NO;self.chromeFullscreenTransition=NO;
+}
+- (void)reconcileFullscreenEntryEpoch:(NSUInteger)epoch atTime:(CFTimeInterval)now {
+    if(epoch!=self.fullscreenEntryEpoch || self.fullscreenEntryStarted || self.fullscreenEntryDeadline==0 || now<self.fullscreenEntryDeadline) return;
+    [self finishFullscreenEntry];
+    if(self.window.styleMask&NSWindowStyleMaskFullScreen) {
+        // A query found an already fullscreen window: keep its native hosts.
+        [self.fullscreenHeader start];[self.fullscreenHeader commitBodyLayout];
+        [self.fullscreenHeader requestFrame];
+    } else {
+        [self.fullscreenHeader finishExit];[self applyTrafficLightsInset];
+        [self.metalView renderFinalResize];
+    }
+    self.chromeStateGeneration++;macos_post_empty_event();
+}
+- (void)windowDidDeminiaturize:(NSNotification *)notification {
+    if(!self.waitingForDeminiaturize) return;
+    // No toolbar installation or native toggle until AppKit finished restoring.
+    if(self.window.miniaturized) { // Unexpected/late delivery: never loop restoration.
+        [self cancelFullscreenRestoration:notification];return;
+    }
+    [self finishFullscreenEntry];[self.window toggleFullScreen:nil];
+}
+
+- (void)cancelFullscreenRestoration:(NSNotification *)notification {
+    if(!self.waitingForDeminiaturize) return;
+    [self finishFullscreenEntry];
+    if(!self.fullscreenHeader.active) [self.fullscreenHeader stop];
+    else {
+        // post_empty_event only wakes the pump; it does not mark Cx dirty.
+        // chrome_controller.syncChromeWithBackend consumes this one-shot request
+        // and sets cx.needs_redraw, even without a windowChrome signal subscriber.
+        [self.fullscreenHeader requestFrame];
+    }
+    self.chromeStateGeneration++;macos_post_empty_event();
+}
+- (void)windowDidMiniaturize:(NSNotification *)notification {
+    [self cancelFullscreenRestoration:notification];
 }
 
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
-    [self applyTrafficLightsInset];
+    zenitTraceFullscreen(self,"windowDidExitFullScreen");
+    if(self.nativeCloseObserved) return;
+    // AppKit still owns the transition hierarchy during delegate delivery.
+    // Commit the final body layout and its matching frame together once that
+    // bookkeeping has returned, instead of publishing a windowed projection
+    // while the fullscreen accessory is still being reparented.
+    __weak WindowWrapper *owner=self;
+    ZenitFullscreenHeaderHost *host=self.fullscreenHeader;
+    NSUInteger epoch=host.presentationEpoch, entryEpoch=self.fullscreenEntryEpoch;
+    dispatch_async(dispatch_get_main_queue(),^{
+        WindowWrapper *w=owner;
+        if(!w || w.fullscreenEntryEpoch!=entryEpoch || w.fullscreenHeader!=host || host.presentationEpoch!=epoch ||
+           (w.window.styleMask&NSWindowStyleMaskFullScreen)) return;
+        [CATransaction begin];[CATransaction setDisableActions:YES];
+        [w.window.contentView.superview layoutSubtreeIfNeeded];
+        [host finishExit];
+        [w finishFullscreenEntry];
+        [w applyTrafficLightsInset];
+        w.chromeStateGeneration++;
+        [w.metalView renderFinalResize];
+        [CATransaction commit];
+    });
+}
+
+// Public pre-animation delegate hooks cover entries which bypass the action
+// override (system Spaces/restoration). Return nil to retain AppKit animation.
+- (NSArray<NSWindow *> *)customWindowsToEnterFullScreenForWindow:(NSWindow *)window {
+    if(self.nativeCloseObserved) return nil;
+    [self beginFullscreenEntry:YES];
+    [self.fullscreenHeader start];return nil;
+}
+- (NSApplicationPresentationOptions)window:(NSWindow *)window willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)options {
+    if(self.nativeCloseObserved) return options;
+    [self beginFullscreenEntry:YES];
+    [self.fullscreenHeader start];return options;
+}
+- (void)windowWillEnterFullScreen:(NSNotification *)notification {
+    zenitTraceFullscreen(self,"windowWillEnterFullScreen");
+    if(self.nativeCloseObserved) return;
+    [self beginFullscreenEntry:YES];
+    self.fullscreenEntryStarted=YES;self.fullscreenEntryDeadline=0;self.waitingForDeminiaturize=NO;
+    [self.fullscreenHeader start];
+}
+- (void)windowWillExitFullScreen:(NSNotification *)notification {
+    zenitTraceFullscreen(self,"windowWillExitFullScreen");
+    if(self.nativeCloseObserved) return;
+    // An exit supersedes an incomplete entry; its old watchdog must not commit
+    // body/header layout into the exit transaction.
+    [self finishFullscreenEntry];self.chromeFullscreenTransition=YES;
+    [self.fullscreenHeader beginExit];
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    zenitTraceFullscreen(self,"windowDidEnterFullScreen");
+    if(self.nativeCloseObserved) return;
+    [self finishFullscreenEntry];
+    // A speculative query may have been reclaimed before a late did-enter.
+    // start is idempotent and also safely does nothing before configure.
+    [self.fullscreenHeader start];[self.fullscreenHeader commitBodyLayout];
+    if(self.fullscreenHeader.active) {
+        [CATransaction begin];[CATransaction setDisableActions:YES];
+        for(NSNumber *kind in @[@(NSWindowCloseButton),@(NSWindowMiniaturizeButton),@(NSWindowZoomButton)])
+            [self.window standardWindowButton:kind.integerValue].alphaValue=1;
+        [CATransaction commit];
+    }
+    // Covers did-enter delivered directly, including a host rebuilt after query
+    // expiry: publish first paint just like reconcile's already-fullscreen path.
+    [self.fullscreenHeader requestFrame];self.chromeStateGeneration++;
+}
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
+    zenitTraceFullscreen(self,"windowDidFailToEnterFullScreen");
+    if(self.nativeCloseObserved) return;
+    [self finishFullscreenEntry];[self.fullscreenHeader finishExit];
+    [self applyTrafficLightsInset];self.chromeStateGeneration++;
+    [self.metalView renderFinalResize];
+}
+- (void)windowDidFailToExitFullScreen:(NSWindow *)window {
+    zenitTraceFullscreen(self,"windowDidFailToExitFullScreen");
+    if(self.nativeCloseObserved) return;
+    [self finishFullscreenEntry];
+    [self.fullscreenHeader recoverFailedExit];self.chromeStateGeneration++;
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
+    self.keyTransitionGeneration++;
+    WindowWrapper *modal = zenitActiveModalChild(self);
+    if (modal && modal.window != self.window) {
+        zenitPresentWindow(modal.window);
+        return;
+    }
     // makeFirstResponder is the supported activation boundary. AppKit owns the
     // corresponding NSTextInputContext activate/deactivate calls.
     if (self.metalView && self.window.firstResponder != self.metalView) {
@@ -2449,30 +3776,41 @@ typedef struct {
     }
 }
 
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification {
+    self.occlusionGeneration++;
+    // Wake the pump: an idle runtime must release (or restore) frame
+    // resources without waiting for another event.
+    macos_post_empty_event();
+}
+
 - (void)windowDidResignKey:(NSNotification *)notification {
+    NSUInteger generation=++self.keyTransitionGeneration;
     if (!self.resignKeyCallback) return;
-    // 谁抢走了 key？这决定浮窗该不该关：
-    //   - 新 key window 是自己的 owner（或本进程其它窗口）→ 用户回到了应用本体，
-    //     浮窗关掉，符合 IDE 里"点回编辑器就收起搜索框"的直觉。
-    //   - 新 key window 为 nil 或属于别的 app → 用户只是切走了，浮窗保留，
-    //     切回来时内容还在。
-    // 关键：必须延后一拍再判断。resignKey 发出时新窗口往往还没成为 key，
-    // 此刻读 [NSApp keyWindow] 会拿到 nil，把"点宿主窗口"误判成"切到别的 app"。
+    // who got key? decides float close:
+    // - New key window is our owner (or any other window of this process): the
+    //   user is back in the app, so close the float, matching the IDE intuition
+    //   that clicking back into the editor dismisses the search box.
+    // - New key window is nil or belongs to another app: the user merely switched
+    //   away, so keep the float so its content is still there on return.
+    // Critical: defer one beat. resignKey fires before new
+    // window key, [NSApp keyWindow] nil now, 'click host' misread as
+    // 'switch app'.
     __weak WindowWrapper *weakWrapper = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         WindowWrapper *strongWrapper = weakWrapper;
         if (!strongWrapper) return;
         void (*cb)(void*, int) = strongWrapper.resignKeyCallback;
         void *ctx = strongWrapper.resignKeyContext;
-        if (!cb || !ctx || strongWrapper.nativeCloseStarted) return;
-        NSWindow *owner = strongWrapper.ownerWindow;
+        if (!cb || !ctx || strongWrapper.nativeCloseStarted ||
+            generation != strongWrapper.keyTransitionGeneration) return;
         NSWindow *newKey = [NSApp keyWindow];
         int is_owner = 0;
-        if (newKey != nil) {
-            // 本进程的任意窗口都算"回到应用本体"；owner 命中时更明确。
-            is_owner = (owner != nil && newKey == owner) ? 1 : ([NSApp isActive] ? 1 : 0);
-        }
+        // AppKit can retain keyWindow while deactivating. An owner match is
+        // not evidence that the application still owns desktop focus.
+        if ([NSApp isActive] && newKey != nil && newKey != strongWrapper.window) is_owner=1;
         cb(ctx, is_owner);
+        // A main-queue block runs inside the pump's wait: end it so the focus loss is delivered.
+        macos_post_empty_event();
     });
 }
 
@@ -2573,9 +3911,19 @@ static NSString *zenitAccessibilityMessage(
     return [parts componentsJoinedByString:@", "];
 }
 
-static id zenitAccessibilityTarget(WindowWrapper *wrapper) {
+// host view transparent (MetalView isAccessibilityElement),
+// notification can't target: transparent element notification dropped
+// by AppKit. Always target nearest non-transparent ancestor (usually
+// window).
+static id zenitA11yHostTarget(WindowWrapper *wrapper) {
     if (!wrapper) return nil;
-    return wrapper.metalView ?: wrapper.window.contentView ?: wrapper.window;
+    NSView *host = wrapper.metalView ?: wrapper.window.contentView;
+    id unignored = host ? NSAccessibilityUnignoredAncestor(host) : nil;
+    return unignored ?: wrapper.window;
+}
+
+static id zenitAccessibilityTarget(WindowWrapper *wrapper) {
+    return zenitA11yHostTarget(wrapper);
 }
 
 static int zenitPostAccessibilityAnnouncementWithPriority(
@@ -2603,9 +3951,10 @@ static int zenitPostAccessibilityAnnouncement(WindowWrapper *wrapper, NSString *
     return zenitPostAccessibilityAnnouncementWithPriority(wrapper, message, NSAccessibilityPriorityHigh);
 }
 
-// 全局窗口注册表：NSWindow -> WindowWrapper (支持多窗口事件路由)
+// global window registry: NSWindow -> WindowWrapper (support multi-
+// window event routing)
 static NSMapTable *g_window_registry = nil;
-// 全局窗口列表（快速遍历，用于 Cmd+` 窗口切换）
+// global window list (fast iterate, for Cmd+` switch)
 static NSMutableArray<NSWindow *> *g_window_list = nil;
 // AppKit events from every window share one monotonically increasing sequence.
 // The Zig backend drains type-specific native queues, then merges by this value
@@ -2630,7 +3979,7 @@ static void registerWindowWrapper(NSWindow *window, WindowWrapper *wrapper) {
 }
 
 static void unregisterWindowWrapper(NSWindow *window) {
-    if (zenitBackgroundE2E() && g_requested_key_window == window.windowNumber) {
+    if (g_requested_key_window == window.windowNumber) {
         g_requested_key_window = 0;
     }
     if (g_window_registry) {
@@ -2641,47 +3990,111 @@ static void unregisterWindowWrapper(NSWindow *window) {
 
 static WindowWrapper* wrapperForWindow(NSWindow *window) {
     if (!g_window_registry || !window) return nil;
-    return [g_window_registry objectForKey:window];
+    WindowWrapper *direct=[g_window_registry objectForKey:window];
+    if(direct) return direct;
+    for(WindowWrapper *owner in g_window_registry.objectEnumerator)
+        if(owner.fullscreenHeader.active && owner.fullscreenHeader.header.window==window) return owner;
+    return nil;
 }
 
-// C API 导出
+// Fullscreen presentation host shares stable identity, input, scale, layout, persistent native hosts and atomic resize clipping and generation-safe acquisition.
+#include "fullscreen_header_host.inc"
 
-// 创建窗口
-// 内部共享：根据 styleMask 创建并完成 wrapper 注册
-static void* macos_create_window_internal(int width, int height, const char* title, NSWindowStyleMask styleMask, BOOL borderless) {
+// Prepare before AppKit captures the fullscreen toolbar configuration, including
+// entry through the native green button and the system keyboard command.
+static BOOL zenitDeferFullscreenUntilDeminiaturized(NSWindow *window,id sender) {
+    WindowWrapper *w=wrapperForWindow(window);
+    if(w.waitingForDeminiaturize) return YES; // Coalesce even if isMiniaturized already changed.
+    if(!window.miniaturized) return NO;
+    [w beginFullscreenEntry:NO];w.waitingForDeminiaturize=YES;
+    [window deminiaturize:sender];return YES;
+}
+
+static BOOL zenitPrepareFullscreen(NSWindow *window) {
+    WindowWrapper *w=wrapperForWindow(window);
+    if(w.nativeCloseObserved) return NO;
+    ZenitFullscreenHeaderHost *host=w.fullscreenHeader;
+    if(!host || !host.policy) return YES;
+    if(host.active) return NO; // Entry already handed to AppKit.
+    if(host.pendingFullscreen) return NO; // Coalesce with the accepted request.
+    if(host.enterWithoutPaint || host.windowedPaintReady) {
+        host.enterWithoutPaint=NO;[w beginFullscreenEntry:YES];
+        [host start];return YES;
+    }
+    // Set pending before prepare so windowed inset ownership stays intact.
+    host.pendingFullscreen=YES;host.pendingDeadline=CACurrentMediaTime()+.25;[w beginFullscreenEntry:NO];
+    [host prepare];[w applyTrafficLightsInset];[host requestFrame];
+    __weak WindowWrapper *weakOwner=w;
+    __weak ZenitFullscreenHeaderHost *weakHost=host;NSUInteger epoch=host.presentationEpoch;
+    // Bounded prewarm: a hidden/occluded/minimized window may never acquire a
+    // drawable. Continue the accepted request with the accessory still unpainted
+    // rather than dropping it. First fullscreen paint publishes the header.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/4),dispatch_get_main_queue(),^{
+        WindowWrapper *owner=weakOwner;ZenitFullscreenHeaderHost *current=weakHost;
+        if(owner && current && owner.fullscreenHeader==current && current.presentationEpoch==epoch && current.pendingFullscreen)
+            [current completePreparationWithoutPaint:YES];
+    });
+    return NO;
+}
+
+static void zenitPrepareFullscreenExit(NSWindow *window) {
+    [wrapperForWindow(window).fullscreenHeader beginExit];
+}
+
+
+// C API export
+
+// window creation. internal shared: create by styleMask and
+// complete wrapper registration
+static void* macos_create_window_internal(int width, int height, const char* title, NSWindowStyleMask styleMask, BOOL borderless, BOOL isPanel) {
     @autoreleasepool {
         NSRect frame = NSMakeRect(0, 0, width, height);
 
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
+        Class windowClass = isPanel ? ZenitPanel.class : ZenitWindow.class;
+        NSWindow *window = [[windowClass alloc] initWithContentRect:frame
                                                       styleMask:styleMask
                                                         backing:NSBackingStoreBuffered
                                                           defer:NO];
+        if (!window) return NULL;
+
         // NSWindow defaults this to YES. Under ARC Apple explicitly requires it
         // to be NO; otherwise close releases the object independently of the
         // strong reference owned by WindowWrapper and can over-release it.
         window.releasedWhenClosed = NO;
 
+        if (isPanel) {
+            NSPanel *panel = (NSPanel *)window;
+            panel.floatingPanel = NO;
+            panel.hidesOnDeactivate = NO;
+            panel.becomesKeyOnlyIfNeeded = NO;
+            panel.excludedFromWindowsMenu = YES;
+            panel.collectionBehavior = NSWindowCollectionBehaviorTransient |
+                                       NSWindowCollectionBehaviorIgnoresCycle |
+                                       NSWindowCollectionBehaviorMoveToActiveSpace |
+                                       NSWindowCollectionBehaviorFullScreenAuxiliary;
+        }
+
         if (borderless) {
             window.titlebarAppearsTransparent = YES;
             window.titleVisibility = NSWindowTitleHidden;
-            // 不用 movableByWindowBackground：它的作用域是整个窗口背景，会连
-            // 输入框一起吃掉（见 MetalView.mouseDownCanMoveWindow 的说明）。
-            // 拖拽区由上层用 setTitlebarDragHeight 显式声明。
+            // don't use movableByWindowBackground: scope entire window, swallows
+            // input too (see MetalView.mouseDownCanMoveWindow). Drag declared
+            // explicit via setTitlebarDragHeight.
             window.movableByWindowBackground = NO;
             window.hasShadow = YES;
-            // 浮岛风格：圆角 + 关闭按 Esc 由上层处理
+            // floating island style: rounded + close via Esc by app
             window.backgroundColor = [NSColor whiteColor];
             window.opaque = NO;
-            // 不设 NSFloatingWindowLevel：那是**全局**层级，会连别的 app 的窗口
-            // 一起压住 —— 用户切到浏览器，浮窗还赖在最上面。正确的"永远压在宿主
-            // 窗口之上"应由 addChildWindow 表达（见 macos_add_child_window），
-            // 那是 app 内的相对关系，切走时会跟着宿主一起沉下去。
-            //
-            // 宿主没挂子窗口关系时保持普通层级即可；真需要 Spotlight 那种全局浮动
-            // 的场景应显式要求，而不是让 borderless 这个外观标志顺带决定。
+            // don't set NSFloatingWindowLevel: that's global level, presses
+            // other app windows - user switches browser, float still on top.
+            // Correct 'always above host' via addChildWindow
+            // (macos_add_child_window), app-local relation, sinks with host on
+            // switch. Host without child keeps normal level; need Spotlight global
+            // float, ask explicit, don't let borderless appearance dictate.
             window.level = NSNormalWindowLevel;
         } else {
-            // 透明标题栏 — 内容延伸到标题栏区域，由 App 自绘 TitleBar
+            // transparent titlebar - content extends to titlebar, app renders
+            // TitleBar
             window.titlebarAppearsTransparent = YES;
             window.titleVisibility = NSWindowTitleHidden;
         }
@@ -2689,7 +4102,7 @@ static void* macos_create_window_internal(int width, int height, const char* tit
         [window setTitle:[NSString stringWithUTF8String:title]];
         [window center];
 
-        // 创建 Metal 视图
+        // create Metal view
         MetalView *metalView = [[MetalView alloc] initWithFrame:frame];
         if (!metalView) {
             NSLog(@"[macos_create_window] Failed to create MetalView");
@@ -2699,7 +4112,7 @@ static void* macos_create_window_internal(int width, int height, const char* tit
 
         [window setContentView:metalView];
 
-        // 包装窗口和视图
+        // wrap window and view
         WindowWrapper *wrapper = [[WindowWrapper alloc] init];
         wrapper.window = window;
         wrapper.metalView = metalView;
@@ -2756,24 +4169,95 @@ static void* macos_create_window_internal(int width, int height, const char* tit
 
         NSLog(@"[macos_create_window] Window created: %dx%d inputContext=%@ inputSource=%@",
               width, height, ic, ic ? [ic selectedKeyboardInputSource] : @"(nil)");
+        zenitDebugScheduleWindowCaptures(window);
 
         return (__bridge_retained void*)wrapper;
     }
 }
 
-// 公共入口：标准窗口（带标题栏 + traffic light）
+static BOOL zenitWriteWindowImage(NSWindow *window, NSString *path) {
+    typedef CGImageRef (*CaptureFn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
+    CaptureFn capture = (CaptureFn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    if (!capture || !window) return NO;
+    [CATransaction flush];
+    CGImageRef image = capture(CGRectNull, kCGWindowListOptionIncludingWindow, (CGWindowID)window.windowNumber,
+                               kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+    if (!image) return NO;
+    BOOL ok = NO;
+    CGImageDestinationRef output = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], CFSTR("public.png"), 1, NULL);
+    if (output) {
+        CGImageDestinationAddImage(output, image, NULL);
+        ok = CGImageDestinationFinalize(output);
+        CFRelease(output);
+    }
+    CGImageRelease(image);
+    return ok;
+}
+
+// Test harness: WindowServer image of the key window, native layers (sprites,
+// caret patches) included. An app may capture its own windows without
+// screen-recording permission. 1 = written.
+int macos_capture_composited_key_window(const char *path) {
+    @autoreleasepool {
+        NSWindow *window = NSApp.keyWindow ?: NSApp.mainWindow ?: NSApp.windows.firstObject;
+        return zenitWriteWindowImage(window, [NSString stringWithUTF8String:path]) ? 1 : 0;
+    }
+}
+
+// ZENIT_DEBUG_WINDOW_CAPTURE=<prefix>: write the WindowServer image of this
+// window (native layers included) to <prefix>-<n>.png at 2, 3 and 4 seconds
+// (or the times in ZENIT_DEBUG_WINDOW_CAPTURE_AT).
+// An app may capture its own windows without screen-recording permission.
+static void zenitDebugScheduleWindowCaptures(NSWindow *window) {
+    const char *prefix = zenitAutomationEnvironment("ZENIT_DEBUG_WINDOW_CAPTURE");
+    if (!prefix) return;
+    NSString *base = [NSString stringWithUTF8String:prefix];
+    __weak NSWindow *weakWindow = window;
+    // ZENIT_DEBUG_WINDOW_CAPTURE_AT=<s,s,...> overrides the capture times.
+    const char *at = zenitAutomationEnvironment("ZENIT_DEBUG_WINDOW_CAPTURE_AT");
+    NSArray<NSString *> *times = at ? [[NSString stringWithUTF8String:at] componentsSeparatedByString:@","] : @[@"2", @"3", @"4"];
+    for (int n = 0; n < (int)times.count; n++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(times[n].doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSWindow *target = weakWindow;
+            if (!target) return;
+            zenitWriteWindowImage(target, [NSString stringWithFormat:@"%@-%d.png", base, n]);
+            NSLog(@"[debug-capture] %@-%d.png", base, n);
+        });
+    }
+}
+
+static BOOL zenitAcceptsTitlebarFirstMouse(NSWindow *window, NSEvent *event) {
+    return event != nil && wrapperForWindow(window).pendingWindowDragEvent == event;
+}
+
+static BOOL zenitHasChromeHitCallback(NSWindow *window) {
+    return wrapperForWindow(window).chromeHitCallback != NULL;
+}
+
+static BOOL zenitTakePendingWindowDrag(NSWindow *window, NSEvent *event) {
+    id delegate = window.delegate;
+    if (![delegate isKindOfClass:WindowWrapper.class]) return NO;
+    WindowWrapper *wrapper = delegate;
+    if (wrapper.pendingWindowDragEvent != event) return NO;
+    wrapper.pendingWindowDragEvent = nil;
+    wrapper.titlebarPressesTaken++;
+    return YES;
+}
+
+// public entry: standard window (with titlebar + traffic light)
 void* macos_create_window(int width, int height, const char* title) {
     NSWindowStyleMask styleMask = NSWindowStyleMaskTitled |
                                   NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskResizable |
                                   NSWindowStyleMaskMiniaturizable |
                                   NSWindowStyleMaskFullSizeContentView;
-    return macos_create_window_internal(width, height, title, styleMask, NO);
+    return macos_create_window_internal(width, height, title, styleMask, NO, NO);
 }
 
-// 显式提升窗口为 key window（borderless 浮窗 focus 易丢）
-// 最近一次被要求成为 key 的窗口号。应用不在前台时 AppKit 拒绝换 key/main window，
-// 多窗口 e2e（以及快捷键路由）需要一个不依赖前台状态的"逻辑焦点窗口"。
+// Explicitly elevate window to key window (borderless float easily
+// loses focus). Last window requested to be key. AppKit rejects
+// key/main change when app backgrounded; multi-window e2e (and
+// shortcut routing) need logical focus independent of foreground.
 
 static NSWindow *macos_find_window_by_number(NSInteger number) {
     if (number == 0) return nil;
@@ -2786,48 +4270,93 @@ static NSWindow *macos_find_window_by_number(NSInteger number) {
 void macos_make_key_window(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
-        if (wrapper && wrapper.window) {
+        if (wrapper && wrapper.window && !wrapper.nativeCloseStarted &&
+            (zenitBackgroundE2E() || [NSApp isActive])) {
+            wrapper.hiddenByApplication = NO;
             g_requested_key_window = [wrapper.window windowNumber];
-            if (![NSApp isActive]) {
-                zenitActivateApplication();
-            }
             zenitPresentWindow(wrapper.window);
         }
     }
 }
 
-// 把 child 挂成 parent 的子窗口：z 序永远跟随、随 parent 一起前置/最小化，
-// parent 关闭时 AppKit 自动带走 child。这是 IDE 里"搜索框永远压在项目窗口之上、
-// 且和项目窗口一起活动"的原生做法 —— 比 NSFloatingWindowLevel 正确得多，后者是
-// **全局**层级，会连别的 app 的窗口一起压住。
+// Remove the window from display while preserving the native window, its
+// Zig owner and all application state. Presenting it again (activate /
+// make-key) or a Dock reopen restores it; closing keeps its own teardown.
+void macos_hide_window(void *window_ptr) {
+    @autoreleasepool {
+        if (!window_ptr || !NSThread.isMainThread) return;
+        WindowWrapper *wrapper = (__bridge WindowWrapper *)window_ptr;
+        if (!wrapper.window || wrapper.closeCommitted || wrapper.nativeCloseStarted) return;
+        wrapper.hiddenByApplication = YES;
+        [wrapper.window orderOut:nil];
+    }
+}
+
+// Explicit user/programmatic activation is separate from deferred make-key
+// retries and close handoff. Only this API may activate this application.
+void macos_activate_window(void* window_ptr) {
+    @autoreleasepool {
+        WindowWrapper *wrapper=(__bridge WindowWrapper *)window_ptr;
+        if (!wrapper || !wrapper.window || wrapper.nativeCloseStarted) return;
+        wrapper.hiddenByApplication = NO;
+        if (![NSApp isActive]) zenitActivateApplication();
+        zenitPresentWindow(wrapper.window);
+    }
+}
+
+void macos_restore_key_window(void* window_ptr) {
+    // AppKit normally promotes the next window itself. Do not overwrite that
+    // choice, and never activate the app after an asynchronous close finishes.
+    if (!zenitBackgroundE2E() && (![NSApp isActive] || [NSApp keyWindow] != nil)) return;
+    macos_make_key_window(window_ptr);
+}
+
+// Child attached to parent: z follows parent, fronts/minimizes with
+// it, AppKit auto-closes on parent close. IDE native 'search always
+// above project, moves with it' - much more correct than
+// NSFloatingWindowLevel (global, presses other app windows).
 void macos_add_child_window(void* parent_ptr, void* child_ptr) {
     @autoreleasepool {
         WindowWrapper *parent = (__bridge WindowWrapper*)parent_ptr;
         WindowWrapper *child = (__bridge WindowWrapper*)child_ptr;
         if (!parent || !child || !parent.window || !child.window) return;
-        // 子窗口一旦挂上就不该再自带全局浮动层级，否则仍会压住别的 app。
+        // Child once attached shouldn't have global float level, else still
+        // presses other apps.
         child.window.level = NSNormalWindowLevel;
         [parent.window addChildWindow:child.window ordered:NSWindowAbove];
         child.ownerWindow = parent.window;
     }
 }
 
-// 把 child 居中到 parent 的**窗口**上，而不是屏幕。
+static void zenitEnqueuePointerLeave(WindowWrapper *w);
+void macos_set_child_window_modal(void* parent_ptr, void* child_ptr, int modal) {
+    @autoreleasepool {
+        WindowWrapper *parent = (__bridge WindowWrapper*)parent_ptr;
+        WindowWrapper *child = (__bridge WindowWrapper*)child_ptr;
+        if (!parent || !child) return;
+        if (modal) {
+            parent.modalChild = child;
+            if (parent.pointerOverContent) {
+                parent.pointerOverContent = NO;
+                zenitEnqueuePointerLeave(parent);
+            }
+        } else if (parent.modalChild == child) {
+            parent.modalChild = nil;
+        }
+    }
+}
+
+// Center the child on the parent's window, not the screen. [window center] is screen-centered:
+// right for the main window, wrong for Command Palette/Quick Open/Find docked to an editor
+// (moved, multi-monitor, half-screen: the float lands far away or on another screen).
+// Users expect 'panel belongs to this window'.
 //
-// 建窗时统一走 `[window center]`（居中到屏幕），对主窗口是对的，但对
-// Command Palette / Quick Open / Find 这类依附于某个编辑器窗口的浮层是错的：
-// 编辑器窗口一旦不在屏幕正中（用户挪过、或多显示器、或半屏），浮层就会飞到
-// 离它很远的地方，甚至落在另一块屏幕上。用户的心智是「这个面板属于这个窗口」，
-// 所以它必须出现在那个窗口的中间。
+// == Why only get/store, not arithmetic ==
 //
-// == 为什么这里只做取值与落盘，不做算术 ==
-// 居中公式（含纵向偏上、屏幕夹取）全部放在 Zig 侧的纯函数里算，
-// 见下游编辑器的窗口居中实现。ObjC 这层碰不到单元测试，
-// 把判断逻辑留在这儿等于永远只能靠肉眼验。这里只负责两件 ObjC 才能做的事：
-// 读出宿主/浮层/屏幕可见区域的几何，以及把算好的原点写回窗口。
-//
-// 几何通过 out 参数回传（NSRect 不适合跨 C ABI 直接传）。
-// 返回 0 表示拿不到窗口，调用方应放弃定位而不是拿零值去算。
+// Centering (vertical bias, screen clip) is computed in a pure Zig function (see downstream
+// editor); ObjC has no tests. ObjC only reads the visible geometry of host/float/screen and
+// writes the computed origin back to the window. Geometry goes via out param (NSRect crosses
+// the C ABI poorly). Return 0 = window unavailable; caller must abandon, not use zeros.
 int macos_get_centering_geometry(
     void* child_ptr, void* parent_ptr,
     double* host_x, double* host_y, double* host_w, double* host_h,
@@ -2845,8 +4374,8 @@ int macos_get_centering_geometry(
         *host_w = host.size.width; *host_h = host.size.height;
         *panel_w = panel.size.width; *panel_h = panel.size.height;
 
-        // visibleFrame 已排除菜单栏与 Dock。取宿主所在那块屏幕：
-        // 多显示器下浮层必须留在宿主那一块，不能跳到主屏。
+        // visibleFrame excludes menu bar and Dock. Get host's screen:
+        // multi-monitor, float stays on host screen, can't jump to main.
         NSScreen *screen = parent.window.screen ?: [NSScreen mainScreen];
         NSRect vis = screen ? screen.visibleFrame : host;
         *vis_x = vis.origin.x; *vis_y = vis.origin.y;
@@ -2855,7 +4384,7 @@ int macos_get_centering_geometry(
     }
 }
 
-// 把窗口左下角（AppKit 坐标系）设到指定点。
+// Set window bottom-left (AppKit coords) to point.
 void macos_set_window_origin(void* window_ptr, double x, double y) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -2869,13 +4398,15 @@ void macos_remove_child_window(void* parent_ptr, void* child_ptr) {
         WindowWrapper *parent = (__bridge WindowWrapper*)parent_ptr;
         WindowWrapper *child = (__bridge WindowWrapper*)child_ptr;
         if (!parent || !child || !parent.window || !child.window) return;
+        if (parent.modalChild == child) parent.modalChild = nil;
         [parent.window removeChildWindow:child.window];
         child.ownerWindow = nil;
     }
 }
 
-// 注册失焦回调（NULL 清除）。回调参数 new_key_is_owner：
-// 1 = 焦点回到了本应用（通常是宿主窗口），0 = 焦点去了别的 app 或没有 key window。
+// Register resign key callback (NULL clears). Param
+// new_key_is_owner: 1 = focus back to app (usually host), 0 =
+// other app or no key window.
 void macos_set_resign_key_callback(void* window_ptr, void (*cb)(void* ctx, int is_owner), void* ctx) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -2885,36 +4416,57 @@ void macos_set_resign_key_callback(void* window_ptr, void (*cb)(void* ctx, int i
     }
 }
 
-// 公共入口：无标题栏浮层窗口（看起来无标题栏 / 无 traffic light，但保留 NSWindow 自带 resize）
-// 实现：仍用 Titled/Resizable/FullSizeContentView，仅隐藏 traffic light 三按钮 + titlebar 视觉。
+// Public entry: borderless float (appears no titlebar/traffic lights
+// but keeps NSWindow resize). Impl: still Titled/Resizable/
+// FullSizeContentView, only hide lights + titlebar visual.
 void* macos_create_window_borderless(int width, int height, const char* title) {
     NSWindowStyleMask styleMask = NSWindowStyleMaskTitled |
                                   NSWindowStyleMaskResizable |
                                   NSWindowStyleMaskFullSizeContentView;
-    void *result = macos_create_window_internal(width, height, title, styleMask, YES);
+    void *result = macos_create_window_internal(width, height, title, styleMask, YES, NO);
     if (result) {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)result;
         NSWindow *w = wrapper.window;
-        // 隐藏 traffic light 三按钮
+        // Hide traffic lights three buttons
         [[w standardWindowButton:NSWindowCloseButton] setHidden:YES];
         [[w standardWindowButton:NSWindowMiniaturizeButton] setHidden:YES];
         [[w standardWindowButton:NSWindowZoomButton] setHidden:YES];
-        // Titled + FullSizeContentView 会在内容顶部留一条**不可见但仍可拖**的
-        // 系统标题栏（NSThemeFrame，实测约 32px）。宿主若把可交互控件直接摆在
-        // 窗口最顶部，控件就会被它盖住：框内按下-拖动变成拖窗口，文本选不中。
-        //
-        // 这里只关掉"整窗背景可拖"。那条隐形标题栏不归 MetalView 管，关不掉，
-        // 也**不应该**在这里关 —— setMovable:NO 会连带废掉
-        // performWindowDragWithEvent 之外的一切拖拽，让没有自绘标题条的宿主
-        // 窗口彻底移动不了。正确的做法是宿主在顶部留出自己的标题条（见
-        // 下游编辑器的标题栏拖拽区组件），把控件推到那条
-        // 隐形标题栏之下。
+        // Titled + FullSizeContentView leaves invisible-but-draggable
+        // system titlebar (NSThemeFrame, ~32px) at top. Host putting control
+        // at window top gets covered: press-drag = window drag, text
+        // unselectable. Only turns off whole-window-draggable. Invisible
+        // titlebar not under MetalView control, can't turn off, shouldn't -
+        // setMovable:NO would also break every drag other than
+        // performWindowDragWithEvent, leaving a host window that has no
+        // self-drawn title strip completely unmovable. Correct: host reserves titlebar at
+        // top (see downstream titlebar drag), pushes controls below invisible.
         w.movableByWindowBackground = NO;
     }
     return result;
 }
 
-// 获取 Metal 视图
+void* macos_create_panel(int width, int height, const char* title) {
+    NSWindowStyleMask styleMask = NSWindowStyleMaskTitled |
+                                  NSWindowStyleMaskResizable |
+                                  NSWindowStyleMaskFullSizeContentView;
+    void *result = macos_create_window_internal(width, height, title, styleMask, YES, YES);
+    if (result) {
+        WindowWrapper *wrapper = (__bridge WindowWrapper *)result;
+        NSWindow *w = wrapper.window;
+        [[w standardWindowButton:NSWindowCloseButton] setHidden:YES];
+        [[w standardWindowButton:NSWindowMiniaturizeButton] setHidden:YES];
+        [[w standardWindowButton:NSWindowZoomButton] setHidden:YES];
+        w.movableByWindowBackground = NO;
+    }
+    return result;
+}
+
+int macos_is_panel(void *window_ptr) {
+    WindowWrapper *wrapper = (__bridge WindowWrapper *)window_ptr;
+    return [wrapper.window isKindOfClass:NSPanel.class] ? 1 : 0;
+}
+
+// get Metal view
 void* macos_get_metal_view(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -2922,7 +4474,7 @@ void* macos_get_metal_view(void* window_ptr) {
     }
 }
 
-// 设置 live resize 渲染回调
+// set live resize render callback
 void macos_set_render_callback(void* window_ptr, RenderCallback callback, void* ctx) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -2931,10 +4483,35 @@ void macos_set_render_callback(void* window_ptr, RenderCallback callback, void* 
     }
 }
 
+void macos_set_live_resize_tick_callback(void* window_ptr, RenderCallback callback, void* ctx) {
+    @autoreleasepool {
+        WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
+        wrapper.metalView.tickCallback = callback;
+        wrapper.metalView.tickContext = ctx;
+    }
+}
+
+// Color CA shows where no presented frame covers the layer (the strip a live
+// resize exposes before the new-size frame lands). Matches the clear color.
+void macos_set_surface_background(void* view_ptr, float r, float g, float b, float a) {
+    @autoreleasepool {
+        MetalView *view = (__bridge MetalView*)view_ptr;
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        const CGFloat components[4] = {r, g, b, a};
+        CGColorRef color = CGColorCreate(srgb, components);
+        CGColorSpaceRelease(srgb);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        view.metalLayer.backgroundColor = color;
+        [CATransaction commit];
+        CGColorRelease(color);
+    }
+}
+
 // AppKit chooses the current input device and respects accessibility/user
 // preferences. A successful request does not promise a physical pulse.
 int macos_perform_haptic_feedback(int pattern) {
-    const BOOL debug = getenv("ZENIT_DEBUG_HAPTICS") != NULL;
+    const BOOL debug = zenitAutomationEnvironment("ZENIT_DEBUG_HAPTICS") != NULL;
     if (debug) NSLog(@"[haptic-debug] request pattern=%d main=%d active=%d event=%ld buttons=%lu",
                      pattern, [NSThread isMainThread], NSApp.active,
                      (long)NSApp.currentEvent.type, (unsigned long)NSEvent.pressedMouseButtons);
@@ -2956,7 +4533,7 @@ int macos_perform_haptic_feedback(int pattern) {
     return 1;
 }
 
-// 请求重绘
+// request redraw
 void macos_request_redraw(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -3048,21 +4625,20 @@ int macos_accessibility_notify_property_change(
     }
 }
 
-// ========================================================================
-// v0.6 §2.4: a11y_router.flushToBridge push-side C ABI
-// ------------------------------------------------------------------------
-// zig 端 src/ui/a11y/macos_bridge.zig extern 调进来；window_id 路由到
-// g_window_list 中的对应 wrapper (当前 single-window 实现走第一个；
-// window_id = NSWindow.windowNumber，与 zig 侧 Cx.window_id 同源)。
+// ==== a11y_router.flushToBridge push C ABI
 //
-// Retained-tree notifications target the exact virtual element. The legacy
-// SystemSdk snapshot calls remain a public compatibility API, but Cx suppresses
-// their automatic focus path to avoid duplicate host-view announcements.
+// Zig src/ui/a11y/macos_bridge.zig externs in; window_id routes to the g_window_list wrapper
+// (single-window impl takes the first; window_id = NSWindow.windowNumber, same source as zig
+// Cx.window_id).
+//
+// Retained-tree notifications target the exact virtual element. Legacy SystemSdk snapshot calls
+// remain as a compatibility API; Cx suppresses the automatic focus path to avoid duplicate
+// host-view announcements.
 
 static WindowWrapper *zenitWrapperForWindowId(uint32_t window_id) {
     if (!g_window_list) return nil;
-    // window_id == NSWindow.windowNumber（zig 侧 Cx.window_id 同源）。
-    // 0 = 通配（未接线的调用方），退化成第一个有效 wrapper。
+    // window_id == NSWindow.windowNumber (zig Cx.window_id source).
+    // 0 = wildcard (unwired caller), degrades to first valid wrapper.
     for (NSWindow *win in g_window_list) {
         WindowWrapper *w = wrapperForWindow(win);
         if (!w) continue;
@@ -3072,36 +4648,63 @@ static WindowWrapper *zenitWrapperForWindowId(uint32_t window_id) {
     return nil;
 }
 
-static id zenitA11yTargetForHandle(WindowWrapper *wrapper, uint32_t handle) {
-    if (!wrapper || !wrapper.metalView) return nil;
-    if (handle == ZENIT_A11Y_INVALID_HANDLE) return wrapper.metalView;
-    return [wrapper.metalView zenitA11yElementForHandle:handle] ?: wrapper.metalView;
+// Cache-only query, no creation: assistive tech never saw element,
+// can't care about attrs/geometry. Property/geometry only to cached,
+// others skip, kills scroll/animation whole-tree Moved/Resized. Focus
+// and structure don't here.
+static id zenitA11yCachedElement(WindowWrapper *wrapper, ZenitAXHandle handle) {
+    if (!wrapper || !wrapper.metalView || handle == ZENIT_A11Y_INVALID_HANDLE) return nil;
+    return wrapper.metalView.zenitA11yElementCache[@(handle)];
 }
 
-int zenit_a11y_push_property_changed(uint32_t window_id, uint32_t element_raw, uint16_t flags) {
+// Structure change: notify nearest cached ancestor (else host view).
+static id zenitA11yNearestKnownAncestor(WindowWrapper *wrapper, uint32_t window_id, ZenitAXHandle handle) {
+    ZenitAXHandle cursor = handle;
+    for (NSUInteger depth = 0; depth < 4096 && cursor != ZENIT_A11Y_INVALID_HANDLE; depth++) {
+        id cached = zenitA11yCachedElement(wrapper, cursor);
+        if (cached) return cached;
+        cursor = zenit_a11y_parent(window_id, cursor);
+    }
+    return zenitA11yHostTarget(wrapper);
+}
+
+static id zenitA11yTargetForHandle(WindowWrapper *wrapper, ZenitAXHandle handle) {
+    if (!wrapper || !wrapper.metalView) return nil;
+    if (handle == ZENIT_A11Y_INVALID_HANDLE) return zenitA11yHostTarget(wrapper);
+    return [wrapper.metalView zenitA11yElementForHandle:handle] ?: zenitA11yHostTarget(wrapper);
+}
+
+int zenit_a11y_push_property_changed(uint32_t window_id, ZenitAXHandle element_raw, uint16_t flags) {
     @autoreleasepool {
         WindowWrapper *wrapper = zenitWrapperForWindowId(window_id);
         if (!wrapper) return 0;
-        id target = zenitA11yTargetForHandle(wrapper, element_raw);
-        if (!target) return 0;
+        if ((flags & ZenitA11yDirtyRole) != 0) {
+            NSAccessibilityPostNotification(
+                zenitA11yNearestKnownAncestor(wrapper, window_id, zenit_a11y_parent(window_id, element_raw)),
+                NSAccessibilityLayoutChangedNotification);
+        }
+        id target = zenitA11yCachedElement(wrapper, element_raw);
+        if (!target) return 1;
         if ((flags & ZenitA11yDirtyLabel) != 0)
             NSAccessibilityPostNotification(target, NSAccessibilityTitleChangedNotification);
         if ((flags & (ZenitA11yDirtyValue | ZenitA11yDirtyState)) != 0)
             NSAccessibilityPostNotification(target, NSAccessibilityValueChangedNotification);
         if ((flags & ZenitA11yDirtySelection) != 0)
             NSAccessibilityPostNotification(target, NSAccessibilitySelectedTextChangedNotification);
-        if ((flags & ZenitA11yDirtyGeometry) != 0) {
+        if ((flags & ZenitA11yDirtyRowCount) != 0)
+            NSAccessibilityPostNotification(target, NSAccessibilityRowCountChangedNotification);
+        // Geometry notification only to focused element (VoiceOver cursor
+        // box follows); others' motion picked up naturally next frame fetch.
+        if ((flags & ZenitA11yDirtyGeometry) != 0 &&
+            (zenit_a11y_state(window_id, element_raw) & ZenitA11yStateFocused) != 0) {
             NSAccessibilityPostNotification(target, NSAccessibilityMovedNotification);
             NSAccessibilityPostNotification(target, NSAccessibilityResizedNotification);
         }
-        if ((flags & ZenitA11yDirtyRole) != 0)
-            NSAccessibilityPostNotification([target accessibilityParent] ?: wrapper.metalView,
-                                            NSAccessibilityLayoutChangedNotification);
         return 1;
     }
 }
 
-int zenit_a11y_push_focus_changed(uint32_t window_id, uint32_t element_raw) {
+int zenit_a11y_push_focus_changed(uint32_t window_id, ZenitAXHandle element_raw) {
     @autoreleasepool {
         WindowWrapper *wrapper = zenitWrapperForWindowId(window_id);
         if (!wrapper) return 0;
@@ -3112,13 +4715,33 @@ int zenit_a11y_push_focus_changed(uint32_t window_id, uint32_t element_raw) {
     }
 }
 
-int zenit_a11y_push_children_changed(uint32_t window_id, uint32_t element_raw) {
+// Layout notifications are deduplicated by target per flush and sent at flush_end. A single
+// story switch deletes hundreds of nodes; folding parents to the nearest-known ancestor makes
+// nearly all the same content root (one navigation produced 80 LayoutChanged).
+// Targets are bucketed by window (MetalView.zenitA11yPendingLayoutTargets): flush_end must not
+// ignore window_id, or window A's notifications appear in window B's flush.
+int zenit_a11y_push_children_changed(uint32_t window_id, ZenitAXHandle element_raw) {
     @autoreleasepool {
         WindowWrapper *wrapper = zenitWrapperForWindowId(window_id);
-        if (!wrapper) return 0;
-        id target = zenitA11yTargetForHandle(wrapper, element_raw);
+        if (!wrapper || !wrapper.metalView) return 0;
+        id target = zenitA11yNearestKnownAncestor(wrapper, window_id, element_raw);
         if (!target) return 0;
-        NSAccessibilityPostNotification(target, NSAccessibilityLayoutChangedNotification);
+        MetalView *view = wrapper.metalView;
+        if (!view.zenitA11yPendingLayoutTargets) view.zenitA11yPendingLayoutTargets = [NSMutableArray array];
+        if ([view.zenitA11yPendingLayoutTargets indexOfObjectIdenticalTo:target] == NSNotFound)
+            [view.zenitA11yPendingLayoutTargets addObject:target];
+        return 1;
+    }
+}
+
+int zenit_a11y_push_flush_end(uint32_t window_id) {
+    @autoreleasepool {
+        WindowWrapper *wrapper = zenitWrapperForWindowId(window_id);
+        if (!wrapper || !wrapper.metalView) return 0;
+        NSArray *targets = wrapper.metalView.zenitA11yPendingLayoutTargets;
+        wrapper.metalView.zenitA11yPendingLayoutTargets = nil;
+        for (id target in targets)
+            NSAccessibilityPostNotification(target, NSAccessibilityLayoutChangedNotification);
         return 1;
     }
 }
@@ -3135,11 +4758,12 @@ int zenit_a11y_push_announce(uint32_t window_id, const char *text, int len, uint
     }
 }
 
-// aria-activedescendant 投影：容器持焦但视觉焦点落在 active 子元素。
+// aria-activedescendant projection: the container holds focus but visual focus is on the active
+// child.
 // NSAccessibility has no one-to-one active-descendant property. Expose the
 // relation through selectedChildren/focusedUIElement and notify both exact
 // virtual elements so VoiceOver re-pulls those attributes.
-int zenit_a11y_push_active_descendant(uint32_t window_id, uint32_t container_raw, uint32_t active_raw) {
+int zenit_a11y_push_active_descendant(uint32_t window_id, ZenitAXHandle container_raw, ZenitAXHandle active_raw) {
     @autoreleasepool {
         WindowWrapper *wrapper = zenitWrapperForWindowId(window_id);
         if (!wrapper) return 0;
@@ -3154,6 +4778,105 @@ int zenit_a11y_push_active_descendant(uint32_t window_id, uint32_t container_raw
     }
 }
 
+// System a11y preferences (src/ui/a11y/preferences.zig): bit layout
+// match Zig: bit0 reduce motion, bit1 reduce transparency, bit2
+// increase contrast, bit3 no color difference, bit4 invert.
+extern void zenit_a11y_preferences_changed(void);
+
+uint32_t zenit_a11y_display_options(void) {
+    NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+    uint32_t bits = 0;
+    if (ws.accessibilityDisplayShouldReduceMotion) bits |= 1u << 0;
+    if (ws.accessibilityDisplayShouldReduceTransparency) bits |= 1u << 1;
+    if (ws.accessibilityDisplayShouldIncreaseContrast) bits |= 1u << 2;
+    if (ws.accessibilityDisplayShouldDifferentiateWithoutColor) bits |= 1u << 3;
+    if (ws.accessibilityDisplayShouldInvertColors) bits |= 1u << 4;
+    return bits;
+}
+
+// macOS 27 system Liquid Glass slider (System Settings > Appearance): the global float default
+// NSGlassTintAmount, 0 = clearest .. 1 = most tinted. Read through NSUserDefaults so the process
+// argument domain (`-NSGlassTintAmount 0.5`) pins it for captures exactly as it does for AppKit.
+// A missing key reads 0 (the setting's clear end; not verified against a fresh account).
+// Negative = this OS has no such setting (before macOS 27): the glass keeps its fixed coating.
+float zenit_glass_tint_amount(void) {
+    if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){27, 0, 0}]) return -1.0f;
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NSGlassTintAmount"];
+    if (![v respondsToSelector:@selector(floatValue)]) return 0.0f;
+    float f = [v floatValue];
+    if (!(f >= 0.0f)) return 0.0f;
+    return f > 1.0f ? 1.0f : f;
+}
+
+// KVO on the shared defaults sees other-process writes (System Settings) to the global domain.
+@interface ZenitGlassTintObserver : NSObject
+@end
+@implementation ZenitGlassTintObserver
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    (void)keyPath; (void)object; (void)change; (void)context;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        zenit_a11y_preferences_changed();
+        macos_post_empty_event();
+    });
+}
+@end
+
+// Register once: system settings change refreshes Zig prefs, wakes
+// main loop (Cx.wantsFrame requests frame on version change, whole
+// tree invalid at render start).
+void zenit_a11y_observe_display_options(void) {
+    // App.init on main thread; static flag ok. Don't use dispatch_once:
+    // inline macro triggers Zig Debug UBSan (e2e startup abort, see
+    // image_bridge.m same).
+    static BOOL registered = NO;
+    if (registered) return;
+    registered = YES;
+    {
+        [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        zenit_a11y_preferences_changed();
+                        macos_post_empty_event();
+                    }];
+    }
+    {
+        // Light/dark is read by polling isDarkMode on each pump (collectGlobalEvents); nothing
+        // else wakes it when the user switches appearance while the app is idle.
+        [[NSDistributedNotificationCenter defaultCenter]
+            addObserverForName:@"AppleInterfaceThemeChangedNotification"
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        macos_post_empty_event();
+                    }];
+    }
+    {
+        static ZenitGlassTintObserver *glass_tint_observer = nil;
+        glass_tint_observer = [ZenitGlassTintObserver new];
+        [[NSUserDefaults standardUserDefaults] addObserver:glass_tint_observer
+                                                forKeyPath:@"NSGlassTintAmount"
+                                                   options:NSKeyValueObservingOptionNew
+                                                   context:NULL];
+    }
+}
+
+int zenit_a11y_push_element_destroyed(uint32_t window_id, ZenitAXHandle element_raw) {
+    @autoreleasepool {
+        WindowWrapper *wrapper = zenitWrapperForWindowId(window_id);
+        id element = zenitA11yCachedElement(wrapper, element_raw);
+        if (!element) return 1;
+        NSAccessibilityPostNotification(element, NSAccessibilityUIElementDestroyedNotification);
+        [wrapper.metalView.zenitA11yElementCache removeObjectForKey:@(element_raw)];
+        // Destroyed elements can't receive this flush's layout notifications.
+        [wrapper.metalView.zenitA11yPendingLayoutTargets removeObjectIdenticalTo:element];
+        return 1;
+    }
+}
+
 int zenit_a11y_push_window_cleared(uint32_t window_id) {
     @autoreleasepool {
         WindowWrapper *wrapper = zenitWrapperForWindowId(window_id);
@@ -3162,7 +4885,8 @@ int zenit_a11y_push_window_cleared(uint32_t window_id) {
         for (id element in stale)
             NSAccessibilityPostNotification(element, NSAccessibilityUIElementDestroyedNotification);
         [wrapper.metalView.zenitA11yElementCache removeAllObjects];
-        NSAccessibilityPostNotification(wrapper.metalView, NSAccessibilityLayoutChangedNotification);
+        wrapper.metalView.zenitA11yPendingLayoutTargets = nil;
+        NSAccessibilityPostNotification(zenitA11yHostTarget(wrapper), NSAccessibilityLayoutChangedNotification);
         return 1;
     }
 }
@@ -3219,6 +4943,66 @@ void macos_set_ime_cursor_rect(void* window_ptr, float x, float y, float width, 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Reserved key chords
+//
+// A focused text control normally lets the input method see every keyDown
+// (`[NSTextInputContext handleEvent:]`). For Option chords that means the
+// IME also *types* (US layout: ⌥] = ‘, ⌥[ = “, ⌥\ = «) in the same
+// keystroke. An app that binds such a chord to a command for a while (an
+// editor cycling inline suggestions) reserves it: the pump still enqueues
+// the raw key packet for Zig, but skips handleEvent, so no insertText /
+// marked text comes from that keystroke. Matching is exact on keycode and
+// the Shift/Control/Option/Command flags (Caps Lock, Fn, numeric pad
+// ignored). An active composition (marked text) always wins: the key goes
+// to the input method. Thread-safe: the table is an immutable snapshot
+// swapped under a lock; the pump reads the current snapshot per key.
+// ---------------------------------------------------------------------------
+
+static os_unfair_lock g_reserved_chord_lock = OS_UNFAIR_LOCK_INIT;
+enum { ZENIT_MAX_RESERVED_CHORDS = 32 };
+
+static uint32_t zenitChordModifierMask(NSEventModifierFlags flags) {
+    uint32_t m = 0;
+    if (flags & NSEventModifierFlagShift) m |= ZENIT_CHORD_SHIFT;
+    if (flags & NSEventModifierFlagControl) m |= ZENIT_CHORD_CONTROL;
+    if (flags & NSEventModifierFlagOption) m |= ZENIT_CHORD_OPTION;
+    if (flags & NSEventModifierFlagCommand) m |= ZENIT_CHORD_COMMAND;
+    return m;
+}
+
+void macos_set_reserved_key_chords(void *window_ptr, const uint32_t *chords, uint32_t count) {
+    WindowWrapper *wrapper = (__bridge WindowWrapper *)window_ptr;
+    if (!wrapper) return;
+    if (count > ZENIT_MAX_RESERVED_CHORDS) count = ZENIT_MAX_RESERVED_CHORDS;
+    NSData *table = (count > 0 && chords) ? [NSData dataWithBytes:chords length:count * sizeof(uint32_t)] : nil;
+    os_unfair_lock_lock(&g_reserved_chord_lock);
+    wrapper.reservedKeyChords = table;
+    os_unfair_lock_unlock(&g_reserved_chord_lock);
+}
+
+static BOOL zenitKeyChordIsReserved(WindowWrapper *target, NSEvent *event) {
+    if (!target || event.type != NSEventTypeKeyDown) return NO;
+    if (target.metalView && [target.metalView hasMarkedText]) return NO;
+    os_unfair_lock_lock(&g_reserved_chord_lock);
+    NSData *table = target.reservedKeyChords;
+    os_unfair_lock_unlock(&g_reserved_chord_lock);
+    if (table.length == 0) return NO;
+    const uint32_t want = (uint32_t)event.keyCode | (zenitChordModifierMask(event.modifierFlags) << 16);
+    const uint32_t *entries = (const uint32_t *)table.bytes;
+    const NSUInteger n = table.length / sizeof(uint32_t);
+    for (NSUInteger i = 0; i < n; i++) {
+        if (entries[i] == want) return YES;
+    }
+    return NO;
+}
+
+// Set by the test-enabled runtime before it pumps this window's input.
+void macos_set_keyboard_isolated(void *window_ptr, int isolated) {
+    WindowWrapper *wrapper = (__bridge WindowWrapper *)window_ptr;
+    wrapper.keyboardIsolated = isolated != 0;
+}
+
 // Enable/disable AppKit text interpretation independently from raw keyboard
 // delivery. The Metal view remains first responder in both states.
 void macos_set_text_input_enabled(void* window_ptr, int enabled) {
@@ -3237,9 +5021,10 @@ void macos_set_text_input_enabled(void* window_ptr, int enabled) {
     }
 }
 
-// 放弃当前 IME 合成：关闭候选窗、清 marked text 与 preedit 状态，但不改变
-// enabled 状态。文本客户端 A→B 直接切换需要 discard A 后继续为 B 接收输入；
-// 只有 macos_set_text_input_enabled(false) 拥有关闭原生闸的权限。
+// Abort current IME composition: close candidate window, clear marked
+// text/preedit, don't change enabled. Text client A->B needs discard A
+// then continue B; only macos_set_text_input_enabled(false) owns
+// closing native gate.
 void macos_ime_discard(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -3269,7 +5054,7 @@ void macos_ime_discard(void* window_ptr) {
     }
 }
 
-// 查询是否处于 live resize
+// query live resize state
 int macos_is_live_resize(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -3277,7 +5062,11 @@ int macos_is_live_resize(void* window_ptr) {
     }
 }
 
-// 获取 Metal Layer
+static BOOL zenitWindowOnActiveSpace(WindowWrapper *w);
+#include "caret_patch_flip.inc"
+#include "compositor_sprites.inc"
+
+// get Metal Layer
 void* macos_get_metal_layer(void* view_ptr) {
     @autoreleasepool {
         MetalView *view = (__bridge MetalView*)view_ptr;
@@ -3285,7 +5074,7 @@ void* macos_get_metal_layer(void* view_ptr) {
     }
 }
 
-// 获取 Metal Device
+// get Metal Device
 void* macos_get_metal_device(void* view_ptr) {
     @autoreleasepool {
         MetalView *view = (__bridge MetalView*)view_ptr;
@@ -3293,19 +5082,24 @@ void* macos_get_metal_device(void* view_ptr) {
     }
 }
 
-// ========== 全局退出标志（多窗口架构用） ==========
+// ==== Global exit flag (multi-window architecture) ====
 static BOOL zenitHasPendingMenuCommands(void);
 void macos_menu_discard_window_commands(uint64_t window_id);
 
 static BOOL g_app_should_quit = NO;
-// App 从后台切换到前台时置 YES，由 Zig 侧消费后重置，触发所有窗口重绘
+// Set to YES when the app switches from background to foreground; the Zig side
+// consumes it and resets it, triggering a redraw of all windows.
 static BOOL g_app_became_active = NO;
+// Number of App windows with an `on_reopen` callback; while nonzero a reopen
+// with no visible window sets g_app_reopen_requested for the Zig side.
+static int g_app_reopen_handlers = 0;
+static BOOL g_app_reopen_requested = NO;
 
-// ========== 全局菜单动作队列 ==========
-// 菜单动作枚举（与 Zig 侧 MenuAction 一一对应）
+// ==== Global menu action queue; menu action enum (1-1 with Zig
+// MenuAction) ====
 typedef enum {
     MenuActionNone = 0,
-    MenuActionNewFile = 1,         // New Text File (Cmd+N) — 已有快捷键，菜单仅冗余
+    MenuActionNewFile = 1, // New Text File (Cmd+N) - already has shortcut, menu redundant
     MenuActionNewFileDialog = 2,   // New File... (Ctrl+Alt+Cmd+N)
     MenuActionNewWindow = 3,       // New Window (Shift+Cmd+N)
     MenuActionOpenFile = 4,        // Open... (Cmd+O)
@@ -3313,18 +5107,21 @@ typedef enum {
     MenuActionOpenRecent = 6,      // Open Recent (placeholder)
     MenuActionSave = 7,            // Save (Cmd+S)
     MenuActionSaveAs = 8,          // Save As... (Shift+Cmd+S)
-    MenuActionCloseTab = 9,        // Close Tab (Cmd+W) — 已有快捷键
+    MenuActionCloseTab = 9, // Close Tab (Cmd+W) - already has shortcut
     MenuActionCloseWindow = 10,    // Close Window (Shift+Cmd+W)
-    MenuActionInstallCli = 11,     // Install Command Line Tool（应用菜单）
+    MenuActionInstallCli = 11, // Install Command Line Tool (app menu)
 } MenuActionType;
 
 static NSMutableArray<NSDictionary *> *g_menu_actions;
+static unsigned long long g_menu_command_sequence = 0;
+static unsigned long long g_last_pumped_menu_command_sequence = 0;
 
 static void pushMenuActionForWindow(MenuActionType action, uint64_t window_id) {
     if (action == MenuActionNone) return;
     if (!g_menu_actions) g_menu_actions = [NSMutableArray array];
     BOOL wake = g_menu_actions.count == 0;
     [g_menu_actions addObject:@{@"action": @(action), @"windowId": @(window_id)}];
+    g_menu_command_sequence += 1;
     if (wake) macos_post_empty_event();
 }
 
@@ -3334,12 +5131,14 @@ static void pushMenuAction(MenuActionType action) {
 }
 
 int macos_get_menu_action_event(uint64_t *window_id, int *action) {
-    if (!window_id || !action || !g_menu_actions.count) return 0;
-    NSDictionary *packet = g_menu_actions.firstObject;
-    *window_id = [packet[@"windowId"] unsignedLongLongValue];
-    *action = [packet[@"action"] intValue];
-    [g_menu_actions removeObjectAtIndex:0];
-    return 1;
+    @autoreleasepool {
+        if (!window_id || !action || !g_menu_actions.count) return 0;
+        NSDictionary *packet = g_menu_actions.firstObject;
+        *window_id = [packet[@"windowId"] unsignedLongLongValue];
+        *action = [packet[@"action"] intValue];
+        [g_menu_actions removeObjectAtIndex:0];
+        return 1;
+    }
 }
 
 static MenuActionType popMenuAction(void) {
@@ -3347,7 +5146,8 @@ static MenuActionType popMenuAction(void) {
     return macos_get_menu_action_event(&window_id, &action) ? (MenuActionType)action : MenuActionNone;
 }
 
-// 将事件中的鼠标/键盘/滚轮状态路由到正确的 WindowWrapper
+// Route mouse/keyboard/scroll state in event to correct
+// WindowWrapper
 static WindowWrapper* targetWrapperForEvent(NSEvent *event, WindowWrapper *fallback) {
     NSWindow *eventWindow = event.window;
     if (!eventWindow && event.windowNumber > 0) {
@@ -3358,8 +5158,8 @@ static WindowWrapper* targetWrapperForEvent(NSEvent *event, WindowWrapper *fallb
         if (target) return target;
     }
 
-    // 鼠标类事件在某些场景下 event.window 可能为空（例如窗口切换瞬间）；
-    // 此时按当前鼠标屏幕坐标命中最上层可见窗口，避免误路由到旧 key window。
+    // Mouse events sometimes event.window empty (window switch instant);
+    // hit topmost visible by screen coords, avoid wrong route to old key.
     if (isPointerEventType(event.type) && [NSApp isActive]) {
         const NSPoint p = [NSEvent mouseLocation];
         for (NSWindow *w in [NSApp orderedWindows]) {
@@ -3374,26 +5174,180 @@ static WindowWrapper* targetWrapperForEvent(NSEvent *event, WindowWrapper *fallb
     return fallback;
 }
 
+// ==== Pointer presence (hover liveness) ====
+//
+// Hover follows the pointer only while it is over this window's VISIBLE content. Window
+// activation does not matter (AppKit's hover controls use NSTrackingActiveAlways and keep hovering
+// in background windows); another window covering the pointer does (the window server sends
+// mouseExited ~6-9 ms after a window is ordered over a stationary cursor and mouseEntered ~6 ms
+// after it moves away; tools/macos_hover_probe.swift, docs/UI_FRAMEWORK_CORE.md). A position
+// alone cannot tell: `mouseLocationOutsideOfEventStream` keeps reporting the in-content point
+// while another application's window covers it.
+//
+// Truth is the window server's: the top window at the pointer (`windowNumberAtPoint`, which
+// agrees with tracking areas, e.g. both ignore click-through windows) and the content's visible
+// rect. Transitions come from the content tracking area (stationary pointer: covering, uncovering,
+// window or content moved), real moves, the end of a button sequence and the pump-boundary
+// sample. The ordered motion stream carries them: a leave marker becomes the SDK `pointer_left`;
+// regaining presence without motion queues the current position as a move.
+typedef enum {
+    ZenitPresenceEntered,  // content tracking area mouseEntered
+    ZenitPresenceExited,   // content tracking area mouseExited
+    ZenitPresenceMove,     // a real mouse-moved event
+    ZenitPresenceSample,   // pump boundary, no event: may only end presence (see below)
+    ZenitPresenceRelease,  // the last held button was released
+} ZenitPresenceCause;
+
+typedef enum {
+    ZenitPresenceUnchanged,
+    ZenitPresenceBecameOver,
+    ZenitPresenceBecameAway,
+} ZenitPresenceTransition;
+
+/// Pure rule (native/macos/tests/pointer_presence_test.m). `pointerOverNow` is the window-server
+/// answer at the time of `cause`.
+/// - While a button is held the sequence owns the pointer (capture/drag); presence is frozen and
+///   re-evaluated on release, like tracking areas without NSTrackingEnabledDuringMouseDrag.
+/// - Tracking events, real moves and the release set presence to the window server's answer.
+/// - The pump-boundary sample only ends presence: right after a window is ordered over or away,
+///   `windowNumberAtPoint` can still name the old top window for a moment (measured: still "ours"
+///   at the exit of a window moving away), so a sample never re-enters; mouseEntered or the next
+///   move does.
+static ZenitPresenceTransition zenitPresenceStep(BOOL *over, ZenitPresenceCause cause, BOOL pointerOverNow, BOOL buttonsHeld) {
+    if (buttonsHeld) return ZenitPresenceUnchanged;
+    const BOOL next = cause == ZenitPresenceSample ? (*over && pointerOverNow) : pointerOverNow;
+    if (next == *over) return ZenitPresenceUnchanged;
+    *over = next;
+    return next ? ZenitPresenceBecameOver : ZenitPresenceBecameAway;
+}
+
+// Tests replace the window-server query (the real one depends on the user's cursor).
+static BOOL (*g_zenit_pointer_over_override)(WindowWrapper *w, NSPoint screen) = NULL;
+
+static BOOL zenitPointerOverContentAt(WindowWrapper *w, NSPoint screen) {
+    if (g_zenit_pointer_over_override) return g_zenit_pointer_over_override(w, screen);
+    NSWindow *window = w.window;
+    MetalView *view = w.metalView;
+    if (!window || !view || !window.isVisible || window.isMiniaturized || view.hiddenOrHasHiddenAncestor) return NO;
+    const NSInteger top = [NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0];
+    ZenitFullscreenHeaderHost *host = w.fullscreenHeader;
+    if (host.active && host.header.window && zenitHeaderVisible(host.header)) {
+        NSPoint p = [host.header convertPoint:[host.header.window convertPointFromScreen:screen] fromView:nil];
+        if (NSPointInRect(p, host.header.visibleRect)) return top == host.header.window.windowNumber;
+    }
+    NSPoint p = [view convertPoint:[window convertPointFromScreen:screen] fromView:nil];
+    return NSPointInRect(p, view.visibleRect) && top == window.windowNumber;
+}
+
+static void enqueueMovePacket(WindowWrapper *target, MouseMovePacket packet) {
+    if (!target.mouseMoveQueue) target.mouseMoveQueue = [NSMutableArray array];
+    [target.mouseMoveQueue addObject:[NSValue valueWithBytes:&packet objCType:@encode(MouseMovePacket)]];
+}
+
+static void zenitEnqueuePointerLeave(WindowWrapper *w) {
+    MouseMovePacket packet = {0};
+    packet.sequence = nextInputEventSequence();
+    packet.x = (float)w.mouseLocation.x;
+    packet.y = (float)w.mouseLocation.y;
+    packet.modifiers = (uint32_t)NSEvent.modifierFlags;
+    packet.left = 1;
+    enqueueMovePacket(w, packet);
+    if (input_debug_enabled()) NSLog(@"[bridge-input] pointer left content window=%ld", (long)w.window.windowNumber);
+}
+
+// Presence regained without motion (uncovered, window or content moved under a resting pointer):
+// the current position is a hover position again.
+static void zenitEnqueuePointerAt(WindowWrapper *w, NSPoint screen) {
+    const NSPoint p = zenitLogicalScreenPoint(w, screen);
+    MouseMovePacket packet = {0};
+    packet.sequence = nextInputEventSequence();
+    packet.x = (float)p.x;
+    packet.y = (float)p.y;
+    packet.dx = packet.x - (float)w.mouseLocation.x;
+    packet.dy = packet.y - (float)w.mouseLocation.y;
+    packet.modifiers = (uint32_t)NSEvent.modifierFlags;
+    enqueueMovePacket(w, packet);
+    w.mouseLocation = NSMakePoint(packet.x, packet.y);
+    if (input_debug_enabled()) NSLog(@"[bridge-input] pointer over content window=%ld x=%.1f y=%.1f", (long)w.window.windowNumber, packet.x, packet.y);
+}
+
+static BOOL zenitButtonsHeld(WindowWrapper *w) {
+    return w.leftButtonPressed || w.rightButtonPressed || w.middleButtonPressed;
+}
+
+static ZenitPresenceTransition zenitApplyPointerPresence(WindowWrapper *w, ZenitPresenceCause cause, NSPoint screen) {
+    if (!w) return ZenitPresenceUnchanged;
+    BOOL over = w.pointerOverContent;
+    const BOOL held = zenitButtonsHeld(w);
+    // The window-server query is a synchronous round trip. Skip it where zenitPresenceStep cannot
+    // use its answer: a held button freezes presence, and a sample only ends presence that exists.
+    if (held || (cause == ZenitPresenceSample && !over)) return ZenitPresenceUnchanged;
+    const ZenitPresenceTransition t = zenitPresenceStep(&over, cause, zenitPointerOverContentAt(w, screen), held);
+    w.pointerOverContent = over;
+    if (t == ZenitPresenceBecameAway) zenitEnqueuePointerLeave(w);
+    // A real move carries its own position.
+    else if (t == ZenitPresenceBecameOver && cause != ZenitPresenceMove) zenitEnqueuePointerAt(w, screen);
+    return t;
+}
+
+static void zenitPointerTrackingEvent(NSView *view, BOOL entered) {
+    WindowWrapper *w = wrapperForWindow(view.window);
+    if (!w || (NSView *)w.metalView != view) return;
+    if (zenitActiveModalChild(w)) return;
+    // The window server's current answer, not the event's: AppKit may deliver an exit for a
+    // reinstalled area while the pointer is still over the content.
+    zenitApplyPointerPresence(w, entered ? ZenitPresenceEntered : ZenitPresenceExited, NSEvent.mouseLocation);
+}
+
+// Pump boundary without a pointer event: end presence the window server no longer reports (a
+// reinstalled tracking area that now excludes the pointer, a missed exit), and refresh the
+// position of a resting pointer whose window or content moved.
+static void zenitSyncPointerAtPumpBoundary(WindowWrapper *w) {
+    if (!w.window) return;
+    if (zenitActiveModalChild(w)) {
+        if (w.pointerOverContent) {
+            w.pointerOverContent = NO;
+            zenitEnqueuePointerLeave(w);
+        }
+        return;
+    }
+    if (zenitWindowDragInProgress()) return;
+    if (zenitButtonsHeld(w)) {
+        // A button sequence keeps its event-fed position (dragged events; the window can stop
+        // being key mid-drag). Inspector pick windows never keep button state while not key.
+        if (!windowCanAcceptPointerInput(w) && w.acceptsMouseMovedWhileInactive && NSApp.isActive) {
+            w.leftButtonPressed = NO;
+            w.rightButtonPressed = NO;
+            w.middleButtonPressed = NO;
+        }
+        return;
+    }
+    const NSPoint screen = NSEvent.mouseLocation;
+    zenitApplyPointerPresence(w, ZenitPresenceSample, screen);
+    if (w.pointerOverContent) w.mouseLocation = zenitLogicalScreenPoint(w, screen);
+}
+
 // Queue native mouse motion with its exact position/flags. The soft limit is
 // deliberately not a hard cap: once pressure is high we may combine only two
 // adjacent move packets. A key/button/text/gesture sequence between them makes
 // the sequence numbers non-adjacent, so that semantic boundary is preserved.
 static void enqueueMouseMove(WindowWrapper *target, NSEvent *event) {
     if (!target || !event) return;
-    const BOOL dragging = target.leftButtonPressed ||
-                          target.rightButtonPressed ||
-                          target.middleButtonPressed;
-    const BOOL inactiveHover = target.acceptsMouseMovedWhileInactive &&
-                               target.window && [NSApp isActive] &&
-                               (target.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
-    if (!windowCanAcceptPointerInput(target) && !dragging && !inactiveHover) return;
-    NSRect contentFrame = [target.window.contentView frame];
-    NSPoint loc = [event locationInWindow];
+    const BOOL dragging = zenitButtonsHeld(target);
+    if (!dragging) {
+        // Hover motion: only while the pointer is over this window's visible content, in any
+        // window state (inactive windows keep hover, like AppKit's activeAlways hover controls).
+        // Moving onto another window over our content ends presence here, before the exit.
+        const NSPoint screen = event.window ? [event.window convertPointToScreen:event.locationInWindow] : event.locationInWindow;
+        zenitApplyPointerPresence(target, ZenitPresenceMove, screen);
+        if (!target.pointerOverContent) return;
+    }
+    NSPoint loc = zenitLogicalEventPoint(target,event);
 
-    MouseMovePacket packet;
+    MouseMovePacket packet = {0};
     packet.sequence = nextInputEventSequence();
     packet.x = (float)loc.x;
-    packet.y = (float)(contentFrame.size.height - loc.y);
+    packet.y = (float)loc.y;
     // Match the SDK's established top-left coordinate semantics exactly;
     // NSEvent deltaY uses AppKit's coordinate convention and is not used.
     packet.dx = packet.x - (float)target.mouseLocation.x;
@@ -3406,7 +5360,7 @@ static void enqueueMouseMove(WindowWrapper *target, NSEvent *event) {
         NSValue *tailValue = target.mouseMoveQueue.lastObject;
         MouseMovePacket tail;
         [tailValue getValue:&tail];
-        if (tail.sequence != ULLONG_MAX && tail.sequence + 1 == packet.sequence) {
+        if (!tail.left && tail.sequence != ULLONG_MAX && tail.sequence + 1 == packet.sequence) {
             packet.dx += tail.dx;
             packet.dy += tail.dy;
             [target.mouseMoveQueue removeLastObject];
@@ -3417,18 +5371,19 @@ static void enqueueMouseMove(WindowWrapper *target, NSEvent *event) {
             }
         }
     }
-    [target.mouseMoveQueue addObject:[NSValue valueWithBytes:&packet objCType:@encode(MouseMovePacket)]];
+    enqueueMovePacket(target, packet);
     target.mouseLocation = NSMakePoint(packet.x, packet.y);
 }
 
-// 将鼠标按键事件推入目标窗口的事件队列（避免轮询 miss 同帧按下+松开）
+// Push button event into target window queue (avoid polling miss
+// same-frame press+release)
 static void enqueueMouseButton(WindowWrapper *target, int button, BOOL pressed, NSEvent *event) {
-    NSPoint locInWindow = [event locationInWindow];
+    NSPoint locInWindow = zenitLogicalEventPoint(target,event);
     NSRect contentFrame = [target.window.contentView frame];
     MouseButtonPacket packet;
     packet.sequence = nextInputEventSequence();
     packet.x = (float)locInWindow.x;
-    packet.y = (float)(contentFrame.size.height - locInWindow.y);
+    packet.y = (float)locInWindow.y;
     packet.button = button;
     packet.pressed = pressed;
     packet.modifiers = (uint32_t)event.modifierFlags;
@@ -3436,6 +5391,12 @@ static void enqueueMouseButton(WindowWrapper *target, int button, BOOL pressed, 
         target.mouseButtonQueue = [NSMutableArray array];
     }
     [target.mouseButtonQueue addObject:[NSValue valueWithBytes:&packet objCType:@encode(MouseButtonPacket)]];
+    // The sequence that owned the pointer ended: hover presence is the window server's answer
+    // again (released over another window or outside: pointer_left right after the release).
+    if (!pressed && !zenitButtonsHeld(target)) {
+        const NSPoint screen = event.window ? [event.window convertPointToScreen:event.locationInWindow] : NSEvent.mouseLocation;
+        zenitApplyPointerPresence(target, ZenitPresenceRelease, screen);
+    }
     if (input_debug_enabled()) {
         NSString *title = target.window.title ?: @"<untitled>";
         NSLog(@"[bridge-input] mouse_button target=\"%@\" btn=%d pressed=%d x=%.1f y=%.1f eventWindow=%@",
@@ -3451,7 +5412,7 @@ static void enqueueMouseButton(WindowWrapper *target, int button, BOOL pressed, 
 static BOOL windowCanAcceptPointerInput(WindowWrapper *wrapper) {
     if (!wrapper || !wrapper.window) return NO;
     if (![NSApp isActive]) return NO;
-    if (![wrapper.window isKeyWindow]) return NO;
+    if (![wrapper.window isKeyWindow] && !(wrapper.fullscreenHeader.active && wrapper.fullscreenHeader.header.window.isKeyWindow)) return NO;
     if ((wrapper.window.occlusionState & NSWindowOcclusionStateVisible) == 0) return NO;
     return YES;
 }
@@ -3460,6 +5421,7 @@ static BOOL viewCanPresentCursor(NSView *view) {
     NSWindow *window = view.window;
     if (!window || !window.isVisible || view.hidden || !NSApp.isActive) return NO;
     WindowWrapper *wrapper = wrapperForWindow(window);
+    if (zenitActiveModalChild(wrapper)) return NO;
     // Native dragging owns its own feedback, not the retained UI cursor.
     if (wrapper.metalView.zenitDragSessionActive) return NO;
     NSPoint screen = NSEvent.mouseLocation;
@@ -3483,20 +5445,18 @@ static BOOL viewCanPresentCursor(NSView *view) {
     return YES;
 }
 
-/// 修饰键单独按下/松开时 macOS 派发的是 NSEventTypeFlagsChanged，**不是**
-/// keyDown/keyUp。按下与松开是同一个事件类型，靠"该键对应的 flag 位是否
-/// 仍然置位"区分。
-///
-/// 少了这条分支，"按住 ⌘ 时高亮穿透到 group 成员"这类**只依赖修饰键本身**
-/// 的交互永远收不到事件（⌘+G 这类组合键不受影响，它们走 keyDown）。
+/// Modifier alone press/release macOS dispatches
+/// NSEventTypeFlagsChanged, NOT keyDown/keyUp. Same event type,
+/// distinguish by flag-bit still set. Without: modifier-only interactions
+/// (highlight-under-Cmd) never fire (Cmd+G combos fine, they're keyDown).
 static BOOL flagsChangedPressed(NSEvent *event) {
     unsigned short kc = event.keyCode;
     NSEventModifierFlags flags = event.modifierFlags;
     switch (kc) {
-        case 54: case 55: return (flags & NSEventModifierFlagCommand) != 0;   // ⌘ 右/左
-        case 56: case 60: return (flags & NSEventModifierFlagShift) != 0;     // ⇧ 左/右
-        case 59: case 62: return (flags & NSEventModifierFlagControl) != 0;   // ctrl 左/右
-        case 58: case 61: return (flags & NSEventModifierFlagOption) != 0;    // ⌥ 左/右
+        case 54: case 55: return (flags & NSEventModifierFlagCommand) != 0; // Cmd right/left
+        case 56: case 60: return (flags & NSEventModifierFlagShift) != 0; // Shift left/right
+        case 59: case 62: return (flags & NSEventModifierFlagControl) != 0; // ctrl left/right
+        case 58: case 61: return (flags & NSEventModifierFlagOption) != 0; // Option left/right
         case 57: return (flags & NSEventModifierFlagCapsLock) != 0;
         default: return NO;
     }
@@ -3513,10 +5473,10 @@ static BOOL zenitTextInputIsActive(WindowWrapper *target) {
     return target && target.metalView && target.textInputEnabled;
 }
 
-// An input-source change while the app stays active does not reliably
-// reactivate an existing custom NSTextInputContext. Cross the same responder
-// boundary that AppKit uses on an application deactivate/reactivate, but keep
-// zenit's logical widget focus intact.
+// AppKit owns input-source transitions within the existing input context.
+// Observe the source for diagnostics/caret invalidation without replacing its
+// context or cycling firstResponder: the source may be published only after
+// the new input method has already accepted its first composing key.
 static NSTextInputContext *synchronizeTextInputSource(WindowWrapper *target,
                                                        NSString *reason) {
     if (!target || !target.metalView) return nil;
@@ -3531,20 +5491,10 @@ static NSTextInputContext *synchronizeTextInputSource(WindowWrapper *target,
         return context;
     }
 
-    macos_ime_discard((__bridge void *)target);
+    target.lastKeyboardInputSource = selected;
     [context invalidateCharacterCoordinates];
-    const BOOL wasFirstResponder = target.window.firstResponder == target.metalView;
-    if (wasFirstResponder) {
-        [target.window makeFirstResponder:nil];
-    }
-    NSTextInputContext *replacement = [[NSTextInputContext alloc] initWithClient:target.metalView];
-    replacement.selectedKeyboardInputSource = selected;
-    target.metalView.zenitInputContext = replacement;
-    if (wasFirstResponder) [target.window makeFirstResponder:target.metalView];
-    context = [target.metalView inputContext];
-    target.lastKeyboardInputSource = context.selectedKeyboardInputSource ?: selected;
     if (input_debug_enabled()) {
-        NSLog(@"[ime-debug] rebound input context reason=%@ source=%@ -> %@ current=%d",
+        NSLog(@"[ime-debug] observed input source reason=%@ source=%@ -> %@ current=%d",
               reason,
               previous ?: @"<nil>",
               target.lastKeyboardInputSource ?: @"<nil>",
@@ -3563,7 +5513,8 @@ static void enqueueKeyEvent(WindowWrapper *target, NSEvent *event) {
                      (event.type == NSEventTypeFlagsChanged ? flagsChangedPressed(event) : NO);
     packet.character = 0;
 
-    // ⚠ flagsChanged 事件上访问 `characters` 会抛 NSInternalInconsistencyException。
+    // WARNING: accessing characters on flagsChanged throws
+    // NSInternalInconsistencyException.
     NSString *chars = (event.type == NSEventTypeKeyDown) ? event.characters : nil;
     if (event.type == NSEventTypeKeyDown && chars.length > 0) {
         unichar ch = [chars characterAtIndex:0];
@@ -3576,7 +5527,7 @@ static void enqueueKeyEvent(WindowWrapper *target, NSEvent *event) {
     [target.keyEventQueue addObject:[NSValue valueWithBytes:&packet objCType:@encode(KeyEventPacket)]];
 }
 
-// 轮询事件
+// poll events
 int macos_poll_events(void* window_ptr) {
     // Legacy single-window callers share the exact same dispatcher as the
     // multi-window runtime. Keeping two AppKit loops caused years of drift in
@@ -3602,9 +5553,10 @@ int macos_poll_events(void* window_ptr) {
             }
         }
 
-        // 处理所有待处理的事件
+        // handle all pending events
         while (true) {
-            // live resize 时切换到 NSEventTrackingRunLoopMode，避免事件丢失
+            // live resize switch to NSEventTrackingRunLoopMode, avoid lost
+            // events
             NSString *mode = (wrapper.window && wrapper.window.inLiveResize) ? NSEventTrackingRunLoopMode : NSDefaultRunLoopMode;
             NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                                 untilDate:[NSDate distantPast]
@@ -3612,12 +5564,11 @@ int macos_poll_events(void* window_ptr) {
                                                   dequeue:YES];
             if (!event) break;
 
-            // 确定事件属于哪个窗口
+            // determine event belongs to which window
             WindowWrapper *target = targetWrapperForEvent(event, wrapper);
 
-            // 处理键盘事件
-            // FlagsChanged 走独立分支：它没有 characters，也不该参与
-            // menu keyEquivalent / firstResponder 那套 keyDown 专属逻辑。
+            // handle keyboard events. FlagsChanged separate: no characters,
+            // skip menu keyEquivalent/firstResponder keyDown logic.
             if (event.type == NSEventTypeFlagsChanged) {
                 enqueueKeyEvent(target, event);
                 // Caps Lock / Shift can switch an IME between native and ASCII
@@ -3628,20 +5579,20 @@ int macos_poll_events(void* window_ptr) {
                 continue;
             }
             if (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) {
-                if (getenv("ZENIT_DEBUG_MENU")) {
+                if (zenitAutomationEnvironment("ZENIT_DEBUG_MENU")) {
                     NSLog(@"[menu-debug] key event type=%lu keyCode=%d flags=0x%lx", (unsigned long)event.type, event.keyCode, (unsigned long)event.modifierFlags);
                 }
                 BOOL isCmd = (event.modifierFlags & NSEventModifierFlagCommand) != 0;
                 NSString *key = event.charactersIgnoringModifiers;
 
-                // Cmd+Q: 退出应用（主窗口 shouldClose）
+                // Cmd+Q: exit app (main window shouldClose)
                 if (event.type == NSEventTypeKeyDown && isCmd &&
                     [key isEqualToString:@"q"]) {
                     wrapper.shouldClose = YES;
                 }
 
-                // Shift+Cmd+W: 关闭当前聚焦窗口。
-                // 裸 Cmd+W 不拦截，让 key event 传到 Zig 侧由 islandKeyHandler 处理（关当前 tab）。
+                // Shift+Cmd+W: close current focused window. Bare Cmd+W
+                // unintercepted, let go to Zig islandKeyHandler (close current tab).
                 if (event.type == NSEventTypeKeyDown && isCmd &&
                     (event.modifierFlags & NSEventModifierFlagShift) != 0 &&
                     [key.lowercaseString isEqualToString:@"w"]) {
@@ -3649,7 +5600,7 @@ int macos_poll_events(void* window_ptr) {
                     continue;
                 }
 
-                // Cmd+`: 同 App 窗口切换
+                // Cmd+`: same-app window switch
                 if (event.type == NSEventTypeKeyDown && isCmd &&
                     event.keyCode == 50) {
                     NSWindow *keyWindow = [NSApp keyWindow];
@@ -3662,20 +5613,19 @@ int macos_poll_events(void* window_ptr) {
                     continue;
                 }
 
-                // 菜单快捷键：我们从不调 sendEvent（避免系统警告音），而
-                // keyEquivalent 派发恰恰住在 sendEvent 里 —— 不补这一步，
-                // 自定义菜单快捷键（如 Cmd+P）永远不触发（verify_menu.sh 逮到）。
-                // 菜单消费掉的按键不再进 zig 键队列（与 AppKit 语义一致）。
+                // Menu shortcuts: never call sendEvent (avoid beep), keyEquivalent
+                // dispatch in sendEvent - skip, custom menu shortcuts (Cmd+P) never
+                // fire (verify_menu.sh caught). Menu-consumed keys skip zig queue.
                 const bool has_cmd_or_ctrl = (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
                 if (event.type == NSEventTypeKeyDown && has_cmd_or_ctrl) {
                     BOOL menu_ate = [NSApp.mainMenu performKeyEquivalent:event];
-                    if (getenv("ZENIT_DEBUG_MENU")) {
+                    if (zenitAutomationEnvironment("ZENIT_DEBUG_MENU")) {
                         NSLog(@"[menu-debug] keyEquivalent keyCode=%d chars='%@' ate=%d", event.keyCode, event.charactersIgnoringModifiers, menu_ate);
                     }
                     if (menu_ate) continue;
                 }
 
-                // 记录按键事件到目标窗口（队列式，避免高输入速率覆盖）
+                // record key event to target window (queue, avoid high-input clobber)
                 enqueueKeyEvent(target, event);
                 if (event.type == NSEventTypeKeyDown) {
                     NSResponder *fr = [target.window firstResponder];
@@ -3703,41 +5653,15 @@ int macos_poll_events(void* window_ptr) {
                     }
                 }
 
-                // 不调用 sendEvent，避免系统警告音
-                // 我们自己处理了按键事件
+                // don't call sendEvent, avoid beep. We handled key ourselves.
                 continue;
             }
 
-            // 跟踪鼠标按钮状态 (路由到目标窗口) + 推入事件队列
+            // track mouse button state (route to target) + push queue
             switch (event.type) {
                 case NSEventTypeLeftMouseDown: {
-                    // 自定义 TitleBar 拖拽：如果点击位置在拖拽区域内，
-                    // 直接触发窗口拖拽而不把事件传给 Zig 侧
-                    if (target.titlebarDragHeight > 0) {
-                        NSRect contentFrame = [target.window.contentView frame];
-                        NSPoint loc = [event locationInWindow];
-                        float y_from_top = (float)(contentFrame.size.height - loc.y);
-                        if (y_from_top < target.titlebarDragHeight && y_from_top >= 0) {
-                            float x = (float)loc.x;
-                            float w = (float)contentFrame.size.width;
-                            // 排除 traffic lights 区域（左侧 78px）、
-                            // 窗口边缘 resize 热区（各边 5px，避免拦截系统 resize），
-                            // 以及右侧 action buttons 区域（titlebarDragRightInset）。
-                            float resize_inset = 5.0f;
-                            float right_inset = target.titlebarDragRightInset > 0 ? target.titlebarDragRightInset : resize_inset;
-                            if (x > 78 && x < (w - right_inset)) {
-                                int on_control = 0;
-                                if (target.titlebarHitCallback) {
-                                    on_control = target.titlebarHitCallback(target.titlebarHitContext, x, y_from_top);
-                                }
-                                if (!on_control) {
-                                    [target.window performWindowDragWithEvent:event];
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (getenv("ZENIT_DEBUG_MOUSEEV")) {
+                    if (zenitArmTitlebarMouseDown(target, event)) break;
+                    if (zenitAutomationEnvironment("ZENIT_DEBUG_MOUSEEV")) {
                         fprintf(stderr, "[mouseev] DOWN ts=%.3f click=%ld pressure=%.2f win=%ld subtype=%ld\n",
                                 event.timestamp, (long)event.clickCount, event.pressure,
                                 (long)(event.window ? event.window.windowNumber : -1), (long)event.subtype);
@@ -3747,7 +5671,7 @@ int macos_poll_events(void* window_ptr) {
                     break;
                 }
                 case NSEventTypeLeftMouseUp:
-                    if (getenv("ZENIT_DEBUG_MOUSEEV")) {
+                    if (zenitAutomationEnvironment("ZENIT_DEBUG_MOUSEEV")) {
                         fprintf(stderr, "[mouseev] UP ts=%.3f click=%ld pressure=%.2f win=%ld subtype=%ld\n",
                                 event.timestamp, (long)event.clickCount, event.pressure,
                                 (long)(event.window ? event.window.windowNumber : -1), (long)event.subtype);
@@ -3779,20 +5703,19 @@ int macos_poll_events(void* window_ptr) {
                 case NSEventTypeLeftMouseDragged:
                 case NSEventTypeRightMouseDragged:
                 case NSEventTypeOtherMouseDragged:
-                    // 拖拽时系统只发 Dragged，不发 MouseMoved；两者进入同一
-                    // native motion queue，保留相对 key/button/scroll 的顺序。
+                    // drag sends Dragged not MouseMoved; both in native motion queue,
+                    // preserve relative order with key/button/scroll.
                     enqueueMouseMove(target, event);
                     break;
                 case NSEventTypeScrollWheel:
                     {
-                        NSPoint scrollInWindow = [event locationInWindow];
+                        NSPoint scrollInWindow = zenitLogicalEventPoint(target,event);
                         NSRect contentFrame = [target.window.contentView frame];
                         ScrollEventPacket packet;
                         packet.sequence = nextInputEventSequence();
                         packet.x = (float)scrollInWindow.x;
-                        packet.y = (float)(contentFrame.size.height - scrollInWindow.y);
-                        packet.dx = (float)event.scrollingDeltaX;
-                        packet.dy = (float)event.scrollingDeltaY;
+                        packet.y = (float)scrollInWindow.y;
+                        zenitScrollDeltas(event, &packet.dx, &packet.dy);
                         packet.phase = zenitScrollPhaseCode(event);
                         packet.momentum = zenitMomentumPhaseCode(event);
                         packet.modifiers = (uint32_t)event.modifierFlags;
@@ -3804,12 +5727,12 @@ int macos_poll_events(void* window_ptr) {
                     break;
                 case NSEventTypeMagnify:
                     {
-                        NSPoint magInWindow = [event locationInWindow];
+                        NSPoint magInWindow = zenitLogicalEventPoint(target,event);
                         NSRect magContentFrame = [target.window.contentView frame];
                         MagnifyEventPacket mpacket;
                         mpacket.sequence = nextInputEventSequence();
                         mpacket.x = (float)magInWindow.x;
-                        mpacket.y = (float)(magContentFrame.size.height - magInWindow.y);
+                        mpacket.y = (float)magInWindow.y;
                         mpacket.magnification = (float)event.magnification;
                         if (event.phase == NSEventPhaseBegan) mpacket.phase = 0;
                         else if (event.phase == NSEventPhaseEnded) mpacket.phase = 2;
@@ -3826,6 +5749,7 @@ int macos_poll_events(void* window_ptr) {
             }
 
             [NSApp sendEvent:event];
+            target.pendingWindowDragEvent = nil;
             if (event.type == NSEventTypeMouseMoved || event.type == NSEventTypeLeftMouseDragged || event.type == NSEventTypeRightMouseDragged || event.type == NSEventTypeOtherMouseDragged) {
                 // AppKit can reset the cursor on non-key hover or crossing the
                 // host boundary while the logical shape is unchanged.
@@ -3833,52 +5757,18 @@ int macos_poll_events(void* window_ptr) {
             }
         }
 
-        // [NSApp run] 每处理完一个事件都会 updateWindows —— 它是 AppKit 激活
-        // key window 首响应者的 NSTextInputContext、并把 per-context 输入法
-        // 绑定挂上的正门。自建事件泵漏掉这一步的后果：开了「为每个 App 使用
-        // 不同输入法」(TextInputGlobalPropertyPerContextInput=1) 的机器上，
-        // 切到中文输入法后本窗口的 input context 仍旧用旧源，按键以 ASCII
-        // 直落（setMarkedText 一次都不来）——「CJK 完全打不进」且时好时坏。
-        // 直接 [ic activate] 是私有生命周期，会在 InputMethodKit 里同步卡住，
-        // 不能用；updateWindows 是受支持的等价物。
+        // [NSApp run] after event calls updateWindows - AppKit activates
+        // key window firstResponder's NSTextInputContext, per-context input
+        // method binding. Custom pump skips: on 'different IM per App' machine,
+        // switch Chinese, this window InputContext still old source, keys
+        // ASCII-fall, CJK totally broken flaky. Direct [ic activate] private,
+        // sync-stalls InputMethodKit, unusable; updateWindows equivalent.
         [NSApp updateWindows];
 
-        // 仅给当前可交互窗口更新鼠标位置，避免后台/被遮挡窗口继续吃 hover
-        // 特例: acceptsMouseMovedWhileInactive 时（inspector pick 模式），
-        // 即使不是 key window 也更新鼠标位置（用于跨窗口 hover 高亮）
-        // 注意: 拖拽时 mouseLocation 已在 switch 里用事件坐标更新，此处直接使用，
-        //       不再调用 mouseLocationOutsideOfEventStream（拖拽期间该 API 可能返回旧值）。
-        BOOL canAccept = windowCanAcceptPointerInput(wrapper);
-        BOOL inactiveHover = !canAccept && wrapper.acceptsMouseMovedWhileInactive
-                             && wrapper.window && [NSApp isActive];
-        BOOL isDragging = wrapper.leftButtonPressed || wrapper.rightButtonPressed || wrapper.middleButtonPressed;
-        if (canAccept || inactiveHover) {
-            if (!isDragging) {
-                // 非拖拽时用系统 API 查询实时位置（支持无事件时的 hover 更新）
-                NSPoint mouseInWindow = [wrapper.window mouseLocationOutsideOfEventStream];
-                NSRect contentFrame = [wrapper.window.contentView frame];
-                wrapper.mouseLocation = NSMakePoint(mouseInWindow.x,
-                                                    contentFrame.size.height - mouseInWindow.y);
-            }
-            // 拖拽时 mouseLocation 已由 LeftMouseDragged 事件更新，保持不变
-            if (inactiveHover) {
-                // 非 key window 时不跟踪按钮状态（避免误触）
-                wrapper.leftButtonPressed = NO;
-                wrapper.rightButtonPressed = NO;
-                wrapper.middleButtonPressed = NO;
-            }
-        } else {
-            // 拖拽时（按钮仍按下）保留位置和按钮状态，不清零
-            // 拖拽期间 isKeyWindow 可能为 NO，但我们仍需要处理拖拽事件
-            if (!isDragging) {
-                wrapper.mouseLocation = NSMakePoint(-1, -1);
-                wrapper.leftButtonPressed = NO;
-                wrapper.rightButtonPressed = NO;
-                wrapper.middleButtonPressed = NO;
-            }
-        }
+        // Hover position and presence at the pump boundary (every window, active or not).
+        zenitSyncPointerAtPumpBoundary(wrapper);
 
-        // 检查窗口是否已被销毁
+        // check window destroyed
         if (!wrapper.window) {
             wrapper.shouldClose = YES;
         }
@@ -3888,20 +5778,23 @@ int macos_poll_events(void* window_ptr) {
 #endif
 }
 
-// 获取窗口尺寸
+// get window size
 void macos_get_window_size(void* window_ptr, int* width, int* height) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
         if (!wrapper.window) { *width = 0; *height = 0; return; }
-        NSRect frame = [wrapper.window.contentView frame];
+        // The logical viewport belongs to the render view in both windowed
+        // and fullscreen mode. A persistent clipped body host can have a
+        // different height; switching to its frame on exit changes the
+        // projection independently of the drawable and shifts the whole UI.
+        NSRect frame = wrapper.metalView.bounds;
         *width = (int)frame.size.width;
         *height = (int)frame.size.height;
     }
 }
 
-// 设置窗口尺寸（content size，与 macos_get_window_size / 建窗时的
-// initWithContentRect: 同一坐标系）。保持窗口中心不动，避免改尺寸时
-// 窗口在屏幕上"跳"到别处。
+// set window size (content size, same coords as macos_get_window_size/
+// initWithContentRect:). Keep center fixed, avoid jump.
 void macos_set_window_size(void* window_ptr, int width, int height) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -3909,8 +5802,11 @@ void macos_set_window_size(void* window_ptr, int width, int height) {
         if (width <= 0 || height <= 0) return;
         NSWindow *w = wrapper.window;
         NSRect old_frame = w.frame;
-        [w setContentSize:NSMakeSize((CGFloat)width, (CGFloat)height)];
-        // setContentSize: 锚定左上角；重新居中到原中心点。
+        // setContentSize: does not apply contentMinSize; keep programmatic
+        // resizes inside the same bounds as user resizing.
+        [w setContentSize:NSMakeSize(MAX((CGFloat)width, w.contentMinSize.width),
+                                    MAX((CGFloat)height, w.contentMinSize.height))];
+        // setContentSize: anchors upper-left; recenter to original center.
         NSRect new_frame = w.frame;
         new_frame.origin.x = old_frame.origin.x + (old_frame.size.width - new_frame.size.width) / 2.0;
         new_frame.origin.y = old_frame.origin.y + (old_frame.size.height - new_frame.size.height) / 2.0;
@@ -3918,23 +5814,24 @@ void macos_set_window_size(void* window_ptr, int width, int height) {
     }
 }
 
-// 获取 DPI 缩放因子 (Retina: 2.0, 普通: 1.0)
+// get DPI scale (Retina: 2.0, normal: 1.0)
 double macos_get_scale_factor(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
         CGFloat forced = zenitRenderScaleOverride();
         if (forced > 0) return (double)forced;
-        if (!wrapper.window) return 2.0;  // 默认 Retina
+        if (!wrapper.window) return 2.0; // default Retina
         CGFloat scale = wrapper.window.backingScaleFactor;
         return (double)scale;
     }
 }
 
-// 获取 drawable 尺寸 (考虑 retina 缩放)
+// get drawable size (considers retina scale)
 void macos_get_drawable_size(void* view_ptr, int* width, int* height) {
     @autoreleasepool {
         MetalView *view = (__bridge MetalView*)view_ptr;
-        // 直接用 view bounds * scale，避免 live resize 期间 drawableSize 不更新
+        // use view bounds * scale direct, avoid drawableSize stale during
+        // live resize
         CGSize size = view.bounds.size;
         CGFloat scale = zenitRenderScaleOverride();
         if (scale <= 0) scale = view.window ? view.window.backingScaleFactor : [[NSScreen mainScreen] backingScaleFactor];
@@ -3943,7 +5840,7 @@ void macos_get_drawable_size(void* view_ptr, int* width, int* height) {
     }
 }
 
-// 获取鼠标位置（逻辑像素，相对于窗口内容，Y 轴向下）
+// get mouse position (logical px, relative window content, Y down)
 void macos_get_mouse_position(void* window_ptr, float* x, float* y) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -3952,10 +5849,12 @@ void macos_get_mouse_position(void* window_ptr, float* x, float* y) {
     }
 }
 
-// 获取原生 mouse moved/dragged 事件（队列式，每次消费一个）。
+// get native mouse moved/dragged (queue, consume one each).
+// `left` (nullable): 1 for a presence marker (the pointer left the visible content); x/y repeat
+// the last position.
 int macos_get_mouse_move_event(void* window_ptr, float* x, float* y,
                                float* dx, float* dy, uint32_t* modifiers,
-                               unsigned long long* sequence) {
+                               unsigned long long* sequence, int* left) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
         if (wrapper.mouseMoveQueue.count > 0) {
@@ -3969,6 +5868,7 @@ int macos_get_mouse_move_event(void* window_ptr, float* x, float* y,
             *dy = packet.dy;
             *modifiers = packet.modifiers;
             if (sequence) *sequence = packet.sequence;
+            if (left) *left = packet.left ? 1 : 0;
             return 1;
         }
         *x = 0;
@@ -3977,6 +5877,7 @@ int macos_get_mouse_move_event(void* window_ptr, float* x, float* y,
         *dy = 0;
         *modifiers = 0;
         if (sequence) *sequence = 0;
+        if (left) *left = 0;
         return 0;
     }
 }
@@ -3987,13 +5888,43 @@ void macos_get_input_queue_metrics(unsigned long long* mouse_move_coalesced,
     if (ime_preedit_coalesced) *ime_preedit_coalesced = g_ime_preedit_coalesced_count;
 }
 
-// 设置鼠标光标形状
-// shape 值与 Zig CursorShape 枚举一致:
+// macOS 14 has no public diagonal cursor. Rotate the system resize artwork
+// into a centered, padded image, preserving its outline and Retina rendering.
+static NSCursor *diagonalResizeFallback(BOOL nwse) {
+    static NSCursor *cursors[2];
+    const NSUInteger index = nwse ? 0 : 1;
+    if (!cursors[index]) {
+        NSImage *source = NSCursor.resizeLeftRightCursor.image;
+        const CGFloat side = ceil(hypot(source.size.width, source.size.height));
+        NSImage *image = [NSImage imageWithSize:NSMakeSize(side, side) flipped:NO
+            drawingHandler:^BOOL(NSRect rect) {
+                (void)rect;
+                NSAffineTransform *transform = [NSAffineTransform transform];
+                [transform translateXBy:side / 2 yBy:side / 2];
+                [transform rotateByDegrees:nwse ? -45 : 45];
+                [transform concat];
+                [source drawInRect:NSMakeRect(-source.size.width / 2, -source.size.height / 2,
+                    source.size.width, source.size.height)];
+                return YES;
+            }];
+        cursors[index] = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(side / 2, side / 2)];
+    }
+    return cursors[index];
+}
+
+static NSCursor *diagonalResizeCursor(BOOL nwse) {
+    if (@available(macOS 15.0, *)) {
+        return [NSCursor frameResizeCursorFromPosition:nwse ? NSCursorFrameResizePositionTopLeft : NSCursorFrameResizePositionTopRight
+            inDirections:NSCursorFrameResizeDirectionsAll];
+    }
+    return diagonalResizeFallback(nwse);
+}
+
+// Set mouse cursor shape. shape matches the Zig CursorShape enum:
 // 0=inherit(noop), 1=default, 2=pointer, 3=text, 4=crosshair,
-// 5=move, 6=not_allowed, 7=grab, 8=grabbing,
-// 9=ew_resize, 10=ns_resize, 11=nwse_resize, 12=nesw_resize,
-// 13=col_resize, 14=row_resize, 15=wait, 16=progress,
-// 17=help, 18=none
+// 5=move, 6=not_allowed, 7=grab, 8=grabbing, 9=ew_resize,
+// 10=ns_resize, 11=nwse_resize, 12=nesw_resize, 13=col_resize,
+// 14=row_resize, 15=wait, 16=progress, 17=help, 18=none
 void macos_set_cursor_shape(void *window_ptr, int shape) {
     @autoreleasepool {
         if (!window_ptr) return;
@@ -4005,21 +5936,20 @@ void macos_set_cursor_shape(void *window_ptr, int shape) {
             case 2:  cursor = [NSCursor pointingHandCursor]; break;
             case 3:  cursor = [NSCursor IBeamCursor]; break;
             case 4:  cursor = [NSCursor crosshairCursor]; break;
-            case 5:  // move — macOS 无直接对应，用 openHand
+            case 5: // move - macOS no direct, use openHand
             case 7:  cursor = [NSCursor openHandCursor]; break;
             case 6:  cursor = [NSCursor operationNotAllowedCursor]; break;
             case 8:  cursor = [NSCursor closedHandCursor]; break;
             case 9:  cursor = [NSCursor resizeLeftRightCursor]; break;
             case 10: cursor = [NSCursor resizeUpDownCursor]; break;
-            case 11: // nwse_resize — macOS 无直接 API，用 arrow
-            case 12: // nesw_resize
-                     cursor = [NSCursor arrowCursor]; break;
+            case 11: cursor = diagonalResizeCursor(YES); break; // nwse_resize
+            case 12: cursor = diagonalResizeCursor(NO); break;  // nesw_resize
             case 13: cursor = [NSCursor resizeLeftRightCursor]; break;  // col_resize
             case 14: cursor = [NSCursor resizeUpDownCursor]; break;     // row_resize
-            case 15: // wait — 使用系统忙碌光标 (私有 API 不可用，fallback arrow)
+            case 15: // wait - use system busy cursor (private API unavailable, arrow)
             case 16: // progress
                      cursor = [NSCursor arrowCursor]; break;
-            case 17: cursor = [NSCursor arrowCursor]; break; // help (macOS 无 help cursor)
+            case 17: cursor = [NSCursor arrowCursor]; break; // help (macOS no help cursor)
             case 18: { // Transparent image; never imbalance NSCursor hide/unhide.
                 NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
                 cursor = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
@@ -4035,14 +5965,12 @@ void macos_set_cursor_shape(void *window_ptr, int shape) {
     }
 }
 
-// 自定义位图光标：预乘 RGBA8 → NSCursor(image + hotSpot)。
-// key 为调用方的内容寻址键：同一位图同键，进程级缓存 NSCursor 对象，
-// 高频 set 只做字典查找不重解码。rgba 调用期借用（CGImage 创建时即拷贝）。
-// hot_x/hot_y 为左上原点像素坐标；NSCursor hotSpot 同为左上原点（Apple 文档：
-// y 自图像顶边起算），故只需 /scale 换成 points，**不能翻转 y**。曾经写成
-// `size_h - hot_y/scale`，让热点沿图像中线镜像：笔尖(y=21.8)的热点跑到顶部、
-// 节点箭头尖(y=4.7)的热点跑到底部，两支光标都指不准；剪刀(y=12=中线)恰好
-// 是翻转不动点，所以唯独它看起来正常——这正是定位该 bug 的反证。
+// Custom bitmap cursor: premultiply RGBA8 -> NSCursor(image + hotSpot). key is the caller's
+// content-addressed key (same bitmap, same key); NSCursor is cached process-wide so frequent
+// sets are a dict lookup. rgba is caller-borrowed (CGImage copies). hot_x/hot_y are top-left
+// pixels; NSCursor hotSpot is also top-left (y from image top), so only divide by scale to get
+// points; do not flip y (size_h - hot_y/scale mirrors the hotspot about the midline and
+// mispoints every cursor except those with y at the midline).
 static NSMutableDictionary<NSNumber *, NSCursor *> *g_custom_cursor_cache = nil;
 
 void macos_set_custom_cursor(void *window_ptr,
@@ -4094,8 +6022,7 @@ void macos_set_custom_cursor(void *window_ptr,
     }
 }
 
-// 检查鼠标按钮状态
-// button: 0=left, 1=right, 2=middle
+// check mouse button state; button: 0=left, 1=right, 2=middle
 int macos_is_mouse_button_pressed(void* window_ptr, int button) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -4108,8 +6035,7 @@ int macos_is_mouse_button_pressed(void* window_ptr, int button) {
     }
 }
 
-// 获取按键事件
-// 返回: 1 如果有按键事件，0 如果没有
+// get key event; return: 1 if have, 0 if not
 int macos_get_key_event(void* window_ptr, uint16_t* keycode, uint32_t* modifiers, char* character, int* pressed, unsigned long long* sequence) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -4273,9 +6199,8 @@ int macos_get_ime_commit(void *window_ptr, char *buffer, int buffer_size, int *o
     return zenitReadTextEvent(window_ptr, 2, buffer, buffer_size, out_len, &cursor, start, end, sequence ?: &local_sequence);
 }
 
-// 获取滚轮事件
-// 返回: 1 如果有滚轮事件，0 如果没有
-// phase: zenitScrollPhaseCode; momentum: zenitMomentumPhaseCode
+// get scroll event; return: 1 if have, 0 if not; phase:
+// zenitScrollPhaseCode; momentum: zenitMomentumPhaseCode
 int macos_get_scroll_event(void* window_ptr, float* x, float* y, float* dx, float* dy, uint8_t* phase, uint8_t* momentum, uint32_t* modifiers, unsigned long long* sequence) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -4308,9 +6233,9 @@ int macos_get_scroll_event(void* window_ptr, float* x, float* y, float* dx, floa
     }
 }
 
-// 获取触控板捏合（magnify）事件
-// magnification 是相对增量：new_scale = old_scale * (1 + magnification)
-// phase: 0=began 1=changed 2=ended 3=cancelled
+// get trackpad pinch (magnify) event. magnification is relative
+// increment: new_scale = old_scale * (1 + magnification). phase: 0=began
+// 1=changed 2=ended 3=cancelled
 int macos_get_magnify_event(void* window_ptr, float* x, float* y, float* magnification, uint8_t* phase, unsigned long long* sequence) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -4336,9 +6261,9 @@ int macos_get_magnify_event(void* window_ptr, float* x, float* y, float* magnifi
     }
 }
 
-// 获取拖放事件（队列式，每次消费一个）
-// A peek lends immutable bytes until the matching queue head is consumed.
-// The token is opaque identity, compared only while the queue owns the packet.
+// get drag event (queue, consume one each). A peek lends
+// immutable bytes until matching queue head consumed. Token opaque
+// identity, compared only while queue owns packet.
 int macos_peek_drag_event(void *window_ptr, float *x, float *y, uint8_t *kind,
                          const uint8_t **bytes, size_t *length, const void **token,
                          uint8_t *payload_kind, uint64_t *source_token, uint8_t *operation) {
@@ -4520,11 +6445,10 @@ int macos_begin_drag(
     }
 }
 
-// 获取鼠标按键事件（队列式，每次消费一个）
-// 返回: 1 如果有事件，0 如果没有
-// button: 0=left, 1=right, 2=middle
-// pressed: 1=按下, 0=释放
-/// `modifiers` 可为 NULL（旧调用方）；非 NULL 时写回原始 NSEventModifierFlags。
+// get mouse button event (queue, consume one each); return: 1 have, 0
+// not; button: 0=left, 1=right, 2=middle; pressed: 1=down, 0=up
+/// modifiers can be NULL (old caller); non-NULL write back original
+/// NSEventModifierFlags.
 int macos_get_mouse_button_event_ex(void* window_ptr, float* x, float* y, int* button, int* pressed, uint32_t* modifiers, unsigned long long* sequence) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -4552,7 +6476,7 @@ int macos_get_mouse_button_event(void* window_ptr, float* x, float* y, int* butt
     return macos_get_mouse_button_event_ex(window_ptr, x, y, button, pressed, NULL, NULL);
 }
 
-// 查询窗口是否应该关闭（不消费事件）
+// query window should close (don't consume event)
 int macos_should_close(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -4560,23 +6484,25 @@ int macos_should_close(void* window_ptr) {
     }
 }
 
-// 更新窗口鼠标位置（给非 key window 用）
+// update window mouse position (for non-key window)
 void macos_update_mouse_position(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
-        if (!wrapper.window) return;
-        NSPoint mouseInWindow = [wrapper.window mouseLocationOutsideOfEventStream];
-        NSRect contentFrame = [wrapper.window.contentView frame];
-        wrapper.mouseLocation = NSMakePoint(mouseInWindow.x,
-                                            contentFrame.size.height - mouseInWindow.y);
+        zenitSyncPointerAtPumpBoundary(wrapper);
     }
 }
 
-// 检查窗口是否需要 GPU present（可见且未被完全遮挡）
+unsigned long macos_window_occlusion_generation(void* window_ptr) {
+    WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
+    return wrapper ? (unsigned long)wrapper.occlusionGeneration : 0;
+}
+
+// check window needs GPU present (visible and not fully occluded)
 int macos_should_render_window(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
         if (!wrapper.window) return 0;
+        if (wrapper.fullscreenHeader.pendingFullscreen && CACurrentMediaTime()<wrapper.fullscreenHeader.pendingDeadline) return 1; // One bounded prewarm can render while occluded.
         if (zenitBackgroundE2E()) return 1; // RPC screenshots still need GPU frames while occluded.
         if (!wrapper.window.isVisible) return 0;
         if ((wrapper.window.occlusionState & NSWindowOcclusionStateVisible) == 0) return 0;
@@ -4584,7 +6510,8 @@ int macos_should_render_window(void* window_ptr) {
     }
 }
 
-// 设置非活跃窗口是否接受鼠标移动（inspector pick 模式跨窗口 hover）
+// set non-active window accept mouse move (inspector pick cross-
+// window hover)
 void macos_set_accepts_mouse_while_inactive(void* window_ptr, int accepts) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -4592,14 +6519,11 @@ void macos_set_accepts_mouse_while_inactive(void* window_ptr, int accepts) {
     }
 }
 
-// 销毁窗口
-// 获取系统标题栏高度（traffic lights 所在区域高度）
-/// 系统里有没有能打开这个文件的应用(Launch Services 判据)。
-///
-/// 宿主用它区分两种失败:「没装编辑器」(该提示用户去安装)与「装了但起不来」
-/// (磁盘/权限/沙箱)。**不能靠 `open(1)` 的返回值判断** —— `open` 只负责把
-/// 请求投递给 Launch Services,即使没有任何 handler 它通常也返回成功,
-/// 于是"双击没反应"会变成静默失败。
+// destroy window. get system titlebar height (traffic lights area)
+/// The system has an app to open this file (Launch Services judgment).
+/// Host distinguishes two failures: no editor (prompt install) vs installed but won't start
+/// (disk/perms/sandbox). **Can't rely on open(1) return**: it only delivers to Launch Services
+/// and typically succeeds even with no handler, turning a double-click into a silent failure.
 int macos_has_handler_for_file(const char* path) {
     @autoreleasepool {
         if (!path) return 0;
@@ -4616,60 +6540,77 @@ float macos_get_titlebar_height(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
         NSWindow *window = wrapper.window;
-        // contentLayoutRect 是排除标题栏后的内容区域
-        // 窗口总高度 - contentLayoutRect 高度 = 标题栏高度
+        // contentLayoutRect is content area excluding titlebar; window total
+        // height - contentLayoutRect height = titlebar height
         CGFloat content_height = window.contentLayoutRect.size.height;
         CGFloat frame_height = [window.contentView frame].size.height;
         return (float)(frame_height - content_height);
     }
 }
 
-// 开始窗口拖拽（TitleBar 自定义拖拽区域调用）
+// begin window drag (TitleBar custom drag area calls)
 void macos_perform_window_drag(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
         NSWindow *window = wrapper.window;
         NSEvent *event = window.currentEvent;
         if (event) {
-            [window performWindowDragWithEvent:event];
+            zenitBeginWindowDrag(window, event);
         }
     }
 }
 
-// 设置 traffic lights (红黄绿按钮) 在自绘标题栏中的垂直居中位置
-// inset_y: 按钮中心距离窗口顶部的距离（逻辑像素）
+// set traffic lights (red/yellow/green buttons) vertical center in
+// custom titlebar. inset_y: button center distance from top (logical px)
 void macos_set_traffic_lights_inset(void* window_ptr, float inset_x, float inset_y) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
         wrapper.hasTrafficLightsInset = YES;
+        wrapper.trafficLightsInsetXIsCenter = NO;
+        wrapper.trafficLightsDiameter = 0;
         wrapper.trafficLightsInsetX = inset_x;
         wrapper.trafficLightsInsetY = inset_y;
         [wrapper applyTrafficLightsInset];
     }
 }
 
-// 注册命中驱动拖拽区回调（NULL 清除，退回纯矩形模型）
-void macos_set_titlebar_hit_callback(void* window_ptr, int (*cb)(void* ctx, float x, float y), void* ctx) {
+// Native button height (points) before any diameter override; 0 when the
+// window has no standard buttons.
+float macos_traffic_lights_button_height(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
-        wrapper.titlebarHitCallback = cb;
-        wrapper.titlebarHitContext = ctx;
+        if (!wrapper) return 0;
+        if (!NSEqualSizes(wrapper.trafficLightsNativeSize, NSZeroSize)) return (float)wrapper.trafficLightsNativeSize.height;
+        NSButton *closeButton = [wrapper.window standardWindowButton:NSWindowCloseButton];
+        return closeButton ? (float)closeButton.frame.size.height : 0;
     }
 }
 
-// 设置自定义 TitleBar 拖拽区域高度
-void macos_set_titlebar_drag_height(void* window_ptr, float height) {
+// Same placement contract as the inset, addressed by the first button's
+// center; diameter > 0 also sets each button's size (20pt center spacing is
+// kept). diameter <= 0 keeps the native size. Reapplied on every AppKit
+// relayout like the inset.
+void macos_set_traffic_lights_layout(void* window_ptr, float center_x, float center_y, float diameter) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
-        wrapper.titlebarDragHeight = height;
+        if (!wrapper || !isfinite(center_x) || !isfinite(center_y) || !isfinite(diameter)) return;
+        wrapper.hasTrafficLightsInset = YES;
+        wrapper.trafficLightsInsetXIsCenter = YES;
+        wrapper.trafficLightsDiameter = diameter > 0 ? diameter : 0;
+        wrapper.trafficLightsInsetX = center_x;
+        wrapper.trafficLightsInsetY = center_y;
+        [wrapper applyTrafficLightsInset];
     }
 }
 
-// 设置 TitleBar 右侧排除拖拽区域宽度（给 action buttons 让出点击区）
-void macos_set_titlebar_drag_right_inset(void* window_ptr, float inset) {
+// Window title after creation (Window menu, Mission Control, accessibility;
+// hidden in the titlebar when the app draws its own header).
+void macos_set_window_title(void* window_ptr, const char* title) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
-        wrapper.titlebarDragRightInset = inset;
+        NSString *text = title ? [NSString stringWithUTF8String:title] : nil;
+        if (!wrapper.window || !text) return;
+        [wrapper.window setTitle:text];
     }
 }
 
@@ -4687,6 +6628,8 @@ int macos_begin_window_close(void* window_ptr) {
         if (!wrapper || !wrapper.window) return 0;
         if (wrapper.nativeCloseStarted) return 1;
 
+        zenitTraceFullscreen(wrapper,"begin_window_close");
+        zenitClearModalChildRelation(wrapper);
         wrapper.closeCommitted = YES;
         wrapper.nativeCloseStarted = YES;
         wrapper.nativeCloseObserved = NO;
@@ -4753,8 +6696,12 @@ void macos_destroy_window(void* window_ptr) {
     @autoreleasepool {
         if (!window_ptr) return;
         WindowWrapper *wrapper = (__bridge_transfer WindowWrapper*)window_ptr;
-        // 先停并释放 display link：CVDisplayLinkStop 同步等待回调线程退出，
-        // 防止销毁后回调经悬垂 wrapper 指针 post 事件
+        zenitTraceFullscreen(wrapper,"destroy.begin");
+        [wrapper finishFullscreenEntry];[wrapper.fullscreenHeader discardClosedPresentation];
+        zenitTraceFullscreen(wrapper,"destroy.presentation_discarded");
+        [wrapper stopObservingTrafficLights];
+        // stop and release display link: CVDisplayLinkStop sync-waits
+        // callback thread exit, prevent destroy-after callback via dangling
         if (wrapper.displayLink) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -4771,8 +6718,7 @@ void macos_destroy_window(void* window_ptr) {
         wrapper.metalView.liveResizeTicker = nil;
         wrapper.metalView.renderCallback = NULL;
         wrapper.metalView.renderContext = NULL;
-        wrapper.titlebarHitCallback = NULL;
-        wrapper.titlebarHitContext = NULL;
+        wrapper.chromeHitCallback = NULL; wrapper.chromeHitContext = NULL;
         wrapper.resignKeyCallback = NULL;
         wrapper.resignKeyContext = NULL;
         wrapper.ownerWindow = nil;
@@ -4810,12 +6756,17 @@ void macos_destroy_window(void* window_ptr) {
     }
 }
 
-// ========== 多窗口架构 API ==========
+// ========== multi-window architecture API ==========
 
-// 纯事件泵：拉取所有 NSApp 事件，分发到各 WindowWrapper
-// 不绑定任何特定窗口，由各窗口独立调用 macos_update_window_mouse 更新鼠标
+// pure event pump: fetch all NSApp events, dispatch to
+// WindowWrappers. not bound any window, each independently calls
+// macos_update_window_mouse
 static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
     @autoreleasepool {
+        (void)zenitWindowDragInProgress();
+        // previous frame AX service window deferred actions: frame ended,
+        // execute before this round input events.
+        zenitDrainDeferredA11yMutations();
         g_text_input_wake_posted = NO;
         atomic_store(&g_display_link_wake_pending, false);
         // First-responder assignment is the supported input-context activation
@@ -4824,7 +6775,7 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
         if (!didForceActivate) {
             didForceActivate = YES;
             zenitActivateApplication();
-            // 找到第一个注册的窗口建立 responder 链。
+            // find first registered window establish responder chain.
             if (g_window_list.count > 0) {
                 NSWindow *firstWin = g_window_list[0];
                 WindowWrapper *wrapper = wrapperForWindow(firstWin);
@@ -4845,10 +6796,16 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
             if (wrapper.inputTextQueue.count || wrapper.imePreeditQueue.count ||
                 wrapper.imeCommitQueue.count) return;
         }
-        if (zenitHasPendingMenuCommands()) return;
+        if (g_menu_command_sequence != g_last_pumped_menu_command_sequence) {
+            g_last_pumped_menu_command_sequence = g_menu_command_sequence;
+            if (zenitHasPendingMenuCommands()) return;
+        }
         BOOL shouldBlockForFirstEvent = timeout_ms != 0;
+        // Whether this pump dequeued our wake event and nothing else.
+        BOOL wakeOnly = NO;
+        WindowWrapper *lastMotionTarget = nil;
         for (NSUInteger batch = 0; batch < 256; batch++) {
-            // 检查是否有任何窗口在 live resize 中
+            // check any window in live resize
             NSString *mode = NSDefaultRunLoopMode;
             for (NSWindow *w in g_window_list) {
                 if (w.inLiveResize) {
@@ -4863,6 +6820,7 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
                     : [NSDate dateWithTimeIntervalSinceNow:((double)timeout_ms) / 1000.0];
             }
             const unsigned long long sequenceBeforeWait = g_input_event_sequence;
+            const unsigned long long menuSequenceBeforeWait = g_menu_command_sequence;
             NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                                 untilDate:untilDate
                                                    inMode:mode
@@ -4870,17 +6828,42 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
             // nextEvent runs the run loop and may deliver an asynchronous
             // text callback before returning a keyboard event. Let Zig apply
             // that callback first; leave the event in its original order.
-            if (g_input_event_sequence != sequenceBeforeWait || zenitHasPendingMenuCommands()) {
+            if (g_input_event_sequence != sequenceBeforeWait || g_menu_command_sequence != menuSequenceBeforeWait) {
+                g_last_pumped_menu_command_sequence = g_menu_command_sequence;
                 if (event) [NSApp postEvent:event atStart:YES];
                 break;
             }
             if (!event) break;
+            // The physical button may have been released while the pump waited.
+            (void)zenitWindowDragInProgress();
             shouldBlockForFirstEvent = NO;
             if (event.type == NSEventTypeApplicationDefined) {
                 atomic_store(&g_display_link_wake_pending, false);
             }
+            // Our own wake: the wait is over, nothing to deliver. Dispatching
+            // it through sendEvent: opened an implicit CA transaction (one
+            // render-server commit per display tick) and updateWindows posted
+            // per-window notifications, once per loop wake.
+            if (zenitIsWakeEvent(event)) {
+                wakeOnly = batch == 0;
+                break;
+            }
+            // Application filters (e.g. a native secure-input panel) see the
+            // event before any zenit routing. A claimed event produces no
+            // zenit input, so keep draining this batch unless the callback
+            // itself produced zenit input that Zig must apply first.
+            const unsigned long long sequenceBeforeFilters = g_input_event_sequence;
+            const unsigned long long menuSequenceBeforeFilters = g_menu_command_sequence;
+            if (zenitEventFiltersConsume(event)) {
+                [NSApp updateWindows];
+                if (g_input_event_sequence != sequenceBeforeFilters || g_menu_command_sequence != menuSequenceBeforeFilters) {
+                    g_last_pumped_menu_command_sequence = g_menu_command_sequence;
+                    break;
+                }
+                continue;
+            }
 
-            // 找到 fallback wrapper（key window 或第一个窗口）
+            // find fallback wrapper (key window or first)
             WindowWrapper *fallback = nil;
             NSWindow *keyWin = [NSApp keyWindow];
             if (keyWin) fallback = wrapperForWindow(keyWin);
@@ -4894,9 +6877,42 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
                 break;
             }
 
-            // 键盘事件处理
-            // FlagsChanged 走独立分支：它没有 characters，也不该参与
-            // menu keyEquivalent / firstResponder 那套 keyDown 专属逻辑。
+            // A window with an active modal child ignores all pointer/scroll/key
+            // input and keeps its modal child in front and key.
+            WindowWrapper *modalChild = zenitActiveModalChild(target);
+            if (modalChild) {
+                switch (event.type) {
+                    case NSEventTypeLeftMouseDown:
+                    case NSEventTypeRightMouseDown:
+                    case NSEventTypeOtherMouseDown:
+                        if (![NSApp isActive]) zenitActivateApplication();
+                        if (!modalChild.window.isKeyWindow) zenitPresentWindow(modalChild.window);
+                        continue;
+                    case NSEventTypeLeftMouseUp:
+                    case NSEventTypeRightMouseUp:
+                    case NSEventTypeOtherMouseUp:
+                    case NSEventTypeMouseMoved:
+                    case NSEventTypeLeftMouseDragged:
+                    case NSEventTypeRightMouseDragged:
+                    case NSEventTypeOtherMouseDragged:
+                    case NSEventTypeScrollWheel:
+                    case NSEventTypeMagnify:
+                    case NSEventTypeKeyDown:
+                    case NSEventTypeKeyUp:
+                    case NSEventTypeFlagsChanged:
+                        continue;
+                    default:
+                        break;
+                }
+            }
+
+            // Drop physical keys before native menu, close and IME side effects.
+            // The harness injects directly into Cx and never uses this path.
+            if (target.keyboardIsolated && (event.type == NSEventTypeKeyDown ||
+                event.type == NSEventTypeKeyUp || event.type == NSEventTypeFlagsChanged)) continue;
+
+            // keyboard event handling. FlagsChanged separate branch: no
+            // characters, skip menu keyEquivalent/firstResponder keyDown logic.
             if (event.type == NSEventTypeFlagsChanged) {
                 enqueueKeyEvent(target, event);
                 BOOL imeHandled = NO;
@@ -4922,14 +6938,14 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
                 BOOL isCmd = (event.modifierFlags & NSEventModifierFlagCommand) != 0;
                 NSString *key = event.charactersIgnoringModifiers;
 
-                // Cmd+Q: 全局退出
+                // Cmd+Q: global exit
                 if (event.type == NSEventTypeKeyDown && isCmd &&
                     [key isEqualToString:@"q"]) {
                     g_app_should_quit = YES;
                 }
 
-                // Shift+Cmd+W: 关闭目标窗口。
-                // 裸 Cmd+W 不拦截，让 key event 传到 Zig 侧处理（关当前 tab）。
+                // Shift+Cmd+W: close target window. Bare Cmd+W unintercepted, go to
+                // Zig (close current tab).
                 if (event.type == NSEventTypeKeyDown && isCmd &&
                     (event.modifierFlags & NSEventModifierFlagShift) != 0 &&
                     [key.lowercaseString isEqualToString:@"w"]) {
@@ -4938,7 +6954,7 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
                     break;
                 }
 
-                // Cmd+`: 窗口切换
+                // Cmd+`: window switch
                 if (event.type == NSEventTypeKeyDown && isCmd &&
                     event.keyCode == 50) {
                     NSWindow *kw = [NSApp keyWindow];
@@ -4952,25 +6968,34 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
                     break;
                 }
 
-                // 菜单快捷键：本循环从不调 sendEvent，而 keyEquivalent 派发
-                // 恰恰住在 sendEvent 里 —— 不补这一步，自定义菜单快捷键永远
-                // 不触发（verify_menu.sh 逮到；macos_poll_events 的旧循环同款）。
+                // menu shortcuts: this loop never calls sendEvent, keyEquivalent
+                // dispatch in sendEvent - skip it, custom menu (Cmd+P) never fire
+                // (verify_menu.sh caught; macos_poll_events old loop same).
                 const bool has_cmd_or_ctrl = (event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
                 if (event.type == NSEventTypeKeyDown && has_cmd_or_ctrl) {
                     BOOL menu_ate = [NSApp.mainMenu performKeyEquivalent:event];
-                    if (getenv("ZENIT_DEBUG_MENU")) {
+                    if (zenitAutomationEnvironment("ZENIT_DEBUG_MENU")) {
                         NSLog(@"[menu-debug] pump keyEquivalent keyCode=%d ate=%d", event.keyCode, menu_ate);
                     }
                     if (menu_ate) {
+                        g_last_pumped_menu_command_sequence = g_menu_command_sequence;
                         [NSApp updateWindows];
                         break;
                     }
                 }
 
-                // 记录按键事件到目标窗口（队列式，避免高输入速率覆盖）
-                enqueueKeyEvent(target, event);
+                // record key event to target window (queue, avoid high-input
+                // clobber). While composing, Return/Enter/Escape belong to the
+                // input method (commit/cancel). Decide before AppKit ends the
+                // composition so the same press cannot also submit or dismiss
+                // the editor. Key-up and later presses still reach Zig.
+                const BOOL imeOwnsCommand = event.type == NSEventTypeKeyDown &&
+                    !has_cmd_or_ctrl && zenitTextInputIsActive(target) &&
+                    target.metalView.hasMarkedText &&
+                    (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 53);
+                if (!imeOwnsCommand) enqueueKeyEvent(target, event);
 
-                // IME 处理
+                // IME handling
                 if (event.type == NSEventTypeKeyDown) {
                     NSResponder *fr = [target.window firstResponder];
                     if (fr != target.metalView) {
@@ -4985,38 +7010,23 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
                                   [NSTextInputContext currentInputContext] == ic,
                                   [NSApp isActive]);
                         }
-                        [ic handleEvent:event];
+                        // A reserved chord reaches Zig as a key only: the
+                        // input method must not also type its character.
+                        if (!zenitKeyChordIsReserved(target, event)) [ic handleEvent:event];
                     }
                 }
                 [NSApp updateWindows];
                 break;
             }
 
-            // 鼠标/滚轮事件处理（路由到目标窗口）
+            // mouse/scroll event handling (route to target)
             switch (event.type) {
                 case NSEventTypeLeftMouseDown: {
-                    if (target.titlebarDragHeight > 0) {
-                        NSRect contentFrame = [target.window.contentView frame];
-                        NSPoint loc = [event locationInWindow];
-                        float y_from_top = (float)(contentFrame.size.height - loc.y);
-                        if (y_from_top < target.titlebarDragHeight && y_from_top >= 0) {
-                            float x = (float)loc.x;
-                            float w = (float)contentFrame.size.width;
-                            float resize_inset = 5.0f;
-                            float right_inset = target.titlebarDragRightInset > 0 ? target.titlebarDragRightInset : resize_inset;
-                            if (x > 78 && x < (w - right_inset)) {
-                                int on_control = 0;
-                                if (target.titlebarHitCallback) {
-                                    on_control = target.titlebarHitCallback(target.titlebarHitContext, x, y_from_top);
-                                }
-                                if (!on_control) {
-                                    [target.window performWindowDragWithEvent:event];
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (getenv("ZENIT_DEBUG_MOUSEEV")) {
+                    // This may be a new press even if the physical button mask
+                    // never showed us the previous drag's release.
+                    if (g_window_drag_active) zenitFinishWindowDrag();
+                    if (zenitArmTitlebarMouseDown(target, event)) break;
+                    if (zenitAutomationEnvironment("ZENIT_DEBUG_MOUSEEV")) {
                         fprintf(stderr, "[mouseev] DOWN ts=%.3f click=%ld pressure=%.2f win=%ld subtype=%ld\n",
                                 event.timestamp, (long)event.clickCount, event.pressure,
                                 (long)(event.window ? event.window.windowNumber : -1), (long)event.subtype);
@@ -5026,7 +7036,9 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
                     break;
                 }
                 case NSEventTypeLeftMouseUp:
-                    if (getenv("ZENIT_DEBUG_MOUSEEV")) {
+                    if (g_window_drag_active) zenitFinishWindowDrag();
+                    if (!target.leftButtonPressed) break;
+                    if (zenitAutomationEnvironment("ZENIT_DEBUG_MOUSEEV")) {
                         fprintf(stderr, "[mouseev] UP ts=%.3f click=%ld pressure=%.2f win=%ld subtype=%ld\n",
                                 event.timestamp, (long)event.clickCount, event.pressure,
                                 (long)(event.window ? event.window.windowNumber : -1), (long)event.subtype);
@@ -5058,18 +7070,17 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
                 case NSEventTypeLeftMouseDragged:
                 case NSEventTypeRightMouseDragged:
                 case NSEventTypeOtherMouseDragged:
-                    enqueueMouseMove(target, event);
+                    if (!zenitWindowDragInProgress()) enqueueMouseMove(target, event);
                     break;
                 case NSEventTypeScrollWheel:
                     {
-                        NSPoint scrollInWindow = [event locationInWindow];
+                        NSPoint scrollInWindow = zenitLogicalEventPoint(target,event);
                         NSRect contentFrame = [target.window.contentView frame];
                         ScrollEventPacket packet;
                         packet.sequence = nextInputEventSequence();
                         packet.x = (float)scrollInWindow.x;
-                        packet.y = (float)(contentFrame.size.height - scrollInWindow.y);
-                        packet.dx = (float)event.scrollingDeltaX;
-                        packet.dy = (float)event.scrollingDeltaY;
+                        packet.y = (float)scrollInWindow.y;
+                        zenitScrollDeltas(event, &packet.dx, &packet.dy);
                         packet.phase = zenitScrollPhaseCode(event);
                         packet.momentum = zenitMomentumPhaseCode(event);
                         packet.modifiers = (uint32_t)event.modifierFlags;
@@ -5081,12 +7092,12 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
                     break;
                 case NSEventTypeMagnify:
                     {
-                        NSPoint magInWindow = [event locationInWindow];
+                        NSPoint magInWindow = zenitLogicalEventPoint(target,event);
                         NSRect magContentFrame = [target.window.contentView frame];
                         MagnifyEventPacket mpacket;
                         mpacket.sequence = nextInputEventSequence();
                         mpacket.x = (float)magInWindow.x;
-                        mpacket.y = (float)(magContentFrame.size.height - magInWindow.y);
+                        mpacket.y = (float)magInWindow.y;
                         mpacket.magnification = (float)event.magnification;
                         if (event.phase == NSEventPhaseBegan) mpacket.phase = 0;
                         else if (event.phase == NSEventPhaseEnded) mpacket.phase = 2;
@@ -5103,26 +7114,50 @@ static void pumpAppEventsWithTimeout(uint32_t timeout_ms) {
             }
 
             [NSApp sendEvent:event];
-            [NSApp updateWindows];
-            if (event.type == NSEventTypeMouseMoved || event.type == NSEventTypeLeftMouseDragged || event.type == NSEventTypeRightMouseDragged || event.type == NSEventTypeOtherMouseDragged) {
-                [target.metalView presentDesiredCursor];
+            target.pendingWindowDragEvent = nil;
+            // Drag motion is a position update just like hover motion. Drain
+            // it in the same bounded batch so high-rate pointer input cannot
+            // queue one rendered frame per historical drag position. Coalesce
+            // AppKit WindowMoved and trackpad Pressure notifications the same
+            // way so WindowServer drags do not bounce back to Zig per step.
+            // Defer updateWindows and presentDesiredCursor until the batch ends
+            // so high-rate motion does not repeat window-server queries per event.
+            // Button, key and text events still return immediately in native order.
+            const BOOL isMotion =
+                event.type == NSEventTypeMouseMoved ||
+                event.type == NSEventTypeLeftMouseDragged ||
+                event.type == NSEventTypeRightMouseDragged ||
+                event.type == NSEventTypeOtherMouseDragged;
+            const BOOL isWindowDragAux =
+                (event.type == NSEventTypeAppKitDefined && event.subtype == NSEventSubtypeWindowMoved) ||
+                (g_window_drag_active && event.type == NSEventTypePressure);
+            if (isMotion) {
+                lastMotionTarget = target;
+                continue;
             }
-            if (event.type != NSEventTypeMouseMoved) break;
+            if (isWindowDragAux) {
+                continue;
+            }
+            lastMotionTarget = nil;
+            break;
         }
 
-        // 同 macos_poll_events：补上 [NSApp run] 的 updateWindows 职责，
-        // 否则 NSTextInputContext 激活/per-context 输入法绑定不生效。
-        [NSApp updateWindows];
+        // same as macos_poll_events: fill updateWindows, else
+        // NSTextInputContext activation/per-context IM doesn't work. A pump
+        // that only ended its wait on our wake delivered nothing to update;
+        // AppKit still runs updateWindows itself for windows it marked.
+        if (!wakeOnly) [NSApp updateWindows];
+        if (lastMotionTarget) [lastMotionTarget.metalView presentDesiredCursor];
 
-        // 非阻塞泵（timeout 0：有窗口要帧 / test_mode）下 nextEventMatchingMask
-        // 用 distantPast 只摘事件，run loop **一趟都不跑**：主队列之外的 run loop
-        // 源、观察者（AVFoundation 的 AVPlayerItem 准备、NSURLSession 回调、
-        // 通知投递……）全部饿死 —— 应用连续渲染期间视频永远 loading（下游编辑器
-        // 第152轮：e2e media_viewer T3 15s 内 item.status 恒 Unknown，独立探针里
-        // 同一份代码 3 次迭代就绪）。这里补一趟零等待的 run loop pass：不睡、不等，
-        // 只把已就绪的源/观察者跑掉；放在事件批次之后，保持「先事件后回调」的顺序。
-        // mode 与批次内 nextEvent 一致：live resize 期间是 NSEventTrackingRunLoopMode
-        //（交叉审查坐实：固定 default mode 会让 tracking-only 源在 resize 中继续饿死）。
+        // Non-blocking pump (timeout 0: wants frame / test_mode).
+        // nextEventMatchingMask with distantPast only fetches; the run loop never runs, so
+        // non-main-queue sources and observers (AVFoundation AVPlayerItem prep, NSURLSession,
+        // notifications...) starve, and continuous rendering leaves video loading forever.
+        // Fill in one zero-wait run loop pass here: no sleep/wait, only ready sources/observers;
+        // after the event batch, keep event-then-callback order. The mode matches the batch
+        // nextEvent:
+        // during live resize it is NSEventTrackingRunLoopMode (a fixed default mode would starve
+        // tracking-only sources during resize).
         if (timeout_ms == 0) {
             NSString *passMode = NSDefaultRunLoopMode;
             for (NSWindow *w in g_window_list) {
@@ -5144,12 +7179,26 @@ void macos_pump_app_events_timeout(unsigned int timeout_ms) {
     pumpAppEventsWithTimeout(timeout_ms);
 }
 
-// 检查全局退出标志
+// check global exit flag
 int macos_should_quit(void) {
     return g_app_should_quit ? 1 : 0;
 }
 
-// 消费"app 变为前台"标志：返回 1 且重置为 NO（下次激活前不会再返回 1）
+// The application vetoed the quit request (e.g. unsaved work); keep running.
+void macos_cancel_app_quit(void) {
+    g_app_should_quit = NO;
+}
+
+// Consume the request once so an application may defer Quit for confirmation
+// while subsequent pumps continue delivering its windows' input events.
+int macos_consume_should_quit(void) {
+    BOOL requested = g_app_should_quit;
+    g_app_should_quit = NO;
+    return requested ? 1 : 0;
+}
+
+// consume 'app became foreground' flag: return 1 and reset to NO
+// (won't return 1 again until next activation)
 int macos_consume_app_became_active(void) {
     if (g_app_became_active) {
         g_app_became_active = NO;
@@ -5158,9 +7207,24 @@ int macos_consume_app_became_active(void) {
     return 0;
 }
 
-// 查询当前系统是否为暗色模式
-// 每次 pump 都会被 collectGlobalEvents 调到，且在主循环 pool 之外也可能被调，
-// effectiveAppearance 返回 autoreleased 的 NSCompositeAppearance —— 自带 pool。
+void macos_set_app_reopen_handled(int handled) {
+    g_app_reopen_handlers += handled ? 1 : -1;
+    if (g_app_reopen_handlers < 0) g_app_reopen_handlers = 0;
+}
+
+// consume 'app reopened with no visible window' flag: return 1 and reset to NO
+int macos_consume_app_reopen(void) {
+    if (g_app_reopen_requested) {
+        g_app_reopen_requested = NO;
+        return 1;
+    }
+    return 0;
+}
+
+// query current system is dark mode. each pump called by
+// collectGlobalEvents, may also called outside main pool,
+// effectiveAppearance returns autoreleased NSCompositeAppearance - has
+// own pool.
 int macos_is_dark_mode(void) {
     @autoreleasepool {
         NSAppearanceName appearance = [[NSApp effectiveAppearance] bestMatchFromAppearancesWithNames:@[
@@ -5171,7 +7235,7 @@ int macos_is_dark_mode(void) {
     }
 }
 
-// 检查窗口是否请求关闭（不消费）
+// check window requested close (don't consume)
 int macos_check_window_should_close(void *window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -5179,7 +7243,7 @@ int macos_check_window_should_close(void *window_ptr) {
     }
 }
 
-// 重置窗口关闭请求标志
+// reset window close request flag
 void macos_reset_window_should_close(void *window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -5187,42 +7251,18 @@ void macos_reset_window_should_close(void *window_ptr) {
     }
 }
 
-// Per-window 鼠标位置更新（从 macos_poll_events 末尾提取）
+// per-window mouse position update (extracted from
+// macos_poll_events end)
 void macos_update_window_mouse(void *window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
-        if (!wrapper.window) return;
-
-        BOOL canAccept = windowCanAcceptPointerInput(wrapper);
-        BOOL inactiveHover = !canAccept && wrapper.acceptsMouseMovedWhileInactive
-                             && wrapper.window && [NSApp isActive];
-        BOOL isDragging = wrapper.leftButtonPressed || wrapper.rightButtonPressed || wrapper.middleButtonPressed;
-
-        if (canAccept || inactiveHover) {
-            if (!isDragging) {
-                NSPoint mouseInWindow = [wrapper.window mouseLocationOutsideOfEventStream];
-                NSRect contentFrame = [wrapper.window.contentView frame];
-                wrapper.mouseLocation = NSMakePoint(mouseInWindow.x,
-                                                    contentFrame.size.height - mouseInWindow.y);
-            }
-            if (inactiveHover) {
-                wrapper.leftButtonPressed = NO;
-                wrapper.rightButtonPressed = NO;
-                wrapper.middleButtonPressed = NO;
-            }
-        } else {
-            if (!isDragging) {
-                wrapper.mouseLocation = NSMakePoint(-1, -1);
-                wrapper.leftButtonPressed = NO;
-                wrapper.rightButtonPressed = NO;
-                wrapper.middleButtonPressed = NO;
-            }
-        }
+        zenitSyncPointerAtPumpBoundary(wrapper);
     }
 }
 
-// 当前硬件修饰键状态（进程级，非某次事件的快照）。轮询式 mouse_move
-// 没有对应 NSEvent 可取 flags，用它给移动事件补真实修饰键。
+// current hardware modifier state (process-level, not event
+// snapshot). poll-style mouse_move no NSEvent for flags, use to
+// augment modifier.
 uint32_t macos_current_modifier_flags(void) {
     return (uint32_t)[NSEvent modifierFlags];
 }
@@ -5233,8 +7273,9 @@ int macos_is_window_focused(void *window_ptr) {
         if (!wrapper.window) return 0;
         if (zenitBackgroundE2E()) return wrapper.window.windowNumber == g_requested_key_window;
         if (wrapper.window.isKeyWindow) return 1;
-        // 应用不在前台时没有 key window：以"最近被要求成为 key 的窗口"为焦点窗口，
-        // 多窗口 e2e / 快捷键路由才不会在用户切去别的 app 时退化成"第一个窗口"。
+        // app not foreground no key window: use 'last requested key' as
+        // focus, multi-window e2e/shortcut routing don't degrade to first
+        // when user switches app.
         if (![NSApp isActive]) {
             NSWindow *req = macos_find_window_by_number(g_requested_key_window);
             if (req) return req == wrapper.window ? 1 : 0;
@@ -5244,36 +7285,75 @@ int macos_is_window_focused(void *window_ptr) {
     }
 }
 
-// 初始化 Cocoa 应用（无菜单栏，开发模式兼容）
+// system appearance sense active: app foreground and window key
+// (non-active window Liquid Glass tint desaturated). Background e2e
+// app not foreground: default active not change all baselines; set
+// ZENIT_E2E_REAL_ACTIVATION use actual (for non-active appearance).
+int macos_window_appears_active(void *window_ptr) {
+    @autoreleasepool {
+        WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
+        if (!wrapper.window) return 1;
+        if (zenitBackgroundE2E() && zenitAutomationEnvironment("ZENIT_E2E_REAL_ACTIVATION") == NULL) return 1;
+        return ([NSApp isActive] && wrapper.window.isKeyWindow) ? 1 : 0;
+    }
+}
+
+// init Cocoa app (no menubar, dev compat)
 void macos_init_app(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:zenitBackgroundE2E() ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular];
+        [NSApp setActivationPolicy:zenitActivationPolicy()];
         [NSApp finishLaunching];
         zenitActivateApplication();
         NSLog(@"[macos_init_app] Cocoa application initialized");
     }
 }
 
-// ========== ZenitAppDelegate + 菜单栏 ==========
+// ========== ZenitAppDelegate + menubar ==========
 
 @interface ZenitAppDelegate : NSObject <NSApplicationDelegate>
 @end
 
 static ZenitAppDelegate *g_app_delegate = nil;
 
-// 全局 pending open file 路径（Finder 双击 / open -a / 拖到 Dock 图标）
+// global pending open file path (Finder double-click / open -a /
+// drag to Dock)
 static NSMutableArray<NSString *> *g_pending_open_files = nil;
 
-// 前置声明：定义在下方菜单 API 段（static 重复声明是合法的 tentative definition）
+// forward declare: defined below menu API (static redeclaration legal
+// tentative)
 static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
 
 @implementation ZenitAppDelegate
 
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    // Dock click / opening the running app again while no window is visible
+    // (e.g. one hidden on close): an App with `on_reopen` handles it on the
+    // next pump. Without one, windows hidden through macos_hide_window are
+    // presented again; otherwise AppKit's default reopen behavior applies.
+    if (flag) return YES;
+    if (g_app_reopen_handlers > 0) {
+        g_app_reopen_requested = YES;
+        macos_post_empty_event();
+        return NO;
+    }
+    BOOL restored = NO;
+    for (NSWindow *window in [g_window_list copy]) {
+        WindowWrapper *wrapper = wrapperForWindow(window);
+        if (!wrapper.hiddenByApplication || wrapper.closeCommitted || wrapper.nativeCloseStarted) continue;
+        macos_activate_window((__bridge void *)wrapper);
+        restored = YES;
+    }
+    if (restored) macos_post_empty_event();
+    return !restored;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    // setMenuModel 可能在 finishLaunching 之前就被应用调用（zenitMenuById
-    // 非空即是）。此前无条件 setupMenuBar 会把自定义主菜单静默整个覆盖 ——
-    // launch 前设置的菜单凭空消失且无任何报错（verify_menu.sh 逮到）。
+    // setMenuModel may be called before finishLaunching (zenitMenuById
+    // non-empty means so). Before unconditional setupMenuBar silently
+    // overwrites custom main menu - set before launch vanishes no error
+    // (verify_menu.sh caught).
     if (!zenitMenuById) {
         [self setupMenuBar];
     }
@@ -5295,7 +7375,8 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
-    // App 从后台切换到前台：标记需重绘，Zig 侧下一帧 pump 时消费
+    // App switched from background to foreground: mark for redraw; the Zig side
+    // consumes it on the next frame pump.
     g_app_became_active = YES;
     NSLog(@"[ZenitAppDelegate] applicationDidBecomeActive");
 }
@@ -5307,7 +7388,15 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
     return NO;
 }
 
-// Finder 双击 / "打开方式" / open -a / 拖到 Dock 图标
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)sender {
+    (void)sender;
+    // Declare support for secure restorable-state coding (macOS 12+ API).
+    // Automatic for apps linked on the macOS 14 SDK; explicit declaration
+    // keeps older link configurations on the supported path.
+    return YES;
+}
+
+// Finder double-click / open with / open -a / drag to Dock
 - (BOOL)application:(NSApplication *)sender openFile:(NSString *)filename {
     if (filename.length == 0) return NO;
     NSLog(@"[ZenitAppDelegate] openFile: %@", filename);
@@ -5318,6 +7407,8 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
         if (!g_pending_open_files) g_pending_open_files = [NSMutableArray array];
         [g_pending_open_files addObject:[filename copy]];
     }
+    // Applications poll getPendingOpenFile from their loop: end the pump's wait for it.
+    macos_post_empty_event();
     return YES;
 }
 
@@ -5331,7 +7422,7 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
 - (void)setupMenuBar {
     NSMenu *mainMenu = [[NSMenu alloc] init];
 
-    // === Zenit 菜单（应用菜单）===
+    // === Zenit menu (app menu) ===
     {
         NSMenuItem *appMenuItem = [[NSMenuItem alloc] init];
         NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Zenit"];
@@ -5342,9 +7433,8 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
 
         [appMenu addItem:[NSMenuItem separatorItem]];
 
-        // 安装命令行启动器。放在 About 之后、Hide 之前 —— 与 VSCode
-        // (Shell Command: Install 'code') / Zed (Install CLI) 的位置一致，
-        // 用户在应用菜单里找这类"一次性设置"是既有习惯。
+        // Install command line launcher. After About, before Hide - match
+        // VSCode/Zed position, user habit finding one-time setup in app menu.
         [appMenu addItemWithTitle:@"Install Command Line Tool"
                            action:@selector(zenitInstallCli:)
                     keyEquivalent:@""];
@@ -5374,7 +7464,7 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
         [mainMenu addItem:appMenuItem];
     }
 
-    // === File 菜单 ===
+    // === File menu ===
     {
         NSMenuItem *fileMenuItem = [[NSMenuItem alloc] init];
         NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
@@ -5408,12 +7498,12 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
                             action:@selector(zenitOpenFolder:)
                      keyEquivalent:@""];
 
-        // Open Recent → (子菜单占位)
+        // Open Recent -> (submenu placeholder)
         NSMenuItem *openRecentItem = [[NSMenuItem alloc] initWithTitle:@"Open Recent"
                                                                 action:nil
                                                          keyEquivalent:@""];
         NSMenu *recentMenu = [[NSMenu alloc] initWithTitle:@"Open Recent"];
-        // TODO: 动态填充最近文件列表
+        // TODO: dynamically populate recent files
         [recentMenu addItemWithTitle:@"(empty)"
                               action:nil
                        keyEquivalent:@""];
@@ -5450,7 +7540,7 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
         [mainMenu addItem:fileMenuItem];
     }
 
-    // === Edit 菜单 ===
+    // === Edit menu ===
     {
         NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
         NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
@@ -5486,7 +7576,7 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
         [mainMenu addItem:editMenuItem];
     }
 
-    // === Window 菜单 ===
+    // === Window menu ===
     {
         NSMenuItem *windowMenuItem = [[NSMenuItem alloc] init];
         NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
@@ -5511,7 +7601,7 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
         [NSApp setWindowsMenu:windowMenu];
     }
 
-    // === Help 菜单 ===
+    // === Help menu ===
     {
         NSMenuItem *helpMenuItem = [[NSMenuItem alloc] init];
         NSMenu *helpMenu = [[NSMenu alloc] initWithTitle:@"Help"];
@@ -5527,7 +7617,7 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
 
 @end
 
-// MetalView 菜单 action 方法 — 将 Edit 菜单操作转发为按键事件
+// MetalView menu action method - forward Edit menu to key events
 @implementation MetalView (MenuActions)
 
 - (void)_simulateKeyEventWithCode:(uint16_t)keyCode character:(char)ch modifiers:(uint32_t)mods {
@@ -5565,9 +7655,14 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
     [self _simulateKeyEventWithCode:8 character:'c' modifiers:NSEventModifierFlagCommand];
 }
 
-// Cmd+V → Paste (keycode 9 = 'v')
-- (void)zenitPaste:(id)sender {
+// The standard Paste role reaches the first responder as paste:.
+- (void)paste:(id)sender {
     [self _simulateKeyEventWithCode:9 character:'v' modifiers:NSEventModifierFlagCommand];
+    macos_post_empty_event();
+}
+
+- (void)zenitPaste:(id)sender {
+    [self paste:sender];
 }
 
 // Cmd+A → Select All (keycode 0 = 'a')
@@ -5575,7 +7670,7 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
     [self _simulateKeyEventWithCode:0 character:'a' modifiers:NSEventModifierFlagCommand];
 }
 
-// ===== File 菜单 actions =====
+// ===== File menu actions =====
 
 // Cmd+N → New Text File (keycode 45 = 'n')
 - (void)zenitNewFile:(id)sender {
@@ -5603,11 +7698,10 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
     pushMenuAction(MenuActionOpenFolder);
 }
 
-// Install Command Line Tool
-// 不绑窗口：装 CLI 是进程级的一次性设置，没有 key window 时（比如只剩
-// Welcome 窗口、或全部窗口最小化）也该能点。用 pushMenuActionForWindow(…, 0)
-// 而不是 pushMenuAction()，后者会在没有 key window 时把 window_id 填 0 之外
-// 还让 Zig 侧按"目标窗口找不到"提前 return。
+// Install Command Line Tool. Not bound to a window: CLI install is process-level and one-time,
+// and must work even with no key window (Welcome only, or all minimized). Use
+// pushMenuActionForWindow(..., 0), not pushMenuAction(): the latter fills window_id 0 and Zig
+// returns early on target not found.
 - (void)zenitInstallCli:(id)sender {
     pushMenuActionForWindow(MenuActionInstallCli, 0);
 }
@@ -5634,22 +7728,25 @@ static NSMutableDictionary<NSNumber *, NSMenu *> *zenitMenuById;
 
 @end
 
-// 获取下一个待处理的菜单动作（0 = 无）
+// get next pending menu action (0 = none)
 int macos_get_menu_action(void) {
-    return (int)popMenuAction();
+    @autoreleasepool {
+        return (int)popMenuAction();
+    }
 }
 
-// 初始化 Cocoa 应用 + AppDelegate + 菜单栏
+// init Cocoa app + AppDelegate + menubar
 void macos_init_app_with_delegate(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:zenitBackgroundE2E() ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular];
+        [NSApp setActivationPolicy:zenitActivationPolicy()];
 
-        // 创建并设置 delegate
+        // create and set delegate
         g_app_delegate = [[ZenitAppDelegate alloc] init];
         [NSApp setDelegate:g_app_delegate];
 
-        // 立即设置菜单栏（不等 applicationDidFinishLaunching，因为我们不走 [NSApp run]）
+        // immediately setup menubar (don't wait
+        // applicationDidFinishLaunching, we don't use [NSApp run])
         [g_app_delegate setupMenuBar];
 
         [NSApp finishLaunching];
@@ -5661,7 +7758,7 @@ void macos_init_app_with_delegate(void) {
 void macos_show_blocking_alert(const char *title, const char *message) {
     @autoreleasepool {
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:zenitBackgroundE2E() ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular];
+        [NSApp setActivationPolicy:zenitActivationPolicy()];
         zenitActivateApplication();
 
         NSString *appName = [[NSProcessInfo processInfo] processName] ?: @"";
@@ -5677,24 +7774,23 @@ void macos_show_blocking_alert(const char *title, const char *message) {
     }
 }
 
-// ========== 剪贴板 API ==========
+// ========== Clipboard API ==========
 
-// 返回码：1 = 写入成功；0 = setString 拒绝；-1 = 文本不是合法 UTF-8。
+// Return: 1 = success, 0 = setString rejected, -1 = invalid UTF-8.
 //
-// 曾经这个函数返回 void，且顺序是「先 clearContents 再构造 NSString」：
-//   - str 为 nil（非法 UTF-8）时，用户的旧剪贴板**已经被清空**，新内容却没进去
-//     —— 先毁旧状态再做可失败操作，失败即不可恢复；
-//   - setString: 的 BOOL 被整个丢弃，调用方一路收到"成功"。
-// 两条合起来的症状是"复制静默失效"：changeCount 涨了（clearContents 生效），
-// 内容却还是上一次的。
+// Construct the new content first, then clear: if construction fails (invalid UTF-8) the
+// original clipboard stays unchanged. Clearing first would destroy the old content
+// unrecoverably, and a dropped setString BOOL would report success while changeCount rose
+// but content stayed stale (silent copy failure).
 int macos_clipboard_set_text(const char* text, int len) {
     @autoreleasepool {
-        // 先构造再清空：构造失败就原样保留用户的剪贴板，不做任何破坏。
+        // construct then clear: construction fails, user's clipboard
+        // unchanged, no corruption.
         NSString *str = [[NSString alloc] initWithBytes:text
                                                  length:(NSUInteger)len
                                                encoding:NSUTF8StringEncoding];
         if (!str) return -1;
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSPasteboard *pb = zenitClipboardPasteboard();
         [pb clearContents];
         return [pb setString:str forType:NSPasteboardTypeString] ? 1 : 0;
     }
@@ -5724,14 +7820,14 @@ static int zenit_clipboard_copy_string(NSString *str, char *buffer, int buffer_s
 
 int macos_clipboard_get_text(char* buffer, int buffer_size) {
     @autoreleasepool {
-        NSString *str = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        NSString *str = [zenitClipboardPasteboard() stringForType:NSPasteboardTypeString];
         return zenit_clipboard_copy_string(str, buffer, buffer_size);
     }
 }
 
 int macos_clipboard_get_text_len(void) {
     @autoreleasepool {
-        NSString *str = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        NSString *str = [zenitClipboardPasteboard() stringForType:NSPasteboardTypeString];
         return zenit_clipboard_string_len(str);
     }
 }
@@ -5760,7 +7856,7 @@ int macos_clipboard_set_rich_text(const char* text, int text_len, const char* ht
         NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
         if (![item setString:str forType:NSPasteboardTypeString]) return 0;
         if (htmlStr && ![item setString:htmlStr forType:NSPasteboardTypeHTML]) return 0;
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSPasteboard *pb = zenitClipboardPasteboard();
         [pb clearContents];
         return [pb writeObjects:@[ item ]] ? 1 : 0;
     }
@@ -5769,14 +7865,14 @@ int macos_clipboard_set_rich_text(const char* text, int text_len, const char* ht
 // Same empty/error/full-read contract as the plain-text representation.
 int macos_clipboard_get_html_len(void) {
     @autoreleasepool {
-        NSString *str = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeHTML];
+        NSString *str = [zenitClipboardPasteboard() stringForType:NSPasteboardTypeHTML];
         return zenit_clipboard_string_len(str);
     }
 }
 
 int macos_clipboard_get_html(char* buffer, int buffer_size) {
     @autoreleasepool {
-        NSString *str = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeHTML];
+        NSString *str = [zenitClipboardPasteboard() stringForType:NSPasteboardTypeHTML];
         return zenit_clipboard_copy_string(str, buffer, buffer_size);
     }
 }
@@ -5802,11 +7898,13 @@ static NSMutableArray<NSDictionary *> *zenitPendingMenuCommands;
     // when any command is pending; never evict an earlier user action.
     const BOOL needsWake = zenitPendingMenuCommands.count == 0;
     NSWindow *keyWindow = NSApp.keyWindow;
-    uint64_t windowId = keyWindow ? (uint64_t)(NSInteger)keyWindow.windowNumber : 0;
+    WindowWrapper *logicalOwner=wrapperForWindow(keyWindow);
+    uint64_t windowId = logicalOwner ? (uint64_t)logicalOwner.window.windowNumber : (keyWindow ? (uint64_t)keyWindow.windowNumber : 0);
     [zenitPendingMenuCommands addObject:@{
         @"windowId": @(windowId),
         @"commandId": command,
     }];
+    g_menu_command_sequence += 1;
     if (needsWake) macos_post_empty_event();
 }
 @end
@@ -5841,34 +7939,40 @@ static SEL zenitSelectorForMenuRole(uint8_t role) {
 }
 
 int macos_menu_begin(void) {
-    if (![NSThread isMainThread]) return 0;
-    zenitMenuById = [NSMutableDictionary dictionary];
-    if (!zenitPendingMenuCommands) zenitPendingMenuCommands = [NSMutableArray array];
-    if (!zenitMenuTarget) zenitMenuTarget = [[ZenitMenuCommandTarget alloc] init];
-    NSMenu *main = [[NSMenu alloc] initWithTitle:@"Main"];
-    [NSApp setMainMenu:main];
-    return 1;
+    @autoreleasepool {
+        if (![NSThread isMainThread]) return 0;
+        zenitMenuById = [NSMutableDictionary dictionary];
+        if (!zenitPendingMenuCommands) zenitPendingMenuCommands = [NSMutableArray array];
+        if (!zenitMenuTarget) zenitMenuTarget = [[ZenitMenuCommandTarget alloc] init];
+        NSMenu *main = [[NSMenu alloc] initWithTitle:@"Main"];
+        [NSApp setMainMenu:main];
+        return 1;
+    }
 }
 
 int macos_menu_add_menu(uint64_t menu_id, uint64_t parent_id, const char *label, size_t label_len) {
-    if (![NSThread isMainThread] || !NSApp.mainMenu) return 0;
-    NSString *title = zenitString(label, label_len);
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
-    zenitMenuById[@(menu_id)] = menu;
-    NSMenu *parent = parent_id == 0 ? NSApp.mainMenu : zenitMenuById[@(parent_id)];
-    if (!parent) return 0;
-    NSMenuItem *container = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
-    container.submenu = menu;
-    [parent addItem:container];
-    return 1;
+    @autoreleasepool {
+        if (![NSThread isMainThread] || !NSApp.mainMenu) return 0;
+        NSString *title = zenitString(label, label_len);
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+        zenitMenuById[@(menu_id)] = menu;
+        NSMenu *parent = parent_id == 0 ? NSApp.mainMenu : zenitMenuById[@(parent_id)];
+        if (!parent) return 0;
+        NSMenuItem *container = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+        container.submenu = menu;
+        [parent addItem:container];
+        return 1;
+    }
 }
 
 int macos_menu_add_separator(uint64_t parent_id) {
-    if (![NSThread isMainThread]) return 0;
-    NSMenu *parent = zenitMenuById[@(parent_id)];
-    if (!parent) return 0;
-    [parent addItem:[NSMenuItem separatorItem]];
-    return 1;
+    @autoreleasepool {
+        if (![NSThread isMainThread]) return 0;
+        NSMenu *parent = zenitMenuById[@(parent_id)];
+        if (!parent) return 0;
+        [parent addItem:[NSMenuItem separatorItem]];
+        return 1;
+    }
 }
 
 int macos_menu_add_item(uint64_t item_id, uint64_t parent_id,
@@ -5876,40 +7980,44 @@ int macos_menu_add_item(uint64_t item_id, uint64_t parent_id,
                         const char *key, size_t key_len,
                         uint8_t modifiers, uint8_t role, uint64_t command_id,
                         int enabled, int checked) {
-    (void)item_id;
-    if (![NSThread isMainThread]) return 0;
-    NSMenu *parent = zenitMenuById[@(parent_id)];
-    if (!parent) return 0;
+    @autoreleasepool {
+        (void)item_id;
+        if (![NSThread isMainThread]) return 0;
+        NSMenu *parent = zenitMenuById[@(parent_id)];
+        if (!parent) return 0;
 
-    SEL action = zenitSelectorForMenuRole(role);
-    id target = nil; // standard roles travel through the responder chain
-    if (role == 0 || (role == 2 && command_id != 0)) {
-        action = @selector(invokeZenitMenuCommand:);
-        target = zenitMenuTarget;
+        SEL action = zenitSelectorForMenuRole(role);
+        id target = nil; // standard roles travel through the responder chain
+        if (role == 0 || (role == 2 && command_id != 0)) {
+            action = @selector(invokeZenitMenuCommand:);
+            target = zenitMenuTarget;
+        }
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:zenitString(label, label_len)
+                                                      action:action
+                                               keyEquivalent:zenitString(key, key_len)];
+        item.target = target;
+        item.enabled = enabled != 0;
+        item.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+        item.representedObject = @(command_id);
+
+        NSEventModifierFlags flags = 0;
+        if (modifiers & 1) flags |= NSEventModifierFlagShift;
+        if (modifiers & 2) flags |= NSEventModifierFlagControl;
+        if (modifiers & 4) flags |= NSEventModifierFlagOption;
+        if (modifiers & 8) flags |= NSEventModifierFlagCommand;
+        item.keyEquivalentModifierMask = flags;
+        [parent addItem:item];
+        if (role == 3) NSApp.servicesMenu = parent;
+        return 1;
     }
-    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:zenitString(label, label_len)
-                                                  action:action
-                                           keyEquivalent:zenitString(key, key_len)];
-    item.target = target;
-    item.enabled = enabled != 0;
-    item.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
-    item.representedObject = @(command_id);
-
-    NSEventModifierFlags flags = 0;
-    if (modifiers & 1) flags |= NSEventModifierFlagShift;
-    if (modifiers & 2) flags |= NSEventModifierFlagControl;
-    if (modifiers & 4) flags |= NSEventModifierFlagOption;
-    if (modifiers & 8) flags |= NSEventModifierFlagCommand;
-    item.keyEquivalentModifierMask = flags;
-    [parent addItem:item];
-    if (role == 3) NSApp.servicesMenu = parent;
-    return 1;
 }
 
 int macos_menu_commit(void) {
-    if (![NSThread isMainThread] || !NSApp.mainMenu) return 0;
-    [NSApp.mainMenu update];
-    return 1;
+    @autoreleasepool {
+        if (![NSThread isMainThread] || !NSApp.mainMenu) return 0;
+        [NSApp.mainMenu update];
+        return 1;
+    }
 }
 
 static BOOL zenitHasPendingMenuCommands(void) {
@@ -5917,30 +8025,48 @@ static BOOL zenitHasPendingMenuCommands(void) {
 }
 
 void macos_menu_discard_window_commands(uint64_t window_id) {
-    if (![NSThread isMainThread] || window_id == 0) return;
-    // No temporary index set: cleanup must not allocate a separate work list.
-    for (NSUInteger i = zenitPendingMenuCommands.count; i > 0; i--) {
-        if ([zenitPendingMenuCommands[i - 1][@"windowId"] unsignedLongLongValue] == window_id)
-            [zenitPendingMenuCommands removeObjectAtIndex:i - 1];
+    @autoreleasepool {
+        if (![NSThread isMainThread] || window_id == 0) return;
+        // No temporary index set: cleanup must not allocate a separate work list.
+        for (NSUInteger i = zenitPendingMenuCommands.count; i > 0; i--) {
+            if ([zenitPendingMenuCommands[i - 1][@"windowId"] unsignedLongLongValue] == window_id)
+                [zenitPendingMenuCommands removeObjectAtIndex:i - 1];
+        }
+        for (NSUInteger i = g_menu_actions.count; i > 0; i--) {
+            if ([g_menu_actions[i - 1][@"windowId"] unsignedLongLongValue] == window_id)
+                [g_menu_actions removeObjectAtIndex:i - 1];
+        }
     }
-    for (NSUInteger i = g_menu_actions.count; i > 0; i--) {
-        if ([g_menu_actions[i - 1][@"windowId"] unsignedLongLongValue] == window_id)
-            [g_menu_actions removeObjectAtIndex:i - 1];
+}
+
+// Test hook: enqueue a custom menu command exactly as a menu click captures
+// it (native window number, or 0 for "no key window").
+void macos_menu_post_command_for_testing(uint64_t window_id, uint64_t command_id) {
+    @autoreleasepool {
+        if (![NSThread isMainThread]) return;
+        if (!zenitPendingMenuCommands) zenitPendingMenuCommands = [NSMutableArray array];
+        [zenitPendingMenuCommands addObject:@{ @"windowId": @(window_id), @"commandId": @(command_id) }];
+        g_menu_command_sequence += 1;
+        macos_post_empty_event();
     }
 }
 
 int macos_menu_poll_command(uint64_t *out_window_id, uint64_t *out_command_id) {
-    if (![NSThread isMainThread] || !out_window_id || !out_command_id || zenitPendingMenuCommands.count == 0) return 0;
-    NSDictionary *packet = zenitPendingMenuCommands.firstObject;
-    [zenitPendingMenuCommands removeObjectAtIndex:0];
-    *out_window_id = [packet[@"windowId"] unsignedLongLongValue];
-    *out_command_id = [packet[@"commandId"] unsignedLongLongValue];
-    return 1;
+    @autoreleasepool {
+        if (![NSThread isMainThread] || !out_window_id || !out_command_id || zenitPendingMenuCommands.count == 0) return 0;
+        NSDictionary *packet = zenitPendingMenuCommands.firstObject;
+        [zenitPendingMenuCommands removeObjectAtIndex:0];
+        *out_window_id = [packet[@"windowId"] unsignedLongLongValue];
+        *out_command_id = [packet[@"commandId"] unsignedLongLongValue];
+        return 1;
+    }
 }
 
-// ========== 文件对话框 API ==========
+// ========== File dialog API ==========
 
-int macos_pick_folder(char* path_buffer, int buffer_size) {
+// default_directory is an optional initial location; a missing, relative or
+// non-directory hint leaves AppKit's normal location in place.
+int macos_pick_folder_at(const char* default_directory, char* path_buffer, int buffer_size) {
     @autoreleasepool {
         NSOpenPanel *panel = [NSOpenPanel openPanel];
         panel.canChooseFiles = NO;
@@ -5948,9 +8074,16 @@ int macos_pick_folder(char* path_buffer, int buffer_size) {
         panel.allowsMultipleSelection = NO;
         panel.title = @"Open Folder";
         panel.prompt = @"Open";
+        if (default_directory && default_directory[0] != '\0') {
+            NSString *initial = [NSString stringWithUTF8String:default_directory];
+            BOOL isDirectory = NO;
+            if (initial.isAbsolutePath && [[NSFileManager defaultManager] fileExistsAtPath:initial isDirectory:&isDirectory] && isDirectory) {
+                panel.directoryURL = [NSURL fileURLWithPath:initial isDirectory:YES];
+            }
+        }
 
         NSModalResponse response = [panel runModal];
-        if (response != NSModalResponseOK) return 0;  // 用户取消
+        if (response != NSModalResponseOK) return 0; // user cancel
 
         NSURL *url = panel.URL;
         if (!url) return -1;
@@ -5964,7 +8097,13 @@ int macos_pick_folder(char* path_buffer, int buffer_size) {
     }
 }
 
-// 弹出 NSOpenPanel 选择文件（返回路径长度，0=取消，-1=错误）
+// Preserve the original no-default entry point for existing callers.
+int macos_pick_folder(char* path_buffer, int buffer_size) {
+    return macos_pick_folder_at(NULL, path_buffer, buffer_size);
+}
+
+// pop NSOpenPanel select file (return path length, 0=cancel,
+// -1=error)
 int macos_open_file_panel(char* path_buffer, int buffer_size) {
     @autoreleasepool {
 
@@ -5974,7 +8113,7 @@ int macos_open_file_panel(char* path_buffer, int buffer_size) {
         panel.allowsMultipleSelection = NO;
         panel.title = @"Open File";
         panel.prompt = @"Open";
-        // 不设置 allowedContentTypes — 允许所有文件类型
+        // don't set allowedContentTypes - allow all file types
 
         NSModalResponse response = [panel runModal];
         if (response != NSModalResponseOK) return 0;
@@ -5991,7 +8130,8 @@ int macos_open_file_panel(char* path_buffer, int buffer_size) {
     }
 }
 
-// 弹出 NSOpenPanel 选择图片文件（返回路径长度，0=取消，-1=错误）
+// pop NSOpenPanel select image (return path length, 0=cancel,
+// -1=error)
 int macos_pick_image_file_panel(char* path_buffer, int buffer_size) {
     @autoreleasepool {
         NSLog(@"[ImageReplacePanel] opening image picker isMainThread=%d", [NSThread isMainThread]);
@@ -6041,7 +8181,7 @@ int macos_save_panel(const char* suggested_name, const char* default_directory, 
         }
 
         NSModalResponse response = [panel runModal];
-        if (response != NSModalResponseOK) return 0;  // 用户取消
+        if (response != NSModalResponseOK) return 0; // user cancel
 
         NSURL *url = panel.URL;
         if (!url) return -1;
@@ -6092,7 +8232,7 @@ int macos_get_pending_open_file(char* buffer, int buffer_size) {
     }
 }
 
-// Metal 渲染辅助函数
+// Metal render helper functions
 
 void* metal_create_command_queue(void* device_ptr) {
     @autoreleasepool {
@@ -6108,13 +8248,6 @@ void* metal_get_next_drawable(void* layer_ptr) {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) return NULL;
         return (__bridge_retained void*)drawable;
-    }
-}
-
-void* metal_drawable_get_texture(void* drawable_ptr) {
-    @autoreleasepool {
-        id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)drawable_ptr;
-        return (__bridge void*)drawable.texture;
     }
 }
 
@@ -6154,7 +8287,7 @@ void metal_present_drawable(void* command_buffer_ptr, void* drawable_ptr) {
     @autoreleasepool {
         id<MTLCommandBuffer> commandBuffer = (__bridge id<MTLCommandBuffer>)command_buffer_ptr;
         id<CAMetalDrawable> drawable = (__bridge_transfer id<CAMetalDrawable>)drawable_ptr;
-        [commandBuffer presentDrawable:drawable];
+        zenitScheduleDrawablePresentation(commandBuffer,drawable);
     }
 }
 
@@ -6165,10 +8298,10 @@ void metal_commit_command_buffer(void* command_buffer_ptr) {
     }
 }
 
-/// 返回当前 key window 的 CGWindowID（供 screencapture -l 使用）
-/// 无窗口时返回 0
-// 某个具体窗口的 id（= NSWindow.windowNumber）。zig 侧 App 用它设 Cx.window_id，
-// 让 a11y / 系统 API 路由到本窗口而不是"第一个窗口"。
+/// return current key window CGWindowID (for screencapture -l). 0
+/// if no window
+// specific window id (= NSWindow.windowNumber). zig App uses to set
+// Cx.window_id, route a11y/system API to this window not first.
 uint32_t macos_window_id(void *window_ptr) {
     if (!window_ptr) return 0;
     WindowWrapper *wrapper = (__bridge WindowWrapper *)window_ptr;
@@ -6185,7 +8318,8 @@ int64_t macos_get_key_window_id(void) {
         // Background RPC focus must agree with macos_is_window_focused. AppKit
         // can retain an old key window even after a logical palette activation.
         NSWindow *w = zenitBackgroundE2E() ? macos_find_window_by_number(g_requested_key_window) : [NSApp keyWindow];
-        // 应用不在前台时 keyWindow 为 nil：先退到最近被要求成为 key 的窗口，再退到 mainWindow，再退到第一个窗口
+        // app not foreground keyWindow nil: fall back last-requested-key,
+        // then mainWindow, then first
         if (!w) w = macos_find_window_by_number(g_requested_key_window);
         if (!w) w = [NSApp mainWindow];
         if (!w) w = [[NSApp windows] firstObject];
@@ -6204,8 +8338,22 @@ int64_t macos_get_window_id_by_title(const char *title) {
     return 0;
 }
 
-/// 向 NSApp 事件队列 post 一个空事件，唤醒 runloop
-/// 用于动画帧：当 needs_redraw=true 但没有外部事件时，保证下一帧 pumpAppEvents 不会空等
+/// End the pump's wait when `signo` is delivered. A signal handler cannot post an NSEvent
+/// (Objective-C is not async-signal-safe), so a handler that only sets a flag was picked up by
+/// the old idle poll. A dispatch signal source (kqueue EVFILT_SIGNAL, which coexists with the
+/// handler) runs its block on the main queue, inside the wait, and posts from there.
+void macos_wake_on_signal(int signo) {
+    static NSMutableArray *sources = nil;
+    if (!sources) sources = [NSMutableArray array];
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)signo, 0, dispatch_get_main_queue());
+    if (!source) return;
+    dispatch_source_set_event_handler(source, ^{ macos_post_empty_event(); });
+    dispatch_resume(source);
+    [sources addObject:source];
+}
+
+/// post empty event to NSApp queue, wake runloop. for animation:
+/// needs_redraw=true but no event, ensure next pump doesn't empty-wait
 void macos_post_empty_event(void) {
     @autoreleasepool {
         NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -6214,8 +8362,8 @@ void macos_post_empty_event(void) {
                                            timestamp:0
                                         windowNumber:0
                                              context:nil
-                                             subtype:0
-                                               data1:0
+                                             subtype:ZENIT_WAKE_EVENT_SUBTYPE
+                                               data1:ZENIT_WAKE_EVENT_DATA1
                                                data2:0];
         [NSApp postEvent:event atStart:NO];
     }
@@ -6223,7 +8371,59 @@ void macos_post_empty_event(void) {
 
 // ==================== CVDisplayLink (C6) ====================
 
-/// CVDisplayLink vsync 回调（运行在专用高优先级线程）
+static BOOL glassClockTraceEnabled(void) {
+    static _Atomic(int) cached = -1;
+    const int enabled = atomic_load_explicit(&cached, memory_order_acquire);
+    if (enabled >= 0) return enabled != 0;
+    const char *value = zenitAutomationEnvironment("ZENIT_GLASS_CLOCK_TRACE");
+    const int initial = value && strcmp(value, "1") == 0;
+    atomic_store_explicit(&cached, initial, memory_order_release);
+    return initial != 0;
+}
+
+// [borrowed] Reads timing scalars from the live window; no ownership change.
+// The target can be stale after idle. Consumers must inspect its host time,
+// not treat the last callback as a prediction for every input-driven frame.
+uint64_t macos_get_presentation_clock(void *window_ptr, double *times) {
+    times[0] = 0;
+    times[1] = 0;
+    const double frequency = CVGetHostClockFrequency();
+    times[2] = (double)CVGetCurrentHostTime() / frequency;
+    if (!window_ptr) return 0;
+    WindowWrapper *wrapper = (__bridge WindowWrapper *)window_ptr;
+    for (unsigned int attempt = 0; attempt < 4; attempt++) {
+        const uint64_t before = atomic_load_explicit(&wrapper->displayTickSequence, memory_order_seq_cst);
+        if (before & 1) continue;
+        const uint64_t callback = atomic_load_explicit(&wrapper->displayTickCallbackHostTime, memory_order_seq_cst);
+        const uint64_t target = atomic_load_explicit(&wrapper->displayTickTargetHostTime, memory_order_seq_cst);
+        if (before != atomic_load_explicit(&wrapper->displayTickSequence, memory_order_seq_cst)) continue;
+        times[0] = (double)callback / frequency;
+        times[1] = (double)target / frequency;
+        return before / 2;
+    }
+    return atomic_load_explicit(&wrapper->displayTickSequence, memory_order_seq_cst) / 2;
+}
+
+uint64_t macos_glass_clock_trace_display_tick(void *window_ptr, double *times) {
+    times[0] = 0;
+    times[1] = 0;
+    if (!glassClockTraceEnabled()) return 0;
+    double snapshot[3];
+    const uint64_t tick = macos_get_presentation_clock(window_ptr, snapshot);
+    times[0] = snapshot[0];
+    times[1] = snapshot[1];
+    return tick;
+}
+
+// A callback being written (odd sequence) still reports the previous completed
+// tick. This is a per-window cadence token, not a predicted animation time.
+uint64_t macos_get_display_tick(void *window_ptr) {
+    WindowWrapper *wrapper = (__bridge WindowWrapper *)window_ptr;
+    return atomic_load_explicit(&wrapper->displayTickSequence, memory_order_seq_cst) / 2;
+}
+
+/// CVDisplayLink vsync callback (runs dedicated high-priority
+/// thread)
 static CVReturn displayLinkCallback(
     CVDisplayLinkRef displayLink,
     const CVTimeStamp *inNow,
@@ -6234,18 +8434,24 @@ static CVReturn displayLinkCallback(
 ) {
     (void)displayLink;
     (void)inNow;
-    (void)inOutputTime;
     (void)flagsIn;
     (void)flagsOut;
-    (void)displayLinkContext;
-    // 在 vsync 时刻唤醒主线程渲染；上一个唤醒还没被 pump 取走就不再叠加。
+    WindowWrapper *wrapper = (__bridge WindowWrapper *)displayLinkContext;
+    atomic_fetch_add_explicit(&wrapper->displayTickSequence, 1, memory_order_seq_cst);
+    atomic_store_explicit(&wrapper->displayTickCallbackHostTime, CVGetCurrentHostTime(), memory_order_seq_cst);
+    atomic_store_explicit(&wrapper->displayTickTargetHostTime,
+                          (inOutputTime->flags & kCVTimeStampHostTimeValid) ? inOutputTime->hostTime : 0,
+                          memory_order_seq_cst);
+    atomic_fetch_add_explicit(&wrapper->displayTickSequence, 1, memory_order_seq_cst);
+    // at vsync instant wake main thread render; previous unwaken still
+    // not taken don't stack.
     if (!atomic_exchange(&g_display_link_wake_pending, true)) {
         macos_post_empty_event();
     }
     return kCVReturnSuccess;
 }
 
-/// 启动 CVDisplayLink — 动画活跃时调用
+/// start CVDisplayLink - when animations active
 void macos_start_display_link(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -6268,7 +8474,7 @@ void macos_start_display_link(void* window_ptr) {
     }
 }
 
-/// 停止 CVDisplayLink — 无动画时调用（节省 CPU）
+/// stop CVDisplayLink - when idle (save CPU)
 void macos_stop_display_link(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -6280,7 +8486,7 @@ void macos_stop_display_link(void* window_ptr) {
     }
 }
 
-/// 获取屏幕刷新率（Hz）
+/// get screen refresh rate (Hz)
 float macos_get_display_refresh_rate(void* window_ptr) {
     @autoreleasepool {
         WindowWrapper *wrapper = (__bridge WindowWrapper*)window_ptr;
@@ -6294,4 +8500,281 @@ float macos_get_display_refresh_rate(void* window_ptr) {
         }
         return 60.0;
     }
+}
+
+int macos_chrome_configure(void *owner, int mode, int automatic, float height, int toolbar) {
+    @autoreleasepool {
+        WindowWrapper *w=(__bridge WindowWrapper*)owner;
+        if (!w.window || (mode==1 && (!isfinite(height) || height<=0))) return 0;
+        if (!mode) return 1;
+        w.chromeHideControls=mode==2 || !automatic;
+        // Panels keep their titled resize frame and fullscreen auxiliary role.
+        if (mode==2 && ![w.window isKindOfClass:ZenitPanel.class]) {
+            w.window.styleMask=NSWindowStyleMaskBorderless|NSWindowStyleMaskResizable;
+            w.window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+        }
+        w.window.titlebarAppearsTransparent=YES;
+        w.window.titleVisibility=NSWindowTitleHidden;
+        if (mode==1) w.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
+        for (NSNumber *kind in @[@(NSWindowCloseButton),@(NSWindowMiniaturizeButton),@(NSWindowZoomButton)]) {
+            NSButton *b=[w.window standardWindowButton:kind.integerValue];
+            b.hidden=mode==2 || !automatic;
+            // windowShouldZoom: is the behavior gate; button state is cosmetic.
+            // Re-assert as cheap insurance for paths not driven here (fullscreen
+            // round trips, state restoration).
+            if (kind.integerValue==NSWindowZoomButton && w.zoomDisabled) b.enabled=NO;
+        }
+        BOOL unified=NO;
+        if (mode==1 && toolbar) {
+            // An empty unified toolbar is what selects AppKit's toolbar window metrics; a
+            // hidden one or the style alone keeps the plain 16 pt window. AppKit then places
+            // the buttons itself, so no inset is applied. The content view still receives
+            // the band's mouse events. Before macOS 11 there is no unified style, so the
+            // band falls back to the automatic inset below.
+            if (@available(macOS 11.0, *)) {
+                NSToolbar *metrics=[[NSToolbar alloc] initWithIdentifier:@"zenit.chrome.metrics"];
+                metrics.allowsUserCustomization=NO;
+                w.window.toolbar=metrics;
+                w.window.toolbarStyle=NSWindowToolbarStyleUnified;
+                unified=YES;
+            }
+        }
+        if (!unified && mode==1 && automatic) macos_set_traffic_lights_inset(owner,7,height/2);
+        w.window.movableByWindowBackground=NO;
+        return 1;
+    }
+}
+// Explicit `.native` chrome: a real system titlebar (title, standard buttons,
+// system drag), with the client below it.
+int macos_chrome_system_titlebar(void *owner) {
+    @autoreleasepool {
+        WindowWrapper *w=(__bridge WindowWrapper*)owner;
+        if (!w.window) return 0;
+        NSSize content=w.window.contentView.frame.size;
+        w.window.styleMask=(w.window.styleMask & ~(NSWindowStyleMaskFullSizeContentView|NSWindowStyleMaskBorderless))|NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable;
+        w.window.titlebarAppearsTransparent=NO;
+        w.window.titleVisibility=NSWindowTitleVisible;
+        for (NSNumber *kind in @[@(NSWindowCloseButton),@(NSWindowMiniaturizeButton),@(NSWindowZoomButton)]) {
+            NSButton *b=[w.window standardWindowButton:kind.integerValue];
+            b.hidden=NO;
+            // Keep the zoom opt-out symmetric with chrome_configure's insurance.
+            if (kind.integerValue==NSWindowZoomButton && w.zoomDisabled) b.enabled=NO;
+        }
+        w.chromeHideControls=NO;
+        w.hasTrafficLightsInset=NO;
+        w.window.movableByWindowBackground=NO;
+        // Keep the requested client size; the titlebar is added above it.
+        [w.window setContentSize:content];
+        return 1;
+    }
+}
+// ---- Test support: native pointer events through the real pump ----
+// A harness that injects pointer input into the UI layer never reaches the
+// title-bar policy (zenitArmTitlebarMouseDown -> MetalView mouseDown ->
+// performWindowDragWithEvent: / the double-click action). These post a real
+// NSEvent to this application's own queue, so the next pump routes it exactly
+// like a click: no global CGEvent, the physical pointer is not moved, other
+// applications see nothing. x / y are client coordinates from the top-left.
+// kind: 0 = left down, 1 = left up, 2 = left dragged.
+int macos_test_post_mouse(void *owner, int kind, float x, float y, int click_count) {
+    @autoreleasepool {
+        WindowWrapper *w=(__bridge WindowWrapper*)owner;
+        if (!w.window || kind<0 || kind>2 || click_count<1) return 0;
+        NSView *content=w.window.contentView;
+        NSPoint p=[content convertPoint:NSMakePoint(x, content.bounds.size.height-y) toView:nil];
+        static const NSEventType types[3]={NSEventTypeLeftMouseDown,NSEventTypeLeftMouseUp,NSEventTypeLeftMouseDragged};
+        NSEvent *event=[NSEvent mouseEventWithType:types[kind] location:p modifierFlags:0
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.window.windowNumber context:nil
+            eventNumber:0 clickCount:click_count pressure:kind==1?0:1];
+        if (!event) return 0;
+        // This helper models input to the window already being worked in.
+        // Tests of non-key delivery post directly to the application queue.
+        if (kind==0 && !w.window.isKeyWindow) [w.window makeKeyWindow];
+        [NSApp postEvent:event atStart:NO];
+        return 1;
+    }
+}
+uint64_t macos_test_titlebar_presses(void *owner) {
+    return ((__bridge WindowWrapper*)owner).titlebarPressesTaken;
+}
+// Window frame in screen coordinates (AppKit, origin bottom-left): x, y, w, h.
+void macos_test_window_frame(void *owner, float *out) {
+    @autoreleasepool {
+        NSRect f=((__bridge WindowWrapper*)owner).window.frame;
+        out[0]=(float)f.origin.x; out[1]=(float)f.origin.y; out[2]=(float)f.size.width; out[3]=(float)f.size.height;
+    }
+}
+void macos_chrome_hit(void *owner, int (*hit)(void*,float,float), void *context) {
+    @autoreleasepool {
+        WindowWrapper *w=(__bridge WindowWrapper*)owner;
+        w.chromeHitCallback=hit; w.chromeHitContext=hit?context:NULL;
+    }
+}
+// isZoomed compares the frame with the standard (zoomed) frame, which AppKit
+// derives from the window's screen (its visible frame: menu bar, Dock, the
+// space), the size limits and the style. Reading the visible frame is itself
+// the expensive window-server query, so screen-side changes are observed
+// instead: they bump this epoch. Window-state notifications bump
+// chromeStateGeneration as well.
+static uint64_t g_zenit_screen_epoch = 1;
+static void zenitObserveScreenEpoch(void) {
+    static zenit_once_t once;
+    zenitOnce(&once, ^{
+        void (^bump)(NSNotification *) = ^(NSNotification *note) { (void)note; g_zenit_screen_epoch++; macos_post_empty_event(); };
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                        object:nil queue:nil usingBlock:bump];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+                                                                    object:nil queue:nil usingBlock:bump];
+    });
+}
+// -[NSWindow isOnActiveSpace] asks the window server synchronously (a mach
+// round trip, several ms while the server is busy), and the caret host reads
+// it for every window on every loop iteration. It changes only when the
+// active space changes (screen epoch), when the window leaves or reaches the
+// visible space (its occlusion changes) or with its chrome state.
+static BOOL zenitWindowOnActiveSpace(WindowWrapper *w) {
+    zenitObserveScreenEpoch();
+    if (w->spaceCacheValid && w->spaceCacheScreenEpoch == g_zenit_screen_epoch &&
+        w->spaceCacheOcclusion == w.occlusionGeneration && w->spaceCacheGeneration == w.chromeStateGeneration)
+        return w->spaceCached;
+    w->spaceCached = w.window.onActiveSpace;
+    w->spaceCacheValid = YES;
+    w->spaceCacheScreenEpoch = g_zenit_screen_epoch;
+    w->spaceCacheOcclusion = w.occlusionGeneration;
+    w->spaceCacheGeneration = w.chromeStateGeneration;
+    return w->spaceCached;
+}
+
+static BOOL zenitWindowIsZoomed(WindowWrapper *w) {
+    zenitObserveScreenEpoch();
+    if (w->zoomCacheValid && zenitWindowDragInProgress()) return w->zoomCached;
+    NSWindow *window = w.window;
+    NSScreen *screen = window.screen;
+    const NSRect frame = window.frame;
+    const NSSize minSize = window.minSize, maxSize = window.maxSize;
+    const NSWindowStyleMask style = window.styleMask;
+    if (w->zoomCacheValid && w->zoomCacheGeneration == w.chromeStateGeneration && w->zoomCacheScreen == screen &&
+        w->zoomCacheScreenEpoch == g_zenit_screen_epoch && w->zoomCacheStyle == style &&
+        NSEqualRects(w->zoomCacheFrame, frame) && NSEqualSizes(w->zoomCacheMinSize, minSize) &&
+        NSEqualSizes(w->zoomCacheMaxSize, maxSize))
+        return w->zoomCached;
+    w->zoomCached = window.isZoomed;
+    w->zoomCacheValid = YES;
+    w->zoomCacheGeneration = w.chromeStateGeneration;
+    w->zoomCacheScreen = screen;
+    w->zoomCacheScreenEpoch = g_zenit_screen_epoch;
+    w->zoomCacheStyle = style;
+    w->zoomCacheFrame = frame;
+    w->zoomCacheMinSize = minSize;
+    w->zoomCacheMaxSize = maxSize;
+    return w->zoomCached;
+}
+
+void macos_chrome_state(void *owner, ZenitChromeState *out) {
+    @autoreleasepool {
+        memset(out,0,sizeof(*out)); WindowWrapper *w=(__bridge WindowWrapper*)owner;
+        out->appearance=1;out->button_layout[3]=1;out->button_layout[4]=2;out->button_layout[5]=3;
+        if (!w.window) return;
+        out->state_generation=w.chromeStateGeneration;
+        out->flags=(zenitWindowIsZoomed(w)?1:0)|((w.window.styleMask & NSWindowStyleMaskFullScreen)?2:0)|(w.window.isKeyWindow?4:0)|(w.chromeFullscreenTransition?8:0);
+        out->flags |= 16;
+        out->capabilities=63; /* Native resizable edges; no explicit manual resize API. */
+        if (w.zoomDisabled) out->capabilities&=~8; /* drop maximize (bit 3) */
+        if ([w.window isKindOfClass:ZenitPanel.class]) out->capabilities&=~16; /* drop fullscreen (bit 4) */
+        if (w.fullscreenHeader.active) out->flags |= 128;
+        if (w.fullscreenHeader.active && zenitHeaderVisible(w.fullscreenHeader.header)) out->flags |= 256;
+        if (w.fullscreenHeader.active && w.fullscreenHeader.hasPresented) out->flags |= 512;
+        if ((out->flags & 2) && !w.fullscreenHeader.active) return;
+        for (NSNumber *kind in @[@(NSWindowCloseButton),@(NSWindowMiniaturizeButton),@(NSWindowZoomButton)]) {
+            NSButton *b=[w.window standardWindowButton:kind.integerValue];
+            if (!b || b.hidden || w.chromeHideControls) continue;
+            NSView *host=w.fullscreenHeader.header ?: w.window.contentView;
+            NSRect r=[host convertRect:b.bounds fromView:b];
+            float y=(float)(host.bounds.size.height-NSMaxY(r));
+            /* The system titlebar can sit outside a native-mode client. */
+            if (y<0) continue;
+            out->controls[out->controls_count++]=(ZenitChromeRect){(float)r.origin.x,y,(float)r.size.width,(float)r.size.height};
+        }
+    }
+}
+int macos_chrome_minimum(void *owner,uint32_t width,uint32_t height) {
+    @autoreleasepool {
+        WindowWrapper *w=(__bridge WindowWrapper*)owner;if(!w.window)return 0;
+        w.window.contentMinSize=NSMakeSize(width,height);
+        // A minimum above the current content size grows the window now
+        // (center-preserving), instead of at the user's next resize.
+        NSSize current=w.window.contentView.frame.size;
+        if (current.width<width || current.height<height)
+            macos_set_window_size(owner,(int)MAX((CGFloat)width,current.width),(int)MAX((CGFloat)height,current.height));
+        return 1;
+    }
+}
+int macos_chrome_maximizable(void *owner, int enabled) {
+    @autoreleasepool {
+        WindowWrapper *w=(__bridge WindowWrapper*)owner;if(!w.window)return 0;
+        w.zoomDisabled=!enabled;
+        [[w.window standardWindowButton:NSWindowZoomButton] setEnabled:enabled!=0];
+        return 1;
+    }
+}
+int macos_chrome_restorable(void *owner, int enabled) {
+    @autoreleasepool {
+        WindowWrapper *w=(__bridge WindowWrapper*)owner;if(!w.window)return 0;
+        w.window.restorable=enabled!=0;return 1;
+    }
+}
+int macos_chrome_action(void *owner, int action, int value) {
+    @autoreleasepool {
+        WindowWrapper *w=(__bridge WindowWrapper*)owner; if (!w.window) return 0;
+        // Close/minimize retain their existing native semantics after will-close.
+        if(w.nativeCloseObserved && action!=0 && action!=1) return 0;
+        switch(action) {
+        case 0: w.shouldClose=YES; return 1;
+        case 1:
+            if(w.nativeCloseObserved && !w.window.visible) return 1; // Handled no-op; never revive a closed window.
+            [w.window miniaturize:nil]; return 1;
+        case 2: if (w.window.isZoomed != !!value) [w.window zoom:nil]; return 1;
+        case 3:
+            if ([w.window isKindOfClass:ZenitPanel.class]) return 0;
+            if(w.waitingForDeminiaturize || w.fullscreenHeader.pendingFullscreen) {
+                if(!value) { // An explicit windowed request cancels preparation.
+                    [w.fullscreenHeader stop];[w finishFullscreenEntry];
+                    [w.metalView renderFinalResize];macos_post_empty_event();
+                }
+                return 1; // Duplicate enter is already queued, not refused.
+            }
+            if(w.chromeFullscreenTransition) return value && w.nativeFullscreenEntering;
+            if(!!(w.window.styleMask&NSWindowStyleMaskFullScreen)!=!!value) {
+                [w.window toggleFullScreen:nil];
+            }
+            return 1;
+        default: return 0;
+        }
+    }
+}
+
+// Logical desktop geometry. A missing display falls back to the window's current
+// screen; restoring exits minimized state to a visible frame. Fullscreen is never replayed
+// (a new process window starts windowed).
+int macos_window_geometry(void *ptr, uint64_t display, double out[9]) {
+    WindowWrapper *w = (__bridge WindowWrapper *)ptr;
+    if (!w || !w.window) return 0;
+    NSScreen *screen = w.window.screen ?: NSScreen.mainScreen;
+    for (NSScreen *candidate in NSScreen.screens) {
+        if ([candidate.deviceDescription[@"NSScreenNumber"] unsignedLongLongValue] == display) {
+            screen = candidate; break;
+        }
+    }
+    if (!screen) return 0;
+    NSRect f = w.window.frame, v = screen.visibleFrame;
+    out[0] = f.origin.x; out[1] = f.origin.y; out[2] = f.size.width; out[3] = f.size.height;
+    out[4] = v.origin.x; out[5] = v.origin.y; out[6] = v.size.width; out[7] = v.size.height;
+    out[8] = [screen.deviceDescription[@"NSScreenNumber"] unsignedLongLongValue];
+    return 1;
+}
+void macos_restore_window_frame(void *ptr, const double f[4]) {
+    WindowWrapper *w = (__bridge WindowWrapper *)ptr;
+    if (!w || !w.window) return;
+    if (w.window.miniaturized) [w.window deminiaturize:nil];
+    [w.window setFrame:NSMakeRect(f[0], f[1], f[2], f[3]) display:NO];
 }

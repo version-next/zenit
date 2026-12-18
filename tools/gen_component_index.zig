@@ -1,4 +1,4 @@
-//! Offline generator: AST-scan Zig source trees for component_name assignments
+//! Offline generator: AST-scan Zig source trees for component names
 //! and emit a sorted `component_name -> source location` table for DevTools'
 //! "goto source" button (Elements tree row hover -> open the component's
 //! definition in an editor).
@@ -8,15 +8,13 @@
 //! and `@src()` inside an `inline fn` yields the *callee's* own location, not
 //! the caller's. Capturing the definition site would therefore mean hand-writing
 //! `@src()` at every node-construction site (600+ across zenit + consumers) and
-//! maintaining that forever. Scanning the source is zero-touch and covers every
-//! string-literal assignment. Names built at runtime (e.g.
+//! maintaining that forever. Scanning source covers assignments and initializers
+//! with string literals. Names built at runtime (e.g.
 //! `component_name = pickName(kind)`) are inherently unresolvable statically and
 //! are skipped, DevTools just shows no button for those.
 //!
-//! The matched pattern is structural, not textual: an `.assign` node whose LHS
-//! is a `.field_access` named `component_name` and whose RHS is a
-//! `.string_literal`. Commented-out code and matching text inside strings do not
-//! produce false positives.
+//! Zig names come from field assignments and designated initializers. Yix names
+//! come from View declarations.
 //!
 //! Build & run:
 //!   zig build gen-component-index      (see build.zig `gen-component-index` step)
@@ -38,33 +36,43 @@ const Entry = struct {
     label: []const u8,
 };
 
-/// Recursively AST-scan `root` for `<expr>.component_name = "<literal>"`.
+/// Recursively scan `root` for component names.
 fn scanRoot(
     alloc: std.mem.Allocator,
+    io: std.Io,
     root: []const u8,
     label: []const u8,
     path_prefix: []const u8,
     out: *std.ArrayList(Entry),
     stats: *Stats,
 ) !void {
-    var dir = std.fs.cwd().openDir(root, .{ .iterate = true }) catch |err| {
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| {
         std.debug.print("WARN: open {s}: {s} — skipped\n", .{ root, @errorName(err) });
         return;
     };
-    defer dir.close();
+    defer dir.close(io);
 
     var walker = try dir.walk(alloc);
     defer walker.deinit();
 
-    while (try walker.next()) |entry| {
+    while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        const is_yix = std.mem.endsWith(u8, entry.basename, ".yix");
+        if (!is_yix and !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        // Yix artifact: component definition site in same-name .yix (scanned separately), not
+        // pointing at generated file.
+        if (std.mem.endsWith(u8, entry.basename, "_generated.zig")) {
+            const stem = entry.basename[0 .. entry.basename.len - "_generated.zig".len];
+            const yix_name = try std.fmt.allocPrint(alloc, "{s}.yix", .{stem});
+            defer alloc.free(yix_name);
+            if (entry.dir.access(io, yix_name, .{})) |_| continue else |_| {}
+        }
 
         const src = entry.dir.readFileAllocOptions(
-            alloc,
+            io,
             entry.basename,
-            MAX_FILE_BYTES,
-            null,
+            alloc,
+            .limited(MAX_FILE_BYTES),
             .of(u8),
             0,
         ) catch |err| {
@@ -79,7 +87,7 @@ fn scanRoot(
         // Path recorded in the table: prefix + path relative to the scan root,
         // so the running app can resolve it without knowing the build layout.
         const rel = try std.fs.path.join(alloc, &.{ path_prefix, entry.path });
-        try scanFile(alloc, src, rel, label, out, stats);
+        if (is_yix) try scanYix(alloc, src, rel, label, out) else try scanFile(alloc, src, rel, label, out, stats);
     }
 }
 
@@ -100,7 +108,7 @@ fn scanFile(
     out: *std.ArrayList(Entry),
     stats: *Stats,
 ) !void {
-    var ast = std.zig.Ast.parse(alloc, src, .zig) catch |err| {
+    var ast = std.zig.Ast.parse(alloc, src, .{}) catch |err| {
         std.debug.print("WARN: parse {s}: {s} — skipped\n", .{ rel_path, @errorName(err) });
         stats.parse_errors += 1;
         return;
@@ -114,49 +122,128 @@ fn scanFile(
         return;
     }
 
-    const tags = ast.nodes.items(.tag);
-    const datas = ast.nodes.items(.data);
-    const main_tokens = ast.nodes.items(.main_token);
-
-    for (tags, 0..) |tag, i| {
-        if (tag != .assign) continue;
-        const pair = datas[i].node_and_node;
-
-        const lhs = @intFromEnum(pair[0]);
-        if (tags[lhs] != .field_access) continue;
-        // `.field_access` stores the field-name token as the token half.
-        const field_tok = datas[lhs].node_and_token[1];
-        if (!std.mem.eql(u8, ast.tokenSlice(field_tok), "component_name")) continue;
-
-        const rhs = @intFromEnum(pair[1]);
-        if (tags[rhs] != .string_literal) {
-            // Runtime-computed name, nothing to point an editor at.
-            stats.dynamic += 1;
-            continue;
+    for (ast.nodes.items(.tag), 0..) |tag, i| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (tag == .assign) {
+            const lhs, const rhs = ast.nodeData(node).node_and_node;
+            if (ast.nodeTag(lhs) != .field_access) continue;
+            const field = ast.nodeData(lhs).node_and_token[1];
+            try recordName(alloc, ast, field, ast.nodeMainToken(lhs), rhs, rel_path, label, out, stats);
+        } else {
+            var fields_buffer: [2]std.zig.Ast.Node.Index = undefined;
+            const init = ast.fullStructInit(&fields_buffer, node) orelse continue;
+            for (init.ast.fields) |value| {
+                // The three tokens before a designated initializer are "." / name / "=".
+                const field = ast.firstToken(value) - 2;
+                try recordName(alloc, ast, field, field - 1, value, rel_path, label, out, stats);
+            }
         }
+    }
+}
 
-        const raw = ast.tokenSlice(main_tokens[rhs]);
-        // Decode escapes so the table holds the same bytes the UI compares
-        // against at runtime.
-        var name_buf = std.Io.Writer.Allocating.init(alloc);
-        errdefer name_buf.deinit();
-        switch (try std.zig.string_literal.parseWrite(&name_buf.writer, raw)) {
-            .success => {},
-            .failure => {
-                name_buf.deinit();
-                continue;
-            },
+fn recordName(
+    alloc: std.mem.Allocator,
+    ast: std.zig.Ast,
+    field: std.zig.Ast.TokenIndex,
+    location: std.zig.Ast.TokenIndex,
+    value: std.zig.Ast.Node.Index,
+    rel_path: []const u8,
+    label: []const u8,
+    out: *std.ArrayList(Entry),
+    stats: *Stats,
+) !void {
+    if (!std.mem.eql(u8, ast.tokenSlice(field), "component_name")) return;
+    if (ast.nodeTag(value) != .string_literal) {
+        stats.dynamic += 1;
+        return;
+    }
+
+    const raw = ast.tokenSlice(ast.nodeMainToken(value));
+    var name_buf = std.Io.Writer.Allocating.init(alloc);
+    defer name_buf.deinit();
+    switch (try std.zig.string_literal.parseWrite(&name_buf.writer, raw)) {
+        .success => {},
+        .failure => return,
+    }
+
+    const name = try name_buf.toOwnedSlice();
+    errdefer alloc.free(name);
+    const file = try alloc.dupe(u8, rel_path);
+    errdefer alloc.free(file);
+    const loc = ast.tokenLocation(0, location);
+    try out.append(alloc, .{
+        .name = name,
+        .file = file,
+        .line = @intCast(loc.line + 1),
+        .col = @intCast(loc.column + 1),
+        .label = label,
+    });
+}
+
+test "source index records component names assigned on nodes and declared in view attrs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var entries: std.ArrayList(Entry) = .empty;
+    var stats: Stats = .{};
+    try scanFile(arena.allocator(),
+        \\fn mount(node: *Node, child: anytype) void {
+        \\    node.component_name = "Header";
+        \\    _ = v.attrs(.{ .component_name = "Header.Content", .test_id = "header" }, child);
+        \\    _ = .{ .component_name = dynamicName() };
+        \\}
+    , "view.zig", "app", &entries, &stats);
+
+    try std.testing.expectEqual(@as(usize, 2), entries.items.len);
+    try std.testing.expectEqualStrings("Header", entries.items[0].name);
+    try std.testing.expectEqual(@as(u32, 2), entries.items[0].line);
+    try std.testing.expectEqualStrings("Header.Content", entries.items[1].name);
+    try std.testing.expectEqual(@as(u32, 3), entries.items[1].line);
+    try std.testing.expectEqual(@as(usize, 1), stats.dynamic);
+}
+
+/// Yix component: fn Name(...) View declaration point (generated code sets component_name to same).
+/// Scan with Zig tokenizer: template tags aren't valid Zig, but only looking at fn decl header
+/// unaffected.
+fn scanYix(
+    alloc: std.mem.Allocator,
+    src: [:0]const u8,
+    rel_path: []const u8,
+    label: []const u8,
+    out: *std.ArrayList(Entry),
+) !void {
+    var z = std.zig.Tokenizer.init(src);
+    while (true) {
+        const t = z.next();
+        if (t.tag == .eof) return;
+        if (t.tag != .keyword_fn) continue;
+        const name_tok = z.next();
+        if (name_tok.tag != .identifier) continue;
+        if (z.next().tag != .l_paren) continue;
+        var depth: usize = 1;
+        while (depth > 0) {
+            const x = z.next();
+            switch (x.tag) {
+                .eof => return,
+                .l_paren => depth += 1,
+                .r_paren => depth -= 1,
+                else => {},
+            }
         }
-        const name = try name_buf.toOwnedSlice();
-
-        // Point at the assignment target, which is the line a developer wants
-        // to land on.
-        const loc = ast.tokenLocation(0, main_tokens[lhs]);
+        const ret = z.next();
+        if (ret.tag != .identifier or !std.mem.eql(u8, src[ret.loc.start..ret.loc.end], "View")) continue;
+        var line: u32 = 1;
+        var col: u32 = 1;
+        for (src[0..name_tok.loc.start]) |c| {
+            if (c == '\n') {
+                line += 1;
+                col = 1;
+            } else col += 1;
+        }
         try out.append(alloc, .{
-            .name = name,
+            .name = try alloc.dupe(u8, src[name_tok.loc.start..name_tok.loc.end]),
             .file = try alloc.dupe(u8, rel_path),
-            .line = @intCast(loc.line + 1),
-            .col = @intCast(loc.column + 1),
+            .line = line,
+            .col = col,
             .label = label,
         });
     }
@@ -176,8 +263,9 @@ fn lessThan(_: void, a: Entry, b: Entry) bool {
     };
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
 
     // Entry names/paths live until the file is written; an arena frees them in
@@ -186,8 +274,8 @@ pub fn main() !void {
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
 
-    const args = try std.process.argsAlloc(alloc);
-    defer std.process.argsFree(alloc, args);
+    const args = try init.minimal.args.toSlice(alloc);
+    defer alloc.free(args);
 
     if (args.len < 3) {
         std.debug.print(
@@ -199,7 +287,7 @@ pub fn main() !void {
 
     const output_path = args[1];
 
-    var entries = std.ArrayList(Entry){};
+    var entries = @as(std.ArrayList(Entry), .empty);
     defer entries.deinit(alloc);
 
     var stats: Stats = .{};
@@ -207,7 +295,7 @@ pub fn main() !void {
     // --entry-from=<module>: reuse that module's Entry type instead of
     // declaring a local one (see the emit site for why this matters).
     var entry_from: ?[]const u8 = null;
-    var roots = std.ArrayList([]const u8){};
+    var roots = @as(std.ArrayList([]const u8), .empty);
     defer roots.deinit(alloc);
     for (args[2..]) |a| {
         if (std.mem.startsWith(u8, a, "--entry-from=")) {
@@ -223,7 +311,7 @@ pub fn main() !void {
         const root = it.next().?;
         const label = it.next() orelse std.fs.path.basename(root);
         const path_prefix = it.next() orelse root;
-        try scanRoot(alloc, root, label, path_prefix, &entries, &stats);
+        try scanRoot(alloc, io, root, label, path_prefix, &entries, &stats);
     }
 
     std.mem.sort(Entry, entries.items, {}, lessThan);
@@ -312,9 +400,9 @@ pub fn main() !void {
 
     const out_bytes = aw.written();
     if (std.fs.path.dirname(output_path)) |d| {
-        std.fs.cwd().makePath(d) catch {};
+        std.Io.Dir.cwd().createDirPath(io, d) catch {};
     }
-    try std.fs.cwd().writeFile(.{ .sub_path = output_path, .data = out_bytes });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output_path, .data = out_bytes });
 
     std.debug.print(
         "gen_component_index: {d} entries from {d} files -> {s}" ++

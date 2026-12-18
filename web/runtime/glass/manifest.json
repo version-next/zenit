@@ -1,0 +1,450 @@
+[
+  {
+    "program": "blur",
+    "name": "kawase_vertex_main",
+    "stage": "vertex",
+    "wgsl": "kawase_vertex_main.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [],
+    "storage_layouts": {},
+    "source_sha256": "f9fa7e0460b5018c1f54f7065038923017387297f56cfa038da0fcd72ffd2869",
+    "wgsl_sha256": "28cd04f62f0ed3a19e6d68ef705996bbdb8b6afa33dafcd59968fee43418a1d9",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "blur",
+    "name": "kawase_downsample",
+    "stage": "fragment",
+    "wgsl": "kawase_downsample.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "kind": 0,
+        "min_size": 32,
+        "stride": 0,
+        "kind_name": "uniform"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {},
+    "source_sha256": "f9fa7e0460b5018c1f54f7065038923017387297f56cfa038da0fcd72ffd2869",
+    "wgsl_sha256": "698b027c72d3651885d325292da06622a129b728697b9f24ac38d005f222be3f",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "blur",
+    "name": "kawase_upsample",
+    "stage": "fragment",
+    "wgsl": "kawase_upsample.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "kind": 0,
+        "min_size": 32,
+        "stride": 0,
+        "kind_name": "uniform"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {},
+    "source_sha256": "f9fa7e0460b5018c1f54f7065038923017387297f56cfa038da0fcd72ffd2869",
+    "wgsl_sha256": "c2ddc5553b1731d40aca9c8266801b94a08184b41cf7dbb074cb29e078a4bbb9",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "blur",
+    "name": "gaussian_blur",
+    "stage": "fragment",
+    "wgsl": "gaussian_blur.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "kind": 0,
+        "min_size": 1584,
+        "stride": 0,
+        "kind_name": "uniform"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {},
+    "source_sha256": "f9fa7e0460b5018c1f54f7065038923017387297f56cfa038da0fcd72ffd2869",
+    "wgsl_sha256": "48e3bd817a82256233feaacb785f98867aed46d6a4268ba7212e8cd81c08ad66",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "blur",
+    "name": "gaussian_downsample",
+    "stage": "fragment",
+    "wgsl": "gaussian_downsample.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "kind": 0,
+        "min_size": 32,
+        "stride": 0,
+        "kind_name": "uniform"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {},
+    "source_sha256": "f9fa7e0460b5018c1f54f7065038923017387297f56cfa038da0fcd72ffd2869",
+    "wgsl_sha256": "ffb81bec792654e11c84e43b8b95f44c7096e171de14bc35a51f3c1ebdac5fdb",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "blur",
+    "name": "gaussian_encode",
+    "stage": "fragment",
+    "wgsl": "gaussian_encode.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "kind": 0,
+        "min_size": 32,
+        "stride": 0,
+        "kind_name": "uniform"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {},
+    "source_sha256": "f9fa7e0460b5018c1f54f7065038923017387297f56cfa038da0fcd72ffd2869",
+    "wgsl_sha256": "fcc60d6220fb167d334211cf388488e49f55f9229f730ef0471ada1c2d59c61e",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "blur",
+    "name": "gaussian_decode",
+    "stage": "fragment",
+    "wgsl": "gaussian_decode.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {},
+    "source_sha256": "f9fa7e0460b5018c1f54f7065038923017387297f56cfa038da0fcd72ffd2869",
+    "wgsl_sha256": "35f8ad734ffe2f975fb17cf00974e5a416f9cc12df216ba768e4c28e165ff42f",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "blur",
+    "name": "gaussian_filter_gamma",
+    "stage": "fragment",
+    "wgsl": "gaussian_filter_gamma.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "kind": 0,
+        "min_size": 1584,
+        "stride": 0,
+        "kind_name": "uniform"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {},
+    "source_sha256": "f9fa7e0460b5018c1f54f7065038923017387297f56cfa038da0fcd72ffd2869",
+    "wgsl_sha256": "3e00f060b4b87a3da44c8eb477a5344383e331cca52aa60cc61f7d35bf3403a4",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "blur",
+    "name": "gaussian_downsample_gamma",
+    "stage": "fragment",
+    "wgsl": "gaussian_downsample_gamma.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "kind": 0,
+        "min_size": 32,
+        "stride": 0,
+        "kind_name": "uniform"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {},
+    "source_sha256": "f9fa7e0460b5018c1f54f7065038923017387297f56cfa038da0fcd72ffd2869",
+    "wgsl_sha256": "ceb9815b0bd0ac06c6b306de878f44ca1f8715eb5e81965fdfc5207992729e85",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "glass",
+    "name": "glass_vertex_main",
+    "stage": "vertex",
+    "wgsl": "glass_vertex_main.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [],
+    "storage_layouts": {},
+    "source_sha256": "a90696bfb7e92a108b69f313037fd705e5e6db4ff88a6152facac692101e2bd2",
+    "wgsl_sha256": "a38902da92605fd9af0f0c99e9dce943e2e2bfdf49996e0fbc23fca4c5d48878",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "glass",
+    "name": "glass_fragment_main",
+    "stage": "fragment",
+    "wgsl": "glass_fragment_main.wgsl",
+    "derivative_uniformity_off": true,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "kind": 0,
+        "min_size": 1664,
+        "stride": 0,
+        "kind_name": "uniform"
+      },
+      {
+        "group": 0,
+        "binding": 1,
+        "kind": 2,
+        "min_size": 0,
+        "stride": 16,
+        "kind_name": "storage"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 1,
+        "binding": 2,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 1,
+        "binding": 3,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 1,
+        "binding": 4,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {
+      "float4": 16
+    },
+    "source_sha256": "a90696bfb7e92a108b69f313037fd705e5e6db4ff88a6152facac692101e2bd2",
+    "wgsl_sha256": "4afc9d78a3f165e21677d0a7f369c8f84a54cfff68f1b567ff352ccf5ae666d3",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "composite",
+    "name": "blend_vertex_main",
+    "stage": "vertex",
+    "wgsl": "blend_vertex_main.wgsl",
+    "derivative_uniformity_off": false,
+    "bindings": [],
+    "storage_layouts": {},
+    "source_sha256": "bc8d5de069c010f54654ab9426cea4729da2d37618a89bc3a7f40a7f1941160b",
+    "wgsl_sha256": "65e75f82bedb9414166fbfa749d6e53e042c11cfe32a737129f8b2b0f7313e38",
+    "naga": "26.0.0"
+  },
+  {
+    "program": "composite",
+    "name": "blend_fragment_main",
+    "stage": "fragment",
+    "wgsl": "blend_fragment_main.wgsl",
+    "derivative_uniformity_off": true,
+    "bindings": [
+      {
+        "group": 0,
+        "binding": 0,
+        "kind": 0,
+        "min_size": 176,
+        "stride": 0,
+        "kind_name": "uniform"
+      },
+      {
+        "group": 1,
+        "binding": 0,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 1,
+        "binding": 1,
+        "kind": 1,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "texture"
+      },
+      {
+        "group": 2,
+        "binding": 0,
+        "kind": 4,
+        "min_size": 0,
+        "stride": 0,
+        "kind_name": "sampler"
+      }
+    ],
+    "storage_layouts": {},
+    "source_sha256": "bc8d5de069c010f54654ab9426cea4729da2d37618a89bc3a7f40a7f1941160b",
+    "wgsl_sha256": "72ac5a4c151d8e7b926be226b4204a53e18a87f50be37e7506ec8d9ecbe26c5e",
+    "naga": "26.0.0"
+  }
+]

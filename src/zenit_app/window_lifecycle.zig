@@ -10,12 +10,15 @@ pub const WindowId = u64;
 pub const MAX_WINDOWS: usize = 16;
 
 pub const State = struct {
-    ids: [MAX_WINDOWS]WindowId = [_]WindowId{0} ** MAX_WINDOWS,
+    ids: [MAX_WINDOWS]WindowId = @as([MAX_WINDOWS]WindowId, @splat(0)),
     len: usize = 0,
-    pending_close: [MAX_WINDOWS]WindowId = [_]WindowId{0} ** MAX_WINDOWS,
+    pending_close: [MAX_WINDOWS]WindowId = @as([MAX_WINDOWS]WindowId, @splat(0)),
     pending_close_len: usize = 0,
     active_window_id: ?WindowId = null,
     quit_requested: bool = false,
+    // A last-close exit is provisional: on_destroy may register a replacement.
+    // Explicit/API and accepted native user quits remain sticky.
+    quit_source: enum { none, last_window, explicit } = .none,
 
     pub fn count(self: *const State) usize {
         return self.len;
@@ -31,6 +34,10 @@ pub const State = struct {
         self.ids[self.len] = window_id;
         self.len += 1;
         self.active_window_id = window_id;
+        if (self.quit_source == .last_window) {
+            self.quit_source = .none;
+            self.quit_requested = false;
+        }
     }
 
     /// Record native focus only for a still-live window. A late focus
@@ -99,14 +106,31 @@ pub const State = struct {
 
         if (self.len == 0) {
             self.active_window_id = null;
-            self.quit_requested = true;
+            if (self.quit_source != .explicit) {
+                self.quit_source = .last_window;
+                self.quit_requested = true;
+            }
         } else if (self.active_window_id == window_id) {
             self.active_window_id = self.ids[self.len - 1];
         }
         return true;
     }
 
+    /// Commit teardown and decide where focus goes. Only a window that still
+    /// held focus hands it on: a closing panel returns it to its owner,
+    /// otherwise the `removed` fallback stands. When focus had already moved
+    /// on (closes can finish frames later, after another window was
+    /// activated), the active window is left alone and null is returned.
+    pub fn removedFocusHandoff(self: *State, window_id: WindowId, owner: ?WindowId) ?WindowId {
+        const held_focus = self.active_window_id == window_id;
+        if (!self.removed(window_id)) return null;
+        if (!held_focus or self.quit_requested) return null;
+        if (owner) |owner_id| self.setFocused(owner_id, true);
+        return self.active_window_id;
+    }
+
     pub fn requestQuit(self: *State) void {
+        self.quit_source = .explicit;
         self.quit_requested = true;
     }
 
@@ -143,6 +167,60 @@ test "multi-window lifecycle closes one window without quitting peers" {
     try std.testing.expectEqual(@as(usize, 1), state.count());
     try std.testing.expectEqual(@as(?WindowId, 20), state.active_window_id);
     try std.testing.expect(!state.quit_requested);
+}
+
+test "a panel that finishes closing after focus moved on does not take it back" {
+    var state = State{};
+    try state.add(1); // editor
+    try state.add(2); // panel owned by 1
+    state.setFocused(2, true);
+    // The panel's close is requested; focus returns to the editor, then a new
+    // panel opens before the first one's native close completes.
+    try std.testing.expect(state.requestClose(2));
+    state.setFocused(1, true);
+    try state.add(3);
+    try std.testing.expectEqual(@as(?WindowId, null), state.removedFocusHandoff(2, 1));
+    try std.testing.expectEqual(@as(?WindowId, 3), state.active_window_id);
+
+    // A panel that still holds focus hands it back to its owner.
+    try std.testing.expectEqual(@as(?WindowId, 1), state.removedFocusHandoff(3, 1));
+    try std.testing.expectEqual(@as(?WindowId, 1), state.active_window_id);
+}
+
+test "focus handoff tolerates owner teardown and duplicate close completion" {
+    var state = State{};
+    try state.add(1); // owner
+    try state.add(2); // panel
+    try state.add(3); // surviving peer
+    state.setFocused(2, true);
+    try std.testing.expectEqual(@as(?WindowId, null), state.removedFocusHandoff(1, null));
+    // A dead owner cannot be reactivated; the deterministic live peer wins.
+    try std.testing.expectEqual(@as(?WindowId, 3), state.removedFocusHandoff(2, 1));
+    try state.add(4); // a replacement opened after the close completed
+    try std.testing.expectEqual(@as(?WindowId, null), state.removedFocusHandoff(2, 1));
+    state.setFocused(2, true); // late native event for the destroyed panel
+    try std.testing.expectEqual(@as(?WindowId, 4), state.active_window_id);
+    try std.testing.expectEqual(@as(usize, 2), state.count());
+}
+
+test "focus handoff is suppressed during quit and last-close replacement stays active" {
+    var state = State{};
+    try state.add(1);
+    try state.add(2);
+    state.requestQuit();
+    try std.testing.expectEqual(@as(?WindowId, null), state.removedFocusHandoff(2, 1));
+    try std.testing.expect(state.quit_requested);
+    try std.testing.expectEqual(@as(?WindowId, null), state.removedFocusHandoff(1, null));
+    try state.add(3);
+    try std.testing.expect(state.quit_requested); // explicit quit remains sticky
+
+    var replacement = State{};
+    try replacement.add(1);
+    try std.testing.expectEqual(@as(?WindowId, null), replacement.removedFocusHandoff(1, null));
+    try std.testing.expect(replacement.quit_requested);
+    try replacement.add(2); // on_destroy opens a replacement window
+    try std.testing.expect(!replacement.quit_requested);
+    try std.testing.expectEqual(@as(?WindowId, 2), replacement.active_window_id);
 }
 
 test "multi-window lifecycle exits only after the last window teardown" {
@@ -212,4 +290,31 @@ test "multi-window lifecycle rejects invalid and excess registrations" {
     try std.testing.expectError(error.InvalidWindowId, state.add(1));
     for (2..MAX_WINDOWS + 1) |id| try state.add(@intCast(id));
     try std.testing.expectError(error.TooManyWindows, state.add(999));
+}
+
+test "last-window destroy callback can add a replacement and resume pumping" {
+    var state = State{};
+    try state.add(1);
+    try std.testing.expect(state.removed(1));
+    try std.testing.expect(state.quit_requested);
+    try state.add(2);
+    try std.testing.expect(!state.quit_requested);
+    try std.testing.expectEqual(@as(?WindowId, 2), state.active_window_id);
+}
+
+test "adding windows cannot withdraw explicit or user quit" {
+    for ([_]bool{ false, true }) |close_last| {
+        var state = State{};
+        try state.add(1);
+        state.requestQuit();
+        if (close_last) try std.testing.expect(state.removed(1));
+        try state.add(2);
+        try std.testing.expect(state.quit_requested);
+    }
+    var state = State{};
+    try state.add(1);
+    _ = state.removed(1);
+    state.requestQuit(); // Explicit quit after the automatic last-close exit.
+    try state.add(2);
+    try std.testing.expect(state.quit_requested);
 }

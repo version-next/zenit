@@ -1,28 +1,33 @@
-/// Sheet / Drawer 组件
+/// Sheet / Drawer component.
 ///
-/// 从屏幕边缘滑入的面板（抽屉），基于 OverlayStack 框架
+/// Panel sliding in from a screen edge (drawer), based on OverlayStack.
 ///
-/// 特性:
-/// - Signal(bool) 控制显示/隐藏
-/// - 四方向滑入: left / right / top / bottom
-/// - translate_x/translate_y 隐式过渡动画
-/// - OverlayStack 自动管理 z-index、遮罩、焦点陷阱、Escape/outside-click
+/// Features:
+/// - Signal(bool) controls show/hide
+/// - Four directions: left / right / top / bottom
+/// - translate_x/translate_y implicit transition animation
+/// - OverlayStack auto-manages z-index, mask, focus trap, Escape/outside-click
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const Padding = core.Padding;
 const Signal = core.Signal;
-const Scope = @import("../../reactive.zig").Scope;
-const overlay_stack = @import("../../overlay_stack.zig");
-const render_engine = @import("../../core/render_engine/mod.zig");
+const reactive = @import("core").internal.reactive;
+const Scope = reactive.Scope;
+const Model = reactive.Model;
+const Source = reactive.Source;
+const Handler = core.Handler;
+const overlay_stack = @import("core").internal.overlay_stack;
+const render_engine = @import("core").internal.render_engine;
 
-// ── 样式层在 styles.zig ──
+// Style layer in styles.zig.
 const styles = @import("styles.zig");
 
-/// 面板滑入方向
+/// Panel slide direction.
 pub const SheetSide = enum {
     left,
     right,
@@ -30,26 +35,68 @@ pub const SheetSide = enum {
     bottom,
 };
 
-/// Sheet 属性
+/// Sheet properties.
 pub const SheetProps = struct {
     side: SheetSide = .right,
     width: f32 = 320,
     height: f32 = 320,
+    /// Mask color: null = the theme overlay token (follows `Cx.setTheme`); a color stays fixed.
     overlay_color: ?Color = null,
     background: ?Color = null,
     close_on_overlay: bool = true,
     close_on_escape: bool = true,
-    visible: ?*Signal(bool) = null,
+    /// Toggle state; semantics same as ModalProps.open (X / Esc / click mask are
+    /// only suggestions).
+    open: Model(bool) = .{ .local = false },
     animation_ms: f32 = 250,
+    /// Play the enter transition when `open` is already true as the sheet mounts. Default false:
+    /// one mounted open (a page restored with its panel up) is the open result, not an opening, so
+    /// it appears at once. Set true when the caller mounts it in response to the opening itself.
+    animate_initial_open: bool = false,
+    /// Called after user-initiated toggle (Esc / click mask) settles.
+    on_open_change: ?Handler(bool) = null,
+    /// focusId of the control focused each time the sheet opens (read then, looked up inside it;
+    /// see `FocusManager.pushScopeWith`); a change while it still waits is followed. Mounted but
+    /// not shown / enabled yet = the sheet panel holds focus until it is; not mounted yet = the first
+    /// control meanwhile. null = a declared `autoFocus` inside, else the first focusable control.
+    initial_focus: Source(?[]const u8) = .{ .value = null },
+    /// focusId of the control focus returns to when the sheet closes (read then, looked up in the
+    /// whole window once the sheet is gone). null or not ready = the focus before it opened.
+    return_focus: Source(?[]const u8) = .{ .value = null },
 };
 
-/// Sheet mount 返回句柄
+/// Sheet mount returns handle.
 pub const SheetResult = struct {
     overlay: *Node,
     panel: *Node,
     content: *Node,
-    /// 见 Modal.mount：true = overlay 已挂到 portal root，caller 不要再 append。
-    portaled: bool = false,
+    /// Parsed toggle signal (non-null when local / bound).
+    open: ?*Signal(bool) = null,
+    /// Scope the content's children belong to (`ui.view` children go here). It is released
+    /// before the sheet's layer, so the content's adapters unlink from nodes that are still alive.
+    content_scope: *Scope,
+
+    pub const public_parts = .{
+        .overlay = core.PartAccess{ .test_id = true, .style = false },
+        .panel = core.PartAccess{ .test_id = true, .style = true, .window_region = true },
+        .content = core.PartAccess{ .test_id = true, .style = true, .a11y = true, .window_region = true },
+    };
+
+    /// Entry for ui.view (see src/ui/view_parts.zig). Barrier is always host-managed in the
+    /// window overlay portal.
+    pub fn viewParts(self: SheetResult) core.ViewParts {
+        return .{ .root = null, .slot = self.content, .slot_scope = self.content_scope };
+    }
+};
+
+const SheetRuntime = struct {
+    open: reactive.Bound(bool),
+    on_open_change: ?Handler(bool),
+
+    fn requestClose(context: *anyopaque) void {
+        const self: *SheetRuntime = @ptrCast(@alignCast(context));
+        self.open.propose(false, self.on_open_change);
+    }
 };
 
 fn transitionForSide(side: SheetSide) overlay_stack.Transition {
@@ -61,56 +108,43 @@ fn transitionForSide(side: SheetSide) overlay_stack.Transition {
     };
 }
 
-/// 创建 Sheet
-pub fn Sheet(props: SheetProps) SheetBuilder {
-    return SheetBuilder{ .props = props };
+/// Create Sheet: `W.Sheet(.{ .side = .right, .open = panel_open })`
+pub fn Sheet(props: anytype) SheetBuilder {
+    return .{ .props = reactive.props.coerce(SheetProps, props) };
 }
 
 pub const SheetBuilder = struct {
     props: SheetProps,
 
-    pub fn side(self: SheetBuilder, s: SheetSide) SheetBuilder {
-        var new = self;
-        new.props.side = s;
-        return new;
-    }
-
-    pub fn width(self: SheetBuilder, w: f32) SheetBuilder {
-        var new = self;
-        new.props.width = w;
-        return new;
-    }
-
-    pub fn height(self: SheetBuilder, h: f32) SheetBuilder {
-        var new = self;
-        new.props.height = h;
-        return new;
-    }
-
-    pub fn visible(self: SheetBuilder, sig: *Signal(bool)) SheetBuilder {
-        var new = self;
-        new.props.visible = sig;
-        return new;
-    }
-
-    pub fn closeOnOverlay(self: SheetBuilder, c: bool) SheetBuilder {
-        var new = self;
-        new.props.close_on_overlay = c;
-        return new;
-    }
-
-    /// 保留模式: mount
+    /// Retained mode: mount.
     pub fn mount(self: SheetBuilder, scope: *Scope, cx: *Cx) !SheetResult {
+        cx.owner.enterMount();
+        defer cx.owner.exitMount();
         const my_scope = try scope.childScope();
+        // my_scope releases its children in creation order before its own cleanups and resources,
+        // and the overlay resource frees the whole layer, content nodes included. So the first two
+        // children set the teardown order: focus leaves the sheet while the content's blur
+        // handlers are alive (focus_scope), then the content unlinks its event adapters from live
+        // nodes (content_scope), then the layer goes.
+        const focus_scope = try my_scope.childScope();
+        const content_scope = try my_scope.childScope();
         const allocator = cx.allocator;
-        const t = cx.tokens;
         const p = self.props;
 
-        // 通过 OverlayStack 创建 modal 层
+        const open = try reactive.resolveModel(bool, my_scope, p.open);
+        const rt = try my_scope.allocator.create(SheetRuntime);
+        rt.* = .{ .open = open, .on_open_change = p.on_open_change };
+        try my_scope.adoptResource(@ptrCast(rt), struct {
+            fn destroy(ptr: *anyopaque, alloc: std.mem.Allocator) void {
+                alloc.destroy(@as(*SheetRuntime, @ptrCast(@alignCast(ptr))));
+            }
+        }.destroy);
+
+        // Create modal layer via OverlayStack.
         const panel_transition = transitionForSide(p.side);
         const ol = try overlay_stack.overlay(my_scope, cx, .{
             .kind = .modal,
-            .barrier = .{ .color = styles.sheetBarrierColor(p.overlay_color, t) },
+            .barrier = .colorOr(p.overlay_color),
             .dismiss = .{
                 .outside_click = if (p.close_on_overlay) .close else .none,
                 .escape = p.close_on_escape,
@@ -118,18 +152,18 @@ pub const SheetBuilder = struct {
             .enter_transition = panel_transition,
             .exit_transition = panel_transition,
             .focus = .{ .trap = true, .auto_focus = true, .restore = true },
-            .on_dismiss = p.visible,
-            .a11y = .{ .role = .dialog, .modal = true },
+            .on_dismiss_request = core.Cx.simpleHandler(SheetRuntime.requestClose, rt),
         });
 
         const barrier = ol.barrier.?;
-        // overlay() 把 focus_scope 配在 ol.content 上，但本组件不用 ol.content，
-        // 真正 pushScope 的是 barrier，不在 barrier 上配，trap/auto_focus 全是空操作。
+        // overlay() configures focus_scope on ol.content, but this component doesn't
+        // use ol.content; actual pushScope is barrier, so no config on barrier, trap/auto_focus
+        // are no-ops.
         barrier.setFocusScope(.{ .trap = true, .auto_focus = true });
-        barrier.meta.ownership.meta.component_name = "Sheet";
+        barrier.component_name = "Sheet";
         try core.bindScopeToNode(my_scope, barrier);
 
-        // 根据方向设置 overlay 内部排列，使面板靠边
+        // Set overlay internal layout by direction, panel edges screen.
         switch (p.side) {
             .left => {
                 barrier.style.direction = .row;
@@ -153,53 +187,47 @@ pub const SheetBuilder = struct {
             },
         }
 
-        // panel
-        const panel_w: core.Sizing = switch (p.side) {
-            .left, .right => .{ .px = p.width },
-            .top, .bottom => .{ .grow = .{} },
-        };
-        const panel_h: core.Sizing = switch (p.side) {
-            .left, .right => .{ .grow = .{} },
-            .top, .bottom => .{ .px = p.height },
-        };
+        // sweep: panel mounted to barrier (barrier owned by overlay layer); on failure
+        // view.mount reclaims mounted nodes.
+        var panel: *Node = undefined;
+        var content: *Node = undefined;
+        try view.mountScoped(my_scope, cx, barrier, view.capture(&panel, view.col(.{
+            // styleBy: background / border / shadow re-resolve on theme switch.
+            .style = view.styleBy(styles.Panel{ .side = p.side, .width = p.width, .height = p.height, .background = p.background }, styles.sheetPanel),
+            // a11y attached to visible panel (overlay-configured a11y lands on ol.content
+            // unused by this component).
+            .a11y = .{ .role = .dialog, .modal = true },
+        }, view.capture(&content, view.box(.{ .style = view.styleBy(styles.Themed{}, styles.sheetContent) }, {})))));
 
-        // sweep：panel 建好即挂进 barrier（barrier 归 overlay 层所有），之后再做可失败的 ensureExt
-        const panel = try core.adoptChild(cx, allocator, barrier, try box(cx, .{
-            .width = panel_w,
-            .height = panel_h,
-            .background = styles.sheetPanelBackground(p.background, t),
-            .direction = .column,
-        }, .{}));
-        const panel_ext = try panel.style.ensureExtFallible(allocator);
-        panel_ext.setShadows(styles.sheetKeyShadow(t), styles.sheet_ambient_shadow);
+        // Position transition entirely via OverlayStack's slide_* transition. Don't
+        // hand-write translate init here, otherwise stacks with enter/exit animation,
+        // leaving panel in unstable "double offset" state on query/screenshot.
 
-        // 位置过渡完全交给 OverlayStack 的 slide_* transition。
-        // 这里不要再手工写 translate 初值，否则会和 enter/exit 动画叠加，
-        // 让 panel 在查询/抓图时出现“双重偏移”的不稳定状态。
-
-        // 将 OverlayStack 层的真实 content_node 绑定到 panel，
-        // 让层级与动画目标保持一致。
+        // Bind real content_node from OverlayStack layer to panel, keeping hierarchy
+        // and animation target aligned.
         cx.overlay_stack.bindContentNode(allocator, ol.handle, panel);
+        if (rt.open.read.peek() and !p.animate_initial_open) cx.overlay_stack.skipInitialEnter(ol.handle);
 
-        // content
-        const content = try core.adoptChild(cx, allocator, panel, try box(cx, styles.sheetContentStyle(t), .{}));
-
-        // visible Effect
-        if (p.visible) |vis| {
+        // open Effect
+        {
+            const vis = rt.open.read;
+            reactive.checkBorrow(my_scope, vis);
+            reactive.checkBorrow(my_scope, p.initial_focus);
+            reactive.checkBorrow(my_scope, p.return_focus);
             const fm = &cx.focus_manager;
             const scope_pushed = try my_scope.createSignal(bool, false);
-            // 打开状态下直接卸载（Show 切走 / 父 scope dispose）不会再跑 visible
-            // effect 的 pop 分支 -> focus scope 栈残留指向已释放 barrier 的条目。
-            const scope_guard = try my_scope.allocator.create(FocusScopeGuard);
-            scope_guard.* = .{ .fm = fm, .pushed = scope_pushed, .barrier = barrier, .barrier_id = barrier.id };
-            try my_scope.adoptResource(@ptrCast(scope_guard), FocusScopeGuard.destroy);
-            try my_scope.onCleanup(FocusScopeGuard, scope_guard, FocusScopeGuard.cleanup);
+            // Direct unmount while open (Show switched / parent scope dispose) skips visible
+            // effect pop branch -> focus scope stack leaks entry pointing to released barrier.
+            const scope_guard = try focus_scope.allocator.create(FocusScopeGuard);
+            scope_guard.* = .{ .fm = fm, .pushed = scope_pushed, .barrier_id = barrier.id };
+            try focus_scope.adoptResource(@ptrCast(scope_guard), FocusScopeGuard.destroy);
+            try focus_scope.onCleanup(FocusScopeGuard, scope_guard, FocusScopeGuard.cleanup);
 
-            // 初始隐藏：barrier 缩成 0 + 层挂起
+            // Initially hidden: barrier shrinks to 0 + layer suspended.
             if (!vis.peek()) {
                 barrier.style.width = .{ .px = 0 };
                 barrier.style.height = .{ .px = 0 };
-                barrier.style.overflow_hidden = true;
+                barrier.style.overflow = .hidden;
                 if (cx.overlay_stack.findLayer(ol.handle)) |layer| {
                     layer.suspended = true;
                 }
@@ -213,6 +241,9 @@ pub const SheetBuilder = struct {
                 .scope_pushed = scope_pushed,
                 .cx = cx,
                 .layer_handle = ol.handle,
+                .initial_focus = p.initial_focus,
+                .return_focus = p.return_focus,
+                .holder = panel,
             }, struct {
                 fn update(c: anytype) void {
                     if (c.visible.get()) {
@@ -225,10 +256,11 @@ pub const SheetBuilder = struct {
                         }
                         c.barrier.style.width = .{ .grow = .{} };
                         c.barrier.style.height = .{ .grow = .{} };
-                        c.barrier.style.overflow_hidden = false;
+                        c.barrier.style.overflow = .visible;
                         c.barrier.markSizingDirty();
                         if (!c.scope_pushed.peek()) {
-                            c.fm.pushScope(c.barrier);
+                            // While the named target is not ready, the panel holds focus (not a control).
+                            c.fm.pushScopeWith(c.barrier, .{ .initial_focus = c.initial_focus.peek(), .placeholder = c.holder });
                             c.scope_pushed.set(true);
                         }
                     } else {
@@ -238,7 +270,7 @@ pub const SheetBuilder = struct {
                             }
                         }
                         if (c.scope_pushed.peek()) {
-                            c.fm.popScope();
+                            c.fm.removeScopeWith(c.barrier.id, .{ .restore = true, .return_focus = c.return_focus.peek() });
                             c.scope_pushed.set(false);
                         }
                     }
@@ -247,32 +279,29 @@ pub const SheetBuilder = struct {
                     c.cx.needs_redraw = true;
                 }
             }.update);
+            // A name computed from data that arrives after the open: the pending entry follows it.
+            if (!p.initial_focus.isStatic()) try my_scope.createEffect(.{ .fm = fm, .barrier = barrier, .pushed = scope_pushed, .initial = p.initial_focus }, struct {
+                fn follow(c: anytype) void {
+                    const name = c.initial.get();
+                    if (c.pushed.peek()) c.fm.updateScopeEntry(c.barrier, name);
+                }
+            }.follow);
         }
 
-        return .{ .overlay = barrier, .panel = panel, .content = content, .portaled = ol.portaled };
+        return .{ .overlay = barrier, .panel = panel, .content = content, .open = rt.open.asSignal(), .content_scope = content_scope };
     }
 };
 
-/// 卸载时弹出本组件仍压着的 focus scope。只在栈顶确实是自己时弹
-/// （popScope 只弹栈顶；嵌套时乱弹会把上层浮层的 scope 弹掉）。
-/// 只比 id / 指针，不解引用 barrier（cleanup 时它可能已在释放途中）。
+/// Unload this overlay's focus scope by id even when a child is above it.
 const FocusScopeGuard = struct {
     fm: *@FieldType(core.Cx, "focus_manager"),
     pushed: *Signal(bool),
-    barrier: *Node,
     barrier_id: u32,
 
     fn cleanup(g: *FocusScopeGuard) void {
         if (!g.pushed.peek()) return;
         g.pushed.set(false);
-        const fm = g.fm;
-        if (fm.scope_count == 0) return;
-        const top = fm.scope_count - 1;
-        const is_ours = if (fm.scope_stack_handles[top]) |h|
-            h.id == g.barrier_id
-        else
-            fm.scope_stack[top] == g.barrier;
-        if (is_ours) fm.popScope();
+        g.fm.removeScope(g.barrier_id, true);
     }
 
     fn destroy(ptr: *anyopaque, alloc: std.mem.Allocator) void {
@@ -281,10 +310,10 @@ const FocusScopeGuard = struct {
     }
 };
 
-// ========== 测试 ==========
+// ========== Tests ==========
 
 test "Sheet: basic structure" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
@@ -298,18 +327,16 @@ test "Sheet: basic structure" {
         .width = 300,
     }).mount(scope, ctx);
 
-    try root.appendChild(std.testing.allocator, result.overlay);
-
-    // overlay 包含 panel
+    // Overlay contains panel.
     try std.testing.expectEqual(@as(usize, 1), result.overlay.children.items.len);
-    // panel 包含 content
+    // Panel contains content.
     try std.testing.expectEqual(@as(usize, 1), result.panel.children.items.len);
-    // absolute 定位
+    // Absolute positioning.
     try std.testing.expectEqual(core.Position.absolute, result.overlay.style.position);
 }
 
 test "Sheet: visible signal control" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
@@ -317,13 +344,12 @@ test "Sheet: visible signal control" {
 
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
-    const vis = try ctx.createSignal(bool, false);
+    const vis = try scope.createSignal(bool, false);
 
     const result = try Sheet(.{
         .side = .left,
-    }).visible(vis).mount(scope, ctx);
-
-    try root.appendChild(std.testing.allocator, result.overlay);
+        .open = vis,
+    }).mount(scope, ctx);
 
     try std.testing.expectEqual(core.Sizing{ .px = 0 }, result.overlay.style.width);
 
@@ -333,7 +359,7 @@ test "Sheet: visible signal control" {
     vis.set(false);
     try std.testing.expectEqual(core.Sizing{ .grow = .{} }, result.overlay.style.width);
     var exiting_found = false;
-    for (ctx.overlay_stack.layers) |slot| {
+    for (ctx.overlay_stack.layers.items) |slot| {
         if (slot) |layer| {
             try std.testing.expectEqual(overlay_stack.LayerState.exiting, layer.state);
             exiting_found = true;
@@ -353,18 +379,38 @@ test "Sheet: visible signal control" {
     try std.testing.expectEqual(core.Sizing{ .px = 0 }, result.overlay.style.width);
 }
 
+fn sheetFirstFrameOffset(animate_initial_open: bool) !f32 {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(800, 600);
+    const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const result = try Sheet(.{ .side = .right, .open = true, .animate_initial_open = animate_initial_open }).mount(scope, ctx);
+    render_engine.current_frame_time_ms += 16.0;
+    render_engine.current_frame_dt_ms = 16.0;
+    ctx.layout();
+    _ = ctx.render();
+    return result.panel.style.translate_x;
+}
+
+test "Sheet: mounted open shows at once; animate_initial_open slides it in" {
+    try std.testing.expectEqual(@as(f32, 0), try sheetFirstFrameOffset(false));
+    try std.testing.expect(try sheetFirstFrameOffset(true) > 1);
+}
+
 test "Sheet: 打开状态下卸载会弹出自己的 focus scope" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
     ctx.root = root;
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
-    const vis = try ctx.createSignal(bool, true);
+    const vis = try scope.createSignal(bool, true);
 
     const sub = try scope.childScope();
-    const result = try Sheet(.{ .side = .right }).visible(vis).mount(sub, ctx);
-    if (!result.portaled) try root.appendChild(std.testing.allocator, result.overlay);
+    _ = try Sheet(.{ .side = .right, .open = vis }).mount(sub, ctx);
     const fm = &ctx.focus_manager;
     try std.testing.expectEqual(@as(u8, 1), fm.scope_count);
 
@@ -374,21 +420,20 @@ test "Sheet: 打开状态下卸载会弹出自己的 focus scope" {
 }
 
 test "Sheet: 打开时 focus trap 生效并自动聚焦到对话框内" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
     ctx.root = root;
     ctx.setViewport(800, 600);
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
-    const vis = try ctx.createSignal(bool, false);
+    const vis = try scope.createSignal(bool, false);
 
     const outside = try box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
     outside.behavior.interaction.focusable = true;
     try root.appendChild(std.testing.allocator, outside);
 
-    const result = try Sheet(.{ .side = .right }).visible(vis).mount(scope, ctx);
-    if (!result.portaled) try root.appendChild(std.testing.allocator, result.overlay);
+    const result = try Sheet(.{ .side = .right, .open = vis }).mount(scope, ctx);
     const inside = try box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
     inside.behavior.interaction.focusable = true;
     try result.content.appendChild(std.testing.allocator, inside);
@@ -403,8 +448,44 @@ test "Sheet: 打开时 focus trap 生效并自动聚焦到对话框内" {
     for (order) |n| try std.testing.expect(n != outside);
 }
 
+test "Sheet: initial_focus names the control focused on open; return_focus names where focus goes back" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
+    ctx.root = root;
+    ctx.setViewport(800, 600);
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const vis = try scope.createSignal(bool, false);
+    const outside = try box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
+    outside.behavior.interaction.focusable = true;
+    try root.appendChild(std.testing.allocator, outside);
+    const other = try box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
+    other.behavior.interaction.focusable = true;
+    try root.appendChild(std.testing.allocator, other);
+    _ = try ctx.focus_targets.register(ctx, .target, other, "page.other", false);
+
+    const result = try Sheet(.{ .side = .right, .open = vis, .initial_focus = @as(?[]const u8, "sheet.second"), .return_focus = @as(?[]const u8, "page.other") }).mount(scope, ctx);
+    const first = try box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
+    first.behavior.interaction.focusable = true;
+    try result.content.appendChild(std.testing.allocator, first);
+    const second = try box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
+    second.behavior.interaction.focusable = true;
+    try result.content.appendChild(std.testing.allocator, second);
+    _ = try ctx.focus_targets.register(ctx, .target, second, "sheet.second", false);
+
+    ctx.layout();
+    _ = ctx.render();
+    const fm = &ctx.focus_manager;
+    fm.setFocus(outside);
+    vis.set(true);
+    try std.testing.expect(fm.getFocused() == second);
+    vis.set(false);
+    try std.testing.expect(fm.getFocused() == other);
+}
+
 test "Sheet: exiting keeps overlay visible until commit" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
@@ -412,11 +493,12 @@ test "Sheet: exiting keeps overlay visible until commit" {
 
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
-    const vis = try ctx.createSignal(bool, true);
+    const vis = try scope.createSignal(bool, true);
 
     const result = try Sheet(.{
         .side = .right,
-    }).visible(vis).mount(scope, ctx);
+        .open = vis,
+    }).mount(scope, ctx);
 
     try root.appendChild(std.testing.allocator, result.overlay);
 
@@ -425,7 +507,7 @@ test "Sheet: exiting keeps overlay visible until commit" {
     try std.testing.expectEqual(core.Sizing{ .grow = .{} }, result.overlay.style.height);
 
     var exiting_found = false;
-    for (ctx.overlay_stack.layers) |slot| {
+    for (ctx.overlay_stack.layers.items) |slot| {
         if (slot) |layer| {
             if (layer.state == .exiting) {
                 exiting_found = true;
@@ -437,7 +519,7 @@ test "Sheet: exiting keeps overlay visible until commit" {
 }
 
 test "Sheet: four sides" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
@@ -446,11 +528,10 @@ test "Sheet: four sides" {
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    // 有 root 时 overlay_stack.overlay() 总是把 barrier portal 化（与 Popover 同一个
-    // window portal），caller 不再 inline append，按 `portaled` 契约行事。
+    // overlay_stack.overlay() always portals the barrier into the host window overlay portal;
+    // callers never append it into the view tree.
     inline for (.{ SheetSide.left, SheetSide.right, SheetSide.top, SheetSide.bottom }) |s| {
         const result = try Sheet(.{ .side = s }).mount(scope, ctx);
-        try std.testing.expect(result.portaled);
         try std.testing.expect(result.overlay.parent == ctx.popover_portal_root.?);
     }
 
@@ -459,12 +540,37 @@ test "Sheet: four sides" {
     try std.testing.expect(root.children.items[0] == ctx.popover_portal_root.?);
 }
 
-// styles.zig 的测试收集，这行是必需的，见 docs/STYLING.md
+test "Sheet: content taller than the panel stays inside it on every side (a scrolling column over a footer)" {
+    inline for (.{ SheetSide.left, SheetSide.right, SheetSide.top, SheetSide.bottom }) |s| {
+        var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+        defer ctx.deinit();
+        ctx.setViewport(800, 600);
+        const root = try box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
+        ctx.root = root;
+        const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+        defer scope.dispose();
+        const result = try Sheet(.{ .side = s, .width = 300, .height = 240, .open = true }).mount(scope, ctx);
+        // A column that clips / scrolls its own content (min 0), then a fixed footer.
+        const column = try core.adoptChild(ctx, std.testing.allocator, result.content, try box(ctx, .{ .width = .{ .grow = .{} }, .height = .{ .grow = .{} }, .min_height = 0, .direction = .column, .overflow = .hidden }, .{}));
+        _ = try core.adoptChild(ctx, std.testing.allocator, column, try box(ctx, .{ .width = .{ .px = 50 }, .height = .{ .px = 1000 }, .flex_shrink = 0 }, .{}));
+        const foot = try core.adoptChild(ctx, std.testing.allocator, result.content, try box(ctx, .{ .width = .{ .grow = .{} }, .height = .{ .px = 40 }, .flex_shrink = 0 }, .{}));
+        ctx.layout();
+        const panel = result.panel.rectFromWorldOrFallback();
+        const content = result.content.rectFromWorldOrFallback();
+        try std.testing.expect(panel.h > 0 and panel.h <= 600);
+        try std.testing.expect(content.y + content.h <= panel.h + 0.5);
+        const f = foot.rectFromWorldOrFallback();
+        try std.testing.expect(content.y + f.y + f.h <= panel.h + 0.5);
+        try std.testing.expect(column.rectFromWorldOrFallback().h < 1000);
+    }
+}
+
+// Test collection from styles.zig; this line required (see docs/STYLING.md).
 test {
     _ = @import("styles.zig");
 }
 
-// 逐分配点 OOM sweep，见 src/ui/components/oom_sweep.zig
+// Per-allocation OOM sweep (see src/ui/components/oom_sweep.zig).
 test "sheet: mount 在任意分配点失败时不泄漏（sweep）" {
     try @import("../oom_sweep.zig").sweepMount("sheet", struct {
         fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
@@ -472,4 +578,30 @@ test "sheet: mount 在任意分配点失败时不泄漏（sweep）" {
             return r.overlay;
         }
     }.m);
+}
+
+test "Sheet: a closed Sheet's content is not in the Tab order" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    ctx.setViewport(800, 600);
+    const root = try core.box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+    const outside = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
+    outside.behavior.interaction.focusable = true;
+    try root.appendChild(std.testing.allocator, outside);
+    const open = try scope.createSignal(bool, false);
+    const r = try Sheet(.{ .open = open }).mount(scope, ctx);
+    const inside = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
+    inside.behavior.interaction.focusable = true;
+    try r.content.appendChild(std.testing.allocator, inside);
+    ctx.layout();
+    for (0..3) |_| {
+        ctx.handleKeyDown(.tab, .{});
+        try std.testing.expect(ctx.focus_manager.getFocused() == outside);
+    }
+    open.set(true);
+    ctx.layout();
+    try std.testing.expect(ctx.focus_manager.getFocused() == inside);
 }

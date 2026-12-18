@@ -1,6 +1,6 @@
-//! Cx 节点生命周期：detach / freeNode（含 tick 期间延迟释放）、
-//! 失效 hover/focus/pressed 等原始引用、scope 与节点绑定。
-//! 释放顺序与 UAF 防护的约束见各函数注释。
+//! Cx node lifetime: detach / freeNode (includes delayed release during tick),
+//! invalidate hover/focus/pressed etc raw references, scope bound to node.
+//! constraints on release order + UAF protection documented in each function.
 
 const std = @import("std");
 const core = @import("../core.zig");
@@ -17,22 +17,27 @@ const core_node = @import("node.zig");
 const hooks_mod = @import("../hooks.zig");
 const reactive = @import("../reactive.zig");
 const world = core.world;
+const a11y_tree = core.a11y_tree;
 
-/// 集中式悬垂指针清理，当一棵子树即将被销毁时调用
+/// Clear dangling Cx/EventDispatcher/FocusManager pointers into a subtree about to be destroyed.
 ///
-/// 清除 Cx/EventDispatcher/FocusManager 中所有可能指向该子树的指针。
-/// 替代散落在 control_flow.zig 中的 6 行重复检查代码。
-/// 清事件 state 对 subtree 的引用（focused/hovered/pressed 等）。
-/// `unregister = true` 时**同时**把 subtree 从 node_registry 中移除（节点真的销毁走这条）。
-/// `unregister = false` 时**只**清 state，节点还活着，pool 化复用（例如 VL slot pool 被 rebind）：
-///   - 若 unregister 了，下次 register 时 trackGeneration 会因 last_ptr==null 而 bump generation，
-///     导致之前 interaction_index 里 proxy 的 handle 瞬间过期，hit test 返回 null -> 事件被吞。
-///   - 不 unregister 则 generation 稳定，proxy handle 保持有效。
-/// 清掉 Cx 里指进 `subtree_root` 子树的裸交互引用（focused / hovered / pressed /
-/// last_mouse_down 及其 handle）。**不触发任何回调**：freeNode 的立即释放路径是静默拆除
-/// （freeNodeNow 用 unregisterFocusableSilent），那时 widget 的 state 可能已随 scope 释放，
-/// 走 clearFocus 会调 blur handler 写已释放内存。
+/// Clears event state references to the subtree (focused/hovered/pressed etc).
+/// `unregister = true` **also** removes the subtree from node_registry (true destroy);
+/// `unregister = false` **only** clears state; node stays alive, pool-recycled (e.g. VL slot
+/// rebind):
+///   - if unregistered, next register: trackGeneration bumps generation since last_ptr==null,
+///     the old interaction_index proxy handle expires, hit test returns null -> events swallowed;
+///   - not unregistered: generation stable, proxy handle stays valid.
+/// Bare interaction refs in Cx pointing into `subtree_root` (focused / hovered / pressed /
+/// last_mouse_down + handle) are cleared with **no callback**: freeNode's immediate-release path
+/// is a silent teardown (freeNodeNow uses unregisterFocusableSilent); widget state may already be
+/// freed with its scope, and clearFocus would call a blur handler writing freed memory.
 fn dropRawInteractionRefsInto(self: *Cx, subtree_root: *Node) void {
+    dropRawRefsInto(self, subtree_root, true);
+}
+
+/// `focus = false` leaves the focused pair alone (a move inside the window keeps focus).
+fn dropRawRefsInto(self: *Cx, subtree_root: *Node, focus: bool) void {
     const isDesc = struct {
         fn check(node: *Node, ancestor: *Node) bool {
             var current: ?*Node = node;
@@ -44,14 +49,13 @@ fn dropRawInteractionRefsInto(self: *Cx, subtree_root: *Node) void {
         }
     }.check;
 
-    // ⚠ 裸 `*_node` 指针不能直接解引用（isDesc 会走 n.parent 链）：
-    // 它可能指向**已释放**的节点，实测 storybook 里 Popover 挂起时
-    // detachChildRetained -> invalidateReferencesTo 会踩到陈旧的
-    // hovered_node，segfault 于 core.zig:1572 `current = n.parent`。
+    // WARNING: a bare `*_node` pointer must not be dereferenced (isDesc walks the n.parent chain):
+    // it may point to a **freed** node (detachChildRetained -> invalidateReferencesTo hit a stale
+    // hovered_node and segfaulted at `current = n.parent`).
     //
-    // 配套的 `*_handle` 走 node_registry.resolve，天然带存活校验。
-    // 所以：**handle 在时以 handle 为准**（resolve 失败即说明节点已死，
-    // 直接清掉裸指针）；只有在没有 handle 的旧路径才回退到裸指针。
+    // The paired `*_handle` uses node_registry.resolve, which carries a liveness check.
+    // So: **use the handle when present** (resolve failure means node dead, clear the bare
+    // pointer directly); only legacy paths without a handle fall back to the bare pointer.
     const stale = struct {
         fn check(cx: *Cx, node: ?*Node, handle: ?NodeHandle) bool {
             const h = handle orelse return false;
@@ -60,13 +64,15 @@ fn dropRawInteractionRefsInto(self: *Cx, subtree_root: *Node) void {
     }.check;
 
     if (stale(self, self.focused_node, self.focused_handle)) self.focused_node = null;
-    if (self.focused_node) |n| {
-        if (isDesc(n, subtree_root)) self.focused_node = null;
-    }
-    if (self.focused_handle) |h| {
-        if (self.node_registry.resolve(h, null)) |n| {
-            if (isDesc(n, subtree_root)) self.focused_handle = null;
-        } else self.focused_handle = null;
+    if (focus) {
+        if (self.focused_node) |n| {
+            if (isDesc(n, subtree_root)) self.focused_node = null;
+        }
+        if (self.focused_handle) |h| {
+            if (self.node_registry.resolve(h, null)) |n| {
+                if (isDesc(n, subtree_root)) self.focused_handle = null;
+            } else self.focused_handle = null;
+        }
     }
 
     if (stale(self, self.hovered_node, self.hovered_handle)) self.hovered_node = null;
@@ -79,10 +85,14 @@ fn dropRawInteractionRefsInto(self: *Cx, subtree_root: *Node) void {
         } else self.hovered_handle = null;
     }
 
+    const had_pressed = self.pressed_node != null;
     if (stale(self, self.pressed_node, self.pressed_handle)) self.pressed_node = null;
     if (self.pressed_node) |n| {
         if (isDesc(n, subtree_root)) self.pressed_node = null;
     }
+    // press target follows subtree release: observers outside subtree (buttons on ancestor) see
+    // press end
+    if (had_pressed and self.pressed_node == null) self.notifyPressWatchers();
     if (self.pressed_handle) |h| {
         if (self.node_registry.resolve(h, null)) |n| {
             if (isDesc(n, subtree_root)) self.pressed_handle = null;
@@ -112,24 +122,35 @@ pub fn invalidateReferencesToEx(self: *Cx, subtree_root: *Node, unregister: bool
             return false;
         }
     }.check;
-    // 批量层锚点是裸 `*Node`（见 setBulkQuads 的生命周期一节）。宿主契约
-    // 要求"锚点销毁前重新提交"，但**销毁路径本身必须兜底**：宿主可能在
-    // 摘树之后、下一次 setBulkQuads 之前就渲染一帧（下游应用的 goHome ->
-    // teardownChromeScreen 摘掉画布子树，而 applySnapshot 在 homepage 屏
-    // 直接早退不再提交 ⇒ 锚点永远停留在已释放的 canvas_host）。此时
-    // appendBulkQuads 会解引用 `anchor.id`，在 Cx.render 里读到未映射地址。
+    // The bulk layer anchor is a bare `*Node` (see setBulkQuads lifecycle section). The host
+    // contract
+    // requires "resubmit before anchor destroy", but the **destroy path must backstop it**: the
+    // host may
+    // render one frame after detach, before the next setBulkQuads (e.g. an early-return path that
+    // skips
+    // resubmit leaves the anchor on a freed node). appendBulkQuads would then deref `anchor.id`
+    // and read an unmapped address in Cx.render.
     //
-    // 锚点连同 quads 一起清掉：只清指针会让批量层退化成"追加末尾 + 不裁剪"
-    // （null anchor 的语义），那正是两万 quad 糊住 chrome 的破坏性回归。
-    // 实现在 core/bulk_quad_layer.zig 的 dropIfInsideSubtree（含 isDesc 的
-    // parent 链遍历）；这里经视图调用并写回。
+    // Clear the anchor together with the quads: clearing only the pointer degrades the bulk layer
+    // to
+    // "append-tail + no-clip" (null anchor semantics), e.g. 20k quads masking chrome.
+    // impl: core/bulk_quad_layer.zig dropIfInsideSubtree (parent chain walk in isDesc);
+    // called here via view and written back.
     {
         var layer = cx_bulk_quads.bulkQuadLayer(self);
         _ = layer.dropIfInsideSubtree(subtree_root);
         cx_bulk_quads.storeBulkQuadLayer(self, layer);
     }
     if (self.focus_manager.current_focus) |n| {
-        if (isDesc(n, subtree_root)) self.focus_manager.clearFocus();
+        if (isDesc(n, subtree_root)) {
+            // Focus leaves with the removed subtree: remember it for a focusRestore region.
+            self.focus_targets.noteRemoved(self, n);
+            self.focus_manager.clearFocus();
+            // An open trapping panel (Modal / Popover) keeps focus inside (unless a focusRestore
+            // region puts it back by name first, which is a later transition).
+            self.focus_manager.refocusActiveTrapScope();
+            self.focus_targets.sealLoss(self);
+        }
     }
     self.focus_manager.unregisterFocusableSubtree(subtree_root);
     self.dispatcher.invalidateHandlesInSubtree(subtree_root);
@@ -144,9 +165,9 @@ pub fn invalidateReferencesTo(self: *Cx, subtree_root: *Node) void {
 }
 
 pub fn destroyDetached(self: *Cx, node: *Node) void {
-    // 契约检查用 @panic 而不是 assert：assert 在 ReleaseFast 下会被去掉，
-    // 而「把已上树节点当游离释放」正是本原语要拦的误用，它在 Debug 下
-    // 当场抓到过一次（下游编辑器 toolbar 漏门控）。这类检查必须在所有构建下存在。
+    // contract check uses @panic not assert: assert stripped in ReleaseFast,
+    // but "treat already-tree node as loose free" exactly what this primitive guards, caught once
+    // in Debug (downstream editor toolbar missing gating). checks like this must exist all builds.
     if (node.parent != null) @panic("destroyDetached: node 仍挂在树上；已上树的节点走 detachChild，不要走这里");
     self.invalidateReferencesTo(node);
     self.freeNode(node);
@@ -162,21 +183,127 @@ pub fn detachChildRetained(self: *Cx, parent: *Node, child: *Node) void {
     parent.removeChildRetained(child);
 }
 
-/// 释放节点树。
-/// 若子树根节点仍挂着 Scope，则先递归 dispose 对应的 scope 树，
-/// 再释放节点内存，避免保留模式组件的资源泄漏。
-/// 已经由调用方 clearNodeScopes + dispose 过的子树会直接跳过这一步。
-/// 消费 overlay 的待恢复焦点。
+/// Whether what the user is interacting with lies in `node`'s subtree (itself included), so that
+/// hiding it outside the viewport or recycling it (a lazily laid out box, a virtualized list)
+/// would break that interaction. Pure: reads handles through the node registry (a released node
+/// never matches) and changes no state (FocusManager.getFocused is not used: it repairs a stale
+/// focus as a side effect). True for:
+///   - keyboard focus (with it an IME composition and a text selection: both belong to the
+///     focused text input; zenit has no selection spanning nodes);
+///   - a press: the pressed node and the dispatcher's mouse-down target;
+///   - pointer capture;
+///   - a drag session's source and its current drop target;
+///   - a trackpad scroll gesture's owner and a momentum owner, a magnify gesture's target;
+///   - an open layer (not a hint) whose trigger or anchor is inside (OverlayStack.hasOpenLayerFrom).
+/// Hover is not: hiding what lies under a resting pointer is ordinary. Keep this list aligned with
+/// what `endGeometryBoundInput` / `dropRawRefsInto` end when a subtree moves.
+/// Cost: O(candidates x depth + open layers x depth); nothing cached (the answer changes with
+/// every input event; callers ask once per hide / recycle decision).
+pub fn isUserRelevant(self: *Cx, node: *const Node) bool {
+    const registry = &self.node_registry;
+    const handles = [_]?NodeHandle{
+        self.focus_manager.current_focus_handle,
+        self.pressed_handle,
+        self.dispatcher.mouse_down_handle,
+        self.dispatcher.pointer_capture_handle,
+        self.dispatcher.scroll_session_owner,
+        self.dispatcher.scroll_momentum_owner,
+        self.magnify_target_handle,
+        self.drag_hover_handle,
+        if (self.drag_manager.session) |session| session.source else null,
+    };
+    for (handles) |handle| {
+        const candidate = registry.resolve(handle, null) orelse continue;
+        var cur: ?*const Node = candidate;
+        while (cur) |n| : (cur = n.parent) if (n == node) return true;
+    }
+    return self.overlay_stack.hasOpenLayerFrom(node);
+}
+
+/// Everything input keeps about a subtree that is tied to **where it is on screen**: hover, the
+/// pressed / last-mouse-down target, pointer capture, a drag in progress, the wheel session and
+/// momentum owner. Ended without touching what is tied to the nodes themselves (keyboard focus,
+/// the native text-input session, registry identity).
+fn endGeometryBoundInput(self: *Cx, subtree_root: *Node) void {
+    dropRawRefsInto(self, subtree_root, false);
+    self.dispatcher.invalidateHandlesInSubtree(subtree_root);
+    self.drag_manager.handleSubtreeInvalidation(self, subtree_root);
+}
+
+pub const MoveError = error{ CyclicNodeTree, CrossWorldNode, InvalidChildParent, InvalidAnchor, OutOfMemory };
+
+/// Move `child` (with its subtree) under `new_parent`, before `before` (null = last), as **one**
+/// operation: the subtree never counts as removed.
 ///
-/// 关闭 Modal/Sheet/Popover 后，焦点应回到当初打开它的那个控件
-/// （`FocusConfig.restore`，默认 true）。此前 `previous_focus` 被写入
-/// 但**全仓无人读取**，焦点直接丢失。
+/// Kept — they belong to the nodes, not to their place:
+///   - keyboard focus inside the subtree (no blur / focus events are sent: focus never left), and
+///     with it the native text-input session (an IME composition in progress continues);
+///   - node registry identities: handles taken before the move (anchor transitions, overlay
+///     triggers, declarative focus targets, drag bindings) stay valid;
+///   - scopes, hooks, resources, scroll offsets and every other piece of node state.
+/// Ended — they belong to the old geometry: hover, pressed / last-mouse-down target, pointer
+/// capture, a drag whose source is inside, the wheel session and its momentum.
 ///
-/// handle 解析失败（触发控件本身已销毁）时静默跳过：这是合法情况，
-/// 比如整个表单连同触发按钮一起被 Show 卸载。
+/// When `new_parent` is not attached to this window's tree (root or popover portal), the focused
+/// node would end up outside the window: focus then leaves exactly as it does for
+/// `detachChildRetained` (blur sent, a trapping layer takes focus back, `focusRestore` regions
+/// note the loss). A destination that is attached but hidden (`display: none` ancestor) keeps
+/// focus, like any node whose ancestor is hidden in place.
+///
+/// Nothing changes when an error is returned.
+pub fn moveChildRetained(self: *Cx, child: *Node, new_parent: *Node, before: ?*Node) MoveError!void {
+    if (before) |anchor| {
+        if (anchor == child) return;
+        if (anchor.parent != new_parent) return error.InvalidAnchor;
+    }
+    if (new_parent.isDescendantOf(child)) return error.CyclicNodeTree;
+    if (new_parent.world_ref != null and child.world_ref != null and new_parent.world_ref != child.world_ref) return error.CrossWorldNode;
+    if (child.parent) |old_parent| {
+        if (std.mem.indexOfScalar(*Node, old_parent.children.items, child) == null) return error.InvalidChildParent;
+    }
+    // Capacity first: the unlink below must not be followed by a failing insert.
+    if (child.parent != new_parent) try new_parent.children.ensureUnusedCapacity(self.allocator, 1);
+    endGeometryBoundInput(self, child);
+    const stays_in_window = if (self.root) |root| new_parent.isDescendantOf(root) or isUnderPortalRoot(self, new_parent) else false;
+    if (!stays_in_window) {
+        // Leaving the window: focus cannot stay on a node the window does not show.
+        if (self.focus_manager.current_focus) |n| if (n.isDescendantOf(child)) {
+            self.focus_targets.noteRemoved(self, n);
+            self.focus_manager.clearFocus();
+            self.focus_manager.refocusActiveTrapScope();
+            self.focus_targets.sealLoss(self);
+        };
+    }
+    try new_parent.insertChildBefore(self.allocator, child, before);
+    self.requestRedraw();
+}
+
+fn isUnderPortalRoot(self: *Cx, node: *Node) bool {
+    const portal = self.popover_portal_root orelse return false;
+    return node.isDescendantOf(portal);
+}
+
+/// Free a node tree.
+/// If the subtree root still has a Scope, first recursively dispose the scope tree, then free
+/// node memory, to prevent retained-mode component resource leaks.
+/// Skipped when the caller already did clearNodeScopes + dispose.
+/// Also consumes the overlay's pending focus restore.
+///
+/// After closing Modal/Sheet/Popover, focus should return to the control that opened it
+/// (`FocusConfig.restore`, default true); `previous_focus` must be read here or focus is lost.
+///
+/// Handle resolve failure (trigger control already destroyed) is silently skipped: legal,
+/// e.g. the whole form including the trigger button is dismounted together by Show.
 pub fn drainOverlayFocusRestore(self: *Cx) void {
     const h = self.overlay_stack.pending_focus_restore orelse return;
     self.overlay_stack.pending_focus_restore = null;
+    const from = self.overlay_stack.pending_focus_restore_from;
+    self.overlay_stack.pending_focus_restore_from = null;
+    // A click that focused another control while the layer was closing keeps that focus.
+    if (self.focus_manager.getFocused()) |focused| {
+        const content = from orelse return;
+        if (focused != content and !focused.isDescendantOf(content)) return;
+    }
     const node = self.node_registry.resolve(h, null) orelse return;
     self.focus_manager.setFocus(node);
 }
@@ -185,13 +312,36 @@ fn finishDeferredNodeFree(ptr: *anyopaque) void {
     const node: *Node = @ptrCast(@alignCast(ptr));
     const cx: *Cx = @ptrCast(@alignCast(node.pending_free_cx.?));
     node.pending_free_cx = null;
+    // Decide before the call: when freeNode frees immediately, `node` is gone.
+    const deferred_again = cx.owner.reactive_callback_depth > 0 or cx.tick_depth > 0;
     cx.freeNode(node);
+    // The owner queue drains when the reactive depth returns to zero, which can
+    // happen inside a tick (and the tick queue can drain inside a reactive
+    // callback). freeNode then defers the node again, into the other queue.
+    // Entries queued behind it may borrow it (deferDisposalLikeFreeNode is FIFO:
+    // node first), so they move with it instead of running ahead of it.
+    if (deferred_again) migrateDrainingQueueTail(cx);
+}
+
+/// Move what is left of the queue currently being drained behind the node that
+/// was just deferred again, preserving order. Postponing a disposal is always
+/// safe; running one before an earlier entry is not.
+fn migrateDrainingQueueTail(cx: *Cx) void {
+    const DeferredQueue = @import("../reactive/deferred_disposal.zig").Queue;
+    const target: *DeferredQueue = if (cx.owner.reactive_callback_depth > 0) &cx.owner.deferred_disposals else &cx.deferred_free_nodes;
+    const source: *DeferredQueue = if (cx.owner.draining_disposals and target != &cx.owner.deferred_disposals)
+        &cx.owner.deferred_disposals
+    else if (cx.draining_deferred_frees and target != &cx.deferred_free_nodes)
+        &cx.deferred_free_nodes
+    else
+        return;
+    while (source.popFirst()) |entry| target.append(entry, entry.ptr, entry.dispose_fn);
 }
 
 pub fn freeNode(self: *Cx, node: *Node) void {
-    // 哨兵必须在 freeing / pending_free_cx 之前检查（理由同 freeNodeNow）：
-    // 已释放的节点内存在 Debug 下是 0xaa，`freeing` 读出 true，外部二次
-    // freeNode 会在这里静默 return，freeNodeNow 里的哨兵根本到不了。
+    // sentinel must check before freeing / pending_free_cx (reason: freeNodeNow):
+    // freed node memory in Debug is 0xaa, `freeing` reads true, outside double-
+    // free silently returns, freeNodeNow sentinel never reached.
     if (node.alive_sentinel != core_node.ALIVE_SENTINEL) {
         @panic("freeNode: 节点已被释放（double free）或内存已损坏");
     }
@@ -202,6 +352,7 @@ pub fn freeNode(self: *Cx, node: *Node) void {
         // can request destruction again. Retained unlink keeps callback
         // contexts alive until the traversal/reactive stack unwinds.
         node.pending_free_cx = @ptrCast(self);
+        @import("node_tree.zig").g_retire_gen +%= 1;
         if (node.parent) |parent| parent.removeChildRetained(node);
         self.invalidateReferencesTo(node);
         if (self.owner.reactive_callback_depth > 0) {
@@ -211,12 +362,14 @@ pub fn freeNode(self: *Cx, node: *Node) void {
         }
         return;
     }
-    // Immediate external callers must detach first. Internal recursive
-    // teardown uses freeNodeNow directly and owns the entire child list.
-    // 释放前静默清掉 Cx 里指进这棵子树的裸引用（pressed / hovered / focused /
-    // last_mouse_down）。否则在"点击回调里释放被按下的行"之后、mouseUp 收尾清
-    // pressed_node 之前，任何 before_render hook（animBg 读 cx.pressed_node）都会解引用已释放节点。
-    // 只清指针不走 invalidateReferencesTo：后者会 clearFocus -> 调 blur handler（见 dropRawInteractionRefsInto）。
+    // Immediate external callers must detach first. Internal recursive teardown uses freeNodeNow
+    // directly and owns the entire child list.
+    // Silently clear Cx references into this subtree (pressed / hovered / focused /
+    // last_mouse_down) before free.
+    // Otherwise, after a click callback releases the pressed row and before mouseUp cleanup, any
+    // before_render hook (animBg reads cx.pressed_node) derefs a freed node.
+    // Only clear pointers; don't call invalidateReferencesTo: its clearFocus calls the blur handler
+    // (see dropRawInteractionRefsInto).
     dropRawInteractionRefsInto(self, node);
     freeNodeNow(self, node);
 }
@@ -235,10 +388,12 @@ pub fn deferDisposalLikeFreeNode(
         self.deferred_free_nodes.append(entry, ptr, dispose_fn);
         return;
     }
-    // 与 freeNode 刻意分叉的一处（二审）：深度已归零、但某条队列**正在 drain**,
-    // 这是 dispose 回调里同步拆除消费方（scope cleanup -> pool.deinit）的时刻，队列后段可能还排着
-    // 借用这份资源的节点。此时当场执行就是 UAF；追加到正在 drain 的那条队列末尾，
-    // `while (popFirst())` 会在同一次 drain 里把它弹到，且必然排在残余节点之后。
+    // fork from freeNode intentionally (secondary audit): depth zero'd but **queue actively
+    // draining**,
+    // this moment dispose callback sync dismantles consumer (scope cleanup -> pool.deinit), queue
+    // tail may still queue
+    // nodes borrowing resource. execute now = UAF; append to draining queue tail,
+    // `while (popFirst())` pops in same drain, necessarily after remaining.
     if (self.draining_deferred_frees) {
         self.deferred_free_nodes.append(entry, ptr, dispose_fn);
         return;
@@ -262,29 +417,32 @@ pub fn drainDeferredFrees(self: *Cx) void {
 }
 
 fn freeNodeNow(self: *Cx, node: *Node) void {
-    // 哨兵先于 freeing 检查：释放后的内存在 Debug 下被写成 0xaa，
-    // `freeing` 会读出 true 从而静默 early-return，那样 double free
-    // 就变成了无声的 no-op。这里让它当场 panic。
+    // sentinel before freeing check: freed memory in Debug written 0xaa,
+    // `freeing` reads true silent early-return, double free becomes silent no-op. here it panics.
     if (node.alive_sentinel != core_node.ALIVE_SENTINEL) {
         @panic("freeNode: 节点已被释放（double free）或内存已损坏");
     }
     if (node.freeing) return;
     node.freeing = true;
+    @import("node_tree.zig").g_retire_gen +%= 1;
     node.deferred_disposal.cancel();
     node.pending_free_cx = null;
-    // 焦点注册表持裸 *Node：释放前必须摘除，否则后续任何
-    // unregisterFocusableSubtree 的 isDescendantOf 沿 parent 链走到已释放
-    // 内存 -> segfault（2026-07-30 实测：Modal body 放 Button，story 切换
-    // 经 scope/freeNode 路径释放子树绕过了 detachChild 的 subtree 摘除）。
+    // focus registry holds bare *Node: must remove before free, else any
+    // unregisterFocusableSubtree isDescendantOf parent chain walks freed
+    // memory -> segfault (2026-07-30 real: Modal body Button, story switch,
+    // scope/freeNode path released subtree bypassing detachChild subtree removal).
     self.focus_manager.unregisterFocusableSilent(node);
     // Silent teardown intentionally skips widget blur handlers, but it
     // must still close the native session before its client is destroyed.
     // Compare identity only: the event context may already be disposed.
+    if (self.popover_portal_root == node) self.popover_portal_root = null;
+    if (self.root == node) self.root = null;
     if (self.text_input_session.active_node) |active| {
         if (active.id == node.id) cx_platform.deactivateTextInputSession(self);
     }
-    // Hook 资源可能注册在外部 Scope 上，而不是当前子树根节点的 scope 字段。
-    // 节点释放前统一断开这些回指，避免稍后外部 Scope.dispose() 访问已释放的 Node。
+    // hook resources may register on external Scope, not subtree root's scope field.
+    // uniformly disconnect these back-pointers before node free, prevent later
+    // external Scope.dispose() access freed Node.
     hooks_mod.invalidateSubtreeHookState(node);
 
     if (node.meta.ownership.scope.scope) |scope| {
@@ -294,21 +452,32 @@ fn freeNodeNow(self: *Cx, node: *Node) void {
     for (node.children.items) |child| {
         freeNodeNow(self, child);
     }
+    // style host destroyed after node scope release: scope style layer free must unlink self from
+    // host
+    if (node.meta.per_frame.hooks.style_host) |h| {
+        node.meta.per_frame.hooks.style_host = null;
+        h.destroy(h.ptr);
+    }
+    if (node.meta.per_frame.hooks.theme_inline) |rec| {
+        node.meta.per_frame.hooks.theme_inline = null;
+        rec.destroy();
+    }
     self.node_registry.noteNodeFreed(node.id);
-    // 触发 cleanup 回调 (释放用户分配的事件上下文等)。
-    // **先摘再调**：on_cleanup 有三个触发点（这里、node_lifecycle.destroy、
-    // fireCleanupCallbacks），谁都可能先到。不摘的话同一个 hook 会被调两次，
-    // 而回调普遍是"释放一次性资源"语义（ScrollArea 的 cell release 实测因此
-    // refcount 下溢）。取出即置空 ⇒ 天然只此一次。
+    // Trigger the cleanup callback (free user-allocated event context etc).
+    // **Unlink first, then call**: on_cleanup has three trigger points (here,
+    // node_lifecycle.destroy,
+    // fireCleanupCallbacks) and any may arrive first. Without unlinking, the same hook runs twice;
+    // callbacks are typically "free one-time resource" (ScrollArea cell release underflows its
+    // refcount). Extract then null => runs exactly once.
     if (node.meta.ownership.hooks.on_cleanup) |cleanup_handler| {
         node.meta.ownership.hooks.on_cleanup = null;
         cleanup_handler.invoke();
     }
-    // 必须在 elements.destroy 前 read owned text 释放
-    // 否则 element_id 被清后 getText 走 standalone path 拿不到原 entry，
-    // owned content 永远悬空泄漏。
-    // 释放 owned 的 text content 和 spans
-    if (node.getText()) |t| {
+    // must read owned text before elements.destroy
+    // else element_id cleared, getText walks standalone path can't get original entry,
+    // owned content hangs leaked forever.
+    // free owned text content + spans
+    if (node.getTextRaw()) |t| {
         if (t.spans_owned) {
             self.allocator.free(t.spans);
         }
@@ -316,42 +485,47 @@ fn freeNodeNow(self: *Cx, node: *Node) void {
             self.allocator.free(t.content);
         }
     }
-    // path 堆内存经 World.layout_output slot 释放，
-    // 必须在下方 elements.destroy 之前（element_id 还有效）。
+    // path heap freed via World.layout_output slot,
+    // must precede elements.destroy below (element_id still valid).
     node.releaseAllGeometry(self.allocator);
-    // 释放动态分配的 test_id
-    if (node.frame_state.state_bits.flags.test_id_owned) {
-        if (node.meta.ownership.meta.test_id) |tid| {
-            self.allocator.free(tid);
-        }
-    }
-    // 释放 Grid 配置指针
+    // free dynamically allocated test_id
+    node.clearTestId();
+    // free Grid config pointers
     if (node.style.ext) |ext| {
         if (ext.grid) |gc| {
             self.allocator.destroy(gc);
         }
         self.allocator.destroy(ext);
     }
-    // 释放 Transition 槽
+    // free Transition slot
     if (node.frame_state.frame_local.runtime.transitions) |ts| {
         self.allocator.destroy(ts);
     }
-    // 释放命令式节点动画
+    // free imperative node animation
     if (node.frame_state.frame_local.runtime.commands) |na| {
         na.deinit();
         self.allocator.destroy(na);
     }
-    // 同步销毁 World.elements 上的 entry。
-    // ElementTable.destroy 内部会自动 unlink 父子链；generation++ 防 ABA。
-    // 必须在 getText/owned content 释放之后做，因为 element_id 被
-    // 清后 getText 走 standalone path 拿不到原 World entry。
-    // **必须走 world.destroyElement 而非裸 elements.destroy**：后者只回收
-    // element slot（generation++ 进 free_list），但不清 content/paint/interaction
-    // 镜像表。ContentTable.getText 仅按 index 读、不校验 generation，于是 slot 被
-    // 下一个节点复用时会读到上一个 owner 的残留 text（典型：切走的 Menu 弹层项
-    // "Cut/Copy/Delete" 漏进新挂载的 DatePicker trigger -> content 串台/空白）。
+    // Synchronously destroy the World.elements entry.
+    // ElementTable.destroy auto-unlinks the parent/child chain; generation++ prevents ABA.
+    // Must come after getText/owned content free: once element_id is cleared, getText walks
+    // standalone and can't reach the original World entry.
+    // **Must use world.destroyElement, not bare elements.destroy**: the latter recycles the element
+    // slot (generation++ to free_list) but doesn't clear the content/paint/interaction mirrors.
+    // ContentTable.getText reads by index with no generation check, so a recycled slot exposes
+    // the prior owner's residual text (e.g. closed Menu items "Cut/Copy/Delete" leaking into a
+    // newly mounted DatePicker trigger).
     if (node.element_id_raw != 0xFFFFFFFF) {
         const eid = world.ElementId.fromRaw(node.element_id_raw);
+        // nodes with declared semantic sets: set provider points to component state (usually freed
+        // with subtree ancestor scope),
+        // must unregister here, subsequent AX callbacks can't call it.
+        if (node.behavior.interaction.a11y) |props| {
+            if (props.collection != null) {
+                self.accessibility_tree.retireCollection(a11y_tree.AXId.node(eid)) catch
+                    @panic("OOM: a11y collection retire");
+            }
+        }
         if (self.world.elements.isValid(eid)) {
             self.world.destroyElement(eid);
         }
@@ -361,14 +535,33 @@ fn freeNodeNow(self: *Cx, node: *Node) void {
     node.invalidateRenderCache();
     node.invalidatePromotedRenderCache();
     node.invalidateSubtreePayloadCache();
+    @import("render_engine/raw_shadow.zig").dropShadow(node);
+    @import("node_lifecycle.zig").releaseStandaloneState(node);
+    @import("layout_engine.zig").forgetIntrinsicCache(node.world_id, node.id);
+    @import("layout_engine.zig").forgetDeferredTextParent(node);
     node.children.deinit(self.allocator);
-    // 投毒（同 node_lifecycle.destroy）：Allocator.destroy 不覆写内存，不投毒的话
-    // 释放后的节点仍读出 ALIVE + freeing=true，二次 freeNode 会静默 no-op。
+    // poison (like node_lifecycle.destroy): Allocator.destroy doesn't overwrite, no poison
+    // freed node still reads ALIVE + freeing=true, double freeNode silent no-op.
     node.alive_sentinel = core_node.DEAD_SENTINEL;
     self.allocator.destroy(node);
+    @import("trace").work_counters.bump(.nodes_destroyed);
 }
 
 pub fn registerScrollCtxCell(self: *Cx, cell: OwnedCell) !void {
+    // Do not free from a node/scope callback: that callback may still be on the
+    // stack. At a subsequent registration, no completed callback uses the cell.
+    var i: usize = 0;
+    while (i < self.scroll_ctx_cells.items.len) {
+        const entry = self.scroll_ctx_cells.items[i];
+        if (entry.can_destroy) |ready| {
+            if (ready(entry.ptr)) {
+                _ = self.scroll_ctx_cells.swapRemove(i);
+                entry.destroyFn(entry.ptr, self.allocator);
+                continue;
+            }
+        }
+        i += 1;
+    }
     try self.scroll_ctx_cells.append(self.allocator, cell);
 }
 
@@ -378,28 +571,94 @@ pub fn freeDetachedNodeAfterScopeDispose(self: *Cx, node: *Node) void {
     self.freeNode(node);
 }
 
-pub fn bindScopeToNode(scope: *Scope, node: *Node) !void {
-    const ScopeBinding = struct {
-        node: ?*Node,
-    };
-    const binding = try scope.allocator.create(ScopeBinding);
-    binding.* = .{ .node = node };
-    errdefer scope.allocator.destroy(binding);
+/// A scope-owned, reusable root binding. Detaching does not dispose the scope.
+/// A promoted single root retires the prior binding's reverse reference.
+///
+/// Rebinding a node another binding holds (a component whose root is a native component's own
+/// root, e.g. a `.yix` component returning a `W.Popover` / `W.Tooltip`) shadows that binding
+/// instead of clearing it: the node's scope and slot move to the new binding, and the shadowed
+/// binding keeps `node` until the node is freed, its scopes are cleared, or the outer binding
+/// detaches. Native components read their slot as "the node is still alive"
+/// (`popover.liveTrigger`, `TooltipState`); clearing it on rebind made a live node read as freed.
+pub const NodeScopeBinding = struct {
+    scope: *Scope,
+    node: ?*Node = null,
+    /// The binding this one took `node` from (still holds `node`, no longer owns its scope).
+    shadowed: ?*NodeScopeBinding = null,
+    /// The binding that took `node` from this one.
+    shadowed_by: ?*NodeScopeBinding = null,
 
-    try scope.registerResource(@ptrCast(binding), struct {
-        fn destroy(ptr: *anyopaque, allocator: Allocator) void {
-            const typed: *ScopeBinding = @ptrCast(@alignCast(ptr));
-            if (typed.node) |bound_node| {
-                hooks_mod.invalidateSubtreeHookState(bound_node);
-                clearNodeScopes(bound_node);
-            }
-            allocator.destroy(typed);
+    pub fn create(scope: *Scope) !*NodeScopeBinding {
+        const binding = try scope.allocator.create(NodeScopeBinding);
+        binding.* = .{ .scope = scope };
+        try scope.adoptResource(binding, destroy);
+        return binding;
+    }
+
+    pub fn detach(self: *NodeScopeBinding) void {
+        if (self.shadowed_by) |outer| {
+            // Shadowed: the outer binding owns the node; just leave the chain.
+            outer.shadowed = self.shadowed;
+            if (self.shadowed) |inner| inner.shadowed_by = outer;
+            self.shadowed = null;
+            self.shadowed_by = null;
+            self.node = null;
+            return;
         }
-    }.destroy);
-    // A component can promote a child node to an outer scope. Retire the
-    // old back-reference only after registration succeeds, otherwise that
-    // scope would later dereference the node freed by its new owner.
-    if (node.meta.ownership.scope.node_slot) |old_slot| old_slot.* = null;
-    node.meta.ownership.scope.scope = scope;
-    node.meta.ownership.scope.node_slot = &binding.node;
+        if (self.node) |node| {
+            std.debug.assert(node.meta.ownership.scope.node_slot == &self.node);
+            self.releaseShadowed();
+            node.meta.ownership.scope.scope = null;
+            node.meta.ownership.scope.node_slot = null;
+            self.node = null;
+        }
+    }
+
+    pub fn attach(self: *NodeScopeBinding, node: *Node) void {
+        self.detach();
+        if (node.meta.ownership.scope.node_slot) |old_slot| {
+            // Every slot is a binding's `node` field (only `attach` sets it).
+            const old: *NodeScopeBinding = @fieldParentPtr("node", old_slot);
+            std.debug.assert(old.shadowed_by == null and old.node == node);
+            old.shadowed_by = self;
+            self.shadowed = old;
+        }
+        self.node = node;
+        node.meta.ownership.scope.scope = self.scope;
+        node.meta.ownership.scope.node_slot = &self.node;
+    }
+
+    /// Clear every binding this one shadows (their node is going away or unbound).
+    fn releaseShadowed(self: *NodeScopeBinding) void {
+        var next = self.shadowed;
+        self.shadowed = null;
+        while (next) |inner| {
+            next = inner.shadowed;
+            inner.node = null;
+            inner.shadowed = null;
+            inner.shadowed_by = null;
+        }
+    }
+
+    /// `clearNodeScopes` is clearing `slot` (a node's current binding): clear what it shadows too.
+    pub fn slotCleared(slot: *?*Node) void {
+        const self: *NodeScopeBinding = @fieldParentPtr("node", slot);
+        self.releaseShadowed();
+    }
+
+    fn destroy(ptr: *anyopaque, allocator: Allocator) void {
+        const self: *NodeScopeBinding = @ptrCast(@alignCast(ptr));
+        if (self.shadowed_by != null) {
+            self.detach();
+        } else if (self.node) |node| {
+            hooks_mod.invalidateSubtreeHookState(node);
+            clearNodeScopes(node);
+        }
+        allocator.destroy(self);
+    }
+};
+
+pub fn bindScopeToNode(scope: *Scope, node: *Node) !void {
+    const binding = try NodeScopeBinding.create(scope);
+    binding.attach(node);
 }

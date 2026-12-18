@@ -46,6 +46,77 @@ test "utf8PrefixLength never splits a scalar" {
     try std.testing.expectEqual(@as(usize, 5), utf8PrefixLength("a€b", 8));
 }
 
+const FolderPicker = *const fn (?[*:0]const u8, [*]u8, c_int) callconv(.c) c_int;
+
+/// `default_path` is an optional initial directory. Invalid hints (relative,
+/// non-UTF-8, embedded NUL or too long) fall back to AppKit's normal location
+/// instead of failing the dialog.
+fn runFolderDialog(default_path: []const u8, path_buffer: []u8, picker: FolderPicker) SdkError!?[]const u8 {
+    if (path_buffer.len == 0 or path_buffer.len > std.math.maxInt(c_int)) return SdkError.BufferTooSmall;
+    // This stack buffer remains live during the synchronous runModal.
+    var initial: [4096]u8 = undefined;
+    var initial_z: ?[*:0]const u8 = null;
+    if (default_path.len > 0 and default_path.len < initial.len and std.fs.path.isAbsolute(default_path) and
+        std.unicode.utf8ValidateSlice(default_path) and std.mem.indexOfScalar(u8, default_path, 0) == null)
+    {
+        @memcpy(initial[0..default_path.len], default_path);
+        initial[default_path.len] = 0;
+        initial_z = @ptrCast(&initial);
+    }
+    const len = picker(initial_z, path_buffer.ptr, @intCast(path_buffer.len));
+    if (len < 0 or @as(usize, @intCast(len)) > path_buffer.len) return SdkError.BackendFailure;
+    if (len == 0) return null;
+    return path_buffer[0..@intCast(len)];
+}
+
+test "folder dialog passes a terminated directory and cancellation does not write a selection" {
+    const Picker = struct {
+        var initial_matches = false;
+        var cancel = true;
+        fn pick(initial: ?[*:0]const u8, output: [*]u8, capacity: c_int) callconv(.c) c_int {
+            initial_matches = if (initial) |path| std.mem.eql(u8, std.mem.span(path), "/Users/user/Downloads/测试 文件") else false;
+            if (cancel) return 0;
+            const selected = "/tmp/actually-selected";
+            if (capacity <= selected.len) return -1;
+            @memcpy(output[0..selected.len], selected);
+            output[selected.len] = 0;
+            return selected.len;
+        }
+    };
+    var output: [64]u8 = @splat(0xA5);
+    try std.testing.expectEqual(@as(?[]const u8, null), try runFolderDialog("/Users/user/Downloads/测试 文件", &output, Picker.pick));
+    try std.testing.expect(Picker.initial_matches);
+    try std.testing.expectEqualSlices(u8, &@as([64]u8, @splat(0xA5)), &output);
+    Picker.cancel = false;
+    try std.testing.expectEqualStrings("/tmp/actually-selected", (try runFolderDialog("/Users/user/Downloads/测试 文件", &output, Picker.pick)).?);
+    try std.testing.expect(Picker.initial_matches);
+}
+
+test "folder dialog ignores invalid hints and preserves native error and capacity checks" {
+    const Picker = struct {
+        var has_initial = false;
+        var result: c_int = 0;
+        fn pick(initial: ?[*:0]const u8, _: [*]u8, _: c_int) callconv(.c) c_int {
+            has_initial = initial != null;
+            return result;
+        }
+    };
+    var output: [16]u8 = @splat(0xA5);
+    for ([_][]const u8{ "", "relative/directory", "/tmp/has\x00suffix", "/tmp/\xff" }) |hint| {
+        try std.testing.expectEqual(@as(?[]const u8, null), try runFolderDialog(hint, &output, Picker.pick));
+        try std.testing.expect(!Picker.has_initial);
+    }
+    var too_long: [4096]u8 = @splat('a');
+    too_long[0] = '/';
+    try std.testing.expectEqual(@as(?[]const u8, null), try runFolderDialog(&too_long, &output, Picker.pick));
+    try std.testing.expect(!Picker.has_initial);
+    Picker.result = -1;
+    try std.testing.expectError(error.BackendFailure, runFolderDialog("/tmp", &output, Picker.pick));
+    Picker.result = 17;
+    try std.testing.expectError(error.BackendFailure, runFolderDialog("/tmp", &output, Picker.pick));
+    try std.testing.expectError(error.BufferTooSmall, runFolderDialog("/tmp", &.{}, Picker.pick));
+}
+
 extern fn macos_perform_haptic_feedback(pattern: c_int) c_int;
 extern fn macos_clipboard_set_text(text: [*]const u8, len: c_int) c_int;
 extern fn macos_clipboard_get_text(buffer: [*]u8, buffer_size: c_int) c_int;
@@ -59,7 +130,7 @@ extern fn macos_clipboard_read_image(index: u32, out_width: *u32, out_height: *u
 extern fn macos_clipboard_set_image_png(bytes: [*]const u8, len: usize) c_int;
 extern fn macos_clipboard_read_image_bytes(index: u32, out_len: *usize, uti_buf: ?[*]u8, uti_buf_len: usize) ?[*]u8;
 extern fn macos_free_image_data(data: [*]u8) void;
-extern fn macos_pick_folder(path_buffer: [*]u8, buffer_size: c_int) c_int;
+extern fn macos_pick_folder_at(default_directory: ?[*:0]const u8, path_buffer: [*]u8, buffer_size: c_int) c_int;
 extern fn macos_open_file_panel(path_buffer: [*]u8, buffer_size: c_int) c_int;
 extern fn macos_save_panel(suggested_name: ?[*:0]const u8, default_directory: ?[*:0]const u8, path_buffer: [*]u8, buffer_size: c_int) c_int;
 extern fn macos_accessibility_announce(window_ptr: *anyopaque, text: [*]const u8, len: c_int) c_int;
@@ -136,11 +207,16 @@ extern fn macos_set_custom_cursor(
 ) void;
 
 const GlobalEventSource = struct {
+    // Consumed once: a deferred (confirming) quit must not be re-published
+    // by every following pump while its window keeps receiving input.
     fn appShouldQuit(_: *@This()) bool {
-        return Window.appShouldQuit();
+        return Window.consumeAppShouldQuit();
     }
     fn consumeAppBecameActive(_: *@This()) bool {
         return Window.consumeAppBecameActive();
+    }
+    fn consumeAppReopen(_: *@This()) bool {
+        return Window.consumeAppReopen();
     }
     fn isDarkMode(_: *@This()) bool {
         return Window.isDarkMode();
@@ -235,6 +311,40 @@ fn sortOrderedNativeEvents(items: []OrderedNativeEvent) void {
     }.lessThan);
 }
 
+/// One packet of the ordered native motion stream. A presence marker (the pointer is no longer
+/// over the visible content: tracking-area exit, a window ordered over it, a release outside)
+/// becomes `pointer_left`, in order with the moves around it.
+fn nativeMoveEvent(wid: events.WindowId, move: Window.MouseMoveEvent) events.Event {
+    if (move.left) return .{ .pointer_left = .{ .window_id = wid } };
+    return .{ .mouse_move = .{
+        .window_id = wid,
+        .x = move.x,
+        .y = move.y,
+        .dx = move.dx,
+        .dy = move.dy,
+        .modifiers = MacOSBackend.toModifiers(move.modifiers),
+    } };
+}
+
+test "a native presence marker is pointer_left, ordered with the moves around it" {
+    const before = Window.MouseMoveEvent{ .sequence = 10, .x = 40, .y = 50, .dx = 1, .dy = 0, .modifiers = .{} };
+    const left = Window.MouseMoveEvent{ .sequence = 11, .x = 40, .y = 50, .dx = 0, .dy = 0, .modifiers = .{}, .left = true };
+    const back = Window.MouseMoveEvent{ .sequence = 12, .x = 40, .y = 50, .dx = 0, .dy = 0, .modifiers = .{} };
+    var items = [_]OrderedNativeEvent{
+        .{ .sequence = back.sequence, .event = nativeMoveEvent(3, back) },
+        .{ .sequence = left.sequence, .event = nativeMoveEvent(3, left) },
+        .{ .sequence = before.sequence, .event = nativeMoveEvent(3, before) },
+    };
+    sortOrderedNativeEvents(&items);
+    const EventTag = std.meta.Tag(events.Event);
+    try std.testing.expectEqual(EventTag.mouse_move, std.meta.activeTag(items[0].event));
+    try std.testing.expectEqual(EventTag.pointer_left, std.meta.activeTag(items[1].event));
+    try std.testing.expectEqual(@as(events.WindowId, 3), items[1].event.targetWindowId().?);
+    // Uncovered under a resting pointer: the bridge re-delivers the same position as a move.
+    try std.testing.expectEqual(EventTag.mouse_move, std.meta.activeTag(items[2].event));
+    try std.testing.expectEqual(@as(f32, 40), items[2].event.mouse_move.x);
+}
+
 fn nativeSequenceRegressed(previous: u64, current: u64) bool {
     return previous != 0 and current <= previous;
 }
@@ -322,12 +432,13 @@ test "application input order is independent of window slot order" {
     try std.testing.expect(nativeSequenceRegressed(3, 2));
 }
 
-/// Per-window 状态追踪
+/// per-window state tracking
 const WindowEntry = struct {
     window: Window,
     window_id: events.WindowId,
     native_window_id: u64 = 0,
     last_focused: bool = false,
+    last_appears_active: bool = true,
 
     last_width: u32 = 0,
     last_height: u32 = 0,
@@ -371,7 +482,7 @@ const WindowEntry = struct {
         const wid = self.window_id;
         self.collected_text_count = 0;
 
-        // 尺寸变化
+        // size change
         const size = self.window.getSize();
         const scale = self.window.getScaleFactor();
         if (size[0] != self.last_width or size[1] != self.last_height or scale != self.last_scale) {
@@ -394,17 +505,14 @@ const WindowEntry = struct {
         while (true) {
             try ordered_native_events.ensureUnusedCapacity(allocator, 1);
             const move = self.window.getMouseMoveEvent() orelse break;
-            ordered_native_events.appendAssumeCapacity(.{
-                .sequence = move.sequence,
-                .event = .{ .mouse_move = .{
-                    .window_id = wid,
-                    .x = move.x,
-                    .y = move.y,
-                    .dx = move.dx,
-                    .dy = move.dy,
-                    .modifiers = MacOSBackend.toModifiers(move.modifiers),
-                } },
-            });
+            const event = nativeMoveEvent(wid, move);
+            ordered_native_events.appendAssumeCapacity(.{ .sequence = move.sequence, .event = event });
+            if (event == .pointer_left) {
+                if (debug_input) {
+                    std.debug.print("[sdk-input] frame={d} native_seq={d} wid={d} pointer_left\n", .{ pump_seq, move.sequence, wid });
+                }
+                continue;
+            }
             self.last_mouse_x = move.x;
             self.last_mouse_y = move.y;
             self.has_last_mouse = true;
@@ -416,7 +524,7 @@ const WindowEntry = struct {
             }
         }
 
-        // 鼠标按键队列
+        // mouse button queue
         while (true) {
             try ordered_native_events.ensureUnusedCapacity(allocator, 1);
             const btn_evt = self.window.getMouseButtonEvent() orelse break;
@@ -435,8 +543,9 @@ const WindowEntry = struct {
                         .y = btn_evt.y,
                         .button = btn,
                         .pressed = btn_evt.pressed,
-                        // 修饰键必须随指针事件一起送：⇧ 加选 / ⌘ 深选 / ctrl 框选
-                        // 都发生在 mouse_down 那一刻，事后从键盘状态推断不可靠。
+                        // modifier keys must come with pointer event: shift add-select / cmd
+                        // deep-select / ctrl box-select all happen at mouse_down, inferring from
+                        // keyboard state afterward unreliable.
                         .modifiers = blk: {
                             const m = platform.Modifiers.fromRaw(btn_evt.modifiers);
                             break :blk .{ .shift = m.shift, .ctrl = m.ctrl, .alt = m.alt, .super = m.cmd };
@@ -448,7 +557,8 @@ const WindowEntry = struct {
                 .left => self.left_down = btn_evt.pressed,
                 .right => self.right_down = btn_evt.pressed,
                 .middle => self.middle_down = btn_evt.pressed,
-                // 侧键等其他按钮不参与按下态跟踪（事件本身照常派发）
+                // side buttons etc. other buttons don't track pressed state (events still
+                // dispatched normally)
                 .other => {},
             }
             if (debug_input) {
@@ -467,7 +577,7 @@ const WindowEntry = struct {
             }
         }
 
-        // 滚轮队列: 每帧 drain，避免触控板/滚轮事件在原生队列中积压
+        // scroll queue: drain each frame, avoid trackpad/scroll events stacking in native queue
         while (true) {
             try ordered_native_events.ensureUnusedCapacity(allocator, 1);
             const scroll = self.window.getScrollDelta() orelse break;
@@ -479,8 +589,8 @@ const WindowEntry = struct {
                     .y = scroll.y,
                     .dx = scroll.dx,
                     .dy = scroll.dy,
-                    .phase = @enumFromInt(scroll.phase),
-                    .momentum = @enumFromInt(scroll.momentum),
+                    .phase = @fromBackingInt(@intCast(scroll.phase)),
+                    .momentum = @fromBackingInt(@intCast(scroll.momentum)),
                     .modifiers = MacOSBackend.toModifiers(scroll.modifiers),
                 } },
             });
@@ -492,7 +602,7 @@ const WindowEntry = struct {
             }
         }
 
-        // 捏合手势队列: 每帧 drain
+        // pinch gesture queue: drain each frame
         while (true) {
             try ordered_native_events.ensureUnusedCapacity(allocator, 1);
             const mag = self.window.getMagnifyEvent() orelse break;
@@ -508,7 +618,7 @@ const WindowEntry = struct {
             });
         }
 
-        // 按键队列: 每帧 drain，避免按键按下/抬起落后一帧甚至多帧
+        // key queue: drain each frame, avoid key press/release lagging one frame or more
         while (true) {
             try ordered_native_events.ensureUnusedCapacity(allocator, 1);
             const ke = self.window.getKeyEvent() orelse break;
@@ -575,14 +685,15 @@ const WindowEntry = struct {
         }
     }
 
-    /// 同步鼠标状态（liveResize 后调用）
+    /// sync mouse state (called after liveResize)
     fn syncInputState(self: *WindowEntry) void {
         while (self.window.getMouseButtonEvent()) |btn_evt| {
             switch (btn_evt.button) {
                 .left => self.left_down = btn_evt.pressed,
                 .right => self.right_down = btn_evt.pressed,
                 .middle => self.middle_down = btn_evt.pressed,
-                // 侧键等其他按钮不参与按下态跟踪（事件本身照常派发）
+                // side buttons etc. other buttons don't track pressed state (events still
+                // dispatched normally)
                 .other => {},
             }
         }
@@ -594,17 +705,27 @@ const WindowEntry = struct {
 
 pub const MAX_WINDOWS = 8;
 
+// Native menu packets are process-global, while each App owns its SDK.
+// Owners are heap-stable and register/unregister on the macOS UI thread.
+var menu_owners: ?*MacOSBackend = null;
+
 pub const MacOSBackend = struct {
     allocator: Allocator,
 
-    /// 多窗口数组
-    windows: [MAX_WINDOWS]?WindowEntry = [_]?WindowEntry{null} ** MAX_WINDOWS,
+    /// multi-window array
+    windows: [MAX_WINDOWS]?WindowEntry = @as([MAX_WINDOWS]?WindowEntry, @splat(null)),
     window_count: u8 = 0,
-    ordered_native_events: std.ArrayList(OrderedNativeEvent) = .{},
+    menu_owner_next: ?*MacOSBackend = null,
+    menu_owner_registered: bool = false,
+    ordered_native_events: std.ArrayList(OrderedNativeEvent) = .empty,
     native_collection_pending: bool = false,
     post_collection_pending: bool = false,
     global_collection_pending: bool = false,
+    /// A consumed native quit request not yet published (survives an OOM retry).
+    pending_app_quit: bool = false,
     pending_app_activation: bool = false,
+    /// A consumed native reopen not yet published (survives an OOM retry like activation).
+    pending_app_reopen: bool = false,
     native_batch_complete: bool = false,
     last_dispatched_native_sequence: u64 = 0,
     input_sequence_regressions: u64 = 0,
@@ -616,7 +737,7 @@ pub const MacOSBackend = struct {
     pump_seq: u64 = 0,
     next_drag_token: u64 = 1,
 
-    /// 上一帧的系统主题状态（用于检测变化）
+    /// previous frame's system theme state (for change detection)
     last_is_dark: ?bool = null,
 
     pub fn create(
@@ -630,9 +751,10 @@ pub const MacOSBackend = struct {
             .allocator = allocator,
             .debug_input = debug_input,
         };
-        // 注册第一个窗口
+        // register first window
         backend_ctx.windows[0] = WindowEntry.initFromWindow(window, window_id);
         backend_ctx.window_count = 1;
+        backend_ctx.registerMenuOwner();
 
         return backend_ctx;
     }
@@ -647,6 +769,7 @@ pub const MacOSBackend = struct {
         }
 
         const backend_ctx = try create(allocator, window, window_id);
+        errdefer deinitImpl(backend_ctx, allocator);
         try capabilities_mod.validateAdvertised(CAPS, vtable);
         return system_sdk.SystemSdk.init(allocator, backend_ctx, &vtable, CAPS);
     }
@@ -693,6 +816,7 @@ pub const MacOSBackend = struct {
             .set_enabled = imeSetEnabledImpl,
             .set_cursor_rect = imeSetCursorRectImpl,
             .discard = imeDiscardImpl,
+            .set_reserved_chords = imeSetReservedChordsImpl,
         },
         .cursor = .{
             .set_shape = cursorSetShapeImpl,
@@ -713,6 +837,7 @@ pub const MacOSBackend = struct {
 
     fn deinitImpl(ctx: *anyopaque, allocator: Allocator) void {
         const self: *MacOSBackend = @ptrCast(@alignCast(ctx));
+        self.unregisterMenuOwner();
         for (self.ordered_native_events.items) |*event| event.deinit(allocator);
         self.ordered_native_events.deinit(allocator);
         allocator.destroy(self);
@@ -736,7 +861,7 @@ pub const MacOSBackend = struct {
 
         // A failed global phase must finish before interpreting later input.
         if (!self.global_collection_pending) {
-            // 1. 驱动 NSApp 事件泵（支持阻塞等待，空闲时不 busy-loop）
+            // 1. drive NSApp event pump (support blocking wait, no busy-loop when idle)
             Window.pumpAppEventsTimeout(timeout_ms);
             const input_metrics = Window.inputQueueMetrics();
             if (self.debug_input and
@@ -776,18 +901,25 @@ pub const MacOSBackend = struct {
         return self.collectGlobalEvents(queue, source) catch |err| {
             if (err != error.OutOfMemory) return err;
             // Preserve successful earlier deliveries and retry before AppKit.
-            std.Thread.sleep(16 * std.time.ns_per_ms);
+            retryPause();
             return null;
         };
     }
 
     fn collectGlobalEvents(self: *MacOSBackend, queue: *events.EventQueue, source: anytype) SdkError!backend.PumpResult {
-        if (source.appShouldQuit()) {
+        self.pending_app_quit = source.appShouldQuit() or self.pending_app_quit;
+        if (self.pending_app_quit) {
             try queue.push(.{ .quit = {} });
+            self.pending_app_quit = false;
             self.global_collection_pending = false;
             return .{ .should_continue = false, .requested_redraw = false };
         }
         self.pending_app_activation = source.consumeAppBecameActive() or self.pending_app_activation;
+        self.pending_app_reopen = source.consumeAppReopen() or self.pending_app_reopen;
+        if (self.pending_app_reopen) {
+            try queue.push(.{ .app_reopen = {} });
+            self.pending_app_reopen = false;
+        }
         while (true) {
             // Menu events own no payload. Reserving here leaves no fallible
             // operation between native dequeue and SDK publication.
@@ -810,11 +942,44 @@ pub const MacOSBackend = struct {
         return .{ .should_continue = true, .requested_redraw = redraw };
     }
 
+    fn registerMenuOwner(self: *MacOSBackend) void {
+        if (self.menu_owner_registered) return;
+        self.menu_owner_next = menu_owners;
+        menu_owners = self;
+        self.menu_owner_registered = true;
+    }
+
+    fn unregisterMenuOwner(self: *MacOSBackend) void {
+        if (!self.menu_owner_registered) return;
+        var link = &menu_owners;
+        while (link.*) |owner| {
+            if (owner == self) {
+                link.* = self.menu_owner_next;
+                self.menu_owner_next = null;
+                self.menu_owner_registered = false;
+                return;
+            }
+            link = &owner.menu_owner_next;
+        }
+        unreachable;
+    }
+
     fn logicalWindowIdForNative(self: *MacOSBackend, native_id: u64) ?events.WindowId {
         if (native_id == 0) return null;
         for (self.windows) |entry| {
             const window = entry orelse continue;
             if (window.native_window_id == native_id) return window.window_id;
+        }
+        // Whichever SDK pumps first drains the process-global menu queue.
+        // Resolve every live SDK's captured identity before publishing, keeping
+        // the native FIFO intact instead of dropping or reordering foreign work.
+        var current = menu_owners;
+        while (current) |owner| : (current = owner.menu_owner_next) {
+            if (owner == self) continue;
+            for (owner.windows) |entry| {
+                const window = entry orelse continue;
+                if (window.native_window_id == native_id) return window.window_id;
+            }
         }
         return null;
     }
@@ -829,7 +994,7 @@ pub const MacOSBackend = struct {
             if (err != error.OutOfMemory) return err;
             // Already published events must reach the application. Retry
             // the unread head before pumping later input on the next call.
-            std.Thread.sleep(16 * std.time.ns_per_ms);
+            retryPause();
             return false;
         };
         self.post_collection_pending = false;
@@ -853,12 +1018,12 @@ pub const MacOSBackend = struct {
             // Do not pump AppKit here: another key must not query a client
             // which has not yet received the pending native text. Bound retry
             // frequency without a spin loop when memory pressure persists.
-            std.Thread.sleep(16 * std.time.ns_per_ms);
+            retryPause();
             return false;
         };
         self.dispatchNativeBatch(queue) catch |err| {
             if (err != error.OutOfMemory) return err;
-            std.Thread.sleep(16 * std.time.ns_per_ms);
+            retryPause();
             return false;
         };
         return true;
@@ -869,21 +1034,24 @@ pub const MacOSBackend = struct {
         for (&self.windows) |*maybe_entry| {
             const entry = &(maybe_entry.* orelse continue);
 
-            // 更新此窗口的鼠标位置
+            // update this window's mouse position
             entry.window.updateWindowMouse();
 
             const focused = entry.window.isFocused();
-            if (focused != entry.last_focused) {
+            const appears_active = entry.window.appearsActive();
+            if (focused != entry.last_focused or appears_active != entry.last_appears_active) {
                 try self.ordered_native_events.append(self.allocator, .{ .sequence = 0, .event = .{
                     .window_focused = .{
                         .window_id = entry.window_id,
                         .focused = focused,
+                        .appears_active = appears_active,
                     },
                 } });
                 entry.last_focused = focused;
+                entry.last_appears_active = appears_active;
             }
 
-            // 检查窗口关闭请求
+            // check window close request
             if (entry.window.checkShouldClose()) {
                 try self.ordered_native_events.append(self.allocator, .{ .sequence = 0, .event = .{
                     .window_close_requested = .{
@@ -944,7 +1112,7 @@ pub const MacOSBackend = struct {
 
     fn requestRedrawImpl(ctx: *anyopaque) SdkError!void {
         const self: *MacOSBackend = @ptrCast(@alignCast(ctx));
-        // 请求所有窗口重绘
+        // request all windows redraw
         for (&self.windows) |*maybe_entry| {
             const entry = &(maybe_entry.* orelse continue);
             entry.window.requestRedraw();
@@ -965,7 +1133,7 @@ pub const MacOSBackend = struct {
                     node.key_equivalent.ptr,
                     node.key_equivalent.len,
                     modifiersBits(node.modifiers),
-                    @intFromEnum(node.role),
+                    @backingInt(node.role),
                     node.command_id,
                     @intFromBool(node.enabled),
                     @intFromBool(node.checked),
@@ -986,7 +1154,7 @@ pub const MacOSBackend = struct {
         const ok = macos_begin_drag(
             entry.window.window_ptr,
             token,
-            @intFromEnum(request.payload_kind),
+            @backingInt(request.payload_kind),
             request.payload.ptr,
             request.payload.len,
             @bitCast(request.allowed_operations),
@@ -1031,15 +1199,16 @@ pub const MacOSBackend = struct {
                 if (entry.window.window_ptr == window.window_ptr) return SdkError.InvalidState;
             }
         }
-        // 查找空槽
+        // find empty slot
         for (&self.windows) |*maybe_entry| {
             if (maybe_entry.* == null) {
                 maybe_entry.* = WindowEntry.initFromWindow(window, window_id);
                 self.window_count += 1;
+                self.registerMenuOwner();
                 return;
             }
         }
-        return SdkError.BackendFailure; // 窗口数已满
+        return SdkError.BackendFailure; // window count full
     }
 
     fn unregisterWindowImpl(ctx: *anyopaque, window_id: events.WindowId) void {
@@ -1065,6 +1234,7 @@ pub const MacOSBackend = struct {
                     discard(entry.native_window_id);
                     maybe_entry.* = null;
                     self.window_count -|= 1;
+                    if (self.window_count == 0) self.unregisterMenuOwner();
                     return;
                 }
             }
@@ -1081,6 +1251,17 @@ pub const MacOSBackend = struct {
         const self: *MacOSBackend = @ptrCast(@alignCast(ctx));
         const entry = self.findWindowEntry(window_id) orelse return SdkError.InvalidState;
         entry.window.setTextInputEnabled(enabled);
+    }
+
+    fn imeSetReservedChordsImpl(ctx: *anyopaque, window_id: events.WindowId, chords: []const events.ReservedChord) SdkError!void {
+        const self: *MacOSBackend = @ptrCast(@alignCast(ctx));
+        const entry = self.findWindowEntry(window_id) orelse return SdkError.InvalidState;
+        var packed_chords: [32]u32 = undefined;
+        const n = @min(chords.len, packed_chords.len);
+        for (chords[0..n], packed_chords[0..n]) |c, *out| {
+            out.* = Window.packReservedChord(c.keycode, c.modifiers.shift, c.modifiers.ctrl, c.modifiers.alt, c.modifiers.super);
+        }
+        entry.window.setReservedKeyChords(packed_chords[0..n]);
     }
 
     fn imeSetCursorRectImpl(ctx: *anyopaque, window_id: events.WindowId, x: f32, y: f32, width: f32, height: f32) SdkError!void {
@@ -1143,7 +1324,8 @@ pub const MacOSBackend = struct {
     fn clipboardSetTextImpl(ctx: *anyopaque, text: []const u8) SdkError!void {
         _ = ctx;
         if (text.len > std.math.maxInt(c_int)) return SdkError.BufferTooSmall;
-        // 写失败必须上抛：此前这里丢弃返回值，复制静默失效时调用方仍收到成功。
+        // write failure must propagate: previously discarded here, when copy failed caller still
+        // got success.
         return clipboardWriteResult(macos_clipboard_set_text(text.ptr, @intCast(text.len)));
     }
 
@@ -1156,18 +1338,19 @@ pub const MacOSBackend = struct {
         return clipboardReadSlice(buffer, len);
     }
 
-    /// 同步弹出原生对话框（runModal 嵌套 run loop，期间帧循环阻塞，与既有
-    /// pick_folder/save_panel 行为一致）。返回 null = 用户取消。
+    /// sync native dialog (runModal nests run loop, frame loop blocks during, consistent with
+    /// existing pick_folder/save_panel behavior). return null = user cancel.
     fn dialogRunImpl(ctx: *anyopaque, request: backend.DialogRequest, path_buffer: []u8) SdkError!?[]const u8 {
         _ = ctx;
         if (path_buffer.len == 0) return SdkError.BufferTooSmall;
         if (path_buffer.len > std.math.maxInt(c_int)) return SdkError.BufferTooSmall;
+        if (request.kind == .pick_folder) return runFolderDialog(request.default_path, path_buffer, macos_pick_folder_at);
 
         const len: c_int = switch (request.kind) {
             .open_file => macos_open_file_panel(path_buffer.ptr, @intCast(path_buffer.len)),
-            .pick_folder => macos_pick_folder(path_buffer.ptr, @intCast(path_buffer.len)),
+            .pick_folder => unreachable,
             .save_file => blk: {
-                // C 侧要 NUL 结尾字符串；default_path 过长按无默认目录处理
+                // C side needs NUL-terminated string; default_path too long treated as no default
                 var dir_buf: [1024]u8 = undefined;
                 var dir_z: ?[*:0]const u8 = null;
                 if (request.default_path.len > 0 and request.default_path.len < dir_buf.len) {
@@ -1186,7 +1369,7 @@ pub const MacOSBackend = struct {
             },
         };
         if (len < 0) return SdkError.BackendFailure;
-        if (len == 0) return null; // 用户取消
+        if (len == 0) return null; // user cancel
         return path_buffer[0..@intCast(len)];
     }
 
@@ -1206,8 +1389,8 @@ pub const MacOSBackend = struct {
             html_ptr = h.ptr;
             html_len = @intCast(h.len);
         }
-        // 与 set_text 同一返回合同；此前返回 void，非法 UTF-8 时先清空剪贴板
-        // 再静默放弃，调用方却收到成功。
+        // same return contract as set_text; previously returned void, on invalid UTF-8 cleared
+        // clipboard then silently gave up, caller got success.
         return clipboardWriteResult(macos_clipboard_set_rich_text(rich.text.ptr, @intCast(rich.text.len), html_ptr, html_len));
     }
 
@@ -1255,7 +1438,8 @@ pub const MacOSBackend = struct {
         const rgba = alloc.dupe(u8, rgba_raw[0..rgba_len]) catch return SdkError.OutOfMemory;
         errdefer alloc.free(rgba);
 
-        // 原始编码字节（可选：TIFF 派生等场景可能拿不到时仍返回解码结果）
+        // raw encoded bytes (optional: TIFF derivative etc. scenarios may get no bytes still return
+        // decode result)
         var raw_bytes: ?[]const u8 = null;
         var uti: ?[]const u8 = null;
         var raw_len: usize = 0;
@@ -1290,7 +1474,7 @@ pub const MacOSBackend = struct {
     }
 
     fn readDebugFlag(allocator: Allocator) bool {
-        const value = std.process.getEnvVarOwned(allocator, "ZENIT_INPUT_DEBUG") catch return false;
+        const value = @import("zenit_environment").getOwned(allocator, "ZENIT_INPUT_DEBUG") catch return false;
         defer allocator.free(value);
         if (value.len == 0) return false;
         if (std.mem.eql(u8, value, "0")) return false;
@@ -1320,7 +1504,7 @@ pub const MacOSBackend = struct {
         const result = switch (kind) {
             .focus => macos_accessibility_notify_focus(
                 window_ptr,
-                @intCast(@intFromEnum(snapshot.role)),
+                @intCast(@backingInt(snapshot.role)),
                 snapshot.label.ptr,
                 @intCast(snapshot.label.len),
                 snapshot.description.ptr,
@@ -1333,7 +1517,7 @@ pub const MacOSBackend = struct {
             ),
             .property_change => macos_accessibility_notify_property_change(
                 window_ptr,
-                @intCast(@intFromEnum(snapshot.role)),
+                @intCast(@backingInt(snapshot.role)),
                 snapshot.label.ptr,
                 @intCast(snapshot.label.len),
                 snapshot.description.ptr,
@@ -1363,8 +1547,8 @@ fn clipboardReadSlice(buffer: []u8, len: c_int) SdkError![]const u8 {
     return buffer[0..@intCast(len)];
 }
 
-/// 剪贴板写入桥的返回合同：1 = 成功，-1 = 载荷不是合法 UTF-8，其余 =
-/// NSPasteboard 拒绝写入。
+/// clipboard write bridge return contract: 1 = success, -1 = payload not valid UTF-8, others =
+/// NSPasteboard refused write.
 fn clipboardWriteResult(rc: c_int) SdkError!void {
     return switch (rc) {
         1 => {},
@@ -1400,9 +1584,9 @@ test "complete native text collection retains dequeued payloads and retries the 
     const t = std.testing;
     const Reader = struct {
         read: [3]bool = .{ false, false, false },
-        const text = "漢" ** 2000 ++ "\x00tail";
+        const text = (@as([("漢").len * (2000)]u8, @bitCast(@as([2000][("漢").len]u8, @splat(("漢").*)))) ++ "") ++ "\x00tail";
         fn readTextEventAllocChecked(self: *@This(), allocator: Allocator, kind: Window.TextEventKind) !?Window.ImePreeditEvent {
-            const index = @intFromEnum(kind);
+            const index = @backingInt(kind);
             if (self.read[index]) return null;
             const owned = try allocator.dupe(u8, text);
             self.read[index] = true;
@@ -1417,7 +1601,7 @@ test "complete native text collection retains dequeued payloads and retries the 
     for (0..24) |failure| {
         var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = failure });
         var reader: Reader = .{};
-        var pending: std.ArrayList(OrderedNativeEvent) = .{};
+        var pending: std.ArrayList(OrderedNativeEvent) = .empty;
         defer {
             for (pending.items) |*item| item.deinit(failing.allocator());
             pending.deinit(failing.allocator());
@@ -1462,7 +1646,7 @@ test "native batch publication is atomic and retry transfers independent complet
             backend_state.ordered_native_events.deinit(t.allocator);
         }
         for (0..3) |i| {
-            const owned = try t.allocator.dupe(u8, "a" ** 6000 ++ "漢");
+            const owned = try t.allocator.dupe(u8, (@as([("a").len * (6000)]u8, @bitCast(@as([6000][("a").len]u8, @splat(("a").*)))) ++ "") ++ "漢");
             try backend_state.ordered_native_events.append(t.allocator, .{ .sequence = 2 + i, .event = .{ .text_input = .{ .window_id = 7, .text = owned } }, .owned_text = owned });
         }
         failing.fail_index = failing.alloc_index + failure;
@@ -1484,7 +1668,7 @@ test "native batch publication is atomic and retry transfers independent complet
         try t.expectEqual(@as(u64, 4), backend_state.last_dispatched_native_sequence);
         try t.expectEqual(@as(usize, 0), backend_state.ordered_native_events.items.len);
         try t.expect(!backend_state.native_batch_complete);
-        for (queue.items()[1..]) |item| try t.expectEqualStrings("a" ** 6000 ++ "漢", item.text_input.text);
+        for (queue.items()[1..]) |item| try t.expectEqualStrings((@as([("a").len * (6000)]u8, @bitCast(@as([6000][("a").len]u8, @splat(("a").*)))) ++ "") ++ "漢", item.text_input.text);
         try backend_state.dispatchNativeBatch(&queue);
         try t.expectEqual(@as(usize, 4), queue.items().len);
         if (completed) break;
@@ -1498,7 +1682,7 @@ test "native collection has no 128 packet cutoff and unregister releases pending
         count: usize = 0,
         fn readTextEventAllocChecked(self: *@This(), allocator: Allocator, kind: Window.TextEventKind) !?Window.ImePreeditEvent {
             if (kind != .input or self.count == 200) return null;
-            const text = try allocator.dupe(u8, "complete" ** 100);
+            const text = try allocator.dupe(u8, (@as([("complete").len * (100)]u8, @bitCast(@as([100][("complete").len]u8, @splat(("complete").*)))) ++ ""));
             self.count += 1;
             return .{ .sequence = self.count, .text = text, .cursor_utf8_offset = 0 };
         }
@@ -1530,7 +1714,7 @@ test "native pump memory pressure keeps a deliverable batch without failing the 
         for (state.ordered_native_events.items) |*item| item.deinit(t.allocator);
         state.ordered_native_events.deinit(t.allocator);
     }
-    const text = try t.allocator.dupe(u8, "preserved" ** 1000);
+    const text = try t.allocator.dupe(u8, (@as([("preserved").len * (1000)]u8, @bitCast(@as([1000][("preserved").len]u8, @splat(("preserved").*)))) ++ ""));
     try state.ordered_native_events.append(t.allocator, .{ .sequence = 1, .event = .{ .text_input = .{ .window_id = 1, .text = text } }, .owned_text = text });
     const never_collect = struct {
         fn collect(_: *MacOSBackend) SdkError!void {
@@ -1543,7 +1727,7 @@ test "native pump memory pressure keeps a deliverable batch without failing the 
     try t.expectEqual(@as(u64, 0), state.last_dispatched_native_sequence);
     failing.fail_index = std.math.maxInt(usize);
     try t.expect(try state.resumeNativeBatchWithCollector(&queue, never_collect));
-    try t.expectEqualStrings("preserved" ** 1000, queue.items()[0].text_input.text);
+    try t.expectEqualStrings((@as([("preserved").len * (1000)]u8, @bitCast(@as([1000][("preserved").len]u8, @splat(("preserved").*)))) ++ ""), queue.items()[0].text_input.text);
     try t.expectEqual(@as(u64, 1), state.last_dispatched_native_sequence);
 }
 
@@ -1558,7 +1742,7 @@ test "drag collection retries every failed allocation without losing full paths 
                 .x = 12,
                 .y = 34,
                 .kind = if (self.count < 2) 3 else 4,
-                .paths = if (self.count < 2) "/tmp/漢.png\n" ** 1000 else "",
+                .paths = if (self.count < 2) (@as([("/tmp/漢.png\n").len * (1000)]u8, @bitCast(@as([1000][("/tmp/漢.png\n").len]u8, @splat(("/tmp/漢.png\n").*)))) ++ "") else "",
                 .payload_kind = 1,
                 .source_token = 123456789,
                 .operation = 2,
@@ -1587,7 +1771,7 @@ test "drag collection retries every failed allocation without losing full paths 
             try collectDragEvents(&queue, &reader, 7);
         }
         try t.expectEqual(@as(usize, 3), queue.items().len);
-        try t.expectEqualStrings("/tmp/漢.png\n" ** 1000, queue.items()[0].drag.paths);
+        try t.expectEqualStrings((@as([("/tmp/漢.png\n").len * (1000)]u8, @bitCast(@as([1000][("/tmp/漢.png\n").len]u8, @splat(("/tmp/漢.png\n").*)))) ++ ""), queue.items()[0].drag.paths);
         try t.expect(queue.items()[0].drag.payload_is_untrusted);
         try t.expect(!queue.items()[2].drag.payload_is_untrusted);
         try t.expectEqual(@as(u64, 123456789), queue.items()[2].drag.source_token);
@@ -1643,6 +1827,9 @@ test "global phase retries partial menu delivery and preserves activation and th
             self.active = false;
             return result;
         }
+        fn consumeAppReopen(_: *@This()) bool {
+            return false;
+        }
         fn isDarkMode(_: *@This()) bool {
             return true;
         }
@@ -1664,7 +1851,7 @@ test "global phase retries partial menu delivery and preserves activation and th
         var state: MacOSBackend = .{ .allocator = t.allocator, .last_is_dark = false };
         state.windows[0] = .{ .window = undefined, .window_id = 70, .native_window_id = 7 };
         state.window_count = 1;
-        var delivered: std.ArrayList(u64) = .{};
+        var delivered: std.ArrayList(u64) = .empty;
         defer delivered.deinit(t.allocator);
         const first = try state.resumeGlobalCollection(&queue, &source);
         if (first == null) {
@@ -1715,10 +1902,16 @@ test "global phase retries partial menu delivery and preserves activation and th
 test "quit OOM retries without confirming application exit and unregister discards scoped commands" {
     const t = std.testing;
     const Source = struct {
-        fn appShouldQuit(_: *@This()) bool {
-            return true;
+        quit_requested: bool = true,
+        fn appShouldQuit(self: *@This()) bool {
+            const requested = self.quit_requested;
+            self.quit_requested = false;
+            return requested;
         }
         fn consumeAppBecameActive(_: *@This()) bool {
+            unreachable;
+        }
+        fn consumeAppReopen(_: *@This()) bool {
             unreachable;
         }
         fn isDarkMode(_: *@This()) bool {
@@ -1735,9 +1928,12 @@ test "quit OOM retries without confirming application exit and unregister discar
     defer queue.deinit();
     try t.expect((try state.resumeGlobalCollection(&queue, &source)) == null);
     try t.expect(state.global_collection_pending and queue.items().len == 0);
+    // The native request was consumed; only the backend retains it.
+    try t.expect(state.pending_app_quit and !source.quit_requested);
     failing.fail_index = std.math.maxInt(usize);
     const result = (try state.resumeGlobalCollection(&queue, &source)).?;
     try t.expect(!result.should_continue and !state.global_collection_pending);
+    try t.expect(!state.pending_app_quit);
     try t.expectEqual(@as(usize, 1), queue.items().len);
     try t.expect(queue.items()[0] == .quit);
     const Discard = struct {
@@ -1752,4 +1948,127 @@ test "quit OOM retries without confirming application exit and unregister discar
     state.unregisterWindowWithMenuDiscard(7, Discard.discard);
     try t.expectEqual(@as(u64, 700), Discard.id);
     try t.expectEqual(@as(usize, 0), state.window_count);
+}
+
+test "global phase publishes a native reopen once and keeps it across an OOM retry" {
+    const t = std.testing;
+    const Source = struct {
+        reopen: bool = true,
+        fn appShouldQuit(_: *@This()) bool {
+            return false;
+        }
+        fn consumeAppBecameActive(_: *@This()) bool {
+            return false;
+        }
+        fn consumeAppReopen(self: *@This()) bool {
+            const result = self.reopen;
+            self.reopen = false;
+            return result;
+        }
+        fn isDarkMode(_: *@This()) bool {
+            return false;
+        }
+        fn pollMenu(_: *@This(), _: *u64, _: *u64) bool {
+            return false;
+        }
+    };
+    var source: Source = .{};
+    var state: MacOSBackend = .{ .allocator = t.allocator, .last_is_dark = false };
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var queue = events.EventQueue.init(failing.allocator());
+    defer queue.deinit();
+    // The native flag is consumed before the push fails: the backend must still owe it.
+    try t.expect((try state.resumeGlobalCollection(&queue, &source)) == null);
+    try t.expect(state.pending_app_reopen and !source.reopen);
+    failing.fail_index = std.math.maxInt(usize);
+    _ = (try state.resumeGlobalCollection(&queue, &source)).?;
+    try t.expectEqual(@as(usize, 1), queue.items().len);
+    try t.expect(queue.items()[0] == .app_reopen);
+    try t.expectEqual(@as(?events.WindowId, null), queue.items()[0].targetWindowId());
+    queue.clear();
+    _ = (try state.resumeGlobalCollection(&queue, &source)).?;
+    try t.expectEqual(@as(usize, 0), queue.items().len);
+}
+
+fn retryPause() void {
+    var remaining: std.c.timespec = .{ .sec = 0, .nsec = 16 * std.time.ns_per_ms };
+    while (std.c.nanosleep(&remaining, &remaining) != 0) {
+        if (std.posix.errno(-1) != .INTR) return;
+    }
+}
+
+test "global menu collection resolves another SDK owner in FIFO order and retires its identity" {
+    const t = std.testing;
+    var a: MacOSBackend = .{ .allocator = t.allocator, .last_is_dark = false };
+    var b: MacOSBackend = .{ .allocator = t.allocator, .last_is_dark = false };
+    a.windows[0] = .{ .window = undefined, .window_id = 70, .native_window_id = 7 };
+    b.windows[0] = .{ .window = undefined, .window_id = 80, .native_window_id = 8 };
+    a.window_count = 1;
+    b.window_count = 1;
+    a.registerMenuOwner();
+    a.registerMenuOwner(); // Adding another window must not link its SDK twice.
+    defer a.unregisterMenuOwner();
+    b.registerMenuOwner();
+    defer b.unregisterMenuOwner();
+    const Source = struct {
+        index: usize = 0,
+        fn appShouldQuit(_: *@This()) bool {
+            return false;
+        }
+        fn consumeAppBecameActive(_: *@This()) bool {
+            return false;
+        }
+        fn consumeAppReopen(_: *@This()) bool {
+            return false;
+        }
+        fn isDarkMode(_: *@This()) bool {
+            return false;
+        }
+        fn pollMenu(self: *@This(), window: *u64, command: *u64) bool {
+            const ids = [_]u64{ 8, 7, 8, 0 };
+            if (self.index == ids.len) return false;
+            window.* = ids[self.index];
+            self.index += 1;
+            command.* = self.index;
+            return true;
+        }
+    };
+    var source: Source = .{};
+    var queue = events.EventQueue.init(t.allocator);
+    defer queue.deinit();
+    _ = try a.collectGlobalEvents(&queue, &source);
+    try t.expectEqual(@as(usize, 4), queue.items().len);
+    const targets = [_]u64{ 80, 70, 80, 0 };
+    for (queue.items(), targets, 1..) |event, target, command| {
+        try t.expectEqual(target, event.menu_command.window_id);
+        try t.expectEqual(@as(u64, @intCast(command)), event.menu_command.command_id);
+    }
+    a.unregisterMenuOwner();
+    try t.expectEqual(@as(?u64, null), b.logicalWindowIdForNative(7));
+    a.registerMenuOwner(); // B is now in the middle of the owner list.
+    // Real unregistration removes the owner before its storage can be freed.
+    b.unregisterWindowWithMenuDiscard(80, struct {
+        fn discard(_: u64) void {}
+    }.discard);
+    try t.expect(!b.menu_owner_registered);
+    try t.expectEqual(@as(?u64, null), a.logicalWindowIdForNative(8));
+    const temporary = try t.allocator.create(MacOSBackend);
+    temporary.* = .{ .allocator = t.allocator };
+    temporary.windows[0] = .{ .window = undefined, .window_id = 81, .native_window_id = 8 };
+    temporary.window_count = 1;
+    temporary.registerMenuOwner();
+    try t.expectEqual(@as(?u64, 81), a.logicalWindowIdForNative(8));
+    MacOSBackend.deinitImpl(temporary, t.allocator);
+    try t.expectEqual(@as(?u64, null), a.logicalWindowIdForNative(8));
+    b.windows[0] = .{ .window = undefined, .window_id = 800, .native_window_id = 8 };
+    b.window_count = 1;
+    b.registerMenuOwner();
+    try t.expectEqual(@as(?u64, 800), a.logicalWindowIdForNative(8));
+}
+
+test "reserved chord packing matches window_bridge.m (ZENIT_CHORD_*)" {
+    // ⌥] = keycode 30 | OPTION(4) << 16; exact bits per modifier.
+    try std.testing.expectEqual(@as(u32, 30 | (4 << 16)), Window.packReservedChord(30, false, false, true, false));
+    try std.testing.expectEqual(@as(u32, 33 | (2 << 16)), Window.packReservedChord(33, false, true, false, false));
+    try std.testing.expectEqual(@as(u32, 42 | (15 << 16)), Window.packReservedChord(42, true, true, true, true));
 }

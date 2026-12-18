@@ -1,38 +1,49 @@
-/// Popover，样式层
+/// Popover, style layer
 ///
-/// 浮层面板的外观声明；overlay 生命周期/portal/定位逻辑在 mod.zig。
-const core = @import("../../core.zig");
+/// Floating panel appearance declaration; overlay lifecycle / portal / positioning logic in
+/// mod.zig.
+const core = @import("core").ui_core;
 const theme = core.theme;
 const Color = core.Color;
 const Border = core.Border;
 const Shadow = core.Shadow;
 
-/// 面板圆角，border.radius 与 hit/clip shape 共用同一标量
+/// Panel corner radius, border.radius and hit/clip shape share same scalar
 pub fn popoverRadius(t: *const theme.ThemeTokens) f32 {
-    return t.radius.md;
+    return t.tokens.radius.panel;
 }
 
 pub fn popoverContentBackground(t: *const theme.ThemeTokens) Color {
-    return t.color.bg_secondary;
+    return t.tokens.color.bg_primary;
 }
 
 pub fn popoverContentBorder(t: *const theme.ThemeTokens) Border {
     return .{
         .width = 1,
-        .color = t.color.border,
+        .overlay = true,
+        .color = t.tokens.color.border,
         .radius = popoverRadius(t),
     };
 }
 
-/// 主投影层，token shadow.md
+/// Main shadow layer, token shadow.md
 pub fn popoverKeyShadow(t: *const theme.ThemeTokens) Shadow {
-    return t.shadow.md;
+    return t.tokens.shadow.md;
 }
 
-/// 环境光阴影层：大范围软阴影模拟 elevation（MD3 风格双层阴影）
-pub const popover_ambient_shadow: Shadow = .{
-    .color = Color.rgba(0, 0, 0, 18),
-    .blur = 40,
-    .offset_x = 0,
-    .offset_y = 16,
-};
+/// Recolor the default chrome, preserving explicit caller overrides and all
+/// dimensions managed by the positioner.
+pub fn updateChromeTheme(node: *core.Node, before: *const theme.ThemeTokens, after: *const theme.ThemeTokens) void {
+    if (Color.eql(node.getBackground(), popoverContentBackground(before))) {
+        node.setBackground(popoverContentBackground(after));
+    }
+    if (Color.eql(node.style.border.color, before.tokens.color.border)) {
+        node.setBorderColor(after.tokens.color.border);
+    }
+    if (node.style.ext) |ext| {
+        if (ext.shadow_count == 1 and @import("std").meta.eql(ext.shadows[0], popoverKeyShadow(before))) {
+            ext.setShadow(popoverKeyShadow(after));
+            node.markRenderDirty();
+        }
+    }
+}

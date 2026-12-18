@@ -1,20 +1,20 @@
-//! 文案提示（设计稿 16.13 · Text Toast），卡片的轻量形态（kind = .hint）。
-//!
-//! 只有一句话的即时反馈（复制成功、已保存、替换了几处、按 Esc 退出）。
-//! 与卡片同一种玻璃，做成 36 高的全圆角胶囊：没有标题、时间戳、关闭钮和生命条。
-//! 与卡片进同一个堆叠（折叠露边、悬停展开并暂停计时、横扫关闭、原地转换都共用），
-//! 宽度随内容（最大 480，超出单行截断加省略号）。
-//!
-//! 本文件只负责胶囊的内容层；外壳见 card.applyShellForm，堆叠与计时见 mod.zig。
+//! Text hint (spec 16.13 Text Toast): light card form (kind = .hint).
+//! One-line instant feedback (copy OK / saved / replaced N places / press Esc to close).
+//! Same glass as card, 36-high full-round capsule: no title / timestamp / close button / progress.
+//! Same stack as card (fold/peek, hover expands + pause timer, swipe close, in-place convert all
+//! shared);
+//! Width fits content (max 480). Long text ellipsizes at rest and wraps on hover.
+//! This file: capsule content layer only; shell in card.applyShellForm; stack/timer in mod.zig.
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
-const Scope = @import("../../reactive.zig").Scope;
+const Scope = @import("core").internal.reactive.Scope;
 const icons = @import("zenit_system_icons");
-const render_engine = @import("../../core/render_engine/mod.zig");
+const render_engine = @import("core").internal.render_engine;
 const DrawContext = render_engine.DrawContext;
 
 const model = @import("model.zig");
@@ -22,39 +22,45 @@ const styles = @import("styles.zig");
 const card_mod = @import("card.zig");
 const Card = card_mod.Card;
 const H = styles.HintMetrics;
+const fixed = core.Sizing.fixed;
+const fit: core.Sizing = .{ .fit = .{} };
 
-/// 行首标记。
+/// Line-start icon.
 pub const Mark = enum {
     none,
-    /// 18 圆形芯片 + ✓（ntf-success）。
+    /// 18-circle chip + check (ntf-success).
     success,
-    /// 18 圆形芯片（ntf-error），无障碍按 assertive 播报。
+    /// 18-circle chip (ntf-error); a11y announces assertive.
     @"error",
-    /// 16 圆环旋转指示器；不自动消失，完成后用同一 id 原地转成 success。
+    /// 16-circle rotating indicator; doesn't auto-dismiss; convert in-place to success with same id
+    /// when done.
     loading,
 };
 
-/// 键帽行：「文案 · 按 [Esc] 退出」。
+/// Keycap line: "text · press [Esc] to close".
 pub const Keycap = struct {
     prefix: []const u8 = "",
     key: []const u8,
     suffix: []const u8 = "",
 };
 
-/// 一条文案提示（Notifier.hint 的参数）。字符串由 Notifier 复制持有。
+/// One hint message (Notifier.hint param). String copied by Notifier.
 pub const Hint = struct {
-    /// 已存在的 id 会原地转换（进行中 -> 成功、撤销后换成结果）。
+    /// Existing id converts in-place (in-progress -> success; undo then swap to result).
     id: ?u64 = null,
     text: []const u8,
     mark: Mark = .none,
     keycap: ?Keycap = null,
-    /// 胶囊右端的按钮（如「撤销 ⌘Z」）；点击走 `.action` 事件。
+    /// Button on capsule right (e.g. "Undo Cmd+Z"); click emits `.action` event.
     action: ?card_mod.Action = null,
-    /// 覆盖默认停留时长（纯文案 / 成功 2s；失败 / 键帽 3s；带按钮 4s；进行中常驻）。
+    /// Override default duration (text/success 2s; error/keycap 3s; with button 4s; in-progress
+    /// stays).
     duration_ms: ?u32 = null,
+    /// Part test ids (`root` = capsule, `title` = text, `action` = the button).
+    test_ids: card_mod.TestIds = .{},
 };
 
-/// 默认停留时长；null = 常驻（进行中）。
+/// Default duration; null = persistent (in-progress).
 pub fn durationOf(mark: Mark, has_keycap: bool, has_action: bool) ?u32 {
     if (mark == .loading) return null;
     if (has_action) return model.HintDurations.action;
@@ -70,147 +76,173 @@ pub fn toneOf(mark: Mark) model.Tone {
     };
 }
 
-/// 构建胶囊内容层（未挂到 surface；由 card.buildContent 负责挂载）。
+/// Build capsule content layer (not mounted to surface; card.buildContent mounts).
 pub fn buildContent(card: *Card, p: card_mod.BuildParams) !card_mod.Content {
     const cx = p.cx;
     const pal = p.palette;
     const spec = card.spec;
     const marked = spec.hint_mark != .none;
     const action: ?card_mod.Action = if (spec.actions.len > 0) spec.actions[0] else null;
+    const act = action orelse card_mod.Action{ .label = "" };
+    const keycap = spec.keycap orelse Keycap{ .key = "" };
+    const has_keycap = spec.keycap != null;
 
     const scope = try Scope.init(p.scope.allocator, null, p.scope.owner);
     errdefer scope.dispose();
 
-    const root = try box(cx, .{
-        .width = .{ .fit = .{} },
-        .height = .fixed(H.height),
-        .direction = .row,
-        .align_items = .center,
-        .gap = if (spec.keycap != null) H.keycap_gap else H.gap,
-        .padding = .{
-            .top = 0,
-            .bottom = 0,
-            .left = if (marked) H.pad_marked else H.pad_plain,
-            .right = if (action != null) H.pad_action else H.pad_plain,
-        },
-    }, .{});
-    errdefer cx.freeNode(root);
-    // 最大宽度 480：超出时正文单行截断加省略号。
-    (try root.style.ensureExtFallible(cx.allocator)).max_width = H.max_width;
-    root.style.flex_shrink = 0;
-    root.meta.ownership.meta.component_name = "Notification.hint";
-
-    var spinner: ?*Node = null;
-    switch (spec.hint_mark) {
-        .none => {},
-        .success, .@"error" => {
-            const tone = pal.tone(toneOf(spec.hint_mark));
-            const chip = try box(cx, .{
-                .width = .fixed(H.chip),
-                .height = .fixed(H.chip),
-                .align_items = .center,
-                .justify = .center,
-                .background = tone,
-                .border = .{ .width = 0, .color = tone, .radius = H.chip / 2 },
-            }, .{});
-            try appendOwned(cx, root, chip);
-            (try chip.style.ensureExtFallible(cx.allocator)).corner_radius = core.CornerRadius.uniform(H.chip / 2);
-            chip.style.flex_shrink = 0;
-            const glyph = try core.iconTint(cx, spec.glyph orelse card_mod.defaultGlyph(spec.tone), pal.on_semantic, .{
-                .width = .fixed(H.glyph),
-                .height = .fixed(H.glyph),
-            });
-            try appendOwned(cx, chip, glyph);
-        },
-        .loading => {
-            const s = try box(cx, .{ .width = .fixed(H.spinner), .height = .fixed(H.spinner) }, .{});
-            try appendOwned(cx, root, s);
-            s.style.flex_shrink = 0;
-            s.setCustomDraw(spinnerDraw, @ptrCast(card));
-            spinner = s;
-        },
-    }
-
-    const label = try textNode(cx, spec.title, pal.ink, H.font, H.weight);
-    try appendOwned(cx, root, label);
-    // 正文上限 = 480 − 内边距 − 标记：超出时单行截断加省略号（fit 宽容器被
-    // max_width 夹住时不会压缩子节点，只能给正文自己设上限）。
     const pad_l: f32 = if (marked) H.pad_marked else H.pad_plain;
     const pad_r: f32 = if (action != null) H.pad_action else H.pad_plain;
-    const mark_w: f32 = switch (spec.hint_mark) {
-        .none => 0,
-        .loading => H.spinner + H.gap,
-        .success, .@"error" => H.chip + H.gap,
-    };
-    (try label.style.ensureExtFallible(cx.allocator)).max_width = H.max_width - pad_l - pad_r - mark_w;
-    if (label.getText()) |t| {
-        var tt = t;
-        tt.text_overflow = .ellipsis;
-        label.setText(tt);
-    }
+    const tone = pal.tone(toneOf(spec.hint_mark));
+    const chip = spec.hint_mark == .success or spec.hint_mark == .@"error";
 
-    if (spec.keycap) |k| {
-        try appendOwned(cx, root, try textNode(cx, "·", pal.ink_3, H.font, 400));
-        if (k.prefix.len > 0) try appendOwned(cx, root, try textNode(cx, k.prefix, pal.ink_2, H.font, H.weight));
-        const kbd = try box(cx, .{
-            .height = .fixed(H.keycap_height),
+    var content = card_mod.Content{ .scope = scope, .root = undefined, .title = undefined };
+    var btn: ?*Node = null;
+    const root = try view.render(scope, cx, view.row(.{
+        .style = .{
+            .width = fit,
+            .height = fixed(H.height),
+            .align_items = .center,
+            .gap = if (spec.keycap != null) H.keycap_gap else H.gap,
+            .padding = core.Padding{ .top = 0, .bottom = 0, .left = pad_l, .right = pad_r },
+            .max_width = H.max_width,
+            .min_height = H.height,
+            .flex_shrink = 0,
+        },
+    }, .{
+        // Line-start icon: success/error are semantic-color circle + glyph; in-progress is rotating
+        // indicator.
+        if (chip) view.box(.{ .style = .{
+            .width = fixed(H.chip),
+            .height = fixed(H.chip),
+            .align_items = .center,
+            .justify = .center,
+            .background = Color.TRANSPARENT,
+            .border = .{ .overlay = true, .width = 0, .color = tone, .radius = H.chip / 2 },
+            .corner_radius = H.chip / 2,
+            .flex_shrink = 0,
+        } }, view.icon(.{
+            .style = .{ .width = fixed(H.glyph), .height = fixed(H.glyph) },
+            .tint = pal.ink,
+        }, spec.glyph orelse card_mod.defaultGlyph(spec.tone))) else null,
+        if (spec.hint_mark == .loading) view.capture(&content.spinner, view.setup(view.box(.{ .style = .{
+            .width = fixed(H.spinner),
+            .height = fixed(H.spinner),
+            .flex_shrink = 0,
+        } }, {}), card, setSpinnerDraw)) else null,
+        // Let the message yield space to the mark, keycaps and action. Its
+        // min-content width can be a whole filename, so allow ellipsizing it.
+        view.capture(&content.title, card_mod.styledText(spec.title, .{
+            .color = pal.ink,
+            .font_size = H.font,
+            .font_weight = H.weight,
+            .line_height = 1.4,
+            .text_overflow = .ellipsis,
+        }, .{ .min_width = 0, .flex_shrink = 1 })),
+        // Keycap line: "text · press [Esc] to close".
+        if (has_keycap) shrinkless("·", pal.ink_3, H.font, 400) else null,
+        if (has_keycap and keycap.prefix.len > 0) shrinkless(keycap.prefix, pal.ink_2, H.font, H.weight) else null,
+        if (has_keycap) view.box(.{ .style = .{
+            .height = fixed(H.keycap_height),
             .align_items = .center,
             .justify = .center,
             .padding = core.Padding.symmetric(0, 6),
             .background = pal.keycap_bg,
-            .border = .{ .width = 0.5, .color = pal.keycap_edge, .radius = H.keycap_radius },
-        }, .{});
-        try appendOwned(cx, root, kbd);
-        (try kbd.style.ensureExtFallible(cx.allocator)).corner_radius = core.CornerRadius.uniform(H.keycap_radius);
-        kbd.style.flex_shrink = 0;
-        try appendOwned(cx, kbd, try textNode(cx, k.key, pal.ink_2, H.keycap_font, 600));
-        if (k.suffix.len > 0) try appendOwned(cx, root, try textNode(cx, k.suffix, pal.ink_2, H.font, H.weight));
-    }
-
-    var content = card_mod.Content{ .scope = scope, .root = root, .title = label, .spinner = spinner };
-
-    if (action) |a| {
-        const spacer = try box(cx, .{ .width = .fixed(H.action_lead), .height = .fixed(1) }, .{});
-        try appendOwned(cx, root, spacer);
-        spacer.style.flex_shrink = 0;
-        const btn = try box(cx, .{
-            .height = .fixed(H.action_height),
-            .direction = .row,
-            .align_items = .center,
-            .gap = 6,
-            .padding = H.action_padding,
-            .background = pal.button_primary,
-            .border = .{ .width = 0, .color = pal.button_primary, .radius = H.action_radius },
-        }, .{});
-        try appendOwned(cx, root, btn);
-        (try btn.style.ensureExtFallible(cx.allocator)).corner_radius = core.CornerRadius.uniform(H.action_radius);
-        btn.style.flex_shrink = 0;
-        btn.style.cursor = .pointer;
-        btn.behavior.interaction.focusable = true;
-        btn.behavior.interaction.a11y = .{ .role = .button, .label = a.label };
-        // 上下文由 card.rebindButtons 在 content 落位后指向 card 内的稳定地址。
-        btn.behavior.events.on_event = actionEvent;
-        btn.meta.ownership.meta.component_name = "Notification.hint.action";
-        try appendOwned(cx, btn, try textNode(cx, a.label, pal.ink, H.action_font, 600));
-        if (a.shortcut.len > 0) {
-            const kbd = try box(cx, .{
-                .height = .fixed(H.action_kbd_height),
+            .border = .{ .overlay = true, .width = 0.5, .color = pal.keycap_edge, .radius = H.keycap_radius },
+            .corner_radius = H.keycap_radius,
+            .flex_shrink = 0,
+        } }, shrinkless(keycap.key, pal.ink_2, H.keycap_font, 600)) else null,
+        if (has_keycap and keycap.suffix.len > 0) shrinkless(keycap.suffix, pal.ink_2, H.font, H.weight) else null,
+        // Button on capsule right.
+        if (action != null) view.box(.{ .style = .{ .width = fixed(H.action_lead), .height = fixed(1), .flex_shrink = 0 } }, {}) else null,
+        if (action != null) view.capture(&btn, view.row(.{
+            .style = .{
+                .height = fixed(H.action_height),
+                .align_items = .center,
+                .gap = 6,
+                .padding = H.action_padding,
+                .background = pal.button_primary,
+                .border = .{ .overlay = true, .width = 0, .color = pal.button_primary, .radius = H.action_radius },
+                .corner_radius = H.action_radius,
+                .flex_shrink = 0,
+                .cursor = .pointer,
+            },
+            .focusable = true,
+            .a11y = .{ .role = .button, .label = act.label },
+        }, .{
+            shrinkless(act.label, pal.ink, H.action_font, 600),
+            if (act.shortcut.len > 0) view.box(.{ .style = .{
+                .height = fixed(H.action_kbd_height),
                 .align_items = .center,
                 .justify = .center,
                 .padding = core.Padding.symmetric(0, 4),
                 .background = pal.hint_kbd_bg,
-                .border = .{ .width = 0, .color = pal.hint_kbd_bg, .radius = H.action_kbd_radius },
-            }, .{});
-            try appendOwned(cx, btn, kbd);
-            (try kbd.style.ensureExtFallible(cx.allocator)).corner_radius = core.CornerRadius.uniform(H.action_kbd_radius);
-            try appendOwned(cx, kbd, try textNode(cx, a.shortcut, pal.ink_2, H.action_kbd_font, 600));
-        }
-        content.buttons[0] = btn;
+                .border = .{ .overlay = true, .width = 0, .color = pal.hint_kbd_bg, .radius = H.action_kbd_radius },
+                .corner_radius = H.action_kbd_radius,
+            } }, shrinkless(act.shortcut, pal.ink_2, H.action_kbd_font, 600)) else null,
+        })) else null,
+    }));
+    errdefer cx.freeNode(root);
+    root.component_name = "Notification.hint";
+    content.root = root;
+
+    if (btn) |b| {
+        // Raw event: hover tint + click/Enter/Space (DSL has on_click only).
+        // Context routed by card.rebindButtons to stable addr inside card after content placed.
+        b.behavior.events.on_event = actionEvent;
+        b.component_name = "Notification.hint.action";
+        content.buttons[0] = b;
     }
     return content;
 }
 
-/// 胶囊按钮：悬停加深底色；点击 / 回车 / 空格走卡片的按钮通道（下一帧处理）。
+/// Keep the same text node and controls when a truncated hint opens for reading.
+pub fn setHovered(card: *Card, hovered: bool) void {
+    if (card.leaving or card.dragging or card.content_pending) return;
+    const title = card.content.title;
+    var text = title.getText() orelse return;
+    if ((text.wrap != .none) == hovered) return;
+    if (hovered and std.mem.indexOfScalar(u8, text.content, '\n') == null) {
+        const truncation = card.cx.textTruncation(title) orelse return;
+        if (truncation == .none) return;
+    }
+
+    text.wrap = if (hovered) .word_break else .none;
+    text.text_overflow = if (hovered) .clip else .ellipsis;
+    title.setText(text);
+    title.style.width = if (hovered) .fill() else fit;
+    const root = card.content.root;
+    const padding: f32 = if (hovered) H.expanded_pad_y else 0;
+    root.style.width = if (hovered) fixed(card.natural_width) else fit;
+    root.style.height = if (hovered) fit else fixed(H.height);
+    root.style.padding.top = padding;
+    root.style.padding.bottom = padding;
+    root.markSizingDirty();
+
+    // Supply the new height before the stack positions the expanded capsule. Its text has the
+    // same horizontal space as before, so the next layout can reuse the measured line breaks.
+    card.natural_height = H.height;
+    if (hovered) {
+        const label_height = core.layout_engine.measureNode(title, .{
+            .definite_width = title.rectFromWorldOrFallback().w,
+        }).height;
+        const control_height = if (card.content.buttons[0] != null) H.action_height else H.keycap_height;
+        card.natural_height = @max(H.height, @max(label_height, control_height) + 2 * padding);
+    }
+    card.follow_y.initialized = false;
+    card.cx.requestRedraw();
+}
+
+fn setSpinnerDraw(card: *Card, node: *Node) void {
+    node.setCustomDraw(spinnerDraw, @ptrCast(card));
+}
+
+/// Non-shrinking single-line text (capsule text keeps natural width).
+fn shrinkless(content: []const u8, color: Color, size: f32, weight: u16) card_mod.StyledText {
+    return card_mod.styledText(content, .{ .color = color, .font_size = size, .font_weight = weight }, .{ .flex_shrink = 0 });
+}
+
+/// Capsule button: hover darkens tint; click/Enter/Space via card button channel (processed next
+/// frame).
 fn actionEvent(event: core.Event, context: ?*anyopaque) core.EventResult {
     const bctx: *card_mod.ButtonContext = @ptrCast(@alignCast(context orelse return .ignored));
     const btn = bctx.card.content.buttons[bctx.index] orelse return .ignored;
@@ -236,18 +268,7 @@ fn actionEvent(event: core.Event, context: ?*anyopaque) core.EventResult {
     return .ignored;
 }
 
-fn textNode(cx: *Cx, content: []const u8, color: Color, size: f32, weight: u16) !*Node {
-    const node = try core.text(cx, content, .{ .color = color, .font_size = size, .font_weight = weight });
-    node.style.flex_shrink = 0;
-    return node;
-}
-
-fn appendOwned(cx: *Cx, parent: *Node, child: *Node) !void {
-    errdefer cx.freeNode(child);
-    try parent.appendChild(cx.allocator, child);
-}
-
-/// 进行中：16 圆环（ntf-track 轨道 + ntf-info 110° 弧），0.9s 一圈。
+/// In-progress: 16-circle (ntf-track track + ntf-info 110-degree arc), 0.9s per rotation.
 fn spinnerDraw(ctx: DrawContext, context: ?*anyopaque) anyerror!void {
     const card: *Card = @ptrCast(@alignCast(context orelse return));
     const dl = ctx.display_list orelse return;

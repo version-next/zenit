@@ -1,388 +1,353 @@
-/// Card Component
-///
-/// 卡片容器组件，支持标题、内容、底部区域
-///
-/// 特性:
-/// - 变体: default, outlined, elevated
-/// - 标题/副标题
-/// - 可交互/可悬停
-/// - 选中状态
+/// Card Component.
+/// Card container: title / subtitle + content area (children). View in card.yix; style in
+/// styles.yss.
+/// Features:
+/// - Variants: default, outlined, elevated, bubble (a chat message: bg-active, no border, radius
+///   panel, body 8 12), floating (non-modal floating panel: the Modal dialog
+///   surface — radius dialog, 1px border, shadow lg, children clipped)
+/// - Interactive (Tab sequence / a11y button) / hoverable
+/// - Selected state (pass signal / derived value): 1px accent-border, no hover highlight.
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
-const BoxStyle = core.BoxStyle;
 const Color = core.Color;
-const theme = core.theme;
-const Padding = core.Padding;
-const hooks = @import("../../hooks.zig");
-const Scope = @import("../../reactive.zig").Scope;
+const reactive = @import("core").internal.reactive;
+const Scope = reactive.Scope;
 
-const ConditionalStyle = core.ConditionalStyle;
-const Border = core.Border;
-const recipe_mod = @import("../../recipe.zig");
-const styles = @import("styles.zig");
-
-/// 卡片变体
+/// Card variant.
 pub const CardVariant = enum {
     default,
     outlined,
     elevated,
+    /// A panel floating over the window without a scrim (radius dialog, border, shadow lg).
+    floating,
+    /// A message bubble: bg-active fill, no border, radius panel, body padding 8 12.
+    bubble,
 };
 
-pub const CardRecipe = styles.CardRecipe;
+/// Create Card: `W.Card(.{ .title = "Plan", .selected = is_current, .on_click = cx.on(S, s, S.pick)
+/// })`.
+/// Child elements placed in content via `ui.view.with(W.Card(...), .{ ... })`.
+pub const Card = @import("_card.yix.zig").Card;
 
-/// 卡片属性
-pub const CardProps = struct {
-    /// 标题
-    title: ?[]const u8 = null,
-    /// 副标题
-    subtitle: ?[]const u8 = null,
-    /// 变体
-    variant: CardVariant = .default,
-    /// 可交互
-    interactive: bool = false,
-    /// 可悬停
-    hoverable: bool = false,
-    /// 选中状态
-    selected: bool = false,
-    /// 内边距
-    padded: bool = true,
-    /// 宽度
-    width: ?f32 = null,
-    /// 高度
-    height: ?f32 = null,
-    /// 点击回调
-    on_click: ?core.HandlerRef = null,
-};
+// ========== Tests ==========
 
-/// 创建卡片
-pub fn Card(props: CardProps) CardBuilder {
-    return CardBuilder{ .props = props };
-}
+const view = @import("core").internal.view;
 
-pub const CardBuilder = struct {
-    props: CardProps,
+const Fixture = struct {
+    cx: *Cx,
+    scope: *Scope,
 
-    pub fn title(self: CardBuilder, t: []const u8) CardBuilder {
-        var new = self;
-        new.props.title = t;
-        return new;
+    fn init() !Fixture {
+        const cx = try Cx.init(std.testing.allocator, std.testing.io);
+        cx.root = try box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
+        return .{ .cx = cx, .scope = try Scope.init(std.testing.allocator, null, cx.owner) };
     }
 
-    pub fn subtitle(self: CardBuilder, s: []const u8) CardBuilder {
-        var new = self;
-        new.props.subtitle = s;
-        return new;
+    fn deinit(f: Fixture) void {
+        f.scope.dispose();
+        f.cx.deinit();
     }
 
-    pub fn variant(self: CardBuilder, v: CardVariant) CardBuilder {
-        var new = self;
-        new.props.variant = v;
-        return new;
-    }
-
-    pub fn interactive(self: CardBuilder, i: bool) CardBuilder {
-        var new = self;
-        new.props.interactive = i;
-        return new;
-    }
-
-    pub fn selected(self: CardBuilder, s: bool) CardBuilder {
-        var new = self;
-        new.props.selected = s;
-        return new;
-    }
-
-    pub fn width(self: CardBuilder, w: f32) CardBuilder {
-        var new = self;
-        new.props.width = w;
-        return new;
-    }
-
-    pub fn height(self: CardBuilder, h: f32) CardBuilder {
-        var new = self;
-        new.props.height = h;
-        return new;
-    }
-
-    pub fn onClick(self: CardBuilder, handler_ref: core.HandlerRef) CardBuilder {
-        var new = self;
-        new.props.on_click = handler_ref;
-        new.props.interactive = true;
-        return new;
-    }
-
-    /// 保留模式: mount（只调一次）
-    pub fn mount(self: CardBuilder, scope: *Scope, cx: *Cx) !*Node {
-        const my_scope = try scope.childScope();
-        const allocator = cx.allocator;
-        const t = cx.tokens;
-        const p = self.props;
-
-        // Recipe resolve：variant（background / border / corner_radius / shadow / hover）
-        // + selected 条件位（2px accent 边框）
-        const cs = CardRecipe.resolve(.{ .variant = p.variant }, t);
-        const resolved = cs.resolve(.{ .is_selected = p.selected });
-
-        // border fold：细粒度 border_color/border_width（selected 条件产出）折进 Border
-        var card_border: core.Border = resolved.border orelse .{};
-        if (resolved.corner_radius) |cr| card_border.radius = cr;
-        if (resolved.border_color) |bc| card_border.color = bc;
-        if (resolved.border_width) |bw| card_border.width = bw;
-
-        const card = try box(cx, .{
-            .width = if (p.width) |w| .{ .px = w } else .{ .fit = .{} },
-            .height = if (p.height) |h| .{ .px = h } else .{ .fit = .{} },
-            .background = resolved.background orelse Color.TRANSPARENT,
-            .border = card_border,
-            .direction = .column,
-        }, .{});
-        // sweep：card 从建好到 return 之间还有 ensureExt / bind / hooks / header 等可失败步骤，
-        // 守卫一直武装到 return（bindScopeToNode 之后 freeNode 会连带 dispose my_scope）。
-        errdefer cx.freeNode(card);
-        // elevated 的 shadow 在 StyleExt 中，通过 applyTo 处理
-        if (resolved.shadow) |sh| (try card.style.ensureExtFallible(allocator)).setShadow(sh);
-        if (p.on_click) |h| {
-            card.behavior.events.on_click = .{
-                .callback = h.callback,
-                .context = h.context,
-            };
-        }
-        card.meta.ownership.meta.component_name = "Card";
-        // 整卡可点（.interactive(true) / .onClick(...)）时必须进 tab 序并对 AT
-        // 报角色，否则纯键盘用户 Tab 不到、VoiceOver 直接跳过整个卡片
-        // WCAG 2.1.1（键盘）与 4.1.2（名称/角色/值）双 A 级失败。
-        // label 用 title 兜底；没有 title 时 a11y 投影会借子树文本（见
-        // core.zig 的 label fallback），所以这里不强行造名字。
-        if (p.interactive) {
-            card.setFocusable(true);
-            card.behavior.interaction.a11y = .{
-                .role = .button,
-                .label = p.title,
-                .selected = p.selected,
-            };
-        }
-        try core.bindScopeToNode(my_scope, card);
-
-        // Hover 高亮（Scope 版本），hover 目标色来自 recipe 的 hover 态
-        if (p.hoverable or p.interactive) {
-            if (!p.selected) {
-                const hovered = cs.resolve(.{ .is_hovered = true });
-                if (p.variant == .outlined) {
-                    const normal_border = card.style.border.color;
-                    _ = try hooks.useHoverHighlight(my_scope, card, card, .border_color, normal_border, hovered.border_color orelse t.color.accent, .{});
-                } else {
-                    const normal_bg = card.getBackground();
-                    _ = try hooks.useHoverHighlight(my_scope, card, card, .background, normal_bg, hovered.background orelse t.color.bg_hover, .{});
-                }
-            } else {
-                _ = try hooks.useHover(my_scope, card);
-            }
-        }
-
-        // Header
-        if (p.title != null or p.subtitle != null) {
-            // 建好即挂：header 先进 card，子节点各自 adopt（append 失败自己收尸）
-            const header = try core.adoptChild(cx, allocator, card, try box(cx, styles.cardHeaderStyle(t), .{}));
-
-            if (p.title) |title_text| {
-                const title_node = try core.adoptChild(cx, allocator, header, try box(cx, styles.cardTitleContainerStyle(t), .{}));
-                var title_txt = styles.cardTitleText(t);
-                title_txt.content = title_text;
-                title_node.setText(title_txt);
-            }
-
-            if (p.subtitle) |s| {
-                const subtitle_node = try core.adoptChild(cx, allocator, header, try box(cx, styles.cardSubtitleContainerStyle(t), .{}));
-                var subtitle_txt = styles.cardSubtitleText(t);
-                subtitle_txt.content = s;
-                subtitle_node.setText(subtitle_txt);
-            }
-        }
-
-        // Body container
-        _ = try core.adoptChild(cx, allocator, card, try box(cx, styles.cardBodyStyle(p.padded), .{}));
-
-        return card;
-    }
-
-    /// 保留模式: mount 返回 body 节点
-    pub fn mountBody(self: CardBuilder, scope: *Scope, cx: *Cx) !struct { card: *Node, body: *Node } {
-        const card = try self.mount(scope, cx);
-        const body = card.children.items[card.children.items.len - 1];
-        return .{ .card = card, .body = body };
+    /// Mount under root (layout / click / theme change need tree position).
+    fn add(f: Fixture, n: *Node) !*Node {
+        try f.cx.root.?.appendChild(std.testing.allocator, n);
+        return n;
     }
 };
 
-/// CardGrid - 卡片网格布局 props
-pub const CardGridProps = struct {
-    columns: u8 = 2,
-    gap: f32 = 16,
-    width: ?f32 = null,
-};
-
-/// 挂载 CardGrid：row + flex-wrap container。v0.5 推荐入口（取代
-/// `CardGrid(props).build(cx)` Builder 链）。
-pub fn mountCardGrid(props: CardGridProps, cx: *Cx) !*Node {
-    var node = try box(cx, .{
-        .width = if (props.width) |w| .{ .px = w } else .{ .grow = .{} },
-        .direction = .row,
-        .gap = props.gap,
-    }, .{});
-    node.meta.ownership.meta.component_name = "CardGrid";
-    (try node.style.ensureExtFallible(cx.allocator)).flex_wrap = .wrap;
-    return node;
+fn findText(n: *Node, text: []const u8) ?*Node {
+    if (n.getText()) |t| if (std.mem.eql(u8, t.content, text)) return n;
+    for (n.children.items) |c| if (findText(c, text)) |r| return r;
+    return null;
 }
 
-// ========== 测试 ==========
-
-test "Card: basic" {
-    var ctx = try Cx.init(std.testing.allocator);
-    defer ctx.deinit();
-
-    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
-    ctx.root = root;
-
-    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
-
-    defer scope.dispose();
-
-    const result = try Card(.{})
-        .title("Card Title")
-        .subtitle("Description text")
-        .width(300)
-        .mountBody(scope, ctx);
-
-    try root.appendChild(std.testing.allocator, result.card);
-
-    // 应该有 header + body
-    try std.testing.expectEqual(@as(usize, 2), result.card.children.items.len);
+/// During transition take target value, else current value.
+fn backgroundTarget(n: *Node) Color {
+    const slot = n.frame_state.frame_local.runtime.transitions.?.find(.background).?;
+    return if (slot.active) slot.to_color else n.getBackground();
 }
 
-test "Card: outlined variant" {
-    var ctx = try Cx.init(std.testing.allocator);
-    defer ctx.deinit();
-
-    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
-    ctx.root = root;
-
-    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
-
-    defer scope.dispose();
-
-    const card = try Card(.{})
-        .variant(.outlined)
-        .mount(scope, ctx);
-
-    try root.appendChild(std.testing.allocator, card);
-
-    // outlined 应该有边框
-    try std.testing.expect(card.style.border.width > 0);
+fn borderTarget(n: *Node) Color {
+    const slot = n.frame_state.frame_local.runtime.transitions.?.find(.border_color).?;
+    return if (slot.active) slot.to_color else n.style.border.color;
 }
 
-test "Card: selected state" {
-    var ctx = try Cx.init(std.testing.allocator);
-    defer ctx.deinit();
-
-    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
-    ctx.root = root;
-
-    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
-
-    defer scope.dispose();
-
-    const card = try Card(.{})
-        .selected(true)
-        .mount(scope, ctx);
-
-    try root.appendChild(std.testing.allocator, card);
-
-    // selected 应该有高亮边框
-    try std.testing.expectEqual(@as(f32, 2), card.style.border.width);
+fn hover(n: *Node, on: bool) void {
+    const h = if (on) n.behavior.events.on_hover.? else n.behavior.events.on_leave.?;
+    h.callback(h.context);
 }
 
-test "Card: interactive with click" {
-    var ctx = try Cx.init(std.testing.allocator);
-    defer ctx.deinit();
+test "Card: 标题 / 副标题 / 子元素都在卡片里，子元素进内容区" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const card = try f.add(try view.render(f.scope, f.cx, view.with(Card(.{ .title = "Card Title", .subtitle = "Description text", .width = 300 }), .{"body text"})));
+    f.cx.layout();
+    const title = findText(card, "Card Title").?;
+    const sub = findText(card, "Description text").?;
+    const body_text = findText(card, "body text").?;
+    try std.testing.expectEqual(@as(f32, 300), card.rectFromWorldOrFallback().w);
+    // All coords relative to parent: header = 14 padding + title 18 + gap 2 + subtitle 16 + 2;
+    // content follows, 8px top and 16px side padding.
+    const body = body_text.parent.?;
+    try std.testing.expectEqual(title.parent.?, sub.parent.?);
+    try std.testing.expectEqual(@as(f32, 14), title.rectFromWorldOrFallback().y);
+    try std.testing.expectEqual(@as(f32, 18), title.rectFromWorldOrFallback().h);
+    try std.testing.expectEqual(@as(f32, 34), sub.rectFromWorldOrFallback().y);
+    try std.testing.expectEqual(@as(f32, 16), sub.rectFromWorldOrFallback().h);
+    try std.testing.expectEqual(card, body.parent.?);
+    try std.testing.expectEqual(@as(f32, 52), body.rectFromWorldOrFallback().y);
+    try std.testing.expectEqual(@as(f32, 16), body_text.rectFromWorldOrFallback().x);
+    try std.testing.expectEqualStrings("Card", card.component_name.?);
+}
 
-    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
-    ctx.root = root;
+test "Card: 没有标题时不建 header；padded = false 时内容贴边" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const card = try f.add(try view.render(f.scope, f.cx, view.with(Card(.{ .padded = false, .width = 200 }), .{"edge"})));
+    f.cx.layout();
+    try std.testing.expectEqual(@as(usize, 1), card.children.items.len);
+    try std.testing.expectEqual(@as(f32, 0), findText(card, "edge").?.rectFromWorldOrFallback().x);
+}
 
-    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+test "Card: fill stretches over the container and the content area takes the remaining height" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    // Root is 400 x 300 (column by default); a fill card with a header hosts a full-height child.
+    f.cx.root.?.style.direction = .column;
+    const filler = try box(f.cx, .{ .width = .fill(), .height = .fill() }, .{});
+    const card = try f.add(try view.render(f.scope, f.cx, view.with(Card(.{ .title = "Card Title", .padded = false, .fill = true }), .{filler})));
+    f.cx.layout();
+    const rect = card.rectFromWorldOrFallback();
+    try std.testing.expectEqual(@as(f32, 400), rect.w);
+    try std.testing.expectEqual(@as(f32, 300), rect.h);
+    const inner = filler.rectFromWorldOrFallback();
+    // The child reaches the card's bottom edge (below the header).
+    // The content area takes everything below the header: header + content = card height.
+    const header = card.children.items[0].rectFromWorldOrFallback();
+    try std.testing.expect(header.h > 0 and inner.h > 0);
+    try std.testing.expectApproxEqAbs(rect.h, header.h + inner.h, 0.5);
+    try std.testing.expectEqual(@as(f32, 400), inner.w);
+    // Without fill the card (and its content) shrinks to the content.
+    const plain = try f.add(try view.render(f.scope, f.cx, view.with(Card(.{ .padded = false }), .{"x"})));
+    f.cx.layout();
+    try std.testing.expect(plain.rectFromWorldOrFallback().h < 300);
+}
 
-    defer scope.dispose();
+test "Card: 变体决定边框与阴影" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const t = f.cx.tokens;
+    const plain = try Card(.{}).mount(f.scope, f.cx);
+    defer f.cx.freeNode(plain);
+    const outlined = try Card(.{ .variant = .outlined }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(outlined);
+    const elevated = try Card(.{ .variant = .elevated }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(elevated);
+    // COMPONENTS.json Card / *: transparent default outline, 1px outlined/elevated.
+    try std.testing.expectEqual(@as(f32, 1), plain.style.border.width);
+    try std.testing.expect(Color.eql(t.tokens.color.transparent, plain.style.border.color));
+    try std.testing.expect(Color.eql(t.tokens.color.border, outlined.style.border.color));
+    try std.testing.expectEqual(@as(f32, 1), elevated.style.border.width);
+    try std.testing.expect(elevated.style.shadow() != null);
+    try std.testing.expect(Color.eql(t.tokens.color.bg_primary, elevated.getBackground()));
+}
 
+test "Card: floating is the Modal dialog surface without the scrim (radius dialog, border, shadow lg, clipped)" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const t = f.cx.tokens;
+    const floating = try Card(.{ .variant = .floating, .padded = false }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(floating);
+    try std.testing.expect(std.meta.eql(@import("core").internal.types.CornerRadius.uniform(t.tokens.radius.dialog), floating.style.corner_radius().?));
+    try std.testing.expectEqual(@as(f32, 1), floating.style.border.width);
+    try std.testing.expect(Color.eql(t.tokens.color.border, floating.style.border.color));
+    try std.testing.expect(Color.eql(t.tokens.color.bg_primary, floating.getBackground()));
+    try std.testing.expect(std.meta.eql(t.tokens.shadow.lg, floating.style.shadow().?));
+    try std.testing.expectEqual(@import("core").internal.types.Overflow.hidden, floating.style.overflow);
+    // Elevated keeps its island look (panel radius, xs + md shadows).
+    const elevated = try Card(.{ .variant = .elevated }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(elevated);
+    try std.testing.expect(std.meta.eql(@import("core").internal.types.CornerRadius.uniform(t.tokens.radius.panel), elevated.style.corner_radius().?));
+    try std.testing.expectEqual(@import("core").internal.types.Overflow.visible, elevated.style.overflow);
+}
+
+test "Card: bubble is a message bubble (bg-active, no border, radius panel, body 8 12, no hover fill)" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const t = f.cx.tokens;
+    const bubble = try f.add(try view.render(f.scope, f.cx, view.with(Card(.{ .variant = .bubble, .hoverable = true }), .{view.text(.{}, "Check the SEL of compute-bmc-01")})));
+    f.cx.layout();
+    try std.testing.expect(Color.eql(t.tokens.color.bg_active, backgroundTarget(bubble)));
+    try std.testing.expectEqual(@as(f32, 0), bubble.style.border.width);
+    try std.testing.expect(std.meta.eql(@import("core").internal.types.CornerRadius.uniform(t.tokens.radius.panel), bubble.style.corner_radius().?));
+    try std.testing.expect(bubble.style.shadow() == null);
+    const body = bubble.children.items[bubble.children.items.len - 1];
+    try std.testing.expectEqual(t.tokens.space.space200, body.style.padding.top);
+    try std.testing.expectEqual(t.tokens.space.space300, body.style.padding.left);
+    try std.testing.expectEqual(t.tokens.space.space300, body.style.padding.right);
+    // No hover fill: the bubble builds no hover hook even when hoverable; dark follows the token.
+    try std.testing.expect(bubble.behavior.events.on_hover == null);
+    f.cx.setTheme(&core.theme.dark);
+    try std.testing.expect(Color.eql(core.theme.dark.tokens.color.bg_active, backgroundTarget(bubble)));
+    // Other variants keep their body padding (14 16).
+    const plain = try Card(.{}).mount(f.scope, f.cx);
+    defer f.cx.freeNode(plain);
+    try std.testing.expectEqual(@as(f32, 14), plain.children.items[0].style.padding.top);
+}
+
+test "Card: 可点击的卡片进 Tab 序、对 AT 报按钮（名称取标题），点击回调" {
+    const f = try Fixture.init();
+    defer f.deinit();
     var clicked = false;
-
-    const card = try Card(.{ .width = 200, .height = 100 })
-        .onClick(.{ .callback = struct {
-            fn handler(c: *anyopaque) void {
-                const ptr: *bool = @ptrCast(@alignCast(c));
-                ptr.* = true;
-            }
-        }.handler, .context = &clicked })
-        .mount(scope, ctx);
-
-    try root.appendChild(std.testing.allocator, card);
-
-    // 模拟点击
-    ctx.layout();
-    ctx.handleClick(card.rectFromWorldOrFallback().x + 10, card.rectFromWorldOrFallback().y + 10);
-
+    const card = try f.add(try Card(.{ .title = "Pro", .width = 200, .height = 100, .on_click = f.cx.on(bool, &clicked, struct {
+        fn handler(ptr: *bool) void {
+            ptr.* = true;
+        }
+    }.handler) }).mount(f.scope, f.cx));
+    f.cx.layout();
+    f.cx.handleClick(card.rectFromWorldOrFallback().x + 10, card.rectFromWorldOrFallback().y + 10);
     try std.testing.expect(clicked);
-
-    // 可点的卡片必须键盘可达 + 对 AT 有角色（WCAG 2.1.1 / 4.1.2）
+    // Clickable card must be keyboard-accessible + have role for a11y (WCAG 2.1.1 / 4.1.2).
     try std.testing.expect(card.behavior.interaction.focusable);
-    const a11y = card.behavior.interaction.a11y orelse
-        return error.TestExpectedA11yProps;
+    const a11y = card.behavior.interaction.a11y orelse return error.TestExpectedA11yProps;
     try std.testing.expectEqual(core.A11yRole.button, a11y.role);
+    try std.testing.expectEqualStrings("Pro", a11y.label.?);
 }
 
-test "Card: 非交互卡片不进 tab 序" {
-    var ctx = try Cx.init(std.testing.allocator);
-    defer ctx.deinit();
-
-    const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
-    ctx.root = root;
-
-    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
-    defer scope.dispose();
-
-    const card = try Card(.{ .width = 200, .height = 100 })
-        .title("Static")
-        .mount(scope, ctx);
-    try root.appendChild(std.testing.allocator, card);
-
-    // 纯展示卡片进 tab 序会给键盘用户制造空停靠点
+test "Card: 纯展示卡片不进 Tab 序、没有语义节点" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const card = try Card(.{ .width = 200, .height = 100, .title = "Static" }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(card);
+    // Display-only card in Tab sequence creates empty landing for keyboard users.
     try std.testing.expect(!card.behavior.interaction.focusable);
+    try std.testing.expect(card.behavior.interaction.a11y == null);
 }
 
-test "CardGrid: basic" {
-    var ctx = try Cx.init(std.testing.allocator);
-    defer ctx.deinit();
+test "Card: selected from a signal switches the border and a11y selected" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const picked = try f.scope.createSignal(bool, false);
+    const card = try Card(.{ .title = "Pro", .variant = .outlined, .selected = picked, .interactive = true }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(card);
+    const t = f.cx.tokens;
+    try std.testing.expectEqual(@as(f32, 1), card.style.border.width);
+    try std.testing.expect(!card.behavior.interaction.a11y.?.selected);
 
-    const root = try box(ctx, .{ .width = .{ .px = 600 }, .height = .{ .px = 400 } }, .{});
-    ctx.root = root;
+    // COMPONENTS.json Card / selected: 1px accent_border.
+    picked.set(true);
+    try std.testing.expectEqual(@as(f32, 1), card.style.border.width);
+    try std.testing.expect(Color.eql(borderTarget(card), t.tokens.color.accent_border));
+    try std.testing.expect(card.behavior.interaction.a11y.?.selected);
 
-    const grid = try mountCardGrid(.{ .columns = 2, .gap = 16 }, ctx);
-    try root.appendChild(std.testing.allocator, grid);
-
-    // 验证 wrap 设置
-    try std.testing.expectEqual(core.FlexWrap.wrap, grid.style.flex_wrap());
+    picked.set(false);
+    try std.testing.expectEqual(@as(f32, 1), card.style.border.width);
+    try std.testing.expect(Color.eql(borderTarget(card), t.tokens.color.border));
 }
 
-// styles.zig 的测试收集，这行是必需的，见 docs/STYLING.md
+test "Card: hover highlights the background only while not selected; outlined highlights the border" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const t = f.cx.tokens;
+    const picked = try f.scope.createSignal(bool, false);
+    const card = try Card(.{ .title = "Plan", .selected = picked, .hoverable = true }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(card);
+    hover(card, true);
+    try std.testing.expect(Color.eql(backgroundTarget(card), t.tokens.color.bg_active));
+    // COMPONENTS.json Card / selected: 1px accent_border.
+    picked.set(true);
+    try std.testing.expect(Color.eql(backgroundTarget(card), t.tokens.color.accent_surface));
+    picked.set(false);
+    try std.testing.expect(Color.eql(backgroundTarget(card), t.tokens.color.bg_active));
+    hover(card, false);
+    // COMPONENTS.json Card / default: resting surface is bg_secondary.
+    try std.testing.expect(Color.eql(backgroundTarget(card), t.tokens.color.bg_secondary));
+
+    const outlined = try Card(.{ .variant = .outlined, .interactive = true }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(outlined);
+    hover(outlined, true);
+    try std.testing.expect(Color.eql(borderTarget(outlined), t.tokens.color.accent));
+    try std.testing.expect(Color.eql(backgroundTarget(outlined), t.tokens.color.bg_primary));
+}
+
+test "Card: static, non-hover card builds no effect and no hover hook" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const before = f.cx.owner.graph.countByKind().get(.effect);
+    const card = try Card(.{ .title = "Static", .subtitle = "s", .selected = true }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(card);
+    try std.testing.expectEqual(before, f.cx.owner.graph.countByKind().get(.effect));
+    try std.testing.expect(card.behavior.events.on_hover == null);
+    try std.testing.expectEqual(@as(f32, 1), card.style.border.width);
+}
+
+test "Card: 换主题时颜色跟随" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const card = try f.add(try Card(.{ .title = "T", .variant = .outlined }).mount(f.scope, f.cx));
+    f.cx.setTheme(&core.theme.dark);
+    try std.testing.expect(Color.eql(core.theme.dark.tokens.color.bg_primary, card.getBackground()));
+    try std.testing.expect(Color.eql(core.theme.dark.tokens.color.border, card.style.border.color));
+    try std.testing.expect(Color.eql(core.theme.dark.tokens.color.fg_primary, findText(card, "T").?.getText().?.color));
+}
+
+// Test collection from style artifacts (see docs/STYLING.md).
 test {
-    _ = @import("styles.zig");
+    _ = @import("_styles.yss.zig");
 }
 
-// 逐分配点 OOM sweep，见 src/ui/components/oom_sweep.zig
+// Per-allocation OOM sweep; see src/ui/components/oom_sweep.zig.
 test "card: mount 在任意分配点失败时不泄漏（sweep）" {
     try @import("../oom_sweep.zig").sweepMount("card", struct {
         fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
             return try Card(.{ .title = "Title", .subtitle = "Sub", .interactive = true, .hoverable = true }).mount(scope, cx);
+        }
+    }.m);
+}
+
+test "card: 动态 selected 的 mount 在任意分配点失败时不泄漏（sweep）" {
+    try @import("../oom_sweep.zig").sweepMount("card(dynamic)", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
+            const picked = try scope.createSignal(bool, true);
+            return try Card(.{ .title = "Title", .selected = picked, .hoverable = true }).mount(scope, cx);
+        }
+    }.m);
+}
+
+test "Card: title / subtitle 来自 signal —— 跟随变化，空时移除行与 header，交互卡 a11y 名称跟随" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const title = try f.scope.createText("Pro", .{});
+    const sub = try f.scope.createText("", .{});
+    const card = try Card(.{ .title = title, .subtitle = sub, .interactive = true }).mount(f.scope, f.cx);
+    defer f.cx.freeNode(card);
+    try std.testing.expect(findText(card, "Pro") != null);
+    try std.testing.expectEqualStrings("Pro", card.behavior.interaction.a11y.?.label.?);
+
+    title.set("Enterprise");
+    try std.testing.expect(findText(card, "Enterprise") != null);
+    try std.testing.expectEqualStrings("Enterprise", card.behavior.interaction.a11y.?.label.?);
+    sub.set("Billed yearly");
+    try std.testing.expect(findText(card, "Billed yearly") != null);
+
+    title.set("");
+    sub.set("");
+    try std.testing.expect(findText(card, "Billed yearly") == null);
+    // Remove entire header: card has only content area (and anchor).
+    var boxes: usize = 0;
+    for (card.children.items) |c| boxes += @intFromBool(c.children.items.len > 0 or c.style.padding.top > 0);
+    try std.testing.expectEqual(@as(usize, 1), boxes);
+    try std.testing.expect(card.behavior.interaction.a11y.?.label == null);
+}
+
+test "card(dynamic title): mount 在任意分配点失败时不泄漏（sweep）" {
+    try @import("../oom_sweep.zig").sweepMount("card(dynamic title)", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
+            const title = try scope.createText("T", .{});
+            return try Card(.{ .title = title, .subtitle = "s", .interactive = true }).mount(scope, cx);
         }
     }.m);
 }

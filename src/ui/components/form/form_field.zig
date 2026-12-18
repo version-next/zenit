@@ -1,24 +1,24 @@
-/// FormFieldOf(T), comptime 泛型字段容器组件
+/// FormFieldOf(T): comptime generic field container component
 ///
-/// 提取 Input 组件中的 label + error/helper 布局模式，
-/// 变成独立可复用的 FormField 包装。
+/// Standalone reusable FormField wrapper for the label + error/helper layout pattern.
 ///
-/// 用法:
+/// Usage:
 /// ```zig
 /// const FF = FormFieldOf(LoginForm);
 ///
-/// // 方式 1: 手动填充控件
-/// const result = try FF.field(.email, .{ .label_text = "邮箱" }, form, scope, cx);
+/// // Method 1: manual control fill
+/// const result = try FF.field(.email, .{ .label_text = "Email" }, form, scope, cx);
 /// const input = try Input(.{ .placeholder = "name@example.com" }).mount(scope, cx);
 /// try result.control_slot.appendChild(cx.allocator, input);
 ///
-/// // 方式 2: 便利方法（Input 自动绑定到字段，on_change 已接好）
-/// const node = try FF.inputField(.email, .{ .label_text = "邮箱" },
+/// // Method 2: convenience method (Input auto-bound to field, on_change wired)
+/// const node = try FF.inputField(.email, .{ .label_text = "Email" },
 ///     .{ .placeholder = "name@example.com" }, form, scope, cx);
 /// ```
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
@@ -26,35 +26,35 @@ const Scope = core.Scope;
 const form_data = @import("form_data.zig");
 const FormOf = form_data.FormOf;
 const input_mod = @import("../input/mod.zig");
+const reactive = @import("core").internal.reactive;
+const bind_mod = @import("core").internal.bind;
 
-/// FormField mount 结果
+/// FormField mount result.
 pub const FormFieldResult = struct {
-    /// wrapper 根节点（含 label + control_slot + helper）
+    /// wrapper root node (contains label + control_slot + helper).
     wrapper: *Node,
-    /// 控件挂载点，调用者将控件 mount 到此节点中
+    /// Control mount point, caller mounts control into this node.
     control_slot: *Node,
-    /// 辅助/错误文本节点
+    /// Helper/error text node.
     helper_node: *Node,
-    /// FormField 的 scope
+    /// FormField's scope.
     scope: *Scope,
 };
 
-/// FormField 配置
+/// FormField configuration.
 pub const FormFieldConfig = struct {
-    /// 字段外挂标签文本。
-    /// 命名遵循全局规范：组件**自身内容**用 `label`（Button/Chip），
-    /// 表单字段的**外挂标签**用 `label_text`（Input/Switch/ComboBox）。
-    /// 2026-07-31 更正：此处原为 `label`，与规范矛盾（同一概念两个名字）。
-    label_text: ?[]const u8 = null,
-    /// 辅助文本（无错误时显示）
-    helper: ?[]const u8 = null,
-    /// 是否必填（显示红色星号）
+    /// External label for form field. By convention: component's own content uses `label`
+    /// (Button/Chip); form field's external label uses `label_text` (Input/Switch/ComboBox).
+    label_text: reactive.Source([]const u8) = .{ .value = "" },
+    /// Helper text (shown when no error; empty string = none; can pass signal)
+    helper: reactive.Source([]const u8) = .{ .value = "" },
+    /// Whether required (displays red asterisk)
     required: bool = false,
-    /// 宽度
+    /// Width
     width: ?f32 = null,
 };
 
-/// comptime 泛型 FormField
+/// Comptime generic FormField
 pub fn FormFieldOf(comptime T: type) type {
     const FormType = FormOf(T);
 
@@ -62,116 +62,105 @@ pub fn FormFieldOf(comptime T: type) type {
         const Self = @This();
         pub const FieldEnum = std.meta.FieldEnum(T);
 
-        /// 创建字段容器，返回控件挂载点
+        /// Create field container, return control mount point
         pub fn field(
             comptime field_enum: FieldEnum,
-            config: FormFieldConfig,
+            /// Field config literal (`.{ .label_text = "Email", .required = true }`)
+            config_in: anytype,
             form: *FormType,
             scope: *Scope,
             cx: *Cx,
         ) !FormFieldResult {
+            const config = reactive.props.coerce(FormFieldConfig, config_in);
             const my_scope = try scope.childScope();
+            var scope_bound = false;
+            errdefer if (!scope_bound) my_scope.dispose();
             const allocator = cx.allocator;
             const t = cx.tokens;
             const m = form.meta(field_enum);
 
-            // wrapper (column, gap=4)，和 Input 的结构一致
-            const wrapper = try box(cx, .{
-                .width = if (config.width) |w| .{ .px = w } else .{ .grow = .{} },
-                .height = .{ .fit = .{} },
-                .direction = .column,
-                .gap = 4,
-            }, .{});
-            wrapper.meta.ownership.meta.component_name = "FormField";
-            // sweep：wrapper 守到 return（连带 dispose 绑上的 my_scope）；子节点建好即 adopt
-            errdefer cx.freeNode(wrapper);
-            try core.bindScopeToNode(my_scope, wrapper);
-            // 必填在视觉上只是 label 后面一个红 "*"，校验失败只是 helper 文字
-            // 变红，两个信号 AT 用户都拿不到。required/invalid 是 ARIA 专门
-            // 为此设的位：屏幕阅读器会在念字段名时直接带上"必填""无效"。
-            wrapper.behavior.interaction.a11y = .{
-                .role = .group,
-                .label = config.label_text,
-                .required = config.required,
-                .invalid = m.error_sig.get() != null,
-            };
-
-            // label_row
-            if (config.label_text) |lbl| {
-                const label_row = try core.adoptChild(cx, allocator, wrapper, try box(cx, .{
+            // label_row (dynamic label always created, hides label text when empty)
+            const has_label = !config.label_text.isStatic() or config.label_text.peek().len > 0;
+            const label_style: core.TextStyle = @import("../input/styles.zig").labelTextStyle(t);
+            const Parts = struct { label: ?*Node = null, control_slot: *Node = undefined, helper: *Node = undefined };
+            var parts: Parts = .{};
+            // wrapper (column, gap=4), structure consistent with Input
+            const wrapper = try view.render(my_scope, cx, view.col(.{
+                .style = .{
+                    .width = if (config.width) |w| core.Sizing{ .px = w } else core.Sizing{ .grow = .{} },
+                    .height = .{ .fit = .{} },
+                    .gap = t.tokens.space.space150,
+                },
+                // Visually required is just red * after label; validation failure turns helper red.
+                // AT users can't perceive either. required/invalid are ARIA attributes; screen
+                // readers
+                // announce them with the field name.
+                .a11y = core.A11yProps{
+                    .role = .group,
+                    .label = null, // Label row binding points to text copy of label node
+                    .required = config.required,
+                    .invalid = m.error_sig.get() != null,
+                },
+            }, .{
+                if (has_label) view.row(.{ .style = .{
                     .width = .{ .grow = .{} },
                     .height = .{ .fit = .{} },
-                    .direction = .row,
                     .align_items = .center,
                     .gap = 4,
-                }, .{}));
+                } }, .{
+                    view.capture(&parts.label, view.text(.{ .style = label_style }, "")),
+                    if (config.required) view.text(.{ .style = @import("../input/styles.zig").requiredMarkStyle(t) }, "*") else null,
+                }) else null,
+                // control_slot, control mount point
+                view.capture(&parts.control_slot, view.box(.{ .style = .{ .width = .{ .grow = .{} }, .height = .{ .fit = .{} } } }, {})),
+                // helper_node, dynamically displays error or helper; initial value written
+                // synchronously, then followed by effect tracking error/helper
+                view.capture(&parts.helper, view.text(.{ .style = @import("../input/styles.zig").helperTextStyle(t, false) }, config.helper.peek())),
+            }));
+            wrapper.component_name = "FormField";
+            // sweep: wrapper lifetime until return (also disposes attached my_scope)
+            errdefer cx.freeNode(wrapper);
+            try core.bindScopeToNode(my_scope, wrapper);
+            scope_bound = true;
 
-                const label_node = try core.adoptChild(cx, allocator, label_row, try box(cx, .{ .width = .{ .fit = .{} } }, .{}));
-                label_node.setText(.{
-                    .content = lbl,
-                    .color = t.color.fg_primary,
-                    .font_size = 14,
-                    .font_weight = 500,
-                });
-
-                if (config.required) {
-                    const required_node = try core.adoptChild(cx, allocator, label_row, try box(cx, .{ .width = .{ .fit = .{} } }, .{}));
-                    required_node.setText(.{
-                        .content = "*",
-                        .color = t.color.danger,
-                        .font_size = 14,
-                        .font_weight = 500,
-                    });
-                }
+            if (parts.label) |label_node| {
+                try bind_mod.bindOptionalTextRow(cx, my_scope, config.label_text, label_node, null, wrapper);
             }
+            const control_slot = parts.control_slot;
+            const helper_node = parts.helper;
+            helper_node.setDisplay(if (config.helper.peek().len > 0) .flex else .none);
 
-            // control_slot，控件挂载点
-            const control_slot = try core.adoptChild(cx, allocator, wrapper, try box(cx, .{
-                .width = .{ .grow = .{} },
-                .height = .{ .fit = .{} },
-            }, .{}));
-
-            // helper_node，动态显示 error 或 helper
-            const helper_node = try core.adoptChild(cx, allocator, wrapper, try box(cx, .{
-                .height = .{ .fit = .{} },
-            }, .{}));
-
-            const initial_text = config.helper orelse "";
-            helper_node.setText(.{
-                .content = initial_text,
-                .color = t.color.fg_secondary,
-                .font_size = 12,
-            });
-
-            // Effect: 订阅 error_sig -> 自动更新 helper_node
+            // Effect: subscribe to error_sig and helper -> update helper_node (node holds text
+            // copy)
             try my_scope.createEffect(.{
                 .error_sig = m.error_sig,
+                .helper = config.helper,
                 .helper_node = helper_node,
                 .wrapper = wrapper,
-                .default_helper = config.helper,
-                .danger_color = t.color.danger,
-                .secondary_color = t.color.fg_secondary,
+                .allocator = allocator,
+                .danger_color = t.tokens.color.danger,
+                .secondary_color = @import("../input/styles.zig").helperTextStyle(t, false).color,
             }, struct {
                 fn update(c: anytype) void {
                     const err = c.error_sig.get();
-                    // aria-invalid 必须跟着校验结果走，否则用户改好了输入
-                    // AT 仍然报"无效"，或者反过来。
+                    const help = c.helper.read(true);
+                    // aria-invalid must track validation result; otherwise AT still reports invalid
+                    // after
+                    // user fixes input, or vice versa.
                     if (c.wrapper.behavior.interaction.a11y) |*a| {
                         a.invalid = err != null;
                     }
-                    if (err) |msg| {
-                        c.helper_node.setText(.{
-                            .content = msg,
-                            .color = c.danger_color,
-                            .font_size = 12,
-                        });
-                    } else {
-                        c.helper_node.setText(.{
-                            .content = c.default_helper orelse "",
-                            .color = c.secondary_color,
-                            .font_size = 12,
-                        });
+                    const content = err orelse help;
+                    c.helper_node.setDisplay(if (content.len > 0) .flex else .none);
+                    if (!std.mem.eql(u8, c.helper_node.getText().?.content, content)) {
+                        c.helper_node.setTextContent(c.allocator, content) catch |e| {
+                            std.log.err("[FormField] helper update failed: {}", .{e});
+                            return;
+                        };
                     }
+                    var txt = c.helper_node.getText().?;
+                    txt.color = if (err != null) c.danger_color else c.secondary_color;
+                    c.helper_node.setText(txt);
                     c.helper_node.markRenderDirty();
                 }
             }.update);
@@ -184,29 +173,31 @@ pub fn FormFieldOf(comptime T: type) type {
             };
         }
 
-        /// 便利方法：创建 Input + 自动绑定到 form 字段
+        /// Convenience method: create Input + auto-bind to form field
         pub fn inputField(
             comptime field_enum: FieldEnum,
-            config: FormFieldConfig,
-            input_props: input_mod.InputProps,
+            /// Field config literal (same as `field`)
+            config: anytype,
+            /// Input property literal (same as `W.Input(.{})`; value/label/helper/error
+            /// managed by field)
+            input_props: anytype,
             form: *FormType,
             scope: *Scope,
             cx: *Cx,
         ) !*Node {
             var result = try field(field_enum, config, form, scope, cx);
-            // sweep：field 已成功、后面 adapter / Input 失败时 wrapper 不能漏
+            // sweep: field succeeded; if adapter/Input fail later, wrapper must still be disposed
             errdefer cx.freeNode(result.wrapper);
 
-            // 创建回调适配器
+            // Input value uses form field as data source (ui.split): read = field (initial,
+            // reset, external writes go to Input), propose = form.setValue (preserves dirty flag
+            // and on_change timing)
             const Adapter = struct {
                 form: *FormType,
 
-                fn onChange(self: *@This(), value: []const u8) void {
-                    // value 借自 Input 内部缓冲，只在回调期间有效；form 必须自持副本，
-                    // 否则字段卸载后悬垂，且原地等长编辑会被 Signal 判为"未变"。
-                    self.form.setValueCopy(field_enum, value) catch |err| {
-                        std.log.warn("FormField: setValueCopy failed: {s}", .{@errorName(err)});
-                    };
+                fn write(self: *@This(), value: []const u8) void {
+                    // value borrowed from Input buffer; text field is owned signal, copies on write
+                    self.form.setValue(field_enum, value);
                 }
             };
             const adapter = try result.scope.allocator.create(Adapter);
@@ -218,33 +209,32 @@ pub fn FormFieldOf(comptime T: type) type {
                 }
             }.destroy);
 
-            // 创建 Input，注入回调。
-            // on_change 是 ?core.HandlerRef（2026-07-31 并轨），fn+context 已
-            // 合成一体，此处曾写 props.context = ...，而 InputProps 从来没有
-            // 这个字段；因零调用者又在 comptime return struct 内，从未被语义
-            // 分析过，所以一直没暴露成编译错误。
-            var props = input_props;
-            props.on_change = Cx.strHandlerFrom(Adapter, adapter, Adapter.onChange);
-            // 不设置 label/helper/error, FormField 已经管了
-            props.label_text = null;
-            props.helper = null;
-            props.error_msg = null;
+            var props = reactive.props.coerce(input_mod.InputProps, input_props);
+            props.value = .{ .split = reactive.split(form.field(field_enum), reactive.Callback([]const u8).from(Adapter, adapter, Adapter.write)) };
+            // Don't set label/helper/error; FormField manages them
+            props.label_text = .{ .value = "" };
+            props.helper = .{ .value = "" };
+            props.error_msg = .{ .value = "" };
+            props.invalid = reactive.toSource(reactive.map(form.meta(field_enum).error_sig, struct {
+                fn invalid(message: ?[]const u8) bool {
+                    return message != null;
+                }
+            }.invalid));
 
-            const input_result = try input_mod.Input(props).mountResult(result.scope, cx);
-            _ = try core.adoptChild(cx, cx.allocator, result.control_slot, input_result.node);
+            try view.mountScoped(result.scope, cx, result.control_slot, input_mod.Input(props));
 
             return result.wrapper;
         }
     };
 }
 
-// ========== 测试 ==========
+// ========== Tests ==========
 
 test "FormField: basic structure with label" {
     const TestForm = struct { name: []const u8 };
 
     const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
+    var ctx = try Cx.init(allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -261,20 +251,20 @@ test "FormField: basic structure with label" {
     }, form, scope, ctx);
     try root.appendChild(allocator, result.wrapper);
 
-    // wrapper 应有 3 个子节点: label_row + control_slot + helper_node
+    // wrapper should have 3 children: label_row + control_slot + helper_node
     try std.testing.expectEqual(@as(usize, 3), result.wrapper.children.items.len);
 
-    // 第一个子节点是 label_row
+    // First child is label_row
     const label_row = result.wrapper.children.items[0];
     try std.testing.expect(label_row.children.items.len >= 1);
-    // label 文本
+    // label text
     const label_node = label_row.children.items[0];
     try std.testing.expectEqualStrings("Name", label_node.getText().?.content);
 
-    // 第二个子节点是 control_slot（空）
+    // Second child is control_slot (empty)
     try std.testing.expectEqual(@as(usize, 0), result.control_slot.children.items.len);
 
-    // 第三个子节点是 helper_node
+    // Third child is helper_node
     try std.testing.expectEqualStrings("Enter your name", result.helper_node.getText().?.content);
 }
 
@@ -282,7 +272,7 @@ test "FormField: required shows asterisk" {
     const TestForm = struct { email: []const u8 };
 
     const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
+    var ctx = try Cx.init(allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -299,10 +289,10 @@ test "FormField: required shows asterisk" {
     }, form, scope, ctx);
     try root.appendChild(allocator, result.wrapper);
 
-    // label_row 应有 2 个子节点: label + asterisk
+    // label_row should have 2 children: label + asterisk
     const label_row = result.wrapper.children.items[0];
     try std.testing.expectEqual(@as(usize, 2), label_row.children.items.len);
-    // 第二个是红色星号
+    // Second is red asterisk
     const asterisk = label_row.children.items[1];
     try std.testing.expectEqualStrings("*", asterisk.getText().?.content);
 }
@@ -311,7 +301,7 @@ test "FormField: no label creates 2 children" {
     const TestForm = struct { value: i32 };
 
     const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
+    var ctx = try Cx.init(allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -325,7 +315,7 @@ test "FormField: no label creates 2 children" {
     const result = try FormFieldOf(TestForm).field(.value, .{}, form, scope, ctx);
     try root.appendChild(allocator, result.wrapper);
 
-    // 无 label -> 只有 control_slot + helper_node
+    // No label -> only control_slot + helper_node
     try std.testing.expectEqual(@as(usize, 2), result.wrapper.children.items.len);
 }
 
@@ -333,7 +323,7 @@ test "FormField: error signal updates helper" {
     const TestForm = struct { name: []const u8 };
 
     const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
+    var ctx = try Cx.init(allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -350,24 +340,24 @@ test "FormField: error signal updates helper" {
     }, form, scope, ctx);
     try root.appendChild(allocator, result.wrapper);
 
-    // 初始状态应显示 helper 文本
+    // Initial state should display helper text
     try std.testing.expectEqualStrings("Enter your name", result.helper_node.getText().?.content);
 
-    // 设置错误 -> Effect 应自动更新 helper_node
+    // Set error -> Effect should auto-update helper_node
     form.meta(.name).error_sig.set("Name is required");
     try std.testing.expectEqualStrings("Name is required", result.helper_node.getText().?.content);
 
-    // 清除错误 -> 恢复 helper
+    // Clear error -> restore helper
     form.meta(.name).error_sig.set(null);
     try std.testing.expectEqualStrings("Enter your name", result.helper_node.getText().?.content);
 }
 
 test "a11y: FormField 的 required/invalid 到达 a11y 树且跟随校验结果" {
-    const a11y_tree_mod = @import("../../a11y/tree.zig");
+    const a11y_tree_mod = @import("core").internal.a11y_tree;
     const TestForm = struct { name: []const u8 };
 
     const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
+    var ctx = try Cx.init(allocator, std.testing.io);
     defer ctx.deinit();
     ctx.setViewport(400, 300);
 
@@ -386,38 +376,37 @@ test "a11y: FormField 的 required/invalid 到达 a11y 树且跟随校验结果"
     ctx.layout();
     _ = ctx.render();
 
-    // 断言 a11y 树（真正送给 AT 的），不是 props 结构体。
+    // Assert a11y tree (what AT actually sees), not props struct.
     const eid = core.ElementId.fromRaw(result.wrapper.element_id_raw);
-    const n0 = ctx.accessibility_tree.get(eid).?;
-    // 必填在视觉上只是 label 后一个红 "*"，AT 只能靠 required 位知道
+    const n0 = ctx.accessibility_tree.getNode(eid).?;
+    // Visually required is just red * after label; AT relies on required bit
     try std.testing.expect(n0.state.required);
     try std.testing.expect(!n0.state.invalid);
 
-    // 校验失败 -> invalid 必须跟上（否则 AT 只看到 helper 变红，读不出"无效"）
+    // Validation fails -> invalid must follow (else AT only sees helper turn red,
+    // doesn't read invalid)
     form.meta(.name).error_sig.set("Name is required");
     ctx.layout();
     _ = ctx.render();
-    try std.testing.expect(ctx.accessibility_tree.get(eid).?.state.invalid);
-    try std.testing.expectEqual(a11y_tree_mod.Role.group, ctx.accessibility_tree.get(eid).?.role);
+    try std.testing.expect(ctx.accessibility_tree.getNode(eid).?.state.invalid);
+    try std.testing.expectEqual(a11y_tree_mod.Role.group, ctx.accessibility_tree.getNode(eid).?.role);
 
-    // 改好了 -> invalid 必须撤回，不能一直报错
+    // User fixes it -> invalid must clear, can't keep reporting error
     form.meta(.name).error_sig.set(null);
     ctx.layout();
     _ = ctx.render();
-    try std.testing.expect(!ctx.accessibility_tree.get(eid).?.state.invalid);
+    try std.testing.expect(!ctx.accessibility_tree.getNode(eid).?.state.invalid);
 }
 
 test "FormField: inputField 可编译并绑定回值（守零调用者失效）" {
-    // 这个测试存在的**唯一理由**是让 inputField 被语义分析到。
-    //
-    // 它此前给 `props.context` 赋值，而 InputProps 从来没有这个字段
-    //（on_change 早已并轨成自带 context 的 HandlerRef）。因为零调用者
-    // 且身处 comptime `return struct`，Zig 从不分析它，于是一个
-    // **编译不过**的函数带着文档示例公开导出，谁照文档抄谁踩坑。
+    // This test's only purpose is making inputField analyzed. Function previously set
+    // props.context which InputProps never had (on_change now carries context via
+    // HandlerRef). Zero callers + comptime context = never analyzed, so the
+    // non-compiling public function exposed broken docs.
     const TestForm = struct { email: []const u8 };
 
     const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
+    var ctx = try Cx.init(allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -438,18 +427,30 @@ test "FormField: inputField 可编译并绑定回值（守零调用者失效）"
     );
     try root.appendChild(allocator, wrapper);
 
-    // label + control_slot 结构成立
+    // label + control_slot structure holds
     try std.testing.expect(wrapper.children.items.len >= 2);
 
-    // 回调确实接上了 form（HandlerRef 自带 context，不再有裸 context 字段）
+    // Callback properly connected to form (HandlerRef carries context, no bare context field)
     const control_slot = wrapper.children.items[1];
     try std.testing.expect(control_slot.children.items.len >= 1);
+    const Finder = struct {
+        fn find(node: *Node) ?*Node {
+            if (node.tag == .input) return node;
+            for (node.children.items) |child| if (find(child)) |found| return found;
+            return null;
+        }
+    };
+    const input = Finder.find(control_slot).?;
+    form.meta(.email).error_sig.set("Required");
+    try std.testing.expect(input.behavior.interaction.a11y.?.invalid);
+    form.meta(.email).error_sig.set(null);
+    try std.testing.expect(!input.behavior.interaction.a11y.?.invalid);
 }
 
 test "FormField: inputField 回写的值不别名 Input 内部缓冲（字段卸载后不悬垂）" {
     const TestForm = struct { email: []const u8 };
     const allocator = std.testing.allocator;
-    var ctx = try Cx.init(allocator);
+    var ctx = try Cx.init(allocator, std.testing.io);
     defer ctx.deinit();
     const root = try box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
     ctx.root = root;
@@ -475,21 +476,23 @@ test "FormField: inputField 回写的值不别名 Input 内部缓冲（字段卸
     _ = state.setText("abcd");
     state.on_change.?.invokeWithStr(state.getText());
     try std.testing.expectEqualStrings("abcd", form.get(.email));
-    // 原地等长改写 Input 缓冲、未触发 on_change：form 值不能跟着变（证明不是别名）
+    // In-place in-length rewrite of Input buffer without triggering on_change: form value
+    // shouldn't change (proves not alias)
     _ = state.setText("wxyz");
     try std.testing.expectEqualStrings("abcd", form.get(.email));
     state.on_change.?.invokeWithStr(state.getText());
     try std.testing.expectEqualStrings("wxyz", form.get(.email));
     try std.testing.expect(form.metas[0].dirty_sig.peek());
 
-    // 卸载字段：form 值仍有效
+    // Unmount field: form value still valid
     root.removeChild(wrapper);
     ctx.freeNode(wrapper);
     field_scope.dispose();
     try std.testing.expectEqualStrings("wxyz", form.get(.email));
 }
 
-// 剩余未接 sweep 的组件（markdown render / form_field / select_headless）。
+// Remaining components not adopted by sweep (markdown render / form_field /
+// select_headless).
 const SweepForm = struct { name: []const u8 };
 test "form_field(label+required+helper): mount 在任意分配点失败时不泄漏（sweep）" {
     const sw = @import("../oom_sweep.zig");
@@ -509,4 +512,33 @@ test "form_field(inputField): mount 在任意分配点失败时不泄漏（sweep
             return try FormFieldOf(SweepForm).inputField(.name, .{ .label_text = "Name" }, .{ .placeholder = "name" }, form, scope, cx);
         }
     }.m);
+}
+
+test "FormField: label / helper 来自 signal；错误优先于 helper，清除后回到当前 helper" {
+    const TestForm = struct { email: []const u8 };
+    const allocator = std.testing.allocator;
+    var ctx = try Cx.init(allocator, std.testing.io);
+    defer ctx.deinit();
+    const scope = try Scope.init(allocator, null, ctx.owner);
+    defer scope.dispose();
+    const form = try FormOf(TestForm).create(scope, .{ .email = "" }, .{});
+    const label = try scope.createText("Email", .{});
+    const helper = try scope.createText("Work address", .{});
+    const result = try FormFieldOf(TestForm).field(.email, .{ .label_text = label, .helper = helper }, form, scope, ctx);
+    defer ctx.freeNode(result.wrapper);
+    try std.testing.expectEqualStrings("Email", result.wrapper.behavior.interaction.a11y.?.label.?);
+    try std.testing.expectEqualStrings("Work address", result.helper_node.getText().?.content);
+
+    label.set("Work email");
+    try std.testing.expectEqualStrings("Work email", result.wrapper.behavior.interaction.a11y.?.label.?);
+    helper.set("We never share it");
+    try std.testing.expectEqualStrings("We never share it", result.helper_node.getText().?.content);
+
+    form.meta(.email).error_sig.set("Required");
+    try std.testing.expectEqualStrings("Required", result.helper_node.getText().?.content);
+    try std.testing.expect(result.wrapper.behavior.interaction.a11y.?.invalid);
+    helper.set("Changed while invalid");
+    try std.testing.expectEqualStrings("Required", result.helper_node.getText().?.content);
+    form.meta(.email).error_sig.set(null);
+    try std.testing.expectEqualStrings("Changed while invalid", result.helper_node.getText().?.content);
 }

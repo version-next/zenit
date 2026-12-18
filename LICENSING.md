@@ -81,6 +81,28 @@ redistributing zenit means redistributing them under their own terms:
                           default to Lucide, but source-tree exclusion is still
                           required. See the private package README.
 
+  vendor/zls/             ZLS and local Zig 0.17 compatibility fixes, MIT.
+                          Full text: vendor/zls/LICENSE
+                          Source revisions: vendor/zls/PROVENANCE.md
+
+  tools/fixtures/fonts/   Unmodified Lora test fonts, SIL Open Font License 1.1.
+                          Copyright 2011 The Lora Project Authors.
+                          Full text: tools/fixtures/fonts/Lora-OFL.txt
+
+  native/windows/dwrite_alpha_correction.h
+                          Microsoft Windows Terminal alpha correction, MIT.
+                          Copyright (c) Microsoft Corporation.
+                          Full text: native/windows/dwrite_alpha_correction.LICENSE
+
+  vendor/vulkan-headers/  Khronos Vulkan headers, Apache-2.0 / MIT.
+                          Full text: vendor/vulkan-headers/LICENSE.md
+  vendor/wayland/         Wayland and wayland-protocols headers, XML and
+                          generated protocol code, MIT (notices in each file).
+                          Sources: vendor/wayland/README.md
+  vendor/libdecor/        libdecor ABI header, MIT (notice in the header).
+                          Source: vendor/libdecor/README.md
+  vendor/xkbcommon-headers/  libxkbcommon headers, MIT.
+                          Full text: vendor/xkbcommon-headers/LICENSE
   vendor/unicode/         Unicode Character Database, Unicode License V3.
                           Copyright (c) Unicode, Inc.
                           Full text: vendor/unicode/LICENSE.txt

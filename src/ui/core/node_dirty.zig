@@ -1,43 +1,42 @@
-//! node_dirty, v0.12 §N1 god-object split: 从 node.zig 抽出 dirty
-//! 传播子域（15 方法：12 pub + 3 private helper）。
+//! node_dirty: dirty-propagation subdomain extracted from node.zig (15 methods: 12 pub + 3
+//! private).
 //!
-//! 与 v0.9 paint_content_accessor.zig（pca）范式的本质差异：pca 是
-//! SoA accessor，free function 收 element_id_raw + POD，Node-agnostic。
-//! dirty 传播深度操作 self.parent 链 / frame_state.state_bits / meta，
-//! 必须 *Node 类型 -> 本模块用 **Node-typed free function**，
-//! @import("node.zig") 取 Node 类型（与 node.zig 循环 import；Zig
-//! 惰性求值，多个 sibling 早已这样做，成立）。
+//! Unlike paint_content_accessor.zig (pca), a SoA accessor whose free functions take element_id_raw
+//! + POD and are Node-agnostic, dirty propagation walks the self.parent chain /
+//! frame_state.state_bits
+//! / meta and needs `*Node`. So this module uses **Node-typed free functions** and
+//! @import("node.zig") for the type (cyclic import with node.zig; valid under Zig lazy evaluation).
 //!
-//! node.zig 保留全部 15 个 dirty 方法的 thin delegate（按原 pub/private
-//! 可见性），方法体一行转发到本模块。node.zig 内 self.markX() caller
-//! 极多且散落别的子域，保留本地 delegate -> 零改 caller。
+//! node.zig keeps thin delegates for all 15 methods (original visibility), each forwarding in one
+//! line, so the many self.markX() callers across domains need no changes.
 //!
-//! dirty-notify callback 单元（DirtyKind / DirtyNotifyFn / g_dirty_notify
-//! / setDirtyNotifyCallback）一并搬入（markRenderDirty 用 g_dirty_notify
-//! 推 dirty 到 World.dirty_set）；node.zig re-export 保持公开 API 不破。
+//! The dirty-notify callback unit (DirtyKind / DirtyNotifyFn / g_dirty_notify /
+//! setDirtyNotifyCallback) lives here too (markRenderDirty pushes dirty to World.dirty_set via
+//! g_dirty_notify); node.zig re-exports it to keep the public API intact.
 
 const std = @import("std");
 const world_mod = @import("world.zig");
 const node_mod = @import("node.zig");
 const redraw = @import("redraw.zig");
-const debug_trace = @import("debug_trace.zig");
+const debug_trace = @import("trace").ui_diagnostics;
+const types = @import("types.zig");
 
 const Node = node_mod.Node;
 
-// ─────────────────────────────────────────────────────────────────────
-// dirty-notify callback 单元（自 node.zig 整体搬入）
-// 同步通过 callback 把 dirty 推到 World.dirty_set。
-// 不直接 import core.zig（避免循环）；core.zig 在 Cx.init 时设 callback。
-// ─────────────────────────────────────────────────────────────────────
+// ----------------------------------------------------------------------
+// dirty-notify callback unit
+// Synchronously pushes dirty to World.dirty_set via callback.
+// Does not import core.zig (avoids a cycle); core.zig sets the callback at Cx.init.
+// ----------------------------------------------------------------------
 
 pub const DirtyKind = enum(u8) { layout, style, structure, interaction };
 pub const DirtyNotifyFn = *const fn (element_id_raw: u32, kind: DirtyKind) void;
 var g_dirty_notify: ?DirtyNotifyFn = null;
 
-/// 把一次 dirty 标记推给节点所属 World 的 dirty_set。
+/// Push one dirty mark to the node's owning World's dirty_set.
 ///
-/// P0-3 阶段 3：优先直连 `node.world_ref`；world_ref == null（cx-less mock）
-/// 时退回旧的进程级回调。语义与原 core.zig:onNodeDirty 逐行一致。
+/// P0-3 phase 3: prefer direct `node.world_ref`; fall back to old process-level callback when
+/// world_ref == null (cx-less mock). Semantics match core.zig:onNodeDirty line-for-line.
 fn markWorldDirty(node: anytype, kind: DirtyKind) void {
     if (node.element_id_raw == 0xFFFFFFFF) return;
     const flags: world_mod.DirtyFlags = switch (kind) {
@@ -47,7 +46,7 @@ fn markWorldDirty(node: anytype, kind: DirtyKind) void {
         .interaction => .{ .input = .{ .interaction_changed = true } },
     };
     if (node.world_ref) |w| {
-        // OOM 容错，dirty 丢一次，本帧仍走旧路径重建。
+        // OOM fault tolerance: drop one dirty, frame still uses old path rebuild.
         w.markDirty(world_mod.ElementId.fromRaw(node.element_id_raw), flags) catch {};
         return;
     }
@@ -58,25 +57,54 @@ pub fn setDirtyNotifyCallback(notify: ?DirtyNotifyFn) void {
     g_dirty_notify = notify;
 }
 
-// ─────────────────────────────────────────────────────────────────────
-// dirty 传播方法（Node-typed free function）
-// ─────────────────────────────────────────────────────────────────────
+// ----------------------------------------------------------------------
+// dirty propagation methods (Node-typed free functions)
+// ----------------------------------------------------------------------
 
-/// loose interaction 位（pipeline.interaction / hit.geometry / hit.semantics）
-/// 的翻转代数。这三个位不冒泡，历史上只能靠全树递归扫描
-/// （subtreeHasLooseInteractionDirty，曾是帧结构采样最大单项）。所有
-/// 置位/清位点都 bump 本代数,扫描按 (root, gen) 记忆,任何翻转自动失效,
-/// 语义与逐次扫描精确等价。新增这三个位的写点时必须一并 bump（core.zig
-/// 的 memo 注释同此约定）。
+/// Flip generation counter for the loose interaction bits (pipeline.interaction / hit.geometry /
+/// hit.semantics). These bits don't bubble, so they could only be found by a full-tree recursive
+/// scan (subtreeHasLooseInteractionDirty, once the largest single item in frame-structure
+/// sampling). Every actual bit change bumps this generation; repeated marks and clears of clean
+/// bits leave it unchanged. Scans memoize by (root, generation), so any flip invalidates the memo
+/// while a paint-only tick over a settled hidden subtree can retain it. Any
+/// new write site for these bits must bump it too (core.zig memo comments share this contract).
 pub var g_loose_interaction_gen: u64 = 1;
 
 pub inline fn bumpLooseInteractionGen() void {
     g_loose_interaction_gen +%= 1;
 }
 
+var layout_dirty_debug: ?bool = null;
+var layout_dirty_reports: u32 = 0;
+/// ZENIT_DEBUG_LAYOUT_DIRTY=1: print who marks a clean node layout-dirty (first 400 marks, with a
+/// stack trace). Finds layout work on frames that should only move content (scroll).
+fn layoutDirtyDebugEnabled() bool {
+    return layout_dirty_debug orelse blk: {
+        const v = @import("zenit_environment").flag("ZENIT_DEBUG_LAYOUT_DIRTY");
+        layout_dirty_debug = v;
+        break :blk v;
+    };
+}
+
+fn reportLayoutDirty(self: *Node) void {
+    if (layout_dirty_reports >= 400) return;
+    layout_dirty_reports += 1;
+    std.debug.print("[layout-dirty] node={d} component={s} test_id={s}\n", .{
+        self.id,
+        self.component_name orelse "(nil)",
+        self.testId() orelse "(nil)",
+    });
+    std.debug.dumpCurrentStackTrace(.{});
+}
+
 pub fn markLayoutDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
+    // Another layout change on a text whose re-measure was deferred: its parent gets the mark the
+    // deferral held back (before the early return: the deferral left this node layout-dirty).
+    if (self.frame_state.frame_local.runtime.text_resize.deferred) releaseDeferredTextResize(self);
     if (self.frame_state.state_bits.dirty.core.layout) return;
-    bumpLooseInteractionGen();
+    if (layoutDirtyDebugEnabled()) reportLayoutDirty(self);
+    if (!self.frame_state.state_bits.dirty.hit.geometry) bumpLooseInteractionGen();
     self.invalidateCustomClipGeometryCache();
     self.meta.per_frame.caches.versions.content +%= 1;
     self.meta.per_frame.caches.versions.composite +%= 1;
@@ -89,8 +117,13 @@ pub fn markLayoutDirty(self: *Node) void {
     self.frame_state.state_bits.dirty.pipeline.subtree_composite = true;
     redraw.requested = true;
     debug_trace.maybeRecordRender(self.id, .layout_triggered, "markLayoutDirty");
+    bubbleSubtreeLayoutFrom(self.parent);
+}
 
-    var p = self.parent;
+/// subtree_layout / subtree_render / subtree_composite from `start` up, to the first ancestor that
+/// has all three or a layout isolation boundary (inclusive).
+fn bubbleSubtreeLayoutFrom(start: ?*Node) void {
+    var p = start;
     while (p) |parent| {
         if (parent.frame_state.state_bits.dirty.core.subtree_layout and parent.frame_state.state_bits.dirty.core.subtree_render and parent.frame_state.state_bits.dirty.pipeline.subtree_composite) break;
         parent.frame_state.state_bits.dirty.core.subtree_layout = true;
@@ -101,10 +134,19 @@ pub fn markLayoutDirty(self: *Node) void {
     }
 }
 
-/// 标脏自身和父节点的布局。用于子节点 sizing 属性（width/height）被动态修改后，
-/// 需要父容器重新跑 layoutChildren 来重新计算子节点尺寸的场景。
+/// Mark self and parent layout dirty. Used when child sizing properties (width/height) dynamically
+/// change, requiring parent container to re-run layoutChildren to recalculate child sizes.
 pub fn markSizingDirty(self: *Node) void {
-    bumpLooseInteractionGen();
+    // The parent's mark comes now; a deferred text re-measure has nothing left to hold back.
+    self.frame_state.frame_local.runtime.text_resize.deferred = false;
+    markOwnSizing(self);
+    if (self.parent) |parent_node| markParentForChildSizing(parent_node);
+}
+
+/// markSizingDirty's marks on the node itself.
+fn markOwnSizing(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
+    if (!self.frame_state.state_bits.dirty.hit.geometry) bumpLooseInteractionGen();
     self.invalidateCustomClipGeometryCache();
     self.meta.per_frame.caches.versions.content +%= 1;
     self.meta.per_frame.caches.versions.composite +%= 1;
@@ -117,34 +159,43 @@ pub fn markSizingDirty(self: *Node) void {
     self.frame_state.state_bits.dirty.pipeline.subtree_composite = true;
     redraw.requested = true;
     debug_trace.maybeRecordRender(self.id, .sizing_triggered, "markSizingDirty");
-
-    if (self.parent) |parent_node| {
-        parent_node.frame_state.state_bits.dirty.core.layout = true;
-        parent_node.frame_state.state_bits.dirty.core.subtree_layout = true;
-        parent_node.frame_state.state_bits.dirty.core.render = true;
-        parent_node.frame_state.state_bits.dirty.core.subtree_render = true;
-        parent_node.frame_state.state_bits.dirty.pipeline.composite = true;
-        parent_node.frame_state.state_bits.dirty.pipeline.subtree_composite = true;
-
-        // 从 grandparent 开始冒泡 subtree_dirty
-        // （parent 已经在上面处理过了，从 parent 开始会立即 break 导致 grandparent 不被标脏）
-        if (!parent_node.style.layout_isolation) {
-            var p = parent_node.parent;
-            while (p) |ancestor| {
-                if (ancestor.frame_state.state_bits.dirty.core.subtree_layout and ancestor.frame_state.state_bits.dirty.core.subtree_render and ancestor.frame_state.state_bits.dirty.pipeline.subtree_composite) break;
-                ancestor.frame_state.state_bits.dirty.core.subtree_layout = true;
-                ancestor.frame_state.state_bits.dirty.core.subtree_render = true;
-                ancestor.frame_state.state_bits.dirty.pipeline.subtree_composite = true;
-                if (ancestor.style.layout_isolation) break;
-                p = ancestor.parent;
-            }
-        }
-    }
 }
 
-/// 标脏运行时索引（registry/focus order/interaction entries），用于结构变化场景。
-/// 与普通 layout dirty 分离，避免仅位置/尺寸变化时全树重建运行时索引。
+/// The marks markSizingDirty gives a node's parent: a full relayout of its children, and the
+/// subtree marks from the grandparent up.
+pub fn markParentForChildSizing(parent_node: *Node) void {
+    parent_node.frame_state.state_bits.dirty.core.layout = true;
+    parent_node.frame_state.state_bits.dirty.core.subtree_layout = true;
+    parent_node.frame_state.state_bits.dirty.core.render = true;
+    parent_node.frame_state.state_bits.dirty.core.subtree_render = true;
+    parent_node.frame_state.state_bits.dirty.pipeline.composite = true;
+    parent_node.frame_state.state_bits.dirty.pipeline.subtree_composite = true;
+
+    // Bubble subtree_dirty from grandparent (parent already handled above; starting from parent
+    // would
+    // immediate break, leaving grandparent unmarked).
+    if (!parent_node.style.layout_isolation) bubbleSubtreeLayoutFrom(parent_node.parent);
+}
+
+/// A text content change whose effect on the parent waits for the layout pass to measure it
+/// (layout_engine.deferTextResize): the node's own marks are markSizingDirty's, its ancestors get
+/// only the subtree marks that lead the pass to it.
+pub fn markDeferredTextResize(self: *Node) void {
+    markOwnSizing(self);
+    bubbleSubtreeLayoutFrom(self.parent);
+}
+
+/// Give up a deferred text re-measure: the parent gets the mark markSizingDirty would have given.
+pub fn releaseDeferredTextResize(self: *Node) void {
+    self.frame_state.frame_local.runtime.text_resize.deferred = false;
+    if (self.parent) |parent_node| markParentForChildSizing(parent_node);
+}
+
+/// Mark runtime indices dirty (registry/focus order/interaction entries) for structural changes.
+/// Separate from normal layout dirty to avoid full-tree runtime index rebuild on mere position/size
+/// changes.
 pub fn markRuntimeIndexDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
     if (!self.frame_state.state_bits.dirty.runtime.dirty) {
         self.frame_state.state_bits.dirty.runtime.dirty = true;
     }
@@ -152,6 +203,7 @@ pub fn markRuntimeIndexDirty(self: *Node) void {
 }
 
 pub fn markRuntimeIndexFullRebuild(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
     markRuntimeIndexDirty(self);
     if (!self.frame_state.state_bits.dirty.runtime.full_rebuild) {
         self.frame_state.state_bits.dirty.runtime.full_rebuild = true;
@@ -160,6 +212,7 @@ pub fn markRuntimeIndexFullRebuild(self: *Node) void {
 }
 
 pub fn markOrderDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
     if (!self.frame_state.state_bits.dirty.pipeline.order) {
         self.frame_state.state_bits.dirty.pipeline.order = true;
     }
@@ -177,7 +230,9 @@ pub fn markOrderDirty(self: *Node) void {
 }
 
 pub fn markInteractionDirty(self: *Node) void {
-    bumpLooseInteractionGen();
+    @import("node_tree.zig").hostDirty(self);
+    const loose = self.frame_state.state_bits.dirty;
+    if (!loose.pipeline.interaction or !loose.hit.geometry or !loose.hit.semantics) bumpLooseInteractionGen();
     self.invalidateCustomClipGeometryCache();
     if (!self.frame_state.state_bits.dirty.pipeline.interaction) {
         self.frame_state.state_bits.dirty.pipeline.interaction = true;
@@ -199,12 +254,12 @@ pub fn markInteractionDirty(self: *Node) void {
 }
 
 pub fn markHitSemanticsDirty(self: *Node) void {
-    bumpLooseInteractionGen();
-    self.frame_state.state_bits.dirty.hit.semantics = true;
+    // markInteractionDirty sets hit.semantics and bumps only on a real change.
     markInteractionDirty(self);
 }
 
 pub fn markHitStructureDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
     self.frame_state.state_bits.dirty.hit.structure = true;
     markRuntimeIndexDirty(self);
 }
@@ -228,11 +283,12 @@ pub fn bubbleChildRuntimeIndexDirty(self: *Node, full_rebuild: bool) void {
     }
 }
 
-/// 标脏子树但不标脏自身布局。向上冒泡 subtree_dirty。
-/// 用于"只有子节点需要重新布局，而当前节点本身的布局不需要重算"的场景。
-/// 例如：VirtualList 的 content_node，其所有子节点都是 absolute 定位，
-/// rebind 后只需递归布局 dirty 的子节点，不需要重跑 content_node 自身的 layoutChildren。
+/// Mark subtree dirty without marking self layout dirty. Bubble subtree_dirty upward. For scenarios
+/// where only children need relayout, not self. Example: VirtualList's content_node with all
+/// absolute-positioned children; after rebind, only recursively relayout dirty children without
+/// re-running content_node's own layoutChildren.
 pub fn markSubtreeDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
     if (self.frame_state.state_bits.dirty.core.subtree_layout and self.frame_state.state_bits.dirty.core.subtree_render) return;
     self.invalidateCustomClipGeometryCache();
     self.meta.per_frame.caches.versions.content +%= 1;
@@ -254,6 +310,12 @@ pub fn markSubtreeDirty(self: *Node) void {
 }
 
 pub fn markCompositeDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
+    markCompositeDirtyBits(self);
+}
+
+/// markCompositeDirty without the scene mutation bump.
+fn markCompositeDirtyBits(self: *Node) void {
     const self_out_of_band = isOutOfBandRenderUnit(self);
     const self_needs_render_dirty = self.meta.per_frame.caches.commands.promoted == null and !self_out_of_band;
     var bubble_render_dirty = true;
@@ -267,9 +329,12 @@ pub fn markCompositeDirty(self: *Node) void {
     }
     redraw.requested = true;
 
-    // subtree_render 逐跳冒泡：带外跳（child 对 parent 是带外单元）不标 parent，但**继续
-    // 往上走**，更上层的缓存祖先里仍含 child 的旧命令（方案 §5.4 C3）。旧实现在第一个
-    // 带外跳处整体停止冒泡，promoted / legacy 祖先因此永久替放旧画面（V2）。
+    // subtree_render bubbles per-hop: out-of-band hop (child is out-of-band unit for parent)
+    // doesn't
+    // mark parent, but **continues upward**; higher cached ancestors still hold child's old
+    // commands
+    // (scheme §5.4 C3). Old impl stopped bubbling entirely at first out-of-band hop, leaving
+    // promoted/legacy ancestors permanently replaying old frames (V2).
     var child: *Node = self;
     var p = self.parent;
     while (p) |parent| {
@@ -280,7 +345,7 @@ pub fn markCompositeDirty(self: *Node) void {
             if (!isOutOfBandRenderUnit(child)) {
                 parent.frame_state.state_bits.dirty.core.subtree_render = true;
             }
-            // layout_isolation 作为 render dirty 边界（与 markLayoutDirty 一致）
+            // layout_isolation as render dirty boundary (consistent with markLayoutDirty).
             if (parent.style.layout_isolation) {
                 bubble_render_dirty = false;
             }
@@ -291,48 +356,247 @@ pub fn markCompositeDirty(self: *Node) void {
     }
 }
 
-/// composite 类属性（opacity/translate/scale/rotate）动画写入后的**唯一权威**失效组合：
-/// interaction（hit-test 几何）+ composite（layer 属性/重合成）+ invalidateRenderCache
-/// （content 版本，防 promoted/payload 缓存 stale）。所有动画驱动器（transition tick、
-/// node_animator、hooks before_render）与 Node setter 必须统一走这里，历史上四条写入
-/// 路径各标各的 dirty（有的漏 composite、有的漏 cache 失效）是动画期偶发视觉 bug 的
-/// 结构性来源。
+/// **Single authoritative** invalidation combo after a composite-property (opacity/translate/
+/// scale/rotate) animation write: interaction (hit-test geometry) + composite (layer props/
+/// recompose) + invalidateRenderCache (content version, prevents stale promoted/payload).
+/// All animation drivers (transition tick, node_animator, hooks before_render) and Node setters
+/// must converge here; separate per-path dirty marking misses composite or cache invalidation and
+/// causes visual bugs during animation.
 pub fn markCompositePropDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
     markInteractionDirty(self);
     markCompositeDirty(self);
     @import("node_render_cache.zig").invalidateRenderCache(self);
 }
 
-/// composite 属性**逐帧动画驱动**专用组合：interaction + composite，**不** bump
-/// content 版本。动画帧内容未变、只有 layer 属性变，bump content 版本会让
-/// canReusePromotedSurface 每帧失效、打死动画期 surface 复用（文本 shimmer +
-/// 全量重建）。一次性写入（定位、setter、状态切换）用 markCompositePropDirty；
-/// 每帧插值写入用本函数。除这两个具名组合外，禁止手写 dirty 组合。
+/// markCompositePropDirty for a write that changed **only** the node's translate (translate_x /
+/// translate_y; no scale, rotate, origin, z_index or hit semantics): the render part is
+/// identical, the hit part is markTranslationDirty. Single entry point for translate-only
+/// writers (StyleHost markStyleChanges / restyleBox, Node.setTranslateX).
+///
+/// Render part, translate-only fast path (translationRenderFastPathEligible): the node's recorded
+/// content is node-local and lowering reads this frame's property tree, so the node keeps its own
+/// payload / subtree payload / retained memo (each re-keys on the new placement, see
+/// render_engine). The node gets `pipeline.transform` instead of render + composite and no
+/// version bump; ancestors get exactly the bits markCompositeDirty gives them, so every cache
+/// above the node is invalidated as before. The legacy overflow cache of the node itself is still
+/// dropped (it stores no culling stamp). Nodes the fast path cannot prove take the full
+/// markCompositeDirty + invalidateRenderCache path unchanged. ZENIT_DISABLE_TRANSLATE_FAST_PATH=1
+/// (or `translate_render_fast_path_enabled = false`) restores the full path for every node.
+pub fn markOwnTranslationDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
+    markTranslationDirty(self);
+    if (translateRenderFastPathEnabled() and translationRenderFastPathEligible(self)) {
+        markOwnTranslationRenderDirty(self);
+        @import("node_render_cache.zig").invalidateRenderCache(self);
+        return;
+    }
+    markCompositeDirty(self);
+    @import("node_render_cache.zig").invalidateRenderCache(self);
+}
+
+/// Bench / test switch for the translate-only render fast path (null: read
+/// ZENIT_DISABLE_TRANSLATE_FAST_PATH once).
+pub var translate_render_fast_path_override: ?bool = null;
+var translate_render_fast_path_env: ?bool = null;
+pub fn translateRenderFastPathEnabled() bool {
+    if (translate_render_fast_path_override) |v| return v;
+    return translate_render_fast_path_env orelse blk: {
+        const v = !@import("zenit_environment").flag("ZENIT_DISABLE_TRANSLATE_FAST_PATH");
+        translate_render_fast_path_env = v;
+        break :blk v;
+    };
+}
+
+/// Mark-time screen of the translate-only render fast path. Conservative: anything whose output
+/// depends on its own world placement beyond "node-local items under this frame's transform"
+/// takes the full path:
+/// - a promoted surface cache on the node, or an out-of-band render unit (z > 0 child): their
+///   invalidation runs through composite dirty / version stamps;
+/// - anything that opens a capture surface or samples the backdrop: opacity layer (opacity < 1,
+///   composited group, content warp, blend, scale / rotate, pre-promoted z > 0 + will_change),
+///   a clip of its own (rounded clip bridge, custom clip geometry), backdrop blur / glass;
+/// - sticky positioning (its offset is folded into the same local transform);
+/// - custom draw on the node (the callback may read its placement);
+/// - active transform / opacity animation, transition or linger (they read state outside the
+///   dirty bits, see retained_memo.nodeVolatile).
+pub fn translationRenderFastPathEligible(self: *const Node) bool {
+    if (self.meta.per_frame.caches.commands.promoted != null) return false;
+    if (isOutOfBandRenderUnit(self)) return false;
+    if (self.meta.per_frame.custom_hooks.draw != null) return false;
+    const st = &self.style;
+    if (st.position == .sticky) return false;
+    if (st.clipsOverflow()) return false;
+    if (st.composited_group() or st.contentWarp() != null or st.hasActiveEdgeFade() or st.blendMode() != .normal) return false;
+    if (std.math.clamp(self.getOpacity(), 0.0, 1.0) < 0.999) return false;
+    if (@abs(st.rotate()) > 0.0001 or @abs(st.scale_x() - 1.0) > 0.0001 or @abs(st.scale_y() - 1.0) > 0.0001) return false;
+    if (st.z_index() > 0 and (st.will_change_transform() or st.will_change_opacity())) return false;
+    if (st.glass_params() != null or st.backdrop_blur() > 0) return false;
+    const flags = self.frame_state.state_bits.flags;
+    if (flags.manual_transform_animation_active or flags.manual_opacity_animation_active) return false;
+    const rt = self.frame_state.frame_local.runtime;
+    if (rt.linger.composite > 0 or rt.linger.opacity > 0 or rt.linger.transform > 0) return false;
+    if (rt.transitions) |slots| if (slots.any_active) return false;
+    if (rt.commands) |anims| if (anims.count > 0) return false;
+    return true;
+}
+
+/// Render half of the fast path: `pipeline.transform` on the node, and on its ancestors exactly
+/// the subtree bits markCompositeDirty bubbles (subtree_composite always; subtree_render per hop,
+/// skipping out-of-band hops and stopping at layout_isolation).
+fn markOwnTranslationRenderDirty(self: *Node) void {
+    self.invalidateCustomClipGeometryCache();
+    self.frame_state.state_bits.dirty.pipeline.transform = true;
+    redraw.requested = true;
+    var bubble_render_dirty = true;
+    var child: *Node = self;
+    var p = self.parent;
+    while (p) |parent| {
+        const had_composite_dirty = parent.frame_state.state_bits.dirty.pipeline.subtree_composite;
+        const had_render_dirty = parent.frame_state.state_bits.dirty.core.subtree_render;
+        parent.frame_state.state_bits.dirty.pipeline.subtree_composite = true;
+        if (bubble_render_dirty) {
+            if (!isOutOfBandRenderUnit(child)) {
+                parent.frame_state.state_bits.dirty.core.subtree_render = true;
+            }
+            if (parent.style.layout_isolation) {
+                bubble_render_dirty = false;
+            }
+        }
+        if (had_composite_dirty and (!bubble_render_dirty or had_render_dirty)) break;
+        child = parent;
+        p = parent.parent;
+    }
+}
+
+/// Hit part of a translate-only change. The node's hit geometry is indexed, its shape, roles,
+/// paint order and clip membership did not change: the next index commit
+/// (cx_runtime_index.commitPendingTranslations) moves its proxies and those of its subtree in
+/// place, or falls back to markInteractionDirty for nodes it cannot move exactly. Nodes whose hit
+/// geometry is produced by callbacks, and hit-layer nodes, take markInteractionDirty right away.
+/// Unlike markInteractionDirty this sets no loose bit (no loose-gen bump) and no
+/// subtree_interaction: a frame that only moves nodes makes no partial root.
+pub fn markTranslationDirty(self: *Node) void {
+    if (!translation_hit_path_enabled or !translationDirtyEligible(self)) return markInteractionDirty(self);
+    @import("node_tree.zig").hostDirty(self);
+    self.invalidateCustomClipGeometryCache();
+    self.frame_state.state_bits.dirty.hit.translation = true;
+    bubbleSubtreeTranslation(self);
+    redraw.requested = true;
+}
+
+/// Layout output placed `self` at a different rect (node_lifecycle.setLayoutRect saw the change).
+///
+/// The hit index stores geometry derived from rects (world matrices, proxy and clip rects), so
+/// every rect a layout pass changes is one the index must follow, whether the frame marked that
+/// node or layout only moved it: an in-flow size change resizes fit ancestors, and their parents
+/// re-center them, align them to the end or push their siblings. Invalidation therefore comes from
+/// the rects that actually changed, never from a prediction of how far a change propagates.
+///
+/// Reconciled at the next index commit (cx_runtime_index.commitPendingTranslations, after the
+/// layout pass): a node whose final placement equals what the index holds costs one comparison;
+/// a pure move is moved in place (HitRuntime.translateSubtree), a hit layer only advances the scene
+/// epoch (its space follows its live transform); anything else (a resize, callback-produced
+/// geometry) falls back to that node's partial rebuild. Sets only the pending-placement bits: the
+/// layout pass that writes the rect already owns the frame's redraw.
+pub fn markLayoutPlacementDirty(self: *Node) void {
+    if (self.frame_state.state_bits.dirty.hit.translation) return;
+    self.frame_state.state_bits.dirty.hit.translation = true;
+    bubbleSubtreeTranslation(self);
+}
+
+/// Bench / test switch (Cx.setHitTranslationPathForTest): false sends every translate-only write
+/// down markInteractionDirty, the path that existed before markTranslationDirty.
+pub var translation_hit_path_enabled: bool = true;
+
+/// Set subtree_translation on `self` and its ancestors. Stops at an ancestor that already has
+/// it (the bit is only cleared top-down by the commit walk, so its ancestors have it too; a
+/// subtree attached with the bit set re-bubbles it, node_tree.appendChild).
+pub fn bubbleSubtreeTranslation(self: *Node) void {
+    self.frame_state.state_bits.dirty.hit.subtree_translation = true;
+    var p = self.parent;
+    while (p) |parent| {
+        if (parent.frame_state.state_bits.dirty.hit.subtree_translation) break;
+        parent.frame_state.state_bits.dirty.hit.subtree_translation = true;
+        p = parent.parent;
+    }
+}
+
+/// Mark-time screen of markTranslationDirty (the commit re-checks everything it relies on).
+pub fn translationDirtyEligible(self: *const Node) bool {
+    const hooks = &self.meta.per_frame.custom_hooks;
+    return !self.behavior.interaction.hit_layer and hooks.hit_proxy == null and
+        hooks.hit_test == null and hooks.clip_meta.provider == null;
+}
+
+/// Combo for **per-frame animation driving** of composite props: interaction + composite,
+/// **does not** bump content version. Frame content is unchanged, only layer props change; bumping
+/// content version would invalidate canReusePromotedSurface every frame, killing surface reuse
+/// during animation (text shimmer + full rebuild). Use markCompositePropDirty for one-shot writes
+/// (positioning, setters, state switches); use this for per-frame interpolation. No manual dirty
+/// combos outside these two named ones.
 pub fn markCompositeAnimFrameDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
     markInteractionDirty(self);
     markCompositeDirty(self);
 }
 
-/// 带外渲染单元（原名 escapesAncestorRenderPass；方案 §5.4 C3）：`self` 对它的**直接父节点**
-/// 而言，是不是"父节点的缓存替放时会被剔除、再 fresh 补渲染"的单元。是 -> self 的 render
-/// dirty 不必让父节点失效（防止 overlay 闪烁拖着父节点的 legacy overflow 快照每帧重建）。
+/// Advances whenever a hit layer moves (markHitLayerMotion*). Hit-index consumers that cache a
+/// query result against the scene (stationary-pointer hover) compare
+/// `HitRuntime.sceneEpoch()`, which folds this in: a layer move changes what a fixed world point
+/// resolves to without any rebuild.
+pub var g_hit_layer_motion_gen: u64 = 0;
+
+/// Own-transform change (scroll offset) of a node, interaction part only: the hit-layer
+/// counterpart of markInteractionDirty. A hit layer's subtree is stored in its own local space and
+/// queried through its live transform (hit_runtime.HitLayer), so the move needs no rebuild; only
+/// the scene epoch advances. Any other node falls back to markInteractionDirty.
+pub fn markHitLayerMotion(self: *Node) void {
+    if (!self.behavior.interaction.hit_layer) return markInteractionDirty(self);
+    @import("node_tree.zig").hostDirty(self);
+    self.invalidateCustomClipGeometryCache();
+    g_hit_layer_motion_gen +%= 1;
+    redraw.requested = true;
+}
+
+/// markCompositeAnimFrameDirty for an own-transform change: hit part via markHitLayerMotion.
+pub fn markHitLayerMotionAnimFrameDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
+    markHitLayerMotion(self);
+    markCompositeDirty(self);
+}
+
+/// markCompositePropDirty for an own-transform change: hit part via markHitLayerMotion.
+pub fn markHitLayerMotionPropDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
+    markHitLayerMotion(self);
+    markCompositeDirty(self);
+    @import("node_render_cache.zig").invalidateRenderCache(self);
+}
+
+/// Out-of-band render unit: whether `self` is **excluded from replay and freshly redrawn** when its
+/// **immediate parent's** cache replays. If so, self's render dirty need not invalidate the parent
+/// (prevents overlay flicker from forcing the parent's legacy overflow snapshot to rebuild per
+/// frame).
 ///
-/// 判据必须与渲染侧逐条对上：
-///   - legacy overflow 替放（tryReplayLegacyOverflowCacheHit）剔除父节点的全部 z>0 直接
-///     子节点子树（appendLegacyCachedCommandsWithoutEscapedOverlays），再由
-///     renderOverlayChildrenAfterCacheHit 按 `!use_opacity_layer` fresh 补渲染；legacy
-///     缓存只在父节点没有 effect（-> 不开 opacity layer）时才会写/读，两者恒一致。
-///   - promoted 替放（tryReplayPromotedCacheHit）整段替放、**不**剔除也不补渲染 z>0 子节点
-///     （promoted 节点开 surface -> use_opacity_layer）。所以父节点持有 promoted 缓存时，
-///     self 不是带外单元，必须让父节点失效。这里读的是父节点**实际持有**的缓存，而不是
-///     "父节点会不会开 layer"的近似判据，旧判据只看 opacity，composited_group /
-///     will_change 等 opacity=1 的 promoted 父节点被误判为带外（V2 第一种形态）。
-///   - opacity < 0.999 的父节点保持旧行为（照常冒泡）：它开 opacity layer，本来就没有
-///     legacy 缓存，冒泡只是保守。
+/// Criteria must match the render side line by line:
+///   - legacy overflow replay (tryReplayLegacyOverflowCacheHit) excludes all z>0 direct children
+///     (appendLegacyCachedCommandsWithoutEscapedOverlays), then renderOverlayChildrenAfterCacheHit
+///     redraws them by `!use_opacity_layer`; legacy cache is used only when the parent has no
+///     effect (-> no opacity layer).
+///   - promoted replay (tryReplayPromotedCacheHit) replays the whole span and **doesn't** exclude
+///     or
+///     redraw z>0 children (a promoted node opens a surface -> use_opacity_layer). So when the
+///     parent
+///     holds a promoted cache, self is not out-of-band and must invalidate the parent. Read the
+///     parent's **actually held** cache, not a "will it open a layer" heuristic: opacity=1 promoted
+///     parents (composited_group/will_change) would be misclassified.
+///   - parents with opacity < 0.999 use normal bubbling: they open an opacity layer with no legacy
+///     cache, so bubbling is conservative.
 ///
-/// 这只是**一跳**的判定。带外不等于"整条祖先链都不用失效"：父节点之上的缓存祖先
-/// （promoted 整段、legacy 快照）照样含 self 的旧命令，冒泡必须越过这一跳继续往上
-/// （markRenderDirty / markCompositeDirty 的逐跳循环）。
+/// This is a **one-hop** check only. Out-of-band != "skip whole ancestor chain": cached ancestors
+/// above the parent (promoted spans, legacy snapshots) still hold self's old commands; the bubble
+/// must skip this hop and continue up (per-hop loop in markRenderDirty / markCompositeDirty).
 pub fn isOutOfBandRenderUnit(self: *const Node) bool {
     const parent = self.parent orelse return false;
     if (self.style.z_index() <= 0) return false;
@@ -341,10 +605,13 @@ pub fn isOutOfBandRenderUnit(self: *const Node) bool {
     return true;
 }
 
-/// 带外单元自身 render dirty 时的 subtree_render 冒泡：逐跳判定，带外跳不标 parent 但
-/// 继续向上；非带外跳照常标记，遇到已脏的祖先停（它之上已按同一规则冒泡过，逐跳判定
-/// 只取决于 (child, parent) 这一对，与从哪条路径来无关）；layout_isolation 为边界。
-/// 代价 O(祖先深度)，与 subtree_composite 冒泡同阶；空闲帧不走这里。
+/// subtree_render bubble when an out-of-band unit is itself render-dirty: judged per hop. An
+/// out-of-band hop doesn't mark the parent but continues up; a normal hop marks and stops at an
+/// already-dirty ancestor (it already bubbled by the same rule; the per-hop judgment depends only
+/// on
+/// the (child, parent) pair, not the path taken); layout_isolation is a boundary. Cost is
+/// O(ancestor
+/// depth), same order as the subtree_composite bubble; idle frames skip this.
 fn bubbleSubtreeRenderAcrossOutOfBandHops(self: *Node) void {
     var child: *Node = self;
     var p = self.parent;
@@ -360,18 +627,27 @@ fn bubbleSubtreeRenderAcrossOutOfBandHops(self: *Node) void {
 }
 
 pub fn markRenderDirty(self: *Node) void {
+    @import("node_tree.zig").hostDirty(self);
+    // P0-3 phase 3: push dirty directly to owner World, no longer through process-level
+    // g_dirty_notify.
+    markWorldDirty(self, .style);
+    markRenderDirtyBits(self, true);
+}
+
+/// markRenderDirty's own effect on the node and its ancestors (version, bits, bubbling), without
+/// the scene mutation / World notification.
+fn markRenderDirtyBits(self: *Node, bump_content: bool) void {
     self.invalidateCustomClipGeometryCache();
-    self.meta.per_frame.caches.versions.content +%= 1;
+    if (bump_content) self.meta.per_frame.caches.versions.content +%= 1;
     self.frame_state.state_bits.dirty.core.render = true;
     self.frame_state.state_bits.dirty.core.subtree_render = true;
     redraw.requested = true;
 
-    // P0-3 阶段 3：直连 owner World 推 dirty，不再经过进程级 g_dirty_notify。
-    markWorldDirty(self, .style);
-
-    // 带外渲染单元（isOutOfBandRenderUnit）：父节点的缓存替放会剔除它再 fresh 补渲染，
-    // 所以不标父节点的 subtree_render（防止 overlay 闪烁拖着父节点快照重建）；但更上层
-    // 的缓存祖先含它的旧命令，subtree_render 必须越过带外跳继续冒泡（方案 §5.4 C3）。
+    // Out-of-band render unit (isOutOfBandRenderUnit): parent's cache replay excludes it and
+    // freshly
+    // redraws, so don't mark parent's subtree_render (prevent overlay flicker from parent snapshot
+    // rebuild); higher cached ancestors hold its old commands, subtree_render must hop-skip and
+    // continue bubbling (scheme §5.4 C3).
     if (isOutOfBandRenderUnit(self)) {
         var p = self.parent;
         while (p) |parent| {
@@ -384,9 +660,9 @@ pub fn markRenderDirty(self: *Node) void {
         return;
     }
 
-    // 普通节点：向上冒泡 subtree_render_dirty
-    // 遇到 layout_isolation=true 的祖先时停止（与 markLayoutDirty/markSizingDirty 一致）：
-    // isolation 节点作为 dirty 边界，让 render_engine 的 fast-skip 能在 isolation 外生效。
+    // Normal node: bubble subtree_render_dirty upward, stop at ancestor with layout_isolation=true
+    // (consistent with markLayoutDirty/markSizingDirty): isolation node as dirty boundary lets
+    // render_engine's fast-skip work outside isolation.
     var p = self.parent;
     while (p) |parent| {
         if (parent.frame_state.state_bits.dirty.core.subtree_render) break;
@@ -396,8 +672,88 @@ pub fn markRenderDirty(self: *Node) void {
     }
 }
 
-/// markRenderDirty + 追踪渲染原因（DevTools trace）
+/// render_engine/raw_shadow.zig found an unmarked change to the node's render input (a raw write
+/// since its last paint): the bits and versions markRenderDirty + markCompositeDirty give, which
+/// is what today's full re-record of a hook-owned subtree shows. Never layout. No scene mutation
+/// bump / World notification: the write itself made none, and the tick of this frame is over.
+///
+/// The content version is not bumped: layout's intrinsic-size cache is keyed on it, and today a
+/// raw write leaves it alone, so a later (marked) layout must measure exactly what it measures
+/// today. What the version guards on the paint side is covered otherwise: the render bit keeps the
+/// own payload / subtree payload from being reused this frame and drops them when re-recorded,
+/// invalidateRenderCache (caller) drops the legacy overflow copy, and the text hash cache (keyed
+/// on the version, e.g. for an in-place text edit) is reset here.
+pub fn markUnmarkedRenderChange(self: *Node) void {
+    markRenderDirtyBits(self, false);
+    markCompositeDirtyBits(self);
+    @import("node_render_cache.zig").invalidateTextHashCache(self);
+}
+
+/// The same for an unmarked translate-only change: what the full markOwnTranslationDirty path gives
+/// the render side (composite + render cache), without the hit-index part a raw write never had.
+pub fn markUnmarkedTranslation(self: *Node) void {
+    markCompositeDirtyBits(self);
+    @import("node_render_cache.zig").invalidateRenderCache(self);
+}
+
+/// Which inheritable text properties of a node changed (see markInheritedTextDirty).
+pub const InheritedTextChange = struct {
+    /// text_color: read at paint (text, currentColor icons / images, custom draws).
+    color: bool = false,
+    /// text_font_size / text_font_weight: read by layout **and** paint (Node.resolveTextProps).
+    metrics: bool = false,
+
+    pub fn any(self: InheritedTextChange) bool {
+        return self.color or self.metrics;
+    }
+
+    /// The inheritable text fields a box style carries.
+    pub fn of(s: types.BoxStyle) InheritedTextChange {
+        return .{ .color = s.text_color != null, .metrics = s.font_size != null or s.font_weight != null };
+    }
+};
+
+/// The node's inheritable text properties (text_color / text_font_size / text_font_weight) changed.
+/// Every text that resolves them (the node itself included, its own StyleExt value applies to it)
+/// and every descendant reading them is otherwise clean, so a parent repaint would replay cached
+/// commands and layout would reuse cached measurements with the old values:
+/// - size / weight: text re-measures (markSizingDirty: new content version drops its intrinsic
+///   cache entry, the ancestors re-lay out) — unless the text declares both itself;
+/// - color: text, currentColor icons / images and custom draws (DrawContext.current_color)
+///   repaint.
+pub fn markInheritedTextDirty(self: *Node, change: InheritedTextChange) void {
+    @import("node_tree.zig").hostDirty(self);
+    if (!change.any()) return;
+    markInheritedTextReader(self, change);
+    markInheritedTextDescendants(self, change);
+}
+
+fn markInheritedTextDescendants(self: *Node, change: InheritedTextChange) void {
+    for (self.children.items) |child| {
+        markInheritedTextReader(child, change);
+        markInheritedTextDescendants(child, change);
+    }
+}
+
+fn markInheritedTextReader(node: *Node, change: InheritedTextChange) void {
+    if (change.metrics) if (node.getText()) |t| if (!(t.font_size_set and t.font_weight_set)) {
+        markSizingDirty(node);
+        return;
+    };
+    if (change.color and readsInheritedColor(node)) markRenderDirty(node);
+}
+
+fn readsInheritedColor(node: *const Node) bool {
+    if (node.meta.per_frame.custom_hooks.draw != null) return true;
+    if (node.getText() != null) return true;
+    if (node.getIcon()) |ic| return ic.tint_current_color;
+    if (node.getImage()) |im| return im.tint_current_color;
+    return false;
+}
+
+/// markRenderDirty + track render reason (DevTools trace).
 pub fn markRenderDirtyTracked(self: *Node, reason: debug_trace.RenderReason, comptime source: []const u8) void {
+    @import("node_tree.zig").hostDirty(self);
     markRenderDirty(self);
     debug_trace.maybeRecordRender(self.id, reason, source);
 }

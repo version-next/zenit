@@ -1,6 +1,6 @@
-//! Table 样式层，全部视觉决策集中在这里，mod.zig 的 mount/render 只消费。
-//! 直接渲染与虚拟滚动两条路径共用同一组样式函数。
-const core = @import("../../core.zig");
+//! Table style layer, all visual decisions here, mod.zig's mount/render only consume.
+//! Direct render and virtual scroll paths share same style functions.
+const core = @import("core").ui_core;
 const Color = core.Color;
 const Padding = core.Padding;
 const mod = @import("mod.zig");
@@ -20,8 +20,8 @@ pub fn tableBorderWrapStyle(w: f32, h: f32, t: *const core.ThemeTokens) core.Box
         .width = .{ .px = w },
         .height = .{ .px = h },
         .direction = .column,
-        .background = t.color.bg_primary,
-        .border = .{ .width = 1, .color = t.color.border, .radius = t.radius.sm },
+        .background = t.tokens.color.bg_primary,
+        .border = .{ .overlay = true, .width = 1, .color = t.tokens.color.border, .radius = t.tokens.radius.control },
         .padding = Padding.all(1),
     };
 }
@@ -31,8 +31,8 @@ pub fn tableInnerStyle(t: *const core.ThemeTokens) core.BoxStyle {
         .width = .{ .grow = .{} },
         .height = .{ .grow = .{} },
         .direction = .column,
-        .background = t.color.bg_primary,
-        .overflow_hidden = true,
+        .background = t.tokens.color.bg_primary,
+        .overflow = .hidden,
     };
 }
 
@@ -42,8 +42,10 @@ pub fn tableHeaderRowStyle(header_height: f32, t: *const core.ThemeTokens) core.
         .height = .{ .px = header_height },
         .direction = .row,
         .align_items = .center,
-        .background = t.color.bg_secondary,
-        .border = .{ .width = 1, .color = t.color.separator },
+        .background = t.tokens.color.table_header_bg,
+        .border_overlay = true,
+        .border_bottom_width = 1,
+        .border_color = t.tokens.color.border,
     };
 }
 
@@ -51,6 +53,7 @@ pub fn tableHeaderCellStyle(col: ColumnDef) core.BoxStyle {
     return .{
         .width = .{ .px = col.width },
         .height = .{ .grow = .{} },
+        .align_self = .stretch,
         .direction = .row,
         .align_items = .center,
         .justify = colJustify(col.col_align),
@@ -58,12 +61,11 @@ pub fn tableHeaderCellStyle(col: ColumnDef) core.BoxStyle {
     };
 }
 
-pub fn tableHeaderTextProps(t: *const core.ThemeTokens) core.TextProps {
+pub fn tableHeaderTextStyle(t: *const core.ThemeTokens) core.TextStyle {
     return .{
-        .content = "",
-        .color = t.color.fg_secondary,
-        .font_size = t.font_size.xs,
-        .font_weight = 600,
+        .color = t.tokens.color.fg_tertiary,
+        .font_size = t.tokens.font_size.sm,
+        .font_weight = 500,
     };
 }
 
@@ -75,17 +77,16 @@ pub fn sortIndicatorBoxStyle() core.BoxStyle {
     };
 }
 
-pub fn sortIndicatorText(t: *const core.ThemeTokens) core.TextProps {
+pub fn sortIndicatorText(t: *const core.ThemeTokens) core.TextStyle {
     return .{
-        .content = "",
-        .color = t.color.fg_disabled,
+        .color = t.tokens.color.fg_disabled,
         .font_size = 8,
     };
 }
 
-/// 行常态底色（striped 时奇数行用 bg_secondary）
+/// Row default background (striped uses bg_secondary for odd rows)
 pub fn tableRowBg(striped: bool, is_even: bool, t: *const core.ThemeTokens) Color {
-    return if (striped and !is_even) t.color.bg_secondary else Color.TRANSPARENT;
+    return if (striped and !is_even) t.tokens.color.bg_secondary else Color.TRANSPARENT;
 }
 
 pub fn tableRowStyle(row_bg: Color, row_height: f32) core.BoxStyle {
@@ -98,10 +99,16 @@ pub fn tableRowStyle(row_bg: Color, row_height: f32) core.BoxStyle {
     };
 }
 
+/// Hoverable row: bg_active under the pointer, eased like every control (150ms ease-out). The
+/// fill replaces the row's own, and bg_hover over the page matches a striped row's bg_secondary.
+pub const rowHover = @import("core").internal.css.css(.{ .background = .bg_active });
+pub const rowFade = @import("core").internal.css.css(.{ .transition = @import("core").internal.recipe.transition("background 150ms ease-out") });
+
 pub fn tableCellStyle(col: ColumnDef) core.BoxStyle {
     return .{
         .width = .{ .px = col.width },
         .height = .{ .grow = .{} },
+        .align_self = .stretch,
         .direction = .row,
         .align_items = .center,
         .justify = colJustify(col.col_align),

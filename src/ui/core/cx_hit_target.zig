@@ -1,4 +1,4 @@
-//! 命中目标解析：interaction / inspect delegate 链与 devtools 命中调试输出。
+//! Hit target parsing: interaction / inspect delegate chain and devtools hit debug output.
 
 const std = @import("std");
 const core = @import("../core.zig");
@@ -15,8 +15,8 @@ pub fn logDebugNodeSummary(comptime label: []const u8, node: ?*Node) void {
                 label,
                 n.id,
                 @tagName(n.tag),
-                n.meta.ownership.meta.component_name orelse "<none>",
-                n.meta.ownership.meta.test_id orelse "<none>",
+                n.component_name orelse "<none>",
+                n.testId() orelse "<none>",
                 rect.x,
                 rect.y,
                 rect.w,

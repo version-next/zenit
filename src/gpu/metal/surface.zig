@@ -1,7 +1,7 @@
-/// Metal Surface 实现
+/// Metal Surface implementation
 ///
-/// 封装 CAMetalLayer，提供跨帧的纹理获取和呈现
-/// 参考: wgpu-hal/src/metal/surface.rs
+/// Wraps CAMetalLayer, provides cross-frame texture acquisition and presentation.
+/// Reference: wgpu-hal/src/metal/surface.rs
 const std = @import("std");
 const gpu = @import("../gpu.zig");
 const mtl = @import("metal_bindings.zig");
@@ -9,22 +9,26 @@ const conv = @import("conv.zig");
 const Device = @import("device.zig").Device;
 const resources = @import("resources.zig");
 
-/// Surface - 窗口表面（纯数据）
+/// Surface - window surface (data only)
 pub const Surface = struct {
     layer: *mtl.CAMetalLayer,
     format: ?gpu.TextureFormat = null,
     extent: gpu.Extent3D = .{ .width = 0, .height = 0, .depth = 1 },
+    /// Depth set by setFrameLatency; overrides the configured latency.
+    frame_latency: ?u32 = null,
+    /// Latency from the last configure (before any setFrameLatency override).
+    configured_latency: u32 = 2,
+    /// maximumDrawableCount last handed to the layer (null: unknown).
+    applied_drawable_count: ?u32 = null,
 
-    /// 从平台原生 surface 句柄创建 Surface。
+    /// Create Surface from platform-native surface handle.
     ///
-    /// 参数刻意是 `*anyopaque` 而非 `*mtl.CAMetalLayer`：调用方
-    /// （`zenit_app/runtime.zig`）拿到的本来就是平台层返回的不透明指针
-    /// （`window.getNativeSurfaceHandle()` 的返回类型就是 `*anyopaque`），旧签名逼着
-    /// 它 `@import` metal_bindings 再 `@ptrCast` 一把，这是 backend 抽象上
-    /// **唯一**会让第二个后端编译不过的硬泄漏（C1 评估记录在
-    /// docs/internal/RHI_SECOND_BACKEND_ASSESSMENT.md）。
+    /// Parameter is intentionally `*anyopaque`, not `*mtl.CAMetalLayer`: the caller
+    /// (`zenit_app/runtime.zig`) gets an opaque pointer from `window.getNativeSurfaceHandle()`;
+    /// requiring metal_bindings + `@ptrCast` there would hardcode Metal into the backend
+    /// abstraction and block a second backend from compiling.
     ///
-    /// 具体后端各自解释这个句柄：Metal 当它是 CAMetalLayer，Null 后端忽略它。
+    /// Each backend interprets the handle: Metal treats it as CAMetalLayer, Null ignores it.
     pub fn init(layer: *anyopaque) Surface {
         const metal_layer: *mtl.CAMetalLayer = @ptrCast(@alignCast(layer));
         return Surface{
@@ -34,8 +38,8 @@ pub const Surface = struct {
         };
     }
 
-    /// 配置 Surface
-    /// 参考: wgpu-hal surface.rs configure() (61-110)
+    /// Configure Surface.
+    /// Reference: wgpu-hal surface.rs configure() (61-110)
     pub fn configure(
         self: *Surface,
         allocator: std.mem.Allocator,
@@ -47,7 +51,9 @@ pub const Surface = struct {
         var pool = mtl.AutoreleasePool.init();
         defer pool.deinit();
 
-        // 保存配置
+        if (@import("zenit_environment").flag("ZENIT_DEBUG_DRAWABLES"))
+            std.debug.print("[drawable] configure {d}x{d} usage={s}\n", .{ config.width, config.height, @tagName(config.usage) });
+        // Save configuration
         self.format = config.format;
         self.extent = .{
             .width = config.width,
@@ -55,54 +61,57 @@ pub const Surface = struct {
             .depth = 1,
         };
 
-        // 配置 layer
+        // Configure layer
         mtl.metal_layer_set_device(self.layer, device.raw_device);
         mtl.metal_layer_set_pixel_format(
             self.layer,
-            @intFromEnum(conv.toMetalPixelFormat(config.format)),
+            @backingInt(conv.toMetalPixelFormat(config.format)),
         );
 
-        // 性能优化
+        // Performance optimization
         const framebuffer_only: c_int = if (config.usage == .color_target_only) 1 else 0;
         mtl.metal_layer_set_framebuffer_only(self.layer, framebuffer_only);
 
-        // 帧缓冲控制
-        mtl.metal_layer_set_maximum_drawable_count(
-            self.layer,
-            config.maximum_frame_latency + 1,
-        );
+        // Frame buffer control. A depth chosen at runtime survives reconfiguration.
+        self.configured_latency = config.maximum_frame_latency;
+        self.applied_drawable_count = null;
+        self.applyDrawableCount(mtl.metal_layer_presents_with_transaction(self.layer) != 0);
 
         // VSync
         const display_sync: c_int = if (config.present_mode == .fifo) 1 else 0;
         mtl.metal_layer_set_display_sync_enabled(self.layer, display_sync);
 
-        // 超时控制（关键！）：**禁用** nextDrawable 超时。
+        // Timeout control (critical!): **disable** nextDrawable timeout.
         //
-        // ⚠️ 别"改进"成有界等待。2026-08-07 按 GPU 评审 §D3 的建议试过设为 1
-        // （允许超时 -> acquireTexture 报 error.SurfaceTimeout -> 跳帧计数），
-        // storybook e2e 立刻从 87/87 掉到 78/87：glasslab 这类重 blur 场景
-        // 反复吃 ~1s 超时，跳帧意味着**什么都没画出来**，表现为画面不刷新。
+        // WARNING - don't 'improve' to a bounded wait. A bounded timeout (e.g. 1s, acquireTexture
+        // reports error.SurfaceTimeout -> skip frame) makes heavy-blur scenarios (glasslab class)
+        // hit
+        // the timeout repeatedly; a skipped frame means **nothing drawn**, which looks like no
+        // refresh
+        // (storybook e2e dropped from 87/87 to 78/87).
         //
-        // 评审担心的"GPU 卡顿时无界阻塞冻死 UI"在本仓不成立：drawable 池
-        // 耗尽的真实成因是泄漏（见 acquireTexture 里的 ABI 合同注释），那已
-        // 根治；正常负载下 nextDrawable 的等待就是 vsync 背压，本来就该等。
-        // 有界超时把"等一会儿"变成了"这帧丢了"，对重 GPU 场景是净损失。
+        // The worry 'unbounded block freezes UI on GPU stall' doesn't hold: drawable pool
+        // exhaustion
+        // was caused by a leak (see acquireTexture ABI contract comment), now fixed; under normal
+        // load
+        // nextDrawable waiting is vsync backpressure and should wait. A bounded timeout turns
+        // 'wait a bit' into 'frame dropped', a net loss for heavy GPU scenarios.
         mtl.metal_layer_set_allows_next_drawable_timeout(self.layer, 0);
 
-        // Alpha 模式
+        // Alpha mode
         const is_opaque_val: c_int = if (config.alpha_mode == AlphaMode.fully_opaque) 1 else 0;
         mtl.metal_layer_set_opaque(self.layer, is_opaque_val);
 
-        // HDR 支持
+        // HDR support
         const wants_hdr: c_int = if (config.format == .rgba16_float) 1 else 0;
         mtl.metal_layer_set_wants_edr(self.layer, wants_hdr);
 
-        // 设置尺寸
+        // Set size
         mtl.metal_layer_set_drawable_size(self.layer, config.width, config.height);
     }
 
-    /// 获取当前 drawable 纹理
-    /// 参考: wgpu-hal surface.rs acquire_texture() (116-154)
+    /// Get current drawable texture.
+    /// Reference: wgpu-hal surface.rs acquire_texture() (116-154)
     pub fn acquireTexture(
         self: *Surface,
         allocator: std.mem.Allocator,
@@ -112,28 +121,34 @@ pub const Surface = struct {
         var pool = mtl.AutoreleasePool.init();
         defer pool.deinit();
 
-        // 获取 drawable (关键：在 autorelease pool 中)。
-        // ABI 合同：metal_layer_next_drawable 用 __bridge_retained 返回 +1 owned
-        // （metal_bridge.m:566），这里直接接管，**不再 retain**。
-        // 之前多 retain 一次而 SurfaceTexture.deinit 只 release 一次，每帧净漏一个
-        // CAMetalDrawable, drawable 池只有 2-3 个，几秒内就会把池耗尽，
-        // 表现为 nextDrawable 永久阻塞、画面冻死。
+        // Transactional presentation (live resize, final resize frame) needs a
+        // spare drawable: see drawableCountFor.
+        const transactional = mtl.metal_layer_presents_with_transaction(self.layer) != 0;
+        self.applyDrawableCount(transactional);
+
+        // Get drawable (critical: in autorelease pool).
+        // ABI contract: metal_layer_next_drawable uses __bridge_retained returning +1 owned
+        // (metal_bridge.m:566); take over directly, **do not retain again**.
+        // An extra retain with a single release in SurfaceTexture.deinit leaks one CAMetalDrawable
+        // per frame; the pool has only 2-3, is exhausted in seconds, nextDrawable blocks forever
+        // and the screen freezes.
         const drawable = mtl.metal_layer_next_drawable(self.layer) orelse
             return error.SurfaceTimeout;
         errdefer mtl.release(drawable);
 
-        // ⚠️ ABI 例外：metal_drawable_get_texture 定义在 window_bridge.m:2966，
-        // 用的是 __bridge（**+0 借用**），与本文件其余 getter 的 __bridge_retained
-        // 约定相反。因此这里的 retain 是**必需的**，不能跟着上面一起删。
+        // WARNING—ABI exception: metal_drawable_get_texture defined in metal_bridge.m,
+        // uses __bridge (**+0 borrow**), opposite the __bridge_retained contract of other getters
+        // here.
+        // Thus retain here is **required**, can't delete alongside above.
         const texture_raw = mtl.metal_drawable_get_texture(drawable);
         _ = mtl.retain(texture_raw);
         errdefer mtl.release(texture_raw);
 
-        // 构造 Texture（如果 format 未配置，errdefer 会释放上面 retain 的资源）
+        // Construct Texture (if format unconfigured, errdefer releases above retained resource)
         const texture = resources.Texture{
             .raw = texture_raw,
             .format = self.format orelse return error.SurfaceNotConfigured,
-            .size = self.extent,
+            .size = .{ .width = mtl.metal_texture_get_width(texture_raw), .height = mtl.metal_texture_get_height(texture_raw), .depth = 1 },
             .mip_level_count = 1,
             .dimension = .@"2d",
             .memory = .device_local,
@@ -142,24 +157,77 @@ pub const Surface = struct {
         return SurfaceTexture{
             .texture = texture,
             .drawable = drawable,
-            .present_with_transaction = mtl.metal_layer_presents_with_transaction(self.layer) != 0,
+            .present_with_transaction = transactional,
         };
     }
 
-    /// 销毁 Surface
+    /// Free every pooled drawable except the one on screen. Only call when no
+    /// SurfaceTexture is outstanding and the GPU finished the last frame.
+    pub fn purgeIdleDrawables(self: *Surface) void {
+        var pool = mtl.AutoreleasePool.init();
+        defer pool.deinit();
+        mtl.metal_layer_purge_drawables(self.layer);
+    }
+
+    /// Change the presentation depth without reconfiguring. Drawables beyond
+    /// the new limit are released by the layer as they retire (or by
+    /// purgeIdleDrawables).
+    pub fn setFrameLatency(self: *Surface, latency: u32) void {
+        self.frame_latency = latency;
+        if (@import("zenit_environment").flag("ZENIT_DEBUG_DRAWABLES"))
+            std.debug.print("[drawable] latency {d}\n", .{latency});
+        var pool = mtl.AutoreleasePool.init();
+        defer pool.deinit();
+        self.applyDrawableCount(mtl.metal_layer_presents_with_transaction(self.layer) != 0);
+    }
+
+    fn applyDrawableCount(self: *Surface, transactional: bool) void {
+        const count = drawableCountFor(self.frame_latency orelse self.configured_latency, transactional);
+        if (self.applied_drawable_count == count) return;
+        self.applied_drawable_count = count;
+        mtl.metal_layer_set_maximum_drawable_count(self.layer, count);
+    }
+
+    /// Destroy Surface
     pub fn deinit(self: *Surface) void {
         mtl.release(self.layer);
     }
 };
 
-/// SurfaceTexture - 可呈现的纹理
+/// Fewest drawables a transactional present (`presentsWithTransaction`) can
+/// run with. Such a present takes effect only when the main thread's CA
+/// transaction commits, so until then neither the on-screen drawable nor the
+/// pending one is free. AppKit live resize can render twice in one run-loop
+/// turn (setFrameSize: twice for one drag step, or setFrameSize: plus the
+/// resize ticker); with two drawables the second nextDrawable waits for a
+/// commit that cannot happen while it blocks, and CoreAnimation releases it
+/// only after a ~1 s internal timeout. A third drawable lets the second
+/// present supersede the pending one, which frees it at once.
+pub const transactional_min_drawables: u32 = 3;
+
+/// maximumDrawableCount for a presentation depth (frames queued ahead).
+pub fn drawableCountFor(latency: u32, transactional: bool) u32 {
+    const count = latency + 1;
+    return if (transactional) @max(count, transactional_min_drawables) else count;
+}
+
+test "transactional presentation always keeps a spare drawable" {
+    // Shallow adaptive depth (render_pacing.DrawableDepth.shallow = 1) is two
+    // drawables for queued presentation, but never for transactional.
+    try std.testing.expectEqual(@as(u32, 2), drawableCountFor(1, false));
+    try std.testing.expectEqual(@as(u32, 3), drawableCountFor(1, true));
+    try std.testing.expectEqual(@as(u32, 3), drawableCountFor(2, false));
+    try std.testing.expectEqual(@as(u32, 3), drawableCountFor(2, true));
+}
+
+/// SurfaceTexture - presentable texture
 pub const SurfaceTexture = struct {
     texture: resources.Texture,
     drawable: *mtl.CAMetalDrawable,
     present_with_transaction: bool,
 
-    /// 在提交前准备 present。
-    /// transaction 模式下不能在这里等待 scheduled，因为 command buffer 尚未 commit。
+    /// Prepare present before submit.
+    /// In transaction mode can't wait for scheduled here, command buffer not yet committed.
     pub fn preparePresent(self: *SurfaceTexture, command_buffer: *gpu.Backend.CommandBuffer) void {
         var pool = mtl.AutoreleasePool.init();
         defer pool.deinit();
@@ -169,9 +237,10 @@ pub const SurfaceTexture = struct {
         }
     }
 
-    /// 提交后完成 present。
-    /// live resize 期间 `presentsWithTransaction=YES`，必须等到 command buffer 已经 commit
-    /// 且进入 scheduled 状态后再直接 present drawable，否则会把主线程卡死在未提交的 buffer 上。
+    /// Complete present after submit.
+    /// During live resize `presentsWithTransaction=YES`, must wait until command buffer committed
+    /// and enters scheduled state before direct present drawable, else main thread blocks on
+    /// uncommitted buffer.
     pub fn presentAfterSubmit(self: *SurfaceTexture, command_buffer: *gpu.Backend.CommandBuffer) void {
         if (!self.present_with_transaction) return;
 
@@ -182,14 +251,14 @@ pub const SurfaceTexture = struct {
         mtl.metal_drawable_present(self.drawable);
     }
 
-    /// 销毁（释放 drawable 和 texture）
+    /// Destroy (release drawable and texture)
     pub fn deinit(self: *SurfaceTexture) void {
         mtl.release(self.texture.raw);
         mtl.release(self.drawable);
     }
 };
 
-/// Surface 配置
+/// Surface configuration
 pub const SurfaceConfiguration = struct {
     format: gpu.TextureFormat,
     width: u32,
@@ -200,20 +269,20 @@ pub const SurfaceConfiguration = struct {
     maximum_frame_latency: u32 = 2,
 };
 
-/// Surface 用途
+/// Surface usage
 pub const SurfaceUsage = enum {
     color_target_only,
     color_target_and_read,
 };
 
-/// 呈现模式
+/// Present mode
 pub const PresentMode = enum {
     fifo, // VSync
-    immediate, // 不等待 VSync
-    mailbox, // 三重缓冲
+    immediate, // Don't wait for VSync
+    mailbox, // Triple buffering
 };
 
-/// Alpha 混合模式
+/// Alpha blend mode
 pub const AlphaMode = enum {
     fully_opaque,
     premultiplied,

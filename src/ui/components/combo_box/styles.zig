@@ -1,33 +1,27 @@
-/// ComboBox，样式层
-///
-/// 具名样式函数与共享几何常量；业务逻辑/State/portal 挂载在 mod.zig。
-const core = @import("../../core.zig");
+/// ComboBox, styling layer. Named style functions and shared geometry
+/// constants; logic / State / portal mounted in mod.zig.
+const core = @import("core").ui_core;
 const theme = core.theme;
 
-/// Pvnqs / Select option: 14px 文本 + 8px 上下内边距。
-/// 面板滚动几何（ComboBoxState.item_h）与行样式共用。
-pub const combo_item_height: f32 = 36;
+/// RYMhT: 28px menu row with 13px body and 8px horizontal inset. Panel scroll
+/// geometry (ComboBoxState.item_h) shared with row style.
+pub const combo_item_height: f32 = 28;
 
-/// Pvnqs / Select panel chrome。
+/// RYMhT popup chrome: panel radius and md elevation.
 pub fn comboPanelRadius(t: *const theme.ThemeTokens) f32 {
-    return t.radius.xl;
+    return t.tokens.radius.panel;
 }
 
 pub fn comboPanelStyle(t: *const theme.ThemeTokens) core.BoxStyle {
     const radius = comboPanelRadius(t);
     return .{
         .direction = .column,
-        .gap = 2,
+        .gap = 0,
         .padding = core.Padding.all(4),
-        .background = t.color.bg_primary,
-        .border = .{ .width = 1, .color = t.color.border, .radius = radius },
+        .background = t.tokens.color.bg_primary,
+        .border = .{ .overlay = true, .width = 1, .color = t.tokens.color.border, .radius = radius },
         .corner_radius = radius,
-        .shadow = .{
-            .color = core.Color.rgba(0, 0, 0, 18),
-            .blur = 12,
-            .offset_x = 0,
-            .offset_y = 4,
-        },
+        .shadow = t.tokens.shadow.md,
     };
 }
 
@@ -36,39 +30,55 @@ pub fn comboItemStyle(t: *const theme.ThemeTokens) core.BoxStyle {
         .direction = .row,
         .width = .{ .grow = .{} },
         .height = .{ .px = combo_item_height },
-        .padding = core.Padding.symmetric(8, 12),
+        .padding = core.Padding.symmetric(0, t.tokens.space.space200),
         .justify = .space_between,
         .align_items = .center,
-        .overflow_hidden = true,
-        .corner_radius = t.radius.lg,
+        .overflow = .hidden,
+        .corner_radius = t.tokens.radius.control,
     };
 }
 
-/// 空态行，与 option 行同款几何但初始收起（height 0）
+/// Empty row: same geometry as option row but initially collapsed (height 0)
 pub fn comboEmptyStyle(t: *const theme.ThemeTokens) core.BoxStyle {
     var s = comboItemStyle(t);
     s.justify = .center;
-    s.display = .none; // 默认收起；applyFilter 按匹配数切换
+    s.display = .none; // Default collapsed; applyFilter toggles by match count
     return s;
 }
 
-pub fn comboItemTextStyle(disabled: bool, t: *const theme.ThemeTokens) core.TextProps {
+pub fn comboItemTextStyle(disabled: bool, t: *const theme.ThemeTokens) core.TextStyle {
     return .{
-        .content = "",
-        .color = if (disabled) t.color.fg_disabled else t.color.fg_primary,
-        .font_size = 14,
+        .color = if (disabled) t.tokens.color.fg_disabled else t.tokens.color.fg_primary,
+        .font_size = t.tokens.font_size.md,
     };
 }
 
-pub fn comboEmptyTextStyle(t: *const theme.ThemeTokens) core.TextProps {
+pub fn comboEmptyTextStyle(t: *const theme.ThemeTokens) core.TextStyle {
     return .{
-        .content = "No results found",
-        .color = t.color.fg_tertiary,
-        .font_size = 14,
+        .color = t.tokens.color.fg_tertiary,
+        .font_size = t.tokens.font_size.md,
     };
 }
 
-/// 键盘/hover 高亮行背景，运行时由 highlight 逻辑驱动
+/// Keyboard/hover highlight row bg, driven by highlight logic at runtime
 pub fn comboHighlightBg(t: *const theme.ThemeTokens) core.Color {
-    return t.color.list_hover_bg;
+    return t.tokens.color.bg_hover;
+}
+
+pub fn optionStyle(t: *const theme.ThemeTokens, selected: bool) core.ConditionalStyle {
+    return .{
+        .base = .{ .background = t.tokens.color.transparent, .text_color = t.tokens.color.fg_primary },
+        .selected = .{ .background = t.tokens.color.list_selection_bg, .text_color = t.tokens.color.selection_fg },
+        .hover = .{ .background = if (selected) t.tokens.color.list_selection_hover_bg else t.tokens.color.bg_hover },
+        .active = .{ .background = t.tokens.color.bg_active },
+        .disabled = .{ .background = t.tokens.color.transparent, .text_color = t.tokens.color.fg_disabled },
+    };
+}
+
+pub fn optionFocusOutline(t: *const theme.ThemeTokens) core.Outline {
+    return .{
+        .color = t.tokens.color.focus_ring,
+        .width = t.tokens.border_width.focus,
+        .offset = t.tokens.size.focus_offset,
+    };
 }

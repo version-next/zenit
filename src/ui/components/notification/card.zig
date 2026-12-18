@@ -1,84 +1,111 @@
-//! 单张提醒卡片的节点构建与内容层替换。
+//! Node building and content layer replacement for a single notification card.
 //!
-//! 结构（设计稿 16.2 / 16.3）：
+//! Structure (designs 16.2 / 16.3):
 //!
-//!   positioner      absolute · translate/scale 唯一载体 · 两段投影 · z 序
-//!   ├─ surface      液态玻璃（backdrop blur 46）· 圆角 18 · 0.5px 亮边 · 裁切
-//!   │  ├─ sheen     上亮下暗的线性光泽
-//!   │  ├─ highlight 左上角径向高光
-//!   │  ├─ content   内容层（原地转换时整体替换，外壳与 born 不变）
-//!   │  └─ lifebar   底部 1.5px 生命条
-//!   └─ close        左上角 20×20 关闭钮（压住图标一角）
+//!   positioner      absolute, translate/scale/opacity carrier, z-order
+//!   |-- glass_root   GlassBox (regular glass, corner 18), like AppKit NSGlassEffectView /
+//!   |  |            SwiftUI .glassEffect(.regular): coating, edge highlight, shadow, brightness
+//!   |  |            family and unfocused flatten all come from GlassBox; don't paint material
+//!   |  |            layers. Collapse clip height here.
+//!   |  |-- surface   GlassBox body: content layer + lifebar (glass surface with corner clip)
+//!   |     |-- content  content layer (replaced entirely on in-place morph, shell unchanged)
+//!   |     |-- lifebar  bottom 1.5px lifebar
+//!   |-- close        top-left 20x20 close button (occludes icon corner)
 //!
-//! 淡入淡出不用节点 opacity：opacity layer 会把玻璃推进离屏合成，模糊丢失
-//! （实测：包裹层 opacity .5 时下层文字清晰透出）。改为每帧把同一个 alpha
-//! 系数乘进模糊半径 / 底色 / 描边 / 投影 / 光泽层 / 内容层。
+//! Fade and scale use the positioner's real opacity / scale: glass samples the background by world
+//! coords in the offscreen composite layer, so glass + blurred backdrop composite as a whole.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
+const view = @import("core").internal.view;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
 const Color = core.Color;
 const Padding = core.Padding;
-const Scope = @import("../../reactive.zig").Scope;
-const svg_assets = @import("../../svg_assets.zig");
+const Scope = @import("core").internal.reactive.Scope;
+const svg_assets = @import("icons").assets;
 const icons = @import("zenit_system_icons");
-const render_engine = @import("../../core/render_engine/mod.zig");
+const render_engine = @import("core").internal.render_engine;
 const DrawContext = render_engine.DrawContext;
 const button_mod = @import("../button/mod.zig");
-const hooks = @import("../../hooks.zig");
+const hooks = @import("core").internal.hooks;
 const input_mod = @import("../input/mod.zig");
+const scroll_area_mod = @import("../scroll_area/mod.zig");
 const TextInputState = @import("../input/state.zig").TextInputState;
 
 const model = @import("model.zig");
+const glass_box = @import("../glass_box/mod.zig");
 const styles = @import("styles.zig");
 const hint_mod = @import("hint.zig");
 const M = styles.Metrics;
 
-// ============================================================================
-// 公共类型（由 mod.zig 重新导出）
-// ============================================================================
+// Public types (re-exported by mod.zig)
 
-/// 图标位（行首 32×32）的呈现方式。
+/// Icon slot (32x32 at line start) presentation.
 pub const Lead = enum {
-    /// 语义色圆角方块 + 白色字形（默认）。
+    /// Semantic color rounded square + white glyph (default).
     chip,
-    /// 语义色方块 + 旋转指示器（progress 默认）。
+    /// Semantic color square + rotating indicator (progress default).
     spinner,
-    /// 倒计时环 + 中心剩余秒数（undo 默认）。
+    /// Countdown ring + center remaining seconds (undo default).
     ring,
-    /// 圆形头像 + 首字（传了 avatar 时默认）。
+    /// Circular avatar + first letter (avatar default).
     avatar,
-    /// 无实心底的小圆点（quiet 默认）。
+    /// Small dot without solid backing (quiet default).
     dot,
 };
 
 pub const Action = struct {
+    pub const Capture = struct { callback: *const fn (*anyopaque) void, context: *anyopaque };
+
     label: []const u8,
-    /// 主按钮：更重的中性底 + 600 字重，仍不上色。
+    /// Primary button: heavier neutral backing + 600 weight, still uncolored.
     primary: bool = false,
-    /// 回调里用于区分按钮的标记。
+    /// Marker to distinguish buttons in callbacks.
     tag: []const u8 = "",
-    /// 按钮内嵌键帽（仅文案提示的胶囊按钮显示，如「⌘Z」）。
+    /// Button-embedded keycap (capsule hint button only, e.g. "Cmd+Z").
     shortcut: []const u8 = "",
+    /// Latch state on the input stack, before the deferred action event. This callback must not mutate the UI.
+    on_capture: ?Capture = null,
+};
+
+/// Test ids for a notification's parts (empty = none). Strings are copied with the content and
+/// reapplied on every in-place transform.
+pub const TestIds = struct {
+    /// The card / capsule (its positioner).
+    root: []const u8 = "",
+    title: []const u8 = "",
+    body: []const u8 = "",
+    /// Detail text, its bounded scroll frame and the disclosure button (`detail`).
+    detail: []const u8 = "",
+    detail_frame: []const u8 = "",
+    detail_toggle: []const u8 = "",
+    /// The footer row holding the action buttons / reply box.
+    footer: []const u8 = "",
+    /// The life bar (remaining time; zero height on sticky cards and hints).
+    life_bar: []const u8 = "",
+    /// The close button (cards only).
+    close: []const u8 = "",
+    /// Every action button.
+    action: []const u8 = "",
 };
 
 pub const Progress = struct {
     /// 0..1
     value: f32 = 0,
-    /// 左侧状态文案，如「上传中 · 预计 4 秒」。
+    /// Left-side status text, e.g. "uploading ... est 4s".
     label: []const u8 = "",
-    /// 右侧 n / N 计数（等宽）。
+    /// Right-side n / N count (monospace).
     count: []const u8 = "",
 };
 
-/// 回复框发出后的引用行（原地转换的一部分）。
+/// Reply box quote line after send (in-place conversion part).
 pub const Quote = struct {
     text: []const u8,
 };
 
-/// 规范化后的内容描述；字符串由 Card 的 arena 持有。
+/// Normalized content description; string owned by Card arena.
 pub const ContentSpec = struct {
     kind: model.Kind = .default,
     tone: model.Tone = .info,
@@ -87,31 +114,38 @@ pub const ContentSpec = struct {
     avatar: []const u8 = "",
     title: []const u8 = "",
     body: []const u8 = "",
+    /// Expandable details below the body (empty = none): a disclosure button reveals them in a
+    /// bounded scroll area (`Metrics.detail_max_height`).
+    detail: []const u8 = "",
     actions: []const Action = &.{},
     reply: bool = false,
     quote: ?[]const u8 = null,
     progress: ?Progress = null,
-    /// 是否显示底部生命条。
+    /// Whether to show bottom lifebar.
     life_bar: bool = true,
-    /// 文案提示（kind = .hint）的行首标记与键帽行。
+    /// Caption hint (kind = .hint) line-start marker and keycap row.
     hint_mark: hint_mod.Mark = .none,
     keycap: ?hint_mod.Keycap = null,
+    test_ids: TestIds = .{},
 };
 
 pub const Strings = struct {
     now: []const u8 = "now",
-    /// `{d}` 替换为数字。
+    /// `{d}` replaced with number.
     minutes_ago: []const u8 = "{d}m ago",
     hours_ago: []const u8 = "{d}h ago",
     days_ago: []const u8 = "{d}d ago",
     undo: []const u8 = "Undo",
     reply_placeholder: []const u8 = "Reply…",
     send: []const u8 = "Send",
+    /// Detail disclosure button (collapsed / expanded).
+    show_details: []const u8 = "Show details",
+    hide_details: []const u8 = "Hide details",
     close: []const u8 = "Dismiss notification",
-    /// 折叠态角标：`{d}` = 其余条数。
+    /// Collapsed-state badge: `{d}` = remaining count.
     more: []const u8 = "{d} more · hover to expand",
     paused: []const u8 = "Paused while hovering",
-    /// 角标旁「全部清除」圆钮悬停展开的文字。
+    /// Badge-next "clear all" button hover-expand text.
     clear_all: []const u8 = "Clear all",
 };
 
@@ -135,7 +169,7 @@ pub fn defaultLead(kind: model.Kind, tone: model.Tone, has_avatar: bool) Lead {
     };
 }
 
-/// 按 `{d}` 模板格式化到 buf。
+/// Format to buf per `{d}` template.
 pub fn formatCount(buf: []u8, template: []const u8, n: u64) []const u8 {
     var w = std.Io.Writer.fixed(buf);
     if (std.mem.indexOf(u8, template, "{d}")) |at| {
@@ -148,47 +182,59 @@ pub fn formatCount(buf: []u8, template: []const u8, n: u64) []const u8 {
     return w.buffered();
 }
 
-// ============================================================================
-// 内容层
-// ============================================================================
+// Content layer
 
-/// 按钮点击 -> Notifier。每个按钮一个固定上下文（card 地址 + 下标）。
+/// Button click -> Notifier. Fixed context per button (card address + index).
+/// Card footer holds at most this many action buttons (one row, each fills its share); extra actions are
+/// dropped. A text hint holds one.
+pub const max_actions: usize = 3;
+
 pub const ButtonContext = struct {
     card: *Card,
     index: u8,
 };
 
 pub const ButtonSink = *const fn (card: *Card, index: u8) void;
-/// 回复框「发送」/ Enter 走同一个按钮通道，用保留下标区分。
+/// Reply box "send" / Enter same button path, reserved index distinguishes.
 pub const send_index: u8 = 0xFE;
 pub const CloseSink = *const fn (card: *Card) void;
 
 pub const Content = struct {
-    /// 内容层自己的 scope（按钮 / 回复框），整体替换时整体 dispose。
+    /// Content layer's own scope (button / reply box), disposed wholesale on replacement.
     scope: *Scope,
     root: *Node,
-    /// 以下四项文案提示没有（胶囊只有一行）。
+    /// The following four caption hints absent (capsule single line only).
     lead_box: ?*Node = null,
     lead: ?*Node = null,
     title_row: ?*Node = null,
     title: *Node,
     timestamp: ?*Node = null,
-    /// 旋转指示器（custom draw，常转需逐帧重画）。
+    /// Rotating indicator (custom draw, constant rotation needs per-frame redraw).
     spinner: ?*Node = null,
     body: ?*Node = null,
+    /// Detail disclosure (`ContentSpec.detail` non-empty): toggle button, bounded frame around the
+    /// scroll area, detail text, and the button label source.
+    detail_toggle: ?*Node = null,
+    detail_frame: ?*Node = null,
+    /// The ScrollArea inside `detail_frame`; carries the same max height as the frame.
+    detail_area: ?*Node = null,
+    detail_text: ?*Node = null,
+    detail_label: ?*core.Signal([]const u8) = null,
     quote: ?*Node = null,
     progress_block: ?*Node = null,
     progress_fill: ?*Node = null,
     ring_secs: ?*Node = null,
     footer: ?*Node = null,
     reply_row: ?*Node = null,
-    buttons: [2]?*Node = .{ null, null },
-    button_contexts: [2]ButtonContext = undefined,
+    buttons: [max_actions]?*Node = .{ null, null, null },
+    button_contexts: [max_actions]ButtonContext = undefined,
     send_button: ?*Node = null,
     send_context: ButtonContext = undefined,
     reply_input: ?*Node = null,
     reply_state: ?*TextInputState = null,
-    /// 已绘制的环秒数（避免每帧换文本）。
+    /// Reply box text value (owned signal of embedded Input); programmatic write-back through it
+    reply_value: ?*core.Signal([]const u8) = null,
+    /// Drawn ring seconds (avoid text change every frame).
     ring_secs_shown: i32 = -1,
 };
 
@@ -205,72 +251,86 @@ pub const Card = struct {
     revision: u64 = 0,
 
     positioner: *Node,
+    /// GlassBox root: dimension carrier (hint text with content / card full width) and collapse
+    /// clip height
+    glass_root: *Node,
+    /// GlassBox body: container for content layer and lifebar
     surface: *Node,
-    sheen: *Node,
-    highlight: *Node,
     lifebar: *Node,
     close: *Node,
     close_glyph_dark: *Node,
     close_glyph_light: *Node,
     content: Content,
 
-    /// 字符串所有权（按内容版本整体替换）。
+    /// String ownership (replace entirely by content version).
     arena: std.heap.ArenaAllocator,
-    /// 卡片级 scope（拖拽绑定），跨内容替换存活，随卡片销毁。
+    /// Card-level scope (drag binding), survives content replacement, destroyed with card.
     scope: *Scope,
     spec: ContentSpec,
     sticky: bool,
 
-    // ── 生命周期（帧时钟 ms）──
+    // -- Lifecycle (frame_time_ms) --
     measured: bool = false,
     natural_height: f32 = 0,
-    /// 自然宽度：卡片恒为满宽；文案提示胶囊随内容（量到后写入）。
+    /// Natural width: card always full width; hint capsule with content (measured then written).
     natural_width: f32 = 0,
     born_ms: f64 = 0,
     born_wall_ms: i64 = 0,
     life: model.Life = .{},
+    /// `life`'s expiry on the Cx's awake clock (timers run on it; the frame clock stands still
+    /// while no frame runs). Set when the life starts or resumes, null while paused, sticky or
+    /// not yet measured. Expiry happens at whichever of the two comes first.
+    expire_at_ns: ?i128 = null,
     leaving: bool = false,
-    /// 开始退场的帧时钟时刻；null = 已请求、待下一个真实帧盖戳（见 mod.zig frame）。
+    /// Frame clock when exit starts; null = requested, awaiting next real frame timestamp (see
+    /// mod.zig frame).
     left_at_ms: ?f64 = null,
-    /// 从未显示过就被收掉：下一帧直接回收，不走退场动画。
+    /// Never shown then closed: direct reclaim next frame, no exit animation.
     instant_exit: bool = false,
-    /// 「全部清除」退场：保留占位不补位，原地淡出。
+    /// Clear all exit: preserve placeholder no reflow, fade out in place.
     hold_space: bool = false,
     fling_x: f32 = 0,
-    /// 本卡是否由用户关闭（✕ / 拖拽），回调区分自动到期。
+    /// Whether this card closed by user (x / drag), callback distinguishes auto expiry.
     closed_by_user: bool = false,
+    /// Details expanded (disclosure state survives an in-place morph that keeps details).
+    detail_open: bool = false,
+    /// The user opened the details (disclosure button): while any card's are, the stack's timers
+    /// hold. Details shown expanded from the start (`detail_expanded`) do not hold the timers.
+    detail_held: bool = false,
 
-    // ── 原地转换 ──
+    // -- In-place morph --
     icon_pop_at_ms: ?f64 = null,
     crossfade_at_ms: ?f64 = null,
-    /// 内容层刚换新、尚未量到高度：保持透明，量到后再开始弹入 / 淡入。
+    /// Content layer just swapped, height not yet measured: stay transparent, start bounce/fade-in
+    /// after measured.
     content_pending: bool = false,
 
-    // ── 拖拽 ──
+    // -- Drag --
     drag_dx: f32 = 0,
-    /// 鼠标拖拽开始时的基准位移（从横扫接管时不跳位）。
+    /// Baseline offset when mouse drag starts (no jump when sweep takes over).
     drag_base: f32 = 0,
     dragging: bool = false,
-    /// 拖拽绑定（退场时主动取消进行中的手势）。
-    drag_binding: ?*@import("../../interaction/drag.zig").Binding = null,
-    /// destroyCard 进行中：回调一律只复位状态、不再访问 Notifier / 节点。
+    /// Drag binding (proactively cancel in-progress gesture on exit).
+    drag_binding: ?*@import("core").internal.drag.Binding = null,
+    /// destroyCard in progress: callbacks only reset state, no more access to Notifier / nodes.
     destroying: bool = false,
-    /// 触控板双指横扫驱动的拖拽（以手势 ended/cancelled 收尾）。
+    /// Trackpad two-finger sweep drives drag (ends with gesture ended/cancelled).
     scroll_dragging: bool = false,
-    /// 最近一次发出的回复（失败时恢复进输入框）。
+    /// Most recent outgoing reply (restore to input on failure).
     last_reply: ?[]u8 = null,
     spring_from: f32 = 0,
     spring_at_ms: ?f64 = null,
     spring_pending: bool = false,
-    /// 原地转换后的新寿命（ms）：等新内容层量到高度的那一帧再开始计时。
+    /// New lifetime after in-place morph (ms): start counting after new content layer measured
+    /// height.
     life_pending_ms: ?f64 = null,
 
-    // ── 渲染跟随 ──
+    // -- Render tracking --
     follow_y: model.Follow = .{},
     follow_x: model.Follow = .{},
     close_alpha: f32 = 0,
     close_dark: bool = false,
-    /// 最近一帧的窗口坐标矩形（悬停命中测试用）。
+    /// Window-space rect of last frame (hover hit test).
     rect_x: f32 = 0,
     rect_y: f32 = 0,
     rect_w: f32 = 0,
@@ -278,21 +338,21 @@ pub const Card = struct {
     rect_visible: bool = false,
     last_ts: model.RelativeTime = .now,
     ts_initialized: bool = false,
-    /// 卡片满宽（盒子缩放的基准）。
+    /// Card full width (box scale baseline).
     full_width: f32 = 392,
-    /// 当前层序 rank（z 序 = 上限 − rank）。
+    /// Current layer rank (z = limit - rank).
     rank: u8 = 0,
 
-    // ── 回调 ──
+    // ── callback ──
     button_sink: ButtonSink,
     close_sink: CloseSink,
     strings: *const Strings,
-    /// 最近一次 apply 的 alpha（custom draw 用）。
+    /// Last applied alpha (custom draw use).
     draw_alpha: f32 = 0,
-    /// custom draw 的帧时钟快照。
+    /// Custom draw frame_time_ms snapshot.
     draw_now_ms: f64 = 0,
 
-    /// 退场已进行的时长；尚未盖戳时视为刚开始。
+    /// Exit duration elapsed; no timestamp = just started.
     pub fn exitElapsed(self: *const Card, now: f64) f64 {
         return now - (self.left_at_ms orelse now);
     }
@@ -308,217 +368,166 @@ pub const Card = struct {
     }
 };
 
-// ============================================================================
-// 构建
-// ============================================================================
+// Construction
 
 pub const BuildParams = struct {
     cx: *Cx,
     scope: *Scope,
-    palette: *const styles.Palette,
+    palette: styles.Palette,
     strings: *const Strings,
     width: f32,
 };
 
-fn appendOwned(cx: *Cx, parent: *Node, child: *Node) !void {
-    errdefer cx.freeNode(child);
-    try parent.appendChild(cx.allocator, child);
+const fixed = core.Sizing.fixed;
+const fill = core.Sizing.fill();
+const fit: core.Sizing = .{ .fit = .{} };
+
+// -- Text elements --
+// Text node's own box style (flex_shrink / width / max_width / margin / opacity) stacked via
+// view.attrs.
+
+pub const TextProps = struct { style: core.TextStyle };
+pub const TextBoxProps = struct { style: core.BoxStyle };
+pub const PlainText = view.Text(TextProps, []const u8);
+pub const StyledText = view.Attrs(TextBoxProps, PlainText);
+
+pub fn plainText(content: []const u8, style: core.TextStyle) PlainText {
+    return view.text(TextProps{ .style = style }, content);
 }
 
-fn ext(cx: *Cx, node: *Node) !*@import("../../core/types.zig").StyleExt {
-    return node.style.ensureExtFallible(cx.allocator);
+pub fn styledText(content: []const u8, style: core.TextStyle, box_style: core.BoxStyle) StyledText {
+    return view.attrs(TextBoxProps{ .style = box_style }, plainText(content, style));
 }
 
-/// 外壳：positioner + surface + 光泽 + 生命条 + 关闭钮。内容层另建。
+/// Node-level patch (setup escape hatch): component name (DevTools display name, DSL no
+/// equivalent).
+pub const NodeTweak = struct { name: []const u8 };
+
+pub fn tweakNode(t: NodeTweak, node: *Node) void {
+    node.component_name = t.name;
+}
+
+/// Shell: positioner + glass (GlassBox) + lifebar + close button. Content layer separate.
+/// Declaration tree under card-level scope (freed with card), shell itself no effect.
 pub fn buildShell(card: *Card, p: BuildParams) !void {
     const cx = p.cx;
     const pal = p.palette;
 
-    const positioner = try box(cx, .{
+    const Parts = struct { glass: glass_box.GlassBoxMount, lifebar: *Node, close: *Node, glyph_dark: *Node, glyph_light: *Node };
+    var s: Parts = undefined;
+
+    const glyph_style: core.BoxStyle = .{
+        .width = fixed(M.close_glyph),
+        .height = fixed(M.close_glyph),
         .position = .absolute,
-        .width = .fixed(p.width),
-        .height = .{ .fit = .{} },
-        .direction = .column,
-    }, .{});
+        .inset = .{ .left = .{ .px = 4 }, .top = .{ .px = 4 } },
+    };
+    var glyph_dark_style = glyph_style;
+    glyph_dark_style.opacity = 0;
+
+    const positioner = try view.render(card.scope, cx, view.col(.{
+        .style = .{
+            .position = .absolute,
+            .width = fixed(p.width),
+            .height = fit,
+            .inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 } },
+            .hit_behavior = .self_and_children,
+            // No will_change_*: idle (alpha 1, scale 1) paint directly; only offscreen layer during
+            // fade/scale
+            // (glass layer doesn't reuse cached texture, permanent offscreen repaints every frame).
+            .corner_radius = M.radius,
+            // opacity 0 measure frame still participates in layout.
+            .keep_rendering_when_transparent = true,
+        },
+    }, .{
+        // Material via GlassBox (regular): AppKit canonical is NSGlassEffectView background +
+        // content on top,
+        // don't paint coating / gloss / inner shadow / shadow. Content layer mounts in body (see
+        // buildContent).
+        view.capture(&s.glass, view.with(glass_box.GlassBox(.{
+            .corner_radius = M.radius,
+            .padding = Padding.all(0),
+            .body_gap = 0,
+        }), .{
+            // Lifebar in flow: card height = content + 1.5 (design 16.2); types without lifebar
+            // height 0.
+            // Remaining ratio via scale_x (origin left), per-frame only change composite attrs.
+            view.capture(&s.lifebar, view.box(.{
+                .style = .{
+                    .width = fixed(p.width),
+                    .height = fixed(0),
+                    .background = pal.lifeBar(.success),
+                    .hit_behavior = .pass_through,
+                    .transform_origin = .{ .x = .{ .px = 0 }, .y = .{ .percent = 0.5 } },
+                    .flex_shrink = 0,
+                    // Right corners rounded
+                    .corner_radii = .{ .each = .{ 0, 1, 1, 0 } },
+                },
+            }, {})),
+        })),
+        // Close button: native-style dark circle white x, occludes top-left icon corner; invisible
+        // by default.
+        view.capture(&s.close, view.box(.{
+            .style = .{
+                .position = .absolute,
+                .width = fixed(M.close_size),
+                .height = fixed(M.close_size),
+                .align_items = .center,
+                .justify = .center,
+                .background = pal.close_light,
+                .border = .{ .overlay = true, .width = 0.5, .color = pal.close_light_edge, .radius = M.close_size / 2 },
+                .inset = .{ .left = .{ .px = M.close_inset }, .top = .{ .px = M.close_inset } },
+                .corner_radius = M.close_size / 2,
+                .z_index = 10,
+                .shadow = core.Shadow{ .color = pal.shadow(0.2), .blur = 3, .offset_y = 1 },
+                .cursor = .pointer,
+                .opacity = 0,
+            },
+            .hit_test = false,
+            .a11y = .{ .role = .button, .label = p.strings.close },
+        }, .{
+            view.capture(&s.glyph_dark, view.icon(.{ .style = glyph_dark_style, .tint = pal.on_semantic }, icons.close)),
+            view.capture(&s.glyph_light, view.icon(.{ .style = glyph_style, .tint = pal.close_light_glyph }, icons.close)),
+        })),
+    }));
     errdefer cx.freeNode(positioner);
-    const pext = try ext(cx, positioner);
-    pext.inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 } };
-    pext.hit_behavior = .self_and_children;
-    // 不挂 will_change_*：静止（alpha 1、scale 1）时直接绘制；只在淡入淡出 / 缩放
-    // 期间才进离屏层（含玻璃的层不复用缓存纹理，常驻离屏会每帧重画）。
-    pext.corner_radius = core.CornerRadius.uniform(M.radius);
-    // opacity 0 的预测量帧仍需参与 layout。
-    pext.keep_rendering_when_transparent = true;
-    positioner.meta.ownership.meta.component_name = "Notification";
+    positioner.component_name = "Notification";
+    const glass_root = s.glass.box;
+    glass_root.style.width = .fill();
+    glass_root.style.flex_shrink = 0;
+    glass_root.component_name = "Notification.glass";
+    // Collapse clips root to front height: glass surface clips excess content by corner radius
+    s.glass.state.surface.style.overflow = .hidden;
+    const surface = s.glass.body;
+    surface.component_name = "Notification.surface";
+    s.close.component_name = "Notification.close";
+    // Raw events (bottom-level on_event + context): DSL only has on_click
+    s.close.behavior.events.on_event = closeEvent;
+    s.close.behavior.events.event_context = @ptrCast(card);
 
-    const surface = try box(cx, .{
-        .width = .fill(),
-        .height = .{ .fit = .{} },
-        .direction = .column,
-        .border = .{ .width = 1, .color = pal.glass_edge, .radius = M.radius },
-        .background = pal.glass(model.Spec.glass_front),
-    }, .{});
-    try appendOwned(cx, positioner, surface);
-    try applyGlassMaterial(cx, surface, pal, M.radius);
-    surface.style.overflow_hidden = true;
-    surface.style.flex_shrink = 0;
-    surface.meta.ownership.meta.component_name = "Notification.surface";
-    const layers = try buildGlassLayers(cx, surface, pal);
-
-    // 生命条在流里：卡片高度 = 内容 + 1.5（设计稿 16.2）；无生命条的类型高度为 0。
-    const lifebar = try box(cx, .{
-        .width = .fixed(p.width),
-        .height = .fixed(0),
-        .background = pal.lifeBar(.success),
-    }, .{});
-    try appendOwned(cx, surface, lifebar);
-    const lext = try ext(cx, lifebar);
-    lext.hit_behavior = .pass_through;
-    // 剩余比例用 scale_x 表达（左端为原点），逐帧只改合成属性。
-    lext.transform_origin = .{ .x = .{ .px = 0 }, .y = .{ .percent = 0.5 } };
-    lext.corner_radius = .{ .each = .{ 0, 1, 1, 0 } };
-    lifebar.style.flex_shrink = 0;
-
-    try buildClose(card, p, positioner, surface, layers, lifebar);
+    card.positioner = positioner;
+    card.glass_root = glass_root;
+    card.surface = surface;
+    card.lifebar = s.lifebar;
+    card.close = s.close;
+    card.close_glyph_dark = s.glyph_dark;
+    card.close_glyph_light = s.glyph_light;
     applyShellForm(card, p);
 }
 
-/// 外壳随形态切换（卡片 ↔ 文案提示胶囊）：宽度、投影、生命条宽度。
-/// 建壳时与原地转换时各调用一次。
+/// Shell morphs with kind switch (card <-> hint capsule): width, lifebar width. Shadow from glass.
+/// Called once at build, once at in-place morph.
 pub fn applyShellForm(card: *Card, p: BuildParams) void {
-    const pal = p.palette;
     const is_hint = card.spec.kind == .hint;
     const positioner = card.positioner;
     const w: core.Sizing = if (is_hint) .{ .fit = .{} } else .fixed(p.width);
     positioner.style.width = w;
-    card.surface.style.width = if (is_hint) .{ .fit = .{} } else .fill();
+    card.glass_root.style.width = if (is_hint) .{ .fit = .{} } else .fill();
     card.lifebar.style.width = .fixed(if (is_hint) 0 else p.width);
-    if (positioner.style.ext) |pext| {
-        if (is_hint) {
-            // 胶囊投影约为卡片的一半：y1/b2 · y6/b16 · y16/b36。
-            pext.setShadowList(&.{
-                .{ .color = pal.shadow(0.10), .blur = 2, .offset_y = 1 },
-                .{ .color = pal.shadow(0.12), .blur = 16, .offset_y = 6 },
-                .{ .color = pal.shadow(0.08), .blur = 36, .offset_y = 16 },
-            });
-        } else {
-            // 三段投影（16.3 第 8 层）：近 = 接触、中 = 离地高度、远 = 让边界不生硬。
-            // 两段负 spread 先把阴影矩形收小再模糊，去掉会明显变重、变低。
-            pext.setShadowList(&.{
-                .{ .color = pal.shadow(0.08), .blur = 2, .offset_y = 1 },
-                .{ .color = pal.shadow(0.17), .blur = 24, .offset_y = 8, .spread = -6 },
-                .{ .color = pal.shadow(0.22), .blur = 64, .offset_y = 28, .spread = -24 },
-            });
-        }
-    }
     positioner.markSizingDirty();
-    card.surface.markSizingDirty();
+    card.glass_root.markSizingDirty();
     card.lifebar.markSizingDirty();
     positioner.markRenderDirty();
-}
-
-/// 提醒玻璃材质（卡片与文案提示共用）：底色 / 亮边 / 模糊 / 内阴影。
-pub fn applyGlassMaterial(cx: *Cx, surface: *Node, pal: *const styles.Palette, radius: f32) !void {
-    const sext = try ext(cx, surface);
-    sext.corner_radius = core.CornerRadius.uniform(radius);
-    // 材质与编辑器浮条（下游编辑器 media_glass）一致：白玻璃 + 凸面折射高光。
-    sext.glass = .{
-        .backdrop_blur = 24,
-        .backdrop_saturation = 1.4,
-        .backdrop_brightness = 1.03,
-        .glass_intensity = 0.30,
-        .surface = .convex_squircle,
-        .bottom_surface = .flat,
-        .specular_opacity = 0.16,
-        .refraction_level = 0.10,
-        .warp_gain = 0.10,
-        .edge_field_strength = 0.10,
-    };
-    // 暗色模式保留 0.5px 暗边（offset −1，压住亮边外溢）；亮色的边由 1px 白描边负责。
-    if (pal.glass_outline.a > 0) sext.outline = .{ .color = pal.glass_outline, .width = 0.5, .offset = -1 };
-    // 第 7 层：三段内阴影，顶部 1px 白 95% / 底部 1px 暗 9% / 内发光 22px 白 35%。
-    sext.setInsetShadowList(&.{
-        .{ .color = pal.inset_top, .blur = 0, .offset_y = 1 },
-        .{ .color = pal.inset_bottom, .blur = 0, .offset_y = -1 },
-        .{ .color = pal.inset_glow, .blur = 22 },
-    });
-}
-
-pub const GlassLayers = struct { sheen: *Node, highlight: *Node };
-
-/// 玻璃上的两层高光：线性光泽 + 左上角径向光斑（卡片与文案提示共用）。
-pub fn buildGlassLayers(cx: *Cx, surface: *Node, pal: *const styles.Palette) !GlassLayers {
-    const sheen = try box(cx, .{ .position = .absolute, .width = .fill(), .height = .fill() }, .{});
-    try appendOwned(cx, surface, sheen);
-    const shext = try ext(cx, sheen);
-    shext.inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 }, .right = .{ .px = 0 }, .bottom = .{ .px = 0 } };
-    shext.hit_behavior = .pass_through;
-    shext.multi_gradient = core.MultiGradient.fromSlice(&.{
-        .{ .color = pal.sheen_top, .position = 0 },
-        .{ .color = pal.sheen_bottom, .position = 1 },
-    }, .vertical);
-
-    // 径向高光：中心在 (12%, −10%)，尺寸 120% × 100%（16.3 第 3 层）。
-    // 第 3 层：左上角径向光斑 radial-gradient(120% 100% at 12% −10%, 白 55% -> 0 @58%)。
-    const highlight = try box(cx, .{ .position = .absolute, .width = .fill(), .height = .fill() }, .{});
-    try appendOwned(cx, surface, highlight);
-    const hext = try ext(cx, highlight);
-    hext.inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 }, .right = .{ .px = 0 }, .bottom = .{ .px = 0 } };
-    hext.hit_behavior = .pass_through;
-    var radial = core.MultiGradient.fromSlice(&.{
-        .{ .color = pal.highlight, .position = 0 },
-        .{ .color = pal.highlight.withAlpha(0), .position = 0.58 },
-        .{ .color = pal.highlight.withAlpha(0), .position = 1 },
-    }, .radial);
-    radial.radial_center = .{ 0.12, -0.10 };
-    radial.radial_radius = .{ 1.2, 1.0 };
-    hext.multi_gradient = radial;
-    return .{ .sheen = sheen, .highlight = highlight };
-}
-
-fn buildClose(card: *Card, p: BuildParams, positioner: *Node, surface: *Node, layers: GlassLayers, lifebar: *Node) !void {
-    const cx = p.cx;
-    const pal = p.palette;
-    // 关闭钮：原生同款深色圆形白叉，压在左上角盖住图标一角；平时不可见。
-    const close = try box(cx, .{
-        .position = .absolute,
-        .width = .fixed(M.close_size),
-        .height = .fixed(M.close_size),
-        .align_items = .center,
-        .justify = .center,
-        .background = pal.close_light,
-        .border = .{ .width = 0.5, .color = pal.close_light_edge, .radius = M.close_size / 2 },
-    }, .{});
-    try appendOwned(cx, positioner, close);
-    const cext = try ext(cx, close);
-    cext.inset = .{ .left = .{ .px = M.close_inset }, .top = .{ .px = M.close_inset } };
-    cext.corner_radius = core.CornerRadius.uniform(M.close_size / 2);
-    cext.z_index = 10;
-    cext.setShadow(.{ .color = pal.shadow(0.2), .blur = 3, .offset_y = 1 });
-    close.style.cursor = .pointer;
-    close.setOpacityRaw(0);
-    close.setHitTestVisible(false);
-    close.meta.ownership.meta.component_name = "Notification.close";
-    close.behavior.interaction.a11y = .{ .role = .button, .label = p.strings.close };
-    close.behavior.events.on_event = closeEvent;
-    close.behavior.events.event_context = @ptrCast(card);
-
-    const glyph_dark = try core.iconTint(cx, icons.close, pal.on_semantic, .{ .width = .fixed(M.close_glyph), .height = .fixed(M.close_glyph), .position = .absolute });
-    try appendOwned(cx, close, glyph_dark);
-    (try ext(cx, glyph_dark)).inset = .{ .left = .{ .px = 4 }, .top = .{ .px = 4 } };
-    glyph_dark.setOpacityRaw(0);
-    const glyph_light = try core.iconTint(cx, icons.close, pal.close_light_glyph, .{ .width = .fixed(M.close_glyph), .height = .fixed(M.close_glyph), .position = .absolute });
-    try appendOwned(cx, close, glyph_light);
-    (try ext(cx, glyph_light)).inset = .{ .left = .{ .px = 4 }, .top = .{ .px = 4 } };
-
-    card.positioner = positioner;
-    card.surface = surface;
-    card.sheen = layers.sheen;
-    card.highlight = layers.highlight;
-    card.lifebar = lifebar;
-    card.close = close;
-    card.close_glyph_dark = glyph_dark;
-    card.close_glyph_light = glyph_light;
 }
 
 fn closeEvent(event: core.Event, context: ?*anyopaque) core.EventResult {
@@ -535,23 +544,7 @@ fn buttonEvent(event: core.Event, context: ?*anyopaque) core.EventResult {
     return .stop;
 }
 
-fn textNode(cx: *Cx, content: []const u8, color: Color, size: f32, weight: u16, wrap: core.TextWrap, line_height: f32) !*Node {
-    return core.text(cx, content, .{
-        .color = color,
-        .font_size = size,
-        .font_weight = weight,
-        .wrap = wrap,
-        .line_height = line_height,
-    });
-}
-
-fn setMonospace(node: *Node) void {
-    var t = node.getText() orelse return;
-    t.use_monospace_font = true;
-    node.setText(t);
-}
-
-/// 构建内容层并挂到 surface（位于光泽层之后、生命条之前）。
+/// Build and mount content layer to surface (after gloss layer, before lifebar).
 pub fn buildContent(card: *Card, p: BuildParams) !Content {
     if (card.spec.kind == .hint) {
         var content = try hint_mod.buildContent(card, p);
@@ -565,184 +558,231 @@ pub fn buildContent(card: *Card, p: BuildParams) !Content {
     const pal = p.palette;
     const spec = card.spec;
 
-    // 根 scope（不挂在 Notifier scope 下），只由本卡片释放：父 scope dispose 时
-    // 会先递归销毁子 scope 再跑资源回调，挂成子 scope 的话 Notifier 的清理回调
-    // 读 content.scope 时它已被释放。按钮各自的 scope 是它的子 scope、绑在按钮
-    // 节点上，节点先释放时会自行摘除，不影响这里。
+    // Root scope (not under Notifier scope), released only by this card: when parent scope
+    // disposes,
+    // recursively destroys child scopes first then runs resource callbacks. If mounted as child
+    // scope, Notifier's
+    // cleanup callback reads content.scope when it's already freed. Button each has its own scope,
+    // bound to button
+    // node, node unmounts first so no effect here.
     const scope = try Scope.init(p.scope.allocator, null, p.scope.owner);
     errdefer scope.dispose();
 
-    const root = try box(cx, .{ .width = .fixed(p.width), .height = .{ .fit = .{} }, .direction = .column }, .{});
+    var content = Content{ .scope = scope, .root = undefined, .title = undefined };
+    var actions_row: ?*Node = null;
+    var detail_slot: ?*Node = null;
+    const lead_px: f32 = if (spec.lead == .ring) M.ring_size else M.lead_size;
+    const tone = pal.tone(spec.tone);
+    const prog = spec.progress orelse Progress{};
+    const chip_like = spec.lead == .chip or spec.lead == .spinner;
+
+    const root = try view.render(scope, cx, view.col(.{ .style = .{ .width = fixed(p.width), .height = fit, .flex_shrink = 0 } }, .{
+        view.row(.{ .style = .{ .width = fill, .align_items = .start, .gap = M.row_gap, .padding = M.row_padding } }, .{
+            // -- Row-start icon position --
+            view.capture(&content.lead_box, view.box(.{ .style = .{
+                .width = fixed(lead_px),
+                .height = fixed(lead_px),
+                .align_items = .center,
+                .justify = .center,
+                .flex_shrink = 0,
+            } }, .{
+                // Transparent lead box with semantic-color glyph / spinner
+                if (chip_like) view.capture(&content.lead, view.box(.{ .style = .{
+                    .width = fixed(M.lead_size),
+                    .height = fixed(M.lead_size),
+                    .align_items = .center,
+                    .justify = .center,
+                    .background = Color.TRANSPARENT,
+                    .border = .{ .overlay = true, .width = 0, .color = tone, .radius = M.chip_radius },
+                    .corner_radius = M.chip_radius,
+                } }, view.branch(
+                    spec.lead == .chip,
+                    view.icon(.{
+                        .style = .{ .width = fixed(M.glyph_size), .height = fixed(M.glyph_size) },
+                        .tint = tone,
+                    }, spec.glyph orelse defaultGlyph(spec.tone)),
+                    view.capture(&content.spinner, view.setup(view.box(.{ .style = .{
+                        .width = fixed(M.spinner_size),
+                        .height = fixed(M.spinner_size),
+                    } }, {}), card, setSpinnerDraw)),
+                ))) else null,
+                // Ring itself is custom draw node (doesn't paint children), seconds as sibling
+                // absolutely positioned at center.
+                if (spec.lead == .ring) view.capture(&content.lead, view.setup(view.box(.{ .style = .{
+                    .width = fixed(M.ring_size),
+                    .height = fixed(M.ring_size),
+                } }, {}), card, setRingDraw)) else null,
+                if (spec.lead == .ring) view.box(.{ .style = .{
+                    .position = .absolute,
+                    .width = fixed(M.ring_size),
+                    .height = fixed(M.ring_size),
+                    .align_items = .center,
+                    .justify = .center,
+                    .inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 } },
+                } }, view.capture(&content.ring_secs, plainText("", .{
+                    .color = pal.ink,
+                    .font_size = M.ring_secs_size,
+                    .font_weight = 600,
+                    .use_monospace_font = true,
+                }))) else null,
+                if (spec.lead == .avatar) view.capture(&content.lead, view.box(.{ .style = .{
+                    .width = fixed(M.lead_size),
+                    .height = fixed(M.lead_size),
+                    .align_items = .center,
+                    .justify = .center,
+                    .background = pal.avatar_bg,
+                    .border = .{ .overlay = true, .width = 0, .color = pal.avatar_bg, .radius = M.lead_size / 2 },
+                    .corner_radius = M.lead_size / 2,
+                } }, plainText(spec.avatar, .{ .color = pal.avatar_fg, .font_size = M.avatar_initial_size, .font_weight = 600 }))) else null,
+                if (spec.lead == .dot) view.capture(&content.lead, view.box(.{ .style = .{
+                    .width = fixed(M.quiet_dot),
+                    .height = fixed(M.quiet_dot),
+                    .background = tone,
+                    .border = .{ .overlay = true, .width = 0, .color = tone, .radius = M.quiet_dot / 2 },
+                    .corner_radius = M.quiet_dot / 2,
+                } }, {})) else null,
+            })),
+            // -- Text row --
+            // min_width 0: a long unbroken token (path, hash) wraps instead of widening the column
+            // past the card (CSS min-width: auto).
+            view.col(.{ .style = .{ .width = fill, .min_width = 0, .gap = M.content_gap } }, .{
+                view.capture(&content.title_row, view.row(.{ .style = .{ .width = fill, .align_items = .center, .gap = M.title_gap } }, .{
+                    view.capture(&content.title, plainText(spec.title, .{
+                        .color = pal.ink,
+                        .font_size = M.title_size,
+                        .font_weight = M.title_weight,
+                        .wrap = .word_break,
+                        .line_height = M.title_line_height,
+                    })),
+                    view.capture(&content.timestamp, styledText(p.strings.now, .{
+                        .color = pal.ink_3,
+                        .font_size = M.timestamp_size,
+                        .line_height = M.timestamp_line_height,
+                        .use_monospace_font = true,
+                    }, .{ .flex_shrink = 0 })),
+                })),
+                if (spec.body.len > 0) view.capture(&content.body, plainText(spec.body, .{
+                    .color = pal.ink_2,
+                    .font_size = M.body_size,
+                    .line_height = M.body_line_height,
+                    .wrap = .word_break,
+                    .max_lines = M.body_max_lines,
+                })) else null,
+                if (spec.detail.len > 0) view.capture(&detail_slot, view.col(.{ .style = .{ .width = fill, .min_width = 0, .height = fit, .gap = 2 } }, {})) else null,
+                if (spec.quote) |q| view.capture(&content.quote, view.row(.{ .style = .{
+                    .width = fill,
+                    .gap = 6,
+                    .padding = .{ .top = 4, .right = 0, .bottom = 0, .left = 8 },
+                    .border = .{ .overlay = true, .width = 0, .color = pal.separator, .radius = 0 },
+                } }, .{
+                    view.box(.{ .style = .{ .width = fixed(2), .height = fill, .background = pal.track } }, {}),
+                    plainText(q, .{ .color = pal.ink_2, .font_size = M.body_size, .line_height = M.body_line_height, .wrap = .word_break, .max_lines = 2 }),
+                })) else null,
+                if (spec.progress != null) view.capture(&content.progress_block, view.col(.{ .style = .{
+                    .width = fill,
+                    .gap = 5,
+                    .padding = M.progress_padding,
+                } }, .{
+                    view.box(.{ .style = .{
+                        .width = fill,
+                        .height = fixed(M.progress_track),
+                        .background = pal.track,
+                        .border = .{ .overlay = true, .width = 0, .color = pal.track, .radius = M.progress_track / 2 },
+                        .corner_radius = M.progress_track / 2,
+                        .overflow = .hidden,
+                    } }, view.capture(&content.progress_fill, view.box(.{ .style = .{
+                        .width = core.Sizing.pct(model.clamp01(prog.value) * 100),
+                        .height = fill,
+                        .background = pal.info,
+                        .border = .{ .overlay = true, .width = 0, .color = pal.info, .radius = M.progress_track / 2 },
+                        .corner_radius = M.progress_track / 2,
+                    } }, {}))),
+                    view.row(.{ .style = .{ .width = fill, .align_items = .center, .gap = 8 } }, .{
+                        styledText(prog.label, .{ .color = pal.ink_3, .font_size = M.meta_size, .line_height = M.meta_line_height }, .{ .width = fill }),
+                        styledText(prog.count, .{
+                            .color = pal.ink_2,
+                            .font_size = M.meta_size,
+                            .font_weight = 600,
+                            .line_height = M.meta_line_height,
+                            .use_monospace_font = true,
+                        }, .{ .flex_shrink = 0 }),
+                    }),
+                })) else null,
+            }),
+        }),
+        // -- Separate button area below divider / reply input --
+        if (spec.actions.len > 0 or spec.reply) view.capture(&content.footer, view.col(.{ .style = .{ .width = fill } }, .{
+            view.box(.{ .style = .{ .width = fill, .height = fixed(M.separator), .background = pal.separator } }, {}),
+            view.capture(&actions_row, view.row(.{ .style = .{
+                .width = fill,
+                .align_items = .center,
+                .gap = M.footer_gap,
+                .padding = M.footer_padding,
+            } }, if (!spec.reply) view.items(ActionCtx{ .content = &content, .pal = pal }, spec.actions[0..@min(spec.actions.len, max_actions)], actionElement) else null)),
+        })) else null,
+    }));
     errdefer cx.freeNode(root);
-    root.style.flex_shrink = 0;
-    root.meta.ownership.meta.component_name = "Notification.content";
+    root.component_name = "Notification.content";
+    content.root = root;
 
-    const row = try box(cx, .{
-        .width = .fill(),
-        .direction = .row,
-        .align_items = .start,
-        .gap = M.row_gap,
-        .padding = M.row_padding,
-    }, .{});
-    try appendOwned(cx, root, row);
+    if (detail_slot) |slot| try buildDetail(card, p, scope, slot, &content);
 
-    // ── 行首图标位 ──
-    const lead_box = try box(cx, .{
-        .width = .fixed(if (spec.lead == .ring) M.ring_size else M.lead_size),
-        .height = .fixed(if (spec.lead == .ring) M.ring_size else M.lead_size),
-        .align_items = .center,
-        .justify = .center,
-    }, .{});
-    try appendOwned(cx, row, lead_box);
-    lead_box.style.flex_shrink = 0;
-    const lead = try buildLead(card, p, lead_box);
-
-    // ── 文字列 ──
-    const col = try box(cx, .{ .width = .fill(), .direction = .column, .gap = M.content_gap }, .{});
-    try appendOwned(cx, row, col);
-
-    const title_row = try box(cx, .{ .width = .fill(), .direction = .row, .align_items = .center, .gap = M.title_gap }, .{});
-    try appendOwned(cx, col, title_row);
-    const title = try textNode(cx, spec.title, pal.ink, M.title_size, M.title_weight, .word, M.title_line_height);
-    try appendOwned(cx, title_row, title);
-    const ts = try textNode(cx, p.strings.now, pal.ink_3, M.timestamp_size, 400, .none, M.timestamp_line_height);
-    try appendOwned(cx, title_row, ts);
-    ts.style.flex_shrink = 0;
-    setMonospace(ts);
-
-    var content = Content{
-        .scope = scope,
-        .root = root,
-        .lead_box = lead_box,
-        .lead = lead,
-        .title_row = title_row,
-        .title = title,
-        .timestamp = ts,
-    };
-    if (spec.lead == .ring) {
-        content.ring_secs = lead_box.children.items[1].children.items[0];
-    }
-    if (spec.lead == .spinner) content.spinner = lead.children.items[0];
-
-    if (spec.body.len > 0) {
-        const body = try core.text(cx, spec.body, .{
-            .color = pal.ink_2,
-            .font_size = M.body_size,
-            .line_height = M.body_line_height,
-            .wrap = .word,
-            .max_lines = M.body_max_lines,
-        });
-        try appendOwned(cx, col, body);
-        content.body = body;
-    }
-
-    if (spec.quote) |q| {
-        const quote = try box(cx, .{
-            .width = .fill(),
-            .direction = .row,
-            .gap = 6,
-            .padding = .{ .top = 4, .right = 0, .bottom = 0, .left = 8 },
-            .border = .{ .width = 0, .color = pal.separator, .radius = 0 },
-        }, .{});
-        try appendOwned(cx, col, quote);
-        const bar = try box(cx, .{ .width = .fixed(2), .height = .fill(), .background = pal.track }, .{});
-        try appendOwned(cx, quote, bar);
-        const qt = try core.text(cx, q, .{ .color = pal.ink_2, .font_size = M.body_size, .line_height = M.body_line_height, .wrap = .word, .max_lines = 2 });
-        try appendOwned(cx, quote, qt);
-        content.quote = quote;
-    }
-
-    if (spec.progress) |prog| {
-        const block = try box(cx, .{ .width = .fill(), .direction = .column, .gap = 5, .padding = M.progress_padding }, .{});
-        try appendOwned(cx, col, block);
-        const track = try box(cx, .{
-            .width = .fill(),
-            .height = .fixed(M.progress_track),
-            .background = pal.track,
-            .border = .{ .width = 0, .color = pal.track, .radius = M.progress_track / 2 },
-        }, .{});
-        try appendOwned(cx, block, track);
-        (try ext(cx, track)).corner_radius = core.CornerRadius.uniform(M.progress_track / 2);
-        track.style.overflow_hidden = true;
-        const fill = try box(cx, .{
-            .width = .pct(model.clamp01(prog.value) * 100),
-            .height = .fill(),
-            .background = pal.info,
-            .border = .{ .width = 0, .color = pal.info, .radius = M.progress_track / 2 },
-        }, .{});
-        try appendOwned(cx, track, fill);
-        (try ext(cx, fill)).corner_radius = core.CornerRadius.uniform(M.progress_track / 2);
-        const meta = try box(cx, .{ .width = .fill(), .direction = .row, .align_items = .center, .gap = 8 }, .{});
-        try appendOwned(cx, block, meta);
-        const state = try textNode(cx, prog.label, pal.ink_3, M.meta_size, 400, .none, M.meta_line_height);
-        try appendOwned(cx, meta, state);
-        state.style.width = .fill();
-        const count = try textNode(cx, prog.count, pal.ink_2, M.meta_size, 600, .none, M.meta_line_height);
-        try appendOwned(cx, meta, count);
-        count.style.flex_shrink = 0;
-        setMonospace(count);
-        content.progress_block = block;
-        content.progress_fill = fill;
-    }
-
-    // ── 分隔线下方的独立按钮区 / 回复框 ──
-    if (spec.actions.len > 0 or spec.reply) {
-        const footer = try box(cx, .{ .width = .fill(), .direction = .column }, .{});
-        try appendOwned(cx, root, footer);
-        const sep = try box(cx, .{ .width = .fill(), .height = .fixed(M.separator), .background = pal.separator }, .{});
-        try appendOwned(cx, footer, sep);
-        const actions = try box(cx, .{
-            .width = .fill(),
-            .direction = .row,
-            .align_items = .center,
-            .gap = M.footer_gap,
-            .padding = M.footer_padding,
-        }, .{});
-        try appendOwned(cx, footer, actions);
-        content.footer = footer;
-
+    if (actions_row) |actions| {
         if (spec.reply) {
             content.reply_row = actions;
             try buildReply(card, p, scope, actions, &content);
-        } else {
-            for (spec.actions[0..@min(spec.actions.len, 2)], 0..) |action, i| {
-                content.button_contexts[i] = .{ .card = card, .index = @intCast(i) };
-                const bg = if (action.primary) pal.button_primary else pal.button_secondary;
-                const bg_hover = if (action.primary) pal.button_primary_hover else pal.button_secondary_hover;
-                const btn = try button_mod.Button(.{
-                    .label = action.label,
-                    .variant = .secondary,
-                    .size = .sm,
-                    .block = true,
-                    .on_event = buttonEvent,
-                    // 注意：content 按值返回，上下文必须指向 card 内的稳定地址,
-                    // 由调用方在 content 落位后调用 rebindButtons 修正。
-                    .event_context = null,
-                    .style = .{
-                        .width = .fill(),
-                        .height = .fixed(M.button_height),
-                        .background = bg,
-                        .border = .{ .width = 0, .color = bg, .radius = M.button_radius },
-                        .text_color = if (action.primary) pal.ink else pal.ink_2,
-                        .font_size = M.button_font,
-                        .font_weight = if (action.primary) 600 else 500,
-                    },
-                    .hover_style = .{ .background = bg_hover, .border = .{ .width = 0, .color = bg_hover, .radius = M.button_radius } },
-                    .pressed_style = .{ .background = bg_hover, .border = .{ .width = 0, .color = bg_hover, .radius = M.button_radius } },
-                }).mount(scope, cx);
-                btn.meta.ownership.meta.component_name = "Notification.action";
-                try appendOwned(cx, actions, btn);
-                content.buttons[i] = btn;
-            }
         }
     }
 
     setLifebarHeight(card, if (spec.life_bar) M.life_bar else 0);
 
-    // 插到 lifebar 之前：光泽层在下，内容在中，生命条在上。
+    // Insert before lifebar: gloss layer below, content middle, lifebar top.
     try card.surface.appendChild(cx.allocator, root);
     reorderSurface(card, root) catch {};
     return content;
+}
+
+const ActionCtx = struct { content: *Content, pal: styles.Palette };
+const ActionButton = view.NodeCapture(*?*Node, view.Setup(button_mod.ButtonBuilder, NodeTweak, tweakNode));
+
+/// Action buttons (up to `max_actions`, one row). Event context points to stable address in card.content: content
+/// returns by value,
+/// caller calls rebindButtons after content lands to write it.
+fn actionElement(c: ActionCtx, action: Action, i: usize) ActionButton {
+    const pal = c.pal;
+    const bg = if (action.primary) pal.button_primary else pal.button_secondary;
+    const bg_hover = if (action.primary) pal.button_primary_hover else pal.button_secondary_hover;
+    const bg_pressed = if (action.primary) pal.button_primary_pressed else pal.button_secondary_pressed;
+    return view.capture(&c.content.buttons[i], view.setup(button_mod.Button(.{
+        .label = action.label,
+        .variant = .secondary,
+        .size = .sm,
+        .block = true,
+        .on_event = buttonEvent,
+        .event_context = null,
+        .base_style = core.BoxStyle{
+            .width = .fill(),
+            // Shrinks below its label: a long label truncates instead of pushing the row past the
+            // card.
+            .min_width = 0,
+            .height = .fixed(M.button_height),
+            .background = bg,
+            .border = .{ .overlay = true, .width = if (action.primary) @as(f32, 0) else @as(f32, 1), .color = pal.separator, .radius = M.button_radius },
+            .text_color = if (action.primary) pal.on_semantic else pal.ink,
+            .font_size = M.button_font,
+            .font_weight = if (action.primary) 600 else 500,
+        },
+        .hover_style = .{ .background = bg_hover, .border = .{ .overlay = true, .width = if (action.primary) @as(f32, 0) else @as(f32, 1), .color = pal.separator, .radius = M.button_radius } },
+        .pressed_style = .{ .background = bg_pressed, .border = .{ .overlay = true, .width = if (action.primary) @as(f32, 0) else @as(f32, 1), .color = pal.separator, .radius = M.button_radius } },
+    }), NodeTweak{ .name = "Notification.action" }, tweakNode));
+}
+
+fn setSpinnerDraw(card: *Card, node: *Node) void {
+    node.setCustomDraw(spinnerDraw, @ptrCast(card));
+}
+
+fn setRingDraw(card: *Card, node: *Node) void {
+    node.setCustomDraw(ringDraw, @ptrCast(card));
 }
 
 fn setLifebarHeight(card: *Card, bar_h: f32) void {
@@ -752,88 +792,186 @@ fn setLifebarHeight(card: *Card, bar_h: f32) void {
     }
 }
 
+/// Detail disclosure: a ghost button (label follows the open state) and a frame clipped to
+/// `Metrics.detail_max_height` holding a vertical ScrollArea with the detail text. The frame is
+/// hidden while collapsed; the card re-measures its height every frame, so the stack reflows.
+fn buildDetail(card: *Card, p: BuildParams, scope: *Scope, slot: *Node, content: *Content) !void {
+    const cx = p.cx;
+    const pal = p.palette;
+    const label = try scope.createSignal([]const u8, detailLabel(card));
+    content.detail_label = label;
+    var toggle: *Node = undefined;
+    var frame: *Node = undefined;
+    try view.mountScoped(scope, cx, slot, .{
+        // In a row: the button keeps its own width (a column would stretch it).
+        view.row(.{ .style = .{ .width = fill, .height = fit } }, view.capture(&toggle, view.setup(button_mod.Button(.{
+            .label = label,
+            .variant = .ghost,
+            .size = .xs,
+            .on_event = detailEvent,
+            .event_context = @as(?*anyopaque, @ptrCast(card)),
+        }), NodeTweak{ .name = "Notification.detailToggle" }, tweakNode))),
+        view.capture(&frame, view.col(.{ .style = .{ .width = fill, .min_width = 0, .height = fit, .overflow = .hidden } }, {})),
+    });
+    (try frame.style.ensureExtFallible(cx.allocator)).max_height = M.detail_max_height;
+    frame.component_name = "Notification.detail";
+    const area = try scroll_area_mod.ScrollArea(.{ .direction = .vertical }).mount(scope, cx);
+    area.container.style.width = fill;
+    area.container.style.height = fit;
+    area.container.style.flex_shrink = 1;
+    // The bound belongs on the scroll area as well: a fit-height frame does not shrink its child, so with
+    // the max height on the frame alone the area stays as tall as its text, the frame only clips it and
+    // nothing scrolls. `Notifier.fitDetails` keeps both in step.
+    (try area.container.style.ensureExtFallible(cx.allocator)).max_height = M.detail_max_height;
+    frame.appendChild(cx.allocator, area.container) catch |err| {
+        cx.freeNode(area.container);
+        return err;
+    };
+    var text: *Node = undefined;
+    try view.mountScoped(scope, cx, area.content, view.capture(&text, styledText(card.spec.detail, .{
+        .color = pal.ink_2,
+        .font_size = M.body_size,
+        .line_height = M.body_line_height,
+        .wrap = .word_break,
+    }, .{ .width = fill })));
+    content.detail_toggle = toggle;
+    content.detail_frame = frame;
+    content.detail_area = area.container;
+    content.detail_text = text;
+    applyDetailState(card, content);
+}
+
+fn detailLabel(card: *const Card) []const u8 {
+    return if (card.detail_open) card.strings.hide_details else card.strings.show_details;
+}
+
+/// Writes the open state to the frame display and the button label (the label is also the
+/// button's accessible name, so it announces the state).
+pub fn applyDetailState(card: *Card, content: *Content) void {
+    const frame = content.detail_frame orelse return;
+    frame.setDisplay(if (card.detail_open) .flex else .none);
+    if (content.detail_label) |label| label.set(detailLabel(card));
+}
+
+fn detailEvent(event: core.Event, context: ?*anyopaque) core.EventResult {
+    if (event != .click) return .ignored;
+    const card: *Card = @ptrCast(@alignCast(context orelse return .ignored));
+    if (card.leaving or card.destroying) return .stop;
+    card.detail_open = !card.detail_open;
+    card.detail_held = card.detail_open;
+    applyDetailState(card, &card.content);
+    card.cx.requestRedraw();
+    if (card.positioner.parent) |container| container.markRenderDirty();
+    return .stop;
+}
+
 fn buildReply(card: *Card, p: BuildParams, scope: *Scope, row: *Node, content: *Content) !void {
     const cx = p.cx;
     const pal = p.palette;
-    const field = try box(cx, .{
-        .width = .fill(),
-        .height = .fixed(M.reply_height),
-        .direction = .row,
+    var field: *Node = undefined;
+    try view.mountScoped(scope, cx, row, view.capture(&field, view.row(.{ .style = .{
+        .width = fill,
+        .height = fixed(M.reply_height),
         .align_items = .center,
         .gap = 8,
         .padding = M.reply_padding,
         .background = pal.reply_field,
-        .border = .{ .width = 0.5, .color = pal.reply_border, .radius = M.button_radius },
-    }, .{});
-    try appendOwned(cx, row, field);
-    (try ext(cx, field)).corner_radius = core.CornerRadius.uniform(M.button_radius);
+        .border = .{ .overlay = true, .width = 0.5, .color = pal.reply_border, .radius = M.button_radius },
+        .corner_radius = M.button_radius,
+    } }, {})));
 
-    // 嵌入模式：只保留文本编辑，外壳由这里绘制（与 ComboBox 同款）。
+    // Embedded mode: keep only text editing, shell drawn here (same as ComboBox).
+    // Must hand-rewrite mountResult's internal handles (state / input_container / value) per item,
+    // keep imperative mount.
     const result = try input_mod.Input(.{
         .placeholder = p.strings.reply_placeholder,
         .placeholder_color = pal.ink_3,
         .size = .sm,
         .embedded = true,
+        // field_style lands in the caller overlay layer, above inline and declarative layers,
+        // so it survives layer recomputes (unlike direct node.style writes).
+        .field_style = .{
+            .height = .{ .px = M.reply_height - 2 },
+            .border_width = 0,
+            .padding = Padding.ZERO,
+            .background = Color.TRANSPARENT,
+            .border_color = Color.TRANSPARENT,
+        },
     }).mountResult(scope, cx);
     field.appendChild(cx.allocator, result.node) catch |err| {
         result.abandon(cx);
         return err;
     };
-    result.node.style.width = .fill();
-    result.node.style.flex_shrink = 1;
-    result.input_container.setBackground(Color.TRANSPARENT);
-    result.input_container.setBorderColor(Color.TRANSPARENT);
-    result.input_container.style.border.width = 0;
-    result.input_container.style.padding = Padding.ZERO;
-    result.input_container.style.height = .fixed(M.reply_height - 2);
-    // 水平内边距由回复框外壳（左 11）负责；Input 内部那层（sm 档 8）归零，
-    // 光标命中测试读同一个 padding_h，外观与命中一起对齐。
+    // width grow / flex_shrink declared by embedded Input's wrapper itself.
+    // Horizontal padding handled by reply shell (left 11); Input internal layer (sm 8) zeros out,
+    // cursor hit test reads same padding_h, appearance and hit align.
     result.state.padding_h = 0;
     result.input_container.markSizingDirty();
     result.node.behavior.events.key_context = @ptrCast(card);
     result.node.behavior.events.on_key_down = replyKeyDown;
     content.reply_input = result.input_container;
     content.reply_state = result.state;
-    result.node.meta.ownership.meta.component_name = "Notification.reply";
+    content.reply_value = result.value;
+    result.node.component_name = "Notification.reply";
 
-    const kbd = try core.text(cx, "↵", .{ .color = pal.ink_3, .font_size = M.timestamp_size });
-    try appendOwned(cx, field, kbd);
-    kbd.style.flex_shrink = 0;
-
-    const send = try button_mod.Button(.{
-        .label = p.strings.send,
-        .variant = .secondary,
-        .size = .xs,
-        .on_event = buttonEvent,
-        .style = .{
-            .height = .fixed(M.send_height),
-            .padding = Padding.symmetric(0, 10),
-            .background = pal.button_primary,
-            .border = .{ .width = 0, .color = pal.button_primary, .radius = M.send_radius },
-            .text_color = pal.ink,
-            .font_size = M.send_font,
-            .font_weight = 600,
-        },
-        .hover_style = .{ .background = pal.button_primary_hover, .border = .{ .width = 0, .color = pal.button_primary_hover, .radius = M.send_radius } },
-        .pressed_style = .{ .background = pal.button_primary_hover, .border = .{ .width = 0, .color = pal.button_primary_hover, .radius = M.send_radius } },
-    }).mount(scope, cx);
-    send.meta.ownership.meta.component_name = "Notification.send";
-    try appendOwned(cx, field, send);
-    send.style.flex_shrink = 0;
-    content.send_button = send;
+    try view.mountScoped(scope, cx, field, .{
+        styledText("↵", .{ .color = pal.ink_3, .font_size = M.timestamp_size }, .{ .flex_shrink = 0 }),
+        view.capture(&content.send_button, view.attrs(.{ .style = core.BoxStyle{ .flex_shrink = 0 } }, view.setup(button_mod.Button(.{
+            .label = p.strings.send,
+            .variant = .secondary,
+            .size = .xs,
+            .on_event = buttonEvent,
+            // With type name: props collapse via anytype, nested literals' `.fixed(...)` need known
+            // result type
+            .base_style = core.BoxStyle{
+                .height = .fixed(M.send_height),
+                .padding = Padding.symmetric(0, 10),
+                .background = pal.button_primary,
+                .border = .{ .overlay = true, .width = 0, .color = pal.button_primary, .radius = M.send_radius },
+                .text_color = pal.on_semantic,
+                .font_size = M.send_font,
+                .font_weight = 600,
+            },
+            .hover_style = .{ .background = pal.button_primary_hover, .border = .{ .overlay = true, .width = 0, .color = pal.button_primary_hover, .radius = M.send_radius } },
+            .pressed_style = .{ .background = pal.button_primary_hover, .border = .{ .overlay = true, .width = 0, .color = pal.button_primary_hover, .radius = M.send_radius } },
+        }), NodeTweak{ .name = "Notification.send" }, tweakNode))),
+    });
 }
 
 fn replyKeyDown(key: core.KeyCode, _: core.Modifiers, context: ?*anyopaque) core.EventResult {
     if (key != .@"return") return .ignored;
     const card: *Card = @ptrCast(@alignCast(context orelse return .ignored));
     const state = card.content.reply_state orelse return .ignored;
-    // 输入法组字中的回车属于候选确认，不是提交。
+    // Enter during IME composition is candidate confirmation, not submit.
     if (state.imeIsComposing()) return .ignored;
     card.button_sink(card, send_index);
     return .stop;
 }
 
-/// 按钮上下文指向 card.content 内的数组元素；content 落位后调用。
+fn setTestId(node: ?*Node, id: []const u8) void {
+    const n = node orelse return;
+    n.setTestId(if (id.len == 0) null else id);
+}
+
+/// Writes `spec.test_ids` (arena strings) to the shell and the current content; called after the
+/// content lands (build and in-place transform).
+pub fn applyTestIds(card: *Card, previous: TestIds) void {
+    const ids = card.spec.test_ids;
+    // A retained shell may carry a caller's node id. Replace or clear it only if the
+    // notification spec owns the id, so in-place transforms also preserve caller tags.
+    if (ids.root.len != 0 or previous.root.len != 0) setTestId(card.positioner, ids.root);
+    if (ids.close.len != 0 or previous.close.len != 0) setTestId(card.close, ids.close);
+    setTestId(card.content.title, ids.title);
+    setTestId(card.content.body, ids.body);
+    setTestId(card.content.detail_text, ids.detail);
+    setTestId(card.content.detail_frame, ids.detail_frame);
+    setTestId(card.content.detail_toggle, ids.detail_toggle);
+    setTestId(card.content.footer, ids.footer);
+    setTestId(card.lifebar, ids.life_bar);
+    for (card.content.buttons) |b| setTestId(b, ids.action);
+}
+
+/// Button context points to array element in card.content; called after content lands.
 pub fn rebindButtons(card: *Card) void {
     if (card.content.send_button) |send| {
         card.content.send_context = .{ .card = card, .index = send_index };
@@ -862,88 +1000,12 @@ fn reorderSurface(card: *Card, content_root: *Node) !void {
     try card.surface.replaceChildOrder(card.cx.allocator, order[0..n]);
 }
 
-fn buildLead(card: *Card, p: BuildParams, lead_box: *Node) !*Node {
-    const cx = p.cx;
-    const pal = p.palette;
-    const spec = card.spec;
-    const tone = pal.tone(spec.tone);
-    switch (spec.lead) {
-        .chip, .spinner => {
-            const chip = try box(cx, .{
-                .width = .fixed(M.lead_size),
-                .height = .fixed(M.lead_size),
-                .align_items = .center,
-                .justify = .center,
-                .background = tone,
-                .border = .{ .width = 0, .color = tone, .radius = M.chip_radius },
-            }, .{});
-            try appendOwned(cx, lead_box, chip);
-            (try ext(cx, chip)).corner_radius = core.CornerRadius.uniform(M.chip_radius);
-            if (spec.lead == .chip) {
-                const glyph = try core.iconTint(cx, spec.glyph orelse defaultGlyph(spec.tone), pal.on_semantic, .{
-                    .width = .fixed(M.glyph_size),
-                    .height = .fixed(M.glyph_size),
-                });
-                try appendOwned(cx, chip, glyph);
-            } else {
-                const arc = try box(cx, .{ .width = .fixed(M.spinner_size), .height = .fixed(M.spinner_size) }, .{});
-                try appendOwned(cx, chip, arc);
-                arc.setCustomDraw(spinnerDraw, @ptrCast(card));
-            }
-            return chip;
-        },
-        .ring => {
-            // 环本体是 custom draw 节点（不绘制子节点），秒数作为兄弟节点绝对定位叠在中心。
-            const ring = try box(cx, .{ .width = .fixed(M.ring_size), .height = .fixed(M.ring_size) }, .{});
-            try appendOwned(cx, lead_box, ring);
-            ring.setCustomDraw(ringDraw, @ptrCast(card));
-            const secs_box = try box(cx, .{
-                .position = .absolute,
-                .width = .fixed(M.ring_size),
-                .height = .fixed(M.ring_size),
-                .align_items = .center,
-                .justify = .center,
-            }, .{});
-            try appendOwned(cx, lead_box, secs_box);
-            (try ext(cx, secs_box)).inset = .{ .left = .{ .px = 0 }, .top = .{ .px = 0 } };
-            const secs = try core.text(cx, "", .{ .color = pal.ink, .font_size = M.ring_secs_size, .font_weight = 600 });
-            try appendOwned(cx, secs_box, secs);
-            setMonospace(secs);
-            return ring;
-        },
-        .avatar => {
-            const avatar = try box(cx, .{
-                .width = .fixed(M.lead_size),
-                .height = .fixed(M.lead_size),
-                .align_items = .center,
-                .justify = .center,
-                .background = pal.avatar_bg,
-                .border = .{ .width = 0, .color = pal.avatar_bg, .radius = M.lead_size / 2 },
-            }, .{});
-            try appendOwned(cx, lead_box, avatar);
-            (try ext(cx, avatar)).corner_radius = core.CornerRadius.uniform(M.lead_size / 2);
-            const initial = try core.text(cx, spec.avatar, .{ .color = pal.avatar_fg, .font_size = M.avatar_initial_size, .font_weight = 600 });
-            try appendOwned(cx, avatar, initial);
-            return avatar;
-        },
-        .dot => {
-            const dot = try box(cx, .{
-                .width = .fixed(M.quiet_dot),
-                .height = .fixed(M.quiet_dot),
-                .background = tone,
-                .border = .{ .width = 0, .color = tone, .radius = M.quiet_dot / 2 },
-            }, .{});
-            try appendOwned(cx, lead_box, dot);
-            (try ext(cx, dot)).corner_radius = core.CornerRadius.uniform(M.quiet_dot / 2);
-            return dot;
-        },
-    }
-}
-
-/// 销毁内容层：先失效 hook、dispose scope，再摘链释放（与 For 同序）。
+/// Destroy content layer: invalidate hook, dispose scope, then unlink and free (same order as For).
 pub fn destroyContent(cx: *Cx, parent: *Node, content: *Content) void {
-    // 按钮的事件上下文指向 card.content 内的槽位：原地转换时 card.content 已换成新内容，
-    // 释放旧按钮会派发 blur 等事件（焦点在按钮上时），先摘掉处理器，免得读到新内容的槽位。
+    // Button event context points to slot in card.content: on in-place morph card.content swaps to
+    // new content,
+    // freeing old button dispatches blur events (if focus on button), remove handler first so it
+    // doesn't read new content's slot.
     for (content.buttons) |maybe| {
         if (maybe) |btn| {
             btn.behavior.events.on_event = null;
@@ -954,6 +1016,10 @@ pub fn destroyContent(cx: *Cx, parent: *Node, content: *Content) void {
         btn.behavior.events.on_event = null;
         btn.behavior.events.event_context = null;
     }
+    if (content.detail_toggle) |btn| {
+        btn.behavior.events.on_event = null;
+        btn.behavior.events.event_context = null;
+    }
     hooks.invalidateSubtreeHookState(content.root);
     if (!content.scope.disposed) content.scope.dispose();
     core.clearNodeScopes(content.root);
@@ -961,15 +1027,13 @@ pub fn destroyContent(cx: *Cx, parent: *Node, content: *Content) void {
     cx.freeNode(content.root);
 }
 
-// ============================================================================
-// Custom draw：旋转指示器 / 倒计时环
-// ============================================================================
+// Custom draw: rotating indicator / countdown ring
 
 fn spinnerDraw(ctx: DrawContext, context: ?*anyopaque) anyerror!void {
     const card: *Card = @ptrCast(@alignCast(context orelse return));
     const dl = ctx.display_list orelse return;
     const header = ctx.display_header orelse return;
-    // 260° 弧，0.9s 一圈。
+    // 260 deg arc, one rotation per 0.9s.
     const turn: f32 = @floatCast(@mod(card.draw_now_ms, 900.0) / 900.0);
     const start = -std.math.pi / 2.0 + turn * std.math.tau;
     const sweep: f32 = 260.0 / 360.0 * std.math.tau;

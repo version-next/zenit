@@ -1,38 +1,38 @@
-//! 可继承文本属性的 resolve，从 node.zig 析出（2026-08-05），
-//! 延续 v0.12 god-object split 的 node_* sibling 约定。
+//! Resolve of inheritable text properties, factored out of node.zig (node_* sibling split of the
+//! node god-object).
 //!
-//! 这一簇是 node.zig 里唯一沿 **parent 链向上遍历** 的读路径，语义对标
-//! CSS inherited properties：每个属性取祖先链上最近的一个非 null 值
-//! （就近覆盖），节点自己的值优先级最高。与 node.zig 其余方法的区别很干净：
-//! 那些要么只读写 self、要么向**下**改子树（mark*Dirty 传播），
-//! 只有这里是向上读且完全无副作用，不分配、不标脏、`*const Node` 入参。
+//! This is the only **upward parent-chain traversal** read path in node.zig, semantically parallel
+//! to CSS inherited properties: each property takes the nearest non-null value on the ancestor
+//! chain, and the node's own value has highest priority. Unlike the other node.zig methods
+//! (self-only, or **downward** subtree modification such as mark*Dirty), this is an upward read
+//! with zero side effects: no allocation, no dirty marking, `*const Node` parameters.
 //!
-//! 一次遍历同时解三个属性（而不是三次独立遍历）是刻意的：文本节点每帧
-//! resolve，深树下三趟 parent 链是纯浪费；isComplete 提前退出让常见的
-//! “父节点就定义了全部三项”只走一层。
+//! One traversal for all three properties (not three) is intentional: text nodes resolve every
+//! frame, three parent-chain walks on deep trees are waste; isComplete early exit handles the
+//! common "parent defines all three" case in one level.
 //!
-//! 与 node.zig 循环 import 取 Node 类型，Zig 惰性求值，node_dirty.zig 等
-//! 多个 sibling 早已这样做，成立。
+//! Circular import with node.zig for the Node type is fine via Zig lazy evaluation; node_dirty.zig
+//! and others do the same.
 
 const node_mod = @import("node.zig");
 const types = @import("types.zig");
 
 const Node = node_mod.Node;
 
-/// 可继承文本属性快照
+/// Inheritable text properties snapshot
 pub const InheritedTextStyle = struct {
     color: ?types.Color = null,
     font_size: ?f32 = null,
     font_weight: ?u16 = null,
 
-    /// 是否所有字段都已找到（可提前退出遍历）
+    /// Whether all fields found (can early-exit traversal)
     pub fn isComplete(self: InheritedTextStyle) bool {
         return self.color != null and self.font_size != null and self.font_weight != null;
     }
 };
 
-/// 一次遍历 parent 链，同时查找 text_color / text_font_size / text_font_weight。
-/// 每个属性取最近的非 null 值（就近覆盖，类似 CSS inherited properties）。
+/// Single parent-chain traversal finding text_color/text_font_size/text_font_weight. Each takes
+/// nearest non-null value (closest override, like CSS inherited properties).
 pub fn resolveInheritedTextStyle(self: *const Node) InheritedTextStyle {
     var result = InheritedTextStyle{};
     var cur: ?*const Node = self;
@@ -48,17 +48,32 @@ pub fn resolveInheritedTextStyle(self: *const Node) InheritedTextStyle {
     return result;
 }
 
-/// 向上查找最近的非 null text_color（便利方法）
+/// The text node's properties as laid out **and** painted (the one resolution both use, so the
+/// measured box always holds what is drawn): color, size and weight the text's own style declared
+/// (TextProps.*_set) stay its own; the others take the nearest value up the ancestors (CSS
+/// inherited properties). The node's own StyleExt values (transition setters such as
+/// setTextColor) always apply. null when the node holds no text.
+pub fn resolveTextProps(self: *const Node) ?types.TextProps {
+    var t = self.getText() orelse return null;
+    const own = self.style.ext;
+    const inherited = resolveInheritedTextStyle(self);
+    if ((if (own) |e| e.text_color else null) orelse (if (t.color_set) null else inherited.color)) |c| t.color = c;
+    if ((if (own) |e| e.text_font_size else null) orelse (if (t.font_size_set) null else inherited.font_size)) |v| t.font_size = v;
+    if ((if (own) |e| e.text_font_weight else null) orelse (if (t.font_weight_set) null else inherited.font_weight)) |v| t.font_weight = v;
+    return t;
+}
+
+/// Walk up for nearest non-null text_color (convenience method)
 pub fn resolveTextColor(self: *const Node) ?types.Color {
     return resolveInheritedTextStyle(self).color;
 }
 
-/// 向上查找最近的非 null text_font_size（便利方法）
+/// Walk up for nearest non-null text_font_size (convenience method)
 pub fn resolveTextFontSize(self: *const Node) ?f32 {
     return resolveInheritedTextStyle(self).font_size;
 }
 
-/// 向上查找最近的非 null text_font_weight（便利方法）
+/// Walk up for nearest non-null text_font_weight (convenience method)
 pub fn resolveTextFontWeight(self: *const Node) ?u16 {
     return resolveInheritedTextStyle(self).font_weight;
 }

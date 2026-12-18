@@ -1,10 +1,10 @@
-/// Focus Manager - 焦点管理
+/// Focus Manager
 ///
-/// 管理 UI 节点的焦点状态:
-/// - 跟踪当前焦点节点
-/// - Tab 键导航 (前进/后退)
-/// - 焦点事件 (focus/blur)
-/// - 可聚焦节点注册
+/// Manages UI node focus state:
+/// - Tracks current focused node
+/// - Tab navigation (forward/backward)
+/// - Focus/blur events
+/// - Focusable node registration
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const core = @import("core.zig");
@@ -19,28 +19,96 @@ const event_dispatcher_mod = @import("event_dispatcher.zig");
 const system_sdk = @import("system_sdk");
 const A11yRole = core.A11yRole;
 
-/// Focus Scope 配置
+/// Focus Scope configuration
 pub const FocusScopeConfig = struct {
-    /// 是否为焦点陷阱 (Tab 不能逃出)
+    /// Whether focus trap (Tab cannot escape)
     trap: bool = false,
-    /// 进入 scope 时自动聚焦第一个 focusable 节点
+    /// Auto-focus first focusable node on scope entry
     auto_focus: bool = false,
 };
 
-/// Focus scope 栈深度上限（v0.1-P6 8->64；v0.4 改 ArrayList 完全去限）。
+/// Focus scope stack depth limit.
 ///
-/// **v0.3-P6 决策记录**：当前 64 容量远超任何实际 GUI scope 嵌套深度
-/// （macOS 一般 < 5 层 modal）；ArrayList 化收益 vs callsite 改动比不划算，
-/// 留 v0.4 配合 a11y 焦点 / 键盘焦点彻底分离一起做。
+/// 64 far exceeds any realistic GUI scope nesting depth (macOS typically < 5 modal
+/// layers); an unbounded ArrayList is not worth the callsite refactoring.
 pub const SCOPE_STACK_CAP: usize = 64;
-/// Scoped focus order 缓冲（v0.1-P6 64->512）
+/// Scoped focus order buffer (v0.1-P6: 64->512)
 pub const SCOPED_BUF_CAP: usize = 512;
 
-/// 焦点管理器
+/// Explicit visibility affects this focus request only; it does not change input modality.
+pub const FocusVisibility = enum { inherit, show, hide };
+pub const InputModality = enum { pointer, keyboard };
+
+/// Observes committed focus changes and silent focus loss (Cx installs the declarative-focus
+/// registry, focus_targets.zig). `focused` runs once a transition commits its new owner (null
+/// for a transition to nothing); `lost` runs before a silent path drops the owner, with
+/// `read_client` true only when the node's callback context is still alive (abandonFocus).
+pub const FocusObserver = struct {
+    context: *anyopaque,
+    focused: *const fn (context: *anyopaque, node: ?*Node) void,
+    lost: *const fn (context: *anyopaque, node: *Node, read_client: bool) void,
+    /// What an auto-focus scope taking focus should focus (`pushScopeWith`, then each settle of
+    /// its pending entry), see `EntryQuery` / `EntryTarget`. Null hook = no declarations (the
+    /// first focusable node).
+    entry_target: ?*const fn (context: *anyopaque, scope: *Node, query: EntryQuery) EntryTarget = null,
+    /// A ready named target (`focusId`) anywhere in the window, null = none (`ScopeExit.return_focus`).
+    find_target: ?*const fn (context: *anyopaque, name: []const u8) ?*Node = null,
+    /// A scope entry's placeholder moved `transition_epoch` from `old` to `new` and nothing else
+    /// happened: pending work stamped `old` is still current (the placeholder is not an intent).
+    restamp: ?*const fn (context: *anyopaque, old: u64, new: u64) void = null,
+};
+
+pub const EntryQuery = struct {
+    /// The scope's named initial focus (`ScopeEntry.initial_focus`).
+    initial: ?[]const u8 = null,
+    /// Consider a pending view-model focus request aimed into the scope (entry: yes; the trap
+    /// refocus after a released node: no).
+    requests: bool = true,
+};
+
+/// Answer of `FocusObserver.entry_target`.
+pub const EntryTarget = union(enum) {
+    /// Focus this node (inside the scope); the entry is done.
+    focus: *Node,
+    /// The named target is mounted in the scope but not ready (hidden, disabled): hold focus on
+    /// the scope's placeholder and wait for it.
+    wait,
+    /// The named target (or the target of a pending request) is not mounted in the scope yet: it
+    /// may still come (rows filled after the open) or never (a stale name). Focus this default now
+    /// (null = the first focusable node) as a placeholder and take the target if it shows up
+    /// before the user acts.
+    later: ?*Node,
+    /// No declaration: the first focusable node.
+    none,
+};
+
+/// How a scope takes focus (`FocusManager.pushScopeWith`).
+pub const ScopeEntry = struct {
+    /// focusId of the control focused when the scope takes focus (copied; resolved by the
+    /// observer inside the scope). null = a declared `autoFocus` inside, else the first focusable.
+    initial_focus: ?[]const u8 = null,
+    /// Where focus returns when the scope is removed with restore. null = the focus at push.
+    default_return: ?*Node = null,
+    /// Holds focus while the entry waits for its target (inside the scope, need not be focusable:
+    /// a dialog panel). null = the scope node when it is focusable, else the first focusable.
+    placeholder: ?*Node = null,
+};
+
+/// How a scope gives focus back (`FocusManager.removeScopeWith`).
+pub const ScopeExit = struct {
+    /// Give focus back (the caller decides, e.g. only while focus is still inside).
+    restore: bool,
+    /// focusId of the control focus returns to (resolved by the observer in the whole window once
+    /// the scope is gone); null or not ready = `ScopeEntry.default_return` / the focus at push.
+    /// Only for the active scope: a scope removed from under another keeps that one's trap.
+    return_focus: ?[]const u8 = null,
+};
+
+/// Focus manager
 pub const FocusManager = struct {
     allocator: Allocator,
 
-    /// 当前拥有焦点的节点
+    /// Node currently holding focus
     current_focus: ?*Node = null,
     current_focus_handle: ?NodeHandle = null,
 
@@ -48,17 +116,19 @@ pub const FocusManager = struct {
     // Only that newest transition may continue publishing state/events.
     transition_epoch: u64 = 0,
     transition_depth: usize = 0,
+    /// Lifetime guard independent of focus nesting (settled callbacks may redirect).
+    callback_depth: usize = 0,
 
-    /// Tab 顺序表 (可聚焦节点列表)
+    /// Tab order table (focusable node list)
     focus_order: std.ArrayList(*Node),
 
-    /// 事件调度器引用 (用于分发 focus/blur 事件冒泡)
+    /// Dispatcher reference (for dispatching focus/blur bubble events)
     dispatcher: ?*event_dispatcher_mod.EventDispatcher = null,
 
-    /// 无障碍桥接
+    /// Accessibility bridge
     a11y_bridge: AccessibilityBridge = .{},
 
-    /// 节点注册表（用于跨帧通过 handle 解析当前焦点）
+    /// Node registry (for resolving current focus via handle across frames)
     registry: ?*NodeRegistry = null,
 
     /// Called after blur/focus handlers and the focus handle update have all
@@ -71,32 +141,135 @@ pub const FocusManager = struct {
     /// a runtime-index rebuild, and `unregisterFocusableSilent` during node
     /// teardown, are reconciled by Cx at their own boundary instead. Any new
     /// path that writes `current_focus` directly owes the same reconcile.
+    observer: ?FocusObserver = null,
     settled_context: ?*anyopaque = null,
     on_focus_settled: ?*const fn (context: *anyopaque) void = null,
 
-    /// Focus Scope 栈 (Phase 6: 8 -> 64；完整 ArrayList 化在 Phase 7 focus 重构时做)
-    scope_stack: [SCOPE_STACK_CAP]?*Node = [_]?*Node{null} ** SCOPE_STACK_CAP,
-    scope_stack_handles: [SCOPE_STACK_CAP]?NodeHandle = [_]?NodeHandle{null} ** SCOPE_STACK_CAP,
+    /// Focus Scope stack (Phase 6: 8->64; full ArrayList migration deferred to Phase 7)
+    scope_stack: [SCOPE_STACK_CAP]?*Node = @as([SCOPE_STACK_CAP]?*Node, @splat(null)),
+    scope_stack_handles: [SCOPE_STACK_CAP]?NodeHandle = @as([SCOPE_STACK_CAP]?NodeHandle, @splat(null)),
     scope_count: u8 = 0,
 
-    /// 焦点记忆 (每层 scope 保存进入前的焦点 ID)
-    scope_memory: [SCOPE_STACK_CAP]?u32 = [_]?u32{null} ** SCOPE_STACK_CAP,
-    scope_memory_handles: [SCOPE_STACK_CAP]?NodeHandle = [_]?NodeHandle{null} ** SCOPE_STACK_CAP,
+    /// Focus memory (per-scope stack saves focus ID before entering)
+    scope_memory: [SCOPE_STACK_CAP]?u32 = @as([SCOPE_STACK_CAP]?u32, @splat(null)),
+    scope_memory_handles: [SCOPE_STACK_CAP]?NodeHandle = @as([SCOPE_STACK_CAP]?NodeHandle, @splat(null)),
 
-    /// Scoped focus order 缓冲区 (Phase 6: 64 -> 512)
+    /// Scoped focus order buffer (Phase 6: 64->512)
     scoped_buf: [SCOPED_BUF_CAP]*Node = undefined,
+    /// The pending entry of the active auto-focus scope (it has not settled on its target yet,
+    /// see `pushScopeWith`). One at a time: pushing another scope ends it.
+    scope_entry: ?PendingEntry = null,
+    /// Counts user input (pointer down, key down, wheel; `noteUserInput`): a pending scope entry
+    /// ends at the first one, so a target that shows up later never takes focus from under the
+    /// user.
+    input_epoch: u64 = 0,
+    /// Focus lost to a released node while a trap scope was active (`refocusActiveTrapScope`).
+    pending_trap_refocus: ?struct { node: ?*Node, handle: ?NodeHandle, epoch: u64 } = null,
 
-    /// 最近一次 focus 变化的原因 (用于 :focus-visible 判断)
+    /// Most recent focus change reason (for :focus-visible)
     last_focus_reason: FocusReason = .programmatic,
+
+    input_modality: InputModality = .pointer,
+    focus_visible: bool = false,
+    visibility_listeners: std.ArrayList(VisibilityListener) = .empty,
+    next_visibility_id: u64 = 0,
+
+    const PendingEntry = struct {
+        scope_id: u32,
+        /// `transition_epoch` at push, or after this entry's own last placeholder.
+        epoch: u64,
+        input_epoch: u64,
+        /// Owned copy of `ScopeEntry.initial_focus`.
+        name: ?[]u8,
+        /// `ScopeEntry.placeholder` (identity-checked before use).
+        placeholder: ?*Node,
+        placeholder_handle: ?NodeHandle,
+    };
+
+    const VisibilityListener = struct {
+        id: u64,
+        context: *anyopaque,
+        callback: *const fn (*anyopaque) void,
+    };
+
+    pub fn subscribeVisibility(self: *FocusManager, context: *anyopaque, callback: *const fn (*anyopaque) void) !u64 {
+        const id = std.math.add(u64, self.next_visibility_id, 1) catch return error.OutOfMemory;
+        try self.visibility_listeners.append(self.allocator, .{ .id = id, .context = context, .callback = callback });
+        self.next_visibility_id = id;
+        return id;
+    }
+
+    // IDs remain sorted because subscription appends and removal preserves order.
+    fn visibilityLowerBound(self: *FocusManager, id: u64) usize {
+        var low: usize = 0;
+        var high = self.visibility_listeners.items.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.visibility_listeners.items[middle].id < id) low = middle + 1 else high = middle;
+        }
+        return low;
+    }
+
+    pub fn unsubscribeVisibility(self: *FocusManager, id: u64) void {
+        const index = self.visibilityLowerBound(id);
+        if (index < self.visibility_listeners.items.len and self.visibility_listeners.items[index].id == id)
+            _ = self.visibility_listeners.orderedRemove(index);
+    }
+
+    pub fn hasVisibilitySubscription(self: *FocusManager, id: u64) bool {
+        const index = self.visibilityLowerBound(id);
+        return index < self.visibility_listeners.items.len and self.visibility_listeners.items[index].id == id;
+    }
+
+    fn notifyVisibility(self: *FocusManager) void {
+        self.callback_depth += 1;
+        defer self.callback_depth -= 1;
+        const epoch = self.transition_epoch;
+        const last_id = self.next_visibility_id;
+        var index: usize = 0;
+        while (index < self.visibility_listeners.items.len) {
+            // Copy before invoking: callbacks may remove subscriptions or grow the list.
+            const listener = self.visibility_listeners.items[index];
+            if (listener.id > last_id) break;
+            listener.callback(listener.context);
+            if (self.transition_epoch != epoch) return;
+            if (index < self.visibility_listeners.items.len and self.visibility_listeners.items[index].id == listener.id) {
+                index += 1;
+            } else {
+                // Only removals at/before the cursor require a reseek. Unchanged
+                // delivery is linear; callbacks added mid-delivery wait until next time.
+                index = self.visibilityLowerBound(listener.id);
+                if (index < self.visibility_listeners.items.len and self.visibility_listeners.items[index].id == listener.id) index += 1;
+            }
+        }
+    }
+
+    /// Record input before dispatch: programmatic focus inside a handler inherits it.
+    /// User input reached the window (pointer down, key down, wheel): ends a pending scope entry.
+    pub fn noteUserInput(self: *FocusManager) void {
+        self.input_epoch +%= 1;
+    }
+
+    pub fn noteInputModality(self: *FocusManager, modality: InputModality) void {
+        self.noteUserInput();
+        self.input_modality = modality;
+        const visible = modality == .keyboard and self.getFocused() != null;
+        if (visible == self.focus_visible) return;
+        self.transition_epoch = std.math.add(u64, self.transition_epoch, 1) catch @panic("focus epoch exhausted");
+        self.focus_visible = visible;
+        self.notifyVisibility();
+    }
 
     pub fn init(allocator: Allocator) FocusManager {
         return .{
             .allocator = allocator,
-            .focus_order = .{},
+            .focus_order = .empty,
         };
     }
 
     pub fn deinit(self: *FocusManager) void {
+        self.dropEntry();
+        self.visibility_listeners.deinit(self.allocator);
         self.focus_order.deinit(self.allocator);
     }
 
@@ -110,8 +283,8 @@ pub const FocusManager = struct {
         return .{ .id = node.id, .generation = generation };
     }
 
-    /// 设置焦点到指定节点
-    /// 触发 blur(旧节点) 和 focus(新节点) 事件
+    /// Set focus to given node
+    /// Triggers blur (old node) and focus (new node) events
     pub fn setFocus(self: *FocusManager, node: ?*Node) void {
         self.setFocusWithReason(node, .programmatic);
     }
@@ -169,8 +342,13 @@ pub const FocusManager = struct {
     fn finishFocusTransition(self: *FocusManager) void {
         self.transition_depth -= 1;
         if (self.transition_depth != 0) return;
+        // Settled callbacks can start another fully settled transition. Keep a
+        // separate lifetime guard so this does not suppress its notification.
+        self.callback_depth += 1;
+        defer self.callback_depth -= 1;
         // Publish only the settled owner, never an outer transition's stale
         // local target. The settled hook may itself request a new transition.
+        self.notifyVisibility();
         self.a11y_bridge.notifyFocusChange(self.getFocused());
         if (self.on_focus_settled) |callback| {
             if (self.settled_context) |context| callback(context);
@@ -183,14 +361,27 @@ pub const FocusManager = struct {
     /// Identity checks independently protect targets destroyed by callbacks.
     /// Without a registry the caller must retain nodes across callbacks.
     pub fn setFocusWithReason(self: *FocusManager, node: ?*Node, reason: FocusReason) void {
+        self.setFocusWithVisibility(node, reason, .inherit);
+    }
+
+    pub fn setFocusWithVisibility(self: *FocusManager, node: ?*Node, reason: FocusReason, visibility: FocusVisibility) void {
+        // Capture the inherited policy before callbacks can change it.
+        switch (reason) {
+            .click => self.input_modality = .pointer,
+            .tab => self.input_modality = .keyboard,
+            .programmatic => {},
+        }
+        const visible = node != null and switch (visibility) {
+            .inherit => self.input_modality == .keyboard,
+            .show => true,
+            .hide => false,
+        };
         const old_node = self.getFocused();
         if (old_node == node) {
-            // During blur, null is the published owner but an outer transition
-            // may still intend to focus a target. An explicit clear cancels it.
-            if (node == null and self.transition_depth != 0) {
-                self.transition_epoch = std.math.add(u64, self.transition_epoch, 1) catch @panic("focus epoch exhausted");
-                self.last_focus_reason = reason;
-            }
+            self.transition_epoch = std.math.add(u64, self.transition_epoch, 1) catch @panic("focus epoch exhausted");
+            self.last_focus_reason = reason;
+            self.focus_visible = visible;
+            self.notifyVisibility();
             return;
         }
 
@@ -202,6 +393,13 @@ pub const FocusManager = struct {
         // if identity allocation fails. Preserve the current owner instead.
         if (node != null and self.registry != null and new_identity == null) return;
 
+        // focus-within: ancestors (and the node itself) that focus leaves / enters, taken from
+        // the tree before any callback can change it.
+        var leaving: WithinList = .{};
+        var entering: WithinList = .{};
+        if (old_node) |old| self.collectWithin(&leaving, old, node, .blur);
+        if (node) |new| self.collectWithin(&entering, new, old_node, .focus);
+
         self.transition_epoch = std.math.add(u64, self.transition_epoch, 1) catch @panic("focus epoch exhausted");
         const epoch = self.transition_epoch;
         self.transition_depth += 1;
@@ -210,6 +408,7 @@ pub const FocusManager = struct {
         self.current_focus = null;
         self.current_focus_handle = null;
         self.last_focus_reason = reason;
+        self.focus_visible = visible;
         if (old_node) |old| {
             old.markRenderDirty();
             if (old.behavior.events.on_blur) |handler| handler.invoke();
@@ -222,11 +421,14 @@ pub const FocusManager = struct {
                 if (self.transition_epoch != epoch) return;
             }
         }
+        if (!self.invokeWithin(&leaving, .blur, epoch)) return;
 
+        if (node == null) if (self.observer) |o| o.focused(o.context, null);
         if (node) |new| {
             if (!self.canReceiveFocus(new_identity, new)) return;
             self.current_focus = new;
             self.current_focus_handle = new_identity;
+            if (self.observer) |o| o.focused(o.context, new);
             new.markRenderDirty();
             if (new.behavior.events.on_focus) |handler| handler.invoke();
             if (self.transition_epoch != epoch) return;
@@ -235,34 +437,86 @@ pub const FocusManager = struct {
                     .related_node_id = old_id,
                     .reason = reason,
                 } });
+                if (self.transition_epoch != epoch) return;
+                _ = self.invokeWithin(&entering, .focus, epoch);
             }
         }
     }
 
-    /// 清除焦点
+    const WithinKind = enum { focus, blur };
+    /// Deeper ancestors than this are not notified (no real tree nests that many listeners).
+    const max_within = 32;
+    const WithinList = struct {
+        nodes: [max_within]*Node = undefined,
+        identities: [max_within]?NodeHandle = undefined,
+        len: usize = 0,
+    };
+
+    fn withinHandler(node: *const Node, kind: WithinKind) ?core.HandlerRef {
+        return switch (kind) {
+            .focus => node.behavior.events.on_focus_within,
+            .blur => node.behavior.events.on_blur_within,
+        };
+    }
+
+    /// `from` and its ancestors with a focus-within handler of `kind` that do not also contain
+    /// `other` (focus moving inside a subtree neither leaves nor enters it), innermost first.
+    fn collectWithin(self: *FocusManager, list: *WithinList, from: *Node, other: ?*Node, kind: WithinKind) void {
+        var cur: ?*Node = from;
+        while (cur) |n| : (cur = n.parent) {
+            if (withinHandler(n, kind) == null) continue;
+            if (other) |o| if (isAncestorOrSelf(n, o)) break;
+            if (list.len == max_within) return;
+            list.nodes[list.len] = n;
+            list.identities[list.len] = self.identityHandleFor(n);
+            list.len += 1;
+        }
+    }
+
+    fn isAncestorOrSelf(ancestor: *const Node, node: *const Node) bool {
+        var cur: ?*const Node = node;
+        while (cur) |n| : (cur = n.parent) if (n == ancestor) return true;
+        return false;
+    }
+
+    /// Run the collected handlers innermost first; a node freed by an earlier callback is
+    /// skipped, a superseding transition stops the rest (returns false).
+    fn invokeWithin(self: *FocusManager, list: *const WithinList, kind: WithinKind, epoch: u64) bool {
+        for (list.nodes[0..list.len], list.identities[0..list.len]) |n, identity| {
+            if (!self.survivedCallbacks(identity, n)) continue;
+            if (self.registry != null and identity == null) continue;
+            if (withinHandler(n, kind)) |handler| handler.invoke();
+            if (self.transition_epoch != epoch) return false;
+        }
+        return true;
+    }
+
+    /// Clear focus
     pub fn clearFocus(self: *FocusManager) void {
         self.setFocusWithReason(null, .programmatic);
     }
 
-    /// 焦点持有者的回调上下文即将销毁（组件 scope dispose，节点可能还挂在树上）：
-    /// 撤掉焦点但**不调用** blur 回调 / 不派发 blur 事件，那些 handler 读的正是
-    /// 正在释放的状态，且其依赖的子 scope/signal 可能已先一步释放。
-    /// a11y 与原生输入会话照常同步。节点仍留在 focus_order 里。
+    /// Focus holder's callback context about to destroy (component scope dispose, node may
+    /// still be on tree): remove focus without calling blur handler / dispatching blur event,
+    /// as those handlers read state being released, and their dependent subscopes/signals may
+    /// already be freed. a11y and native input session still sync. Node stays in focus_order.
     pub fn abandonFocus(self: *FocusManager, node: *Node) void {
         const owns = self.current_focus == node or
             (if (self.current_focus_handle) |h| h.id == node.id else false);
         if (!owns) return;
+        if (self.observer) |o| o.lost(o.context, node, true);
         self.current_focus = null;
         self.current_focus_handle = null;
+        self.refocusActiveTrapScope();
         self.a11y_bridge.notifyFocusChange(null);
         if (self.on_focus_settled) |callback| {
             if (self.settled_context) |context| callback(context);
         }
     }
 
-    /// 注册可聚焦节点
+    /// Register focusable node
     pub fn registerFocusable(self: *FocusManager, node: *Node) !void {
-        // 避免重复注册
+        // Avoid duplicate registration
         for (self.focus_order.items) |n| {
             if (n == node) return;
         }
@@ -283,9 +537,10 @@ pub const FocusManager = struct {
 
     pub fn finalizeFocusOrder(self: *FocusManager) void {
         if (self.focus_order.items.len <= 1) return;
-        // 排序键：tab_index（正数升序在前），相同则**真实树序**。只靠稳定排序保持
-        // 插入序是不够的：子树增量重建会把重灌的节点追加到末尾，插入序≠树序，
-        // Tab 顺序随之错乱（子树里的可聚焦节点被挪到最后）。
+        // Sort key: tab_index (positive ascending first), then **actual tree order**. Stable
+        // sort alone preserves insertion order but not tree order: incremental subtree rebuild
+        // appends re-laid nodes to the end, insertion_order != tree_order, Tab order scrambles
+        // (focusable nodes in subtree moved to end).
         std.sort.block(*Node, self.focus_order.items, {}, struct {
             fn lessThan(_: void, a: *Node, b: *Node) bool {
                 const a_idx = effectiveTabOrder(a);
@@ -296,19 +551,52 @@ pub const FocusManager = struct {
         }.lessThan);
     }
 
-    /// 静默移除（节点释放路径用）：不触发 blur 回调，释放期 handler 上下文
-    /// 可能已随 scope 销毁，invoke 即 UAF。只摘链 + 清 current_focus。
+    /// The focused node went away (released, its subtree removed, or its owner abandoned it) while a
+    /// trap scope is active (an open Modal / Popover with `trap_focus`): focus goes back into that
+    /// scope at the next settle (`settleTrapRefocus`), instead of leaving the
+    /// open panel unfocused. A panel that rebuilds the row holding focus keeps focus inside.
+    pub fn refocusActiveTrapScope(self: *FocusManager) void {
+        if (self.scope_count == 0) return;
+        const index = self.scope_count - 1;
+        const handle = self.scope_stack_handles[index];
+        const node = self.scope_stack[index];
+        const scope_node: ?*Node = if (self.registry) |registry| (if (handle) |h| registry.resolve(h, null) else null) else node;
+        const scope = scope_node orelse return;
+        const cfg = scope.behavior.interaction.focus_scope orelse return;
+        if (!cfg.trap) return;
+        self.pending_trap_refocus = .{ .node = node, .handle = handle, .epoch = self.transition_epoch };
+    }
+
+    /// Settle `refocusActiveTrapScope` once per frame, after named focus restoration
+    /// (`FocusTargets.settle`) had its turn: any focus transition since the loss, focus already
+    /// somewhere, or a different active scope drops it.
+    pub fn settleTrapRefocus(self: *FocusManager) void {
+        const pending = self.pending_trap_refocus orelse return;
+        self.pending_trap_refocus = null;
+        if (pending.epoch != self.transition_epoch or self.getFocused() != null) return;
+        const active = self.activeScope() orelse return;
+        const same = if (pending.handle) |h| h.id == active.id else pending.node == active;
+        if (!same) return;
+        _ = self.focusScopeNow(active);
+    }
+
+    /// Silent removal (node release path): no blur handler, callback context may be gone
+    /// with scope, invoke is UAF. Just unlink + clear current_focus.
     pub fn unregisterFocusableSilent(self: *FocusManager, node: *Node) void {
-        // 只做指针/句柄比较，绝不能走 getFocused()：teardown 递归释放中
-        // current_focus 可能指向早先已释放的兄弟节点，getFocused 的 cached
-        // 回退分支会解引用它 -> UAF/segfault（下游应用实测必现）。
+        // Pointer/handle comparison only, never call getFocused(): during teardown recursive
+        // free, current_focus may point to freed sibling, getFocused cached fallback dereferences
+        // it -> UAF/segfault (real app proves it).
         if (self.current_focus == node) {
+            if (self.observer) |o| o.lost(o.context, node, false);
             self.current_focus = null;
             self.current_focus_handle = null;
+            self.refocusActiveTrapScope();
         } else if (self.current_focus_handle) |h| {
             if (h.id == node.id) {
+                if (self.observer) |o| o.lost(o.context, node, false);
                 self.current_focus = null;
                 self.current_focus_handle = null;
+                self.refocusActiveTrapScope();
             }
         }
         for (self.focus_order.items, 0..) |n, i| {
@@ -319,17 +607,17 @@ pub const FocusManager = struct {
         }
     }
 
-    /// 运行时索引**增量重建**后恢复焦点（core.rebuildDirtyRuntimeSubtrees 专用）：
-    /// 重建只是 registry/focus_order 的摘除+重灌，节点身份未变（同指针同 id，
-    /// 已随 rebuild 重新注册）。不触发 blur/focus 事件，焦点在语义上从未
-    /// 离开过该节点；走 setFocus 会派发一对假 blur/focus，让 input 类组件
-    /// 关掉原生输入闸。
+    /// Recover focus after an incremental runtime-index rebuild (core.rebuildDirtyRuntimeSubtrees
+    /// only): the rebuild only relinks registry/focus_order; node identity is unchanged (same
+    /// pointer, same id, re-registered). No blur/focus events are sent since focus never left
+    /// the node; setFocus would send a false blur/focus pair, prematurely shutting the native
+    /// input gate on input components.
     pub fn restoreFocusAfterSubtreeRebuild(self: *FocusManager, node: *Node) void {
         self.current_focus = node;
         self.current_focus_handle = self.trackedHandleFor(node);
     }
 
-    /// 移除可聚焦节点
+    /// Remove focusable node
     pub fn unregisterFocusable(self: *FocusManager, node: *Node) void {
         for (self.focus_order.items, 0..) |n, i| {
             if (n == node) {
@@ -361,26 +649,29 @@ pub const FocusManager = struct {
         if (removed_focused) {
             self.current_focus = null;
             self.current_focus_handle = null;
+            self.refocusActiveTrapScope();
         }
     }
 
-    /// 焦点移到下一个可聚焦节点 (Tab)
+    /// Move focus to next focusable node (Tab)
     pub fn focusNext(self: *FocusManager) void {
         self.focusStep(.forward);
     }
 
-    /// 焦点移到上一个可聚焦节点 (Shift+Tab)
+    /// Move focus to previous focusable node (Shift+Tab)
     pub fn focusPrev(self: *FocusManager) void {
         self.focusStep(.backward);
     }
 
-    /// Tab / Shift+Tab：从当前焦点沿 order 前进 / 后退，跳过位于 display:none 子树里的
-    /// 节点（focus_order 在结构变化时收集，display 切换不重收，可见性在遍历时判定）。
+    /// Tab / Shift+Tab: from current focus along order forward / back, skipping nodes in
+    /// display:none subtrees and inside closed dialogs (`keyboardReachable`; focus_order is
+    /// collected on struct change, display toggles and scope pushes do not recollect, so both
+    /// are checked during traversal).
     fn focusStep(self: *FocusManager, dir: enum { forward, backward }) void {
         const order = self.scopedFocusOrder();
         if (order.len == 0) return;
 
-        var start: usize = if (dir == .forward) order.len - 1 else 0; // 无当前焦点：从首 / 尾开始
+        var start: usize = if (dir == .forward) order.len - 1 else 0; // No current focus: start from first / end
         if (self.getFocused()) |current| {
             for (order, 0..) |n, i| {
                 if (n == current) {
@@ -392,14 +683,14 @@ pub const FocusManager = struct {
         var i = start;
         for (0..order.len) |_| {
             i = if (dir == .forward) (i + 1) % order.len else (if (i == 0) order.len - 1 else i - 1);
-            if (order[i].isDisplayedInTree()) {
+            if (self.keyboardReachable(order[i])) {
                 self.setFocusWithReason(order[i], .tab);
                 return;
             }
         }
     }
 
-    /// 获取当前焦点节点
+    /// Get current focused node
     pub fn getFocused(self: *FocusManager) ?*Node {
         if (self.registry) |registry| {
             if (registry.resolve(self.current_focus_handle, null)) |resolved| {
@@ -414,22 +705,23 @@ pub const FocusManager = struct {
                 }
                 self.current_focus = null;
                 self.current_focus_handle = null;
+                self.refocusActiveTrapScope();
                 return null;
             }
         }
         return self.current_focus;
     }
 
-    /// 检查节点是否拥有焦点
+    /// Check whether node owns focus
     pub fn isFocused(self: *FocusManager, node: *Node) bool {
         return self.getFocused() == node;
     }
 
-    /// 从节点树自动收集可聚焦节点，按 tab_index 排序
-    /// 排序规则（对齐 HTML tabindex 语义）：
-    /// 1. tab_index > 0 的节点排前面，按 tab_index 升序，相同则按树序
-    /// 2. tab_index == 0 或 null（但 focusable=true）的节点排后面，按树序
-    /// 3. tab_index == -1 的节点不加入 focus_order（仅可通过 click/setFocus 聚焦）
+    /// Auto-collect focusable nodes from the node tree, sorted by tab_index.
+    /// Sort rules (align HTML tabindex semantics):
+    /// 1. tab_index > 0 nodes first, ascending tab_index, ties in tree order
+    /// 2. tab_index == 0 or null (focusable=true) next, tree order
+    /// 3. tab_index == -1 not in focus_order (focus via click/setFocus only)
     pub fn collectFocusableNodes(self: *FocusManager, root: *Node) !void {
         self.clearFocusOrder();
         try self.collectRecursive(root);
@@ -450,7 +742,7 @@ pub const FocusManager = struct {
         }
         self.focus_order.items.len = write_idx;
 
-        var collected = std.ArrayList(*Node){};
+        var collected = @as(std.ArrayList(*Node), .empty);
         defer collected.deinit(self.allocator);
         try collectDefaultOrderRecursive(root, &collected, self.allocator);
 
@@ -475,16 +767,16 @@ pub const FocusManager = struct {
         @memcpy(self.focus_order.items[insert_idx .. insert_idx + collected.items.len], collected.items);
     }
 
-    /// 计算节点的有效排序优先级
-    /// tab_index > 0 -> 直接使用 (1, 2, 3...)
-    /// tab_index == 0 或 null (focusable=true) -> 大数 (保持树序在后面)
+    /// Compute effective sort priority for node
+    /// tab_index > 0 -> direct use (1, 2, 3...)
+    /// tab_index == 0 or null (focusable=true) -> large number (keep tree order later)
     fn effectiveTabOrder(node: *Node) i64 {
         if (node.behavior.interaction.tab_index) |ti| {
             if (ti > 0) return ti;
-            // ti == 0 按树序排在正数之后
+            // ti == 0 sorts after positive per tree order
             return std.math.maxInt(i32);
         }
-        // null (focusable=true) 等同于 0，按树序
+        // null (focusable=true) equals 0, sorts per tree order
         return std.math.maxInt(i32);
     }
 
@@ -508,61 +800,313 @@ pub const FocusManager = struct {
 
     // ---- Focus Scope ----
 
-    /// 推入 Focus Scope (如 Modal 打开时)
-    /// 保存当前焦点到记忆栈，auto_focus 时聚焦 scope 内第一个节点
+    /// Push a focus scope with default entry (see `pushScopeWith`).
     pub fn pushScope(self: *FocusManager, scope_node: *Node) void {
-        if (self.scope_count >= self.scope_stack.len) return;
-
-        // 保存当前焦点 ID 到记忆栈
-        self.scope_memory[self.scope_count] = if (self.getFocused()) |f| f.id else null;
-        self.scope_memory_handles[self.scope_count] = self.current_focus_handle;
-
-        self.scope_stack[self.scope_count] = if (self.registry == null) scope_node else null;
-        self.scope_stack_handles[self.scope_count] = self.trackedHandleFor(scope_node);
-        self.scope_count += 1;
-
-        // auto_focus: 聚焦 scope 内第一个 focusable 节点
-        if (scope_node.behavior.interaction.focus_scope) |cfg| {
-            if (cfg.auto_focus) {
-                const order = self.scopedFocusOrder();
-                if (order.len > 0) {
-                    self.setFocus(order[0]);
-                }
-            }
-        }
+        self.pushScopeWith(scope_node, .{});
     }
 
-    /// 弹出 Focus Scope，恢复之前的焦点
+    /// Push a focus scope (a Modal / Sheet / Popover opens): remember where focus returns
+    /// (`entry.default_return`, else the focus now) and, for an `auto_focus` scope, move focus in.
+    ///
+    /// Entry: focus already inside the scope stays (the opener put it there). Else the observer
+    /// (`entry_target`) names the target: a pending view-model request aimed into the scope, the
+    /// named `entry.initial_focus`, a declared `autoFocus`; else the first focusable node. Until a
+    /// named target is ready, the entry stays pending: focus is held inside the scope (on
+    /// `entry.placeholder`, or a default control, see `EntryTarget`) and moves to the target in the
+    /// settle where it becomes ready (`settleScopeEntry`). Holding is a placeholder, not an intent:
+    /// it supersedes neither the entry nor other pending declarative focus (`restamp`). The entry
+    /// ends at its target, at any other focus transition, at user input (`input_epoch`), or when
+    /// the scope stops being the active one.
+    pub fn pushScopeWith(self: *FocusManager, scope_node: *Node, entry: ScopeEntry) void {
+        if (self.scope_count >= self.scope_stack.len) return;
+        const slot = self.scope_count;
+
+        const restore = entry.default_return orelse self.getFocused();
+        self.scope_memory[slot] = if (restore) |n| n.id else null;
+        self.scope_memory_handles[slot] = if (entry.default_return) |n| self.trackedHandleFor(n) else self.current_focus_handle;
+
+        self.scope_stack[slot] = if (self.registry == null) scope_node else null;
+        self.scope_stack_handles[slot] = self.trackedHandleFor(scope_node);
+        self.scope_count += 1;
+        // A scope pushed over a pending entry ends it.
+        self.dropEntry();
+
+        const cfg = scope_node.behavior.interaction.focus_scope orelse return;
+        if (!cfg.auto_focus) return;
+        if (self.getFocused()) |focused| if (focused == scope_node or focused.isDescendantOf(scope_node)) return;
+        const name: ?[]u8 = if (entry.initial_focus) |n| (self.allocator.dupe(u8, n) catch null) else null;
+        self.scope_entry = .{
+            .scope_id = scope_node.id,
+            .epoch = self.transition_epoch,
+            .input_epoch = self.input_epoch,
+            .name = name,
+            .placeholder = entry.placeholder,
+            .placeholder_handle = if (entry.placeholder) |n| self.trackedHandleFor(n) else null,
+        };
+        self.resolveEntry();
+    }
+
+    fn dropEntry(self: *FocusManager) void {
+        if (self.scope_entry) |e| if (e.name) |n| self.allocator.free(n);
+        self.scope_entry = null;
+    }
+
+    /// The active scope of a live pending entry, else null (dropping a stale entry). A scope just
+    /// mounted may not resolve yet (not in the node index until the next rebuild): the entry
+    /// stays, the next settle retries.
+    fn liveEntryScope(self: *FocusManager) ?*Node {
+        const e = self.scope_entry orelse return null;
+        const top_id: ?u32 = if (self.scope_count == 0) null else if (self.scope_stack_handles[self.scope_count - 1]) |h| h.id else if (self.scope_stack[self.scope_count - 1]) |n| n.id else null;
+        if (e.epoch != self.transition_epoch or e.input_epoch != self.input_epoch or top_id == null or top_id.? != e.scope_id) {
+            self.dropEntry();
+            return null;
+        }
+        return self.activeScope();
+    }
+
+    /// The active scope while its entry is pending (declarative focus inside it waits for the
+    /// entry: `FocusTargets` leaves the `autoFocus` targets inside to `entry_target`).
+    pub fn pendingEntryScope(self: *FocusManager) ?*Node {
+        return self.liveEntryScope();
+    }
+
+    /// The scope's named initial focus changed while its entry is pending (the name depends on
+    /// data that arrived after the open): wait for the new name instead.
+    pub fn updateScopeEntry(self: *FocusManager, scope_node: *Node, initial_focus: ?[]const u8) void {
+        const scope = self.liveEntryScope() orelse return;
+        if (scope != scope_node) return;
+        const e = &self.scope_entry.?;
+        if (e.name) |old| {
+            if (initial_focus) |n| if (std.mem.eql(u8, old, n)) return;
+            self.allocator.free(old);
+        } else if (initial_focus == null) return;
+        e.name = if (initial_focus) |n| (self.allocator.dupe(u8, n) catch null) else null;
+        self.resolveEntry();
+    }
+
+    /// Settle the active scope's pending entry: after the window's indexes are rebuilt (a target
+    /// mounted in this frame is focused in this frame), after the before-render tick and at the
+    /// start of each rendered frame (a target shown or enabled without an order change).
+    pub fn settleScopeEntry(self: *FocusManager) void {
+        if (self.scope_entry == null) return;
+        self.resolveEntry();
+    }
+
+    /// One attempt at the pending entry.
+    fn resolveEntry(self: *FocusManager) void {
+        const scope_node = self.liveEntryScope() orelse return;
+        const e = self.scope_entry.?;
+        const pick: EntryTarget = if (self.observer) |o| (if (o.entry_target) |resolve| resolve(o.context, scope_node, .{ .initial = e.name }) else .none) else .none;
+        // The observer may have run callbacks: re-check before acting.
+        if (self.liveEntryScope() != scope_node) return;
+        switch (pick) {
+            .focus => |target| if (target == scope_node or target.isDescendantOf(scope_node)) {
+                self.dropEntry();
+                self.setFocus(target);
+                return;
+            },
+            .none => if (self.firstReachableIn(scope_node)) |target| {
+                self.dropEntry();
+                self.setFocus(target);
+                return;
+            },
+            .wait, .later => {},
+        }
+        const holder = self.entryHolder(scope_node, e);
+        const hold: ?*Node = switch (pick) {
+            .later => |default| (if (default) |d| (if (d == scope_node or d.isDescendantOf(scope_node)) d else null) else null) orelse self.firstReachableIn(scope_node) orelse holder,
+            else => holder orelse self.firstReachableIn(scope_node),
+        };
+        if (hold) |node| if (self.getFocused() != node) self.placeholderFocus(node);
+    }
+
+    /// Where a waiting entry holds focus: `ScopeEntry.placeholder` while alive and reachable, else
+    /// the scope node when it can take focus.
+    fn entryHolder(self: *FocusManager, scope_node: *Node, e: PendingEntry) ?*Node {
+        if (e.placeholder) |p| {
+            const alive = if (self.registry) |r| (if (e.placeholder_handle) |h| r.isCurrentIdentity(h, p) else false) else true;
+            if (alive and (p == scope_node or p.isDescendantOf(scope_node)) and self.keyboardReachable(p)) return p;
+            return null;
+        }
+        const i = scope_node.behavior.interaction;
+        if ((i.focusable or i.tab_index != null) and self.keyboardReachable(scope_node)) return scope_node;
+        return null;
+    }
+
+    fn firstReachableIn(self: *FocusManager, scope_node: *Node) ?*Node {
+        for (self.scopedFocusOrder()) |n| {
+            if (n.isDescendantOf(scope_node) and self.keyboardReachable(n)) return n;
+        }
+        return null;
+    }
+
+    /// Hold focus on `node` for the pending entry: no focus ring, and when nothing but this
+    /// transition happened, every pending item stamped with the previous epoch is restamped (the
+    /// entry itself, the trap refocus, the observer's requests / autoFocus / restore).
+    fn placeholderFocus(self: *FocusManager, node: *Node) void {
+        const before = self.transition_epoch;
+        self.setFocusWithVisibility(node, .programmatic, .hide);
+        const after = self.transition_epoch;
+        const e = &(self.scope_entry orelse return);
+        if (after != before + 1 or e.epoch != before) {
+            self.dropEntry();
+            return;
+        }
+        e.epoch = after;
+        if (self.pending_trap_refocus) |*p| if (p.epoch == before) {
+            p.epoch = after;
+        };
+        if (self.observer) |o| if (o.restamp) |restamp| restamp(o.context, before, after);
+    }
+
+    /// Focus back into the active trap scope after its focused node went away
+    /// (`settleTrapRefocus`): a declared `autoFocus` inside, else the first focusable node. No
+    /// requests, no named entry, no placeholder.
+    fn focusScopeNow(self: *FocusManager, scope_node: *Node) bool {
+        if (self.observer) |o| if (o.entry_target) |resolve| switch (resolve(o.context, scope_node, .{ .requests = false })) {
+            .focus => |target| if (target == scope_node or target.isDescendantOf(scope_node)) {
+                self.setFocus(target);
+                return true;
+            },
+            .wait, .later, .none => {},
+        };
+        const target = self.firstReachableIn(scope_node) orelse return false;
+        self.setFocus(target);
+        return true;
+    }
+
+    /// Tab traversal / scope auto-focus may land on `node`: displayed, and not inside a trap
+    /// scope that is not on the scope stack (a closed Modal / Sheet keeps its content mounted;
+    /// the content is inert until the dialog's scope is pushed again), and not inside an `inert`
+    /// subtree (`NodeInteraction.inert`).
+    pub fn keyboardReachable(self: *FocusManager, node: *const Node) bool {
+        if (!node.isDisplayedInTree()) return false;
+        var cur: ?*const Node = node;
+        while (cur) |n| : (cur = n.parent) {
+            if (n.behavior.interaction.inert) return false;
+            const cfg = n.behavior.interaction.focus_scope orelse continue;
+            if (cfg.trap and !self.scopeOnStack(n)) return false;
+        }
+        return true;
+    }
+
+    fn scopeOnStack(self: *const FocusManager, node: *const Node) bool {
+        for (0..self.scope_count) |i| {
+            if (self.scope_stack_handles[i]) |h| {
+                if (h.id == node.id) return true;
+            } else if (self.scope_stack[i] == node) return true;
+        }
+        return false;
+    }
+
+    /// Pop the active scope and restore the focus it remembered.
     pub fn popScope(self: *FocusManager) void {
         if (self.scope_count == 0) return;
-        self.scope_count -= 1;
-        self.scope_stack[self.scope_count] = null;
-        self.scope_stack_handles[self.scope_count] = null;
+        self.popScopeTo(null);
+    }
 
-        // 恢复记忆的焦点
-        if (self.scope_memory_handles[self.scope_count]) |saved_handle| {
-            self.scope_memory_handles[self.scope_count] = null;
-            self.scope_memory[self.scope_count] = null;
+    /// Pop the active scope; focus goes to the named target `return_focus` when it is ready once
+    /// the scope is gone, else to the remembered focus, else nowhere.
+    fn popScopeTo(self: *FocusManager, return_focus: ?[]const u8) void {
+        self.scope_count -= 1;
+        const slot = self.scope_count;
+        self.scope_stack[slot] = null;
+        self.scope_stack_handles[slot] = null;
+        self.dropEntry();
+        const saved_handle = self.scope_memory_handles[slot];
+        const saved_id = self.scope_memory[slot];
+        self.scope_memory_handles[slot] = null;
+        self.scope_memory[slot] = null;
+        // Looked up after the pop: this scope's trap no longer confines the target.
+        if (self.namedTarget(return_focus)) |node| {
+            self.setFocus(node);
+            return;
+        }
+
+        // Restore remembered focus
+        if (saved_handle) |handle| {
             if (self.registry) |registry| {
-                if (registry.resolve(saved_handle, null)) |saved_node| {
+                if (registry.resolve(handle, null)) |saved_node| {
                     self.setFocus(saved_node);
                     return;
                 }
             }
-        } else if (self.scope_memory[self.scope_count]) |saved_id| {
-            self.scope_memory[self.scope_count] = null;
+        } else if (saved_id) |id| {
             for (self.focus_order.items) |node| {
-                if (node.id == saved_id) {
+                if (node.id == id) {
                     self.setFocus(node);
                     return;
                 }
             }
         }
-        // 保存的节点已不存在，清除焦点
+        // Saved node gone, clear focus
         self.clearFocus();
     }
 
-    /// 获取当前活跃的 scope 节点
+    /// Remove a particular overlay's scope (see `removeScopeWith`).
+    pub fn removeScope(self: *FocusManager, node_id: u32, restore: bool) void {
+        self.removeScopeWith(node_id, .{ .restore = restore });
+    }
+
+    /// Remove a particular overlay's scope. An ancestor may close while an independently portaled
+    /// child still owns focus. With `exit.restore`, a named `exit.return_focus` that is ready once
+    /// the scope is gone takes focus; otherwise the active scope gives focus back to what it
+    /// remembered (a scope below the active one hands its memory to the scope above it).
+    pub fn removeScopeWith(self: *FocusManager, node_id: u32, exit: ScopeExit) void {
+        var i: usize = 0;
+        while (i < self.scope_count) : (i += 1) {
+            const id = if (self.scope_stack_handles[i]) |handle| handle.id else if (self.scope_stack[i]) |node| node.id else continue;
+            if (id == node_id) break;
+        }
+        if (i == self.scope_count) return;
+        const top = i + 1 == self.scope_count;
+        if (top and exit.restore) {
+            self.popScopeTo(exit.return_focus);
+            return;
+        }
+
+        const end = self.scope_count;
+        if (i + 1 < end) {
+            // Redirect a nested scope's remembered focus if it points into
+            // the removed scope. Keep a live, independent restore target.
+            const registry = self.registry;
+            const removed = if (registry) |r| r.resolve(self.scope_stack_handles[i], null) else self.scope_stack[i];
+            const next_restore = if (registry) |r| r.resolve(self.scope_memory_handles[i + 1], null) else null;
+            if (next_restore == null or (removed != null and next_restore.?.isDescendantOf(removed.?))) {
+                self.scope_memory[i + 1] = if (exit.restore) self.scope_memory[i] else null;
+                self.scope_memory_handles[i + 1] = if (exit.restore) self.scope_memory_handles[i] else null;
+            }
+            @memmove(self.scope_stack[i .. end - 1], self.scope_stack[i + 1 .. end]);
+            @memmove(self.scope_stack_handles[i .. end - 1], self.scope_stack_handles[i + 1 .. end]);
+            @memmove(self.scope_memory[i .. end - 1], self.scope_memory[i + 1 .. end]);
+            @memmove(self.scope_memory_handles[i .. end - 1], self.scope_memory_handles[i + 1 .. end]);
+        } else self.dropEntry();
+        self.scope_count -= 1;
+        self.scope_stack[end - 1] = null;
+        self.scope_stack_handles[end - 1] = null;
+        self.scope_memory[end - 1] = null;
+        self.scope_memory_handles[end - 1] = null;
+    }
+
+    fn namedTarget(self: *FocusManager, name: ?[]const u8) ?*Node {
+        const n = name orelse return null;
+        const o = self.observer orelse return null;
+        const find = o.find_target orelse return null;
+        return find(o.context, n);
+    }
+
+    /// Forget every scope (Cx teardown / reset): no restore, entries freed.
+    pub fn resetScopes(self: *FocusManager) void {
+        self.dropEntry();
+        self.scope_count = 0;
+        self.scope_stack = @as([SCOPE_STACK_CAP]?*Node, @splat(null));
+        self.scope_stack_handles = @as([SCOPE_STACK_CAP]?NodeHandle, @splat(null));
+        self.scope_memory = @as([SCOPE_STACK_CAP]?u32, @splat(null));
+        self.scope_memory_handles = @as([SCOPE_STACK_CAP]?NodeHandle, @splat(null));
+        self.pending_trap_refocus = null;
+    }
+
+    /// Get current active scope node
     pub fn activeScope(self: *FocusManager) ?*Node {
         if (self.scope_count == 0) return null;
         if (self.registry) |registry| {
@@ -570,23 +1114,23 @@ pub const FocusManager = struct {
                 self.scope_stack[self.scope_count - 1] = resolved;
                 return resolved;
             }
-            // 有 registry 却解析失败 = scope 节点已释放；缓存的裸指针此时悬垂，
-            // 不能回退去用它（Tab 会解引用已释放节点）。
+            // Registry exists but resolution fails = scope node freed; cached raw pointer dangling,
+            // cannot fall back to use it (Tab would dereference freed node).
             return null;
         }
         return self.scope_stack[self.scope_count - 1];
     }
 
-    /// 获取当前 scope 内的 focus order
-    /// 如果有 trap scope，只返回 scope 内的 focusable 节点
+    /// Get focus order within current scope
+    /// If trap scope exists, return only focusable nodes within scope
     pub fn scopedFocusOrder(self: *FocusManager) []*Node {
         const scope = self.activeScope() orelse return self.focus_order.items;
 
-        // 检查 scope 是否为 trap
+        // Check whether scope is trap
         const is_trap = if (scope.behavior.interaction.focus_scope) |cfg| cfg.trap else false;
         if (!is_trap) return self.focus_order.items;
 
-        // 过滤出 scope 内的节点
+        // Filter nodes within scope
         var count: usize = 0;
         for (self.focus_order.items) |node| {
             if (count >= self.scoped_buf.len) break;
@@ -632,8 +1176,8 @@ fn compareTreeOrder(a: *Node, b: *Node) std.math.Order {
         common += 1;
     }
 
-    // 不在同一棵树（portal 挂在别处的浮层等）：无从比较，交给稳定排序保持原序。
-    // 缺这条时 common == 0 会读 a_path[-1]。
+    // Not in same tree (portal floating layer hangs elsewhere): cannot compare, stable sort
+    // keeps original order. Without this, common == 0 reads a_path[-1].
     if (common == 0) return .eq;
     if (common == a_path.len) return .lt;
     if (common == b_path.len) return .gt;
@@ -657,9 +1201,10 @@ fn buildPathToRoot(node: *Node, buf: []*Node) []*Node {
         buf[count] = current.?;
         count += 1;
     }
-    // 防 silent truncation, 128 层是 UI tree 极限上限（DOM 几百层
-    // 算病态），但 silent truncate 会让 compareTreeOrder 错位。debug build 显式
-    // panic，prod build 仍降级返截断 path（保留 v0.5 行为，避免线上崩）。
+    // Guard against silent truncation; 128 levels is UI tree extreme (DOM hundreds is
+    // pathological), but silent truncate breaks compareTreeOrder alignment. Debug build explicit
+    // panic, release build downgrades return truncated path (preserve v0.5 behavior, avoid
+    // production crash).
     if (current != null) {
         if (std.debug.runtime_safety) {
             std.debug.panic("focus.zig: buildPathToRoot exceeded buf.len={d}, tree too deep", .{buf.len});
@@ -669,13 +1214,11 @@ fn buildPathToRoot(node: *Node, buf: []*Node) []*Node {
     return buf[0..count];
 }
 
-// ============================================================================
 // Accessibility bridge (was src/ui/accessibility.zig, merged here in v0.5-P6)
-//
-// FocusManager 已持有 a11y_bridge 字段，把 bridge 定义内联到此文件去除独立 file。
-// 完整 a11y_tree 投影 + nsaccessibility_router 路径在 src/ui/a11y/；本 bridge 是
-// 单点 notify 兼容层（macOS NSAccessibility / Linux AT-SPI / Windows UIA 单调用入口）。
-// ============================================================================
+// FocusManager now holds a11y_bridge field; bridge definition inlined to remove separate file.
+// Full a11y_tree projection + nsaccessibility_router path in src/ui/a11y/; this bridge is
+// a single-point notify compatibility layer (macOS NSAccessibility / Linux AT-SPI / Windows UIA
+// single call entry).
 
 pub const AccessibilityBridge = struct {
     enabled: bool = false,
@@ -782,7 +1325,7 @@ fn mapA11yRole(role: A11yRole) system_sdk.AccessibilityRole {
         .combobox => .combobox,
         .grid => .grid,
         .gridcell => .gridcell,
-        // 2026-07-31 补齐（与 core.zig 的 mapA11yRoleToTreeRole 同批）
+        // 2026-07-31 supplement (same batch as core.zig mapA11yRoleToTreeRole)
         .tree => .tree,
         .treeitem => .treeitem,
         .row => .row,
@@ -812,10 +1355,12 @@ fn mapA11yRole(role: A11yRole) system_sdk.AccessibilityRole {
         .banner => .banner,
         .contentinfo => .contentinfo,
         .generic => .generic,
+        // Old SystemSdk snapshot missing scroll area role, report as group.
+        .scroll_area => .group,
     };
 }
 
-// ========== 测试 ==========
+// ========== Tests ==========
 
 test "FocusManager: init/deinit" {
     var fm = FocusManager.init(std.testing.allocator);
@@ -847,7 +1392,7 @@ test "FocusManager: setFocus triggers blur/focus" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const FocusCtx = struct {
@@ -891,12 +1436,12 @@ test "FocusManager: setFocus triggers blur/focus" {
     try root.appendChild(std.testing.allocator, node_b);
     ctx.root = root;
 
-    // 聚焦 A
+    // Focus A
     fm.setFocus(node_a);
     try std.testing.expectEqual(@as(u32, 1), ctx_a.focus_count);
     try std.testing.expectEqual(@as(u32, 0), ctx_a.blur_count);
 
-    // 聚焦 B (A 失焦)
+    // Focus B (A loses focus)
     fm.setFocus(node_b);
     try std.testing.expectEqual(@as(u32, 1), ctx_a.blur_count);
     try std.testing.expectEqual(@as(u32, 1), ctx_b.focus_count);
@@ -906,7 +1451,7 @@ test "FocusManager: Tab navigation" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } }, .{});
@@ -923,26 +1468,26 @@ test "FocusManager: Tab navigation" {
 
     ctx.root = root;
 
-    // 初始无焦点
+    // Initially no focus
     try std.testing.expectEqual(@as(?*Node, null), fm.current_focus);
 
-    // Tab -> 第一个
+    // Tab -> first
     fm.focusNext();
     try std.testing.expect(fm.current_focus == nodes[0]);
 
-    // Tab -> 第二个
+    // Tab -> second
     fm.focusNext();
     try std.testing.expect(fm.current_focus == nodes[1]);
 
-    // Tab -> 第三个
+    // Tab -> third
     fm.focusNext();
     try std.testing.expect(fm.current_focus == nodes[2]);
 
-    // Tab -> 回到第一个 (循环)
+    // Tab -> first again (loop)
     fm.focusNext();
     try std.testing.expect(fm.current_focus == nodes[0]);
 
-    // Shift+Tab -> 第三个
+    // Shift+Tab -> third
     fm.focusPrev();
     try std.testing.expect(fm.current_focus == nodes[2]);
 }
@@ -951,7 +1496,7 @@ test "FocusManager: registerFocusable no duplicates" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } }, .{});
@@ -970,7 +1515,7 @@ test "FocusManager: unregisterFocusable" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } }, .{});
@@ -993,7 +1538,7 @@ test "FocusManager: collectFocusableNodes uses focusable field" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{
@@ -1002,7 +1547,7 @@ test "FocusManager: collectFocusableNodes uses focusable field" {
         .direction = core.Direction.column,
     }, .{});
 
-    // 普通 box (不可聚焦)
+    // Plain box (not focusable)
     const box1 = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
     try root.appendChild(std.testing.allocator, box1);
 
@@ -1045,7 +1590,7 @@ test "FocusManager: collectFocusableNodes uses focusable field" {
 }
 
 test "Cx: click non-focusable clears focus" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -1075,17 +1620,17 @@ test "Cx: click non-focusable clears focus" {
 
     // Click focusable button first
     ctx.handleMouseDown(50, 15, .{});
-    ctx.handleMouseUp(50, 15);
+    ctx.handleMouseUpEx(50, 15, .left, .{});
     try std.testing.expect(ctx.focus_manager.current_focus == btn);
 
     // Click non-focusable area -> clears focus
     ctx.handleMouseDown(50, 45, .{});
-    ctx.handleMouseUp(50, 45);
+    ctx.handleMouseUpEx(50, 45, .left, .{});
     try std.testing.expectEqual(@as(?*Node, null), ctx.focus_manager.current_focus);
 }
 
 test "Cx: click focusable node sets focus" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -1108,12 +1653,12 @@ test "Cx: click focusable node sets focus" {
 
     // Click focusable node -> gets focus
     ctx.handleMouseDown(50, 15, .{});
-    ctx.handleMouseUp(50, 15);
+    ctx.handleMouseUpEx(50, 15, .left, .{});
     try std.testing.expect(ctx.focus_manager.current_focus == btn);
 }
 
 test "Cx: click child of focusable finds ancestor" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -1149,21 +1694,22 @@ test "Cx: click child of focusable finds ancestor" {
 
     // Click child -> focus goes to focusable ancestor (container)
     ctx.handleMouseDown(40, 15, .{});
-    ctx.handleMouseUp(40, 15);
+    ctx.handleMouseUpEx(40, 15, .left, .{});
     try std.testing.expect(ctx.focus_manager.current_focus == container);
 }
 
 // ── pointer_down_focus = .preserve ────────────────────────────────────
-// 场景：一个 focusable 的"编辑器"持有焦点；一个 focusable=false 的按钮挂在两层
-// focusable=false 的容器（toolbar -> group）下。`preserve_on` 决定把 .preserve
-// 设在哪一层（null = 不设，走默认转移）。
+// Scenario: focusable "editor" holds focus; focusable=false button nested in two
+// focusable=false containers (toolbar -> group). `preserve_on` determines which level
+// gets .preserve (null = unset, use default transfer).
 
 const PdfPlacement = enum {
-    /// 按钮在编辑器子树内（编辑器就是按钮最近的 focusable 祖先）。
+    /// Button in editor subtree (editor is button's nearest focusable ancestor).
     inside_editor,
-    /// 按钮在编辑器之外的兄弟子树（悬浮条挂在别处，父链上没有 focusable）。
+    /// Button outside editor sibling subtree (floating toolbar elsewhere, no focusable in
+    /// parent chain).
     sibling_of_editor,
-    /// 按钮在另一个 focusable 面板之内（最近的 focusable 祖先不是编辑器）。
+    /// Button inside different focusable panel (nearest focusable ancestor not editor).
     inside_focusable_panel,
 };
 
@@ -1174,9 +1720,9 @@ const PdfFixture = struct {
     editor: *Node,
     panel: ?*Node,
     button: *Node,
-    /// 按钮中心（窗口坐标）
+    /// Button center (window coords)
     button_xy: [2]f32,
-    /// 编辑器上一个不被其它子节点覆盖的点
+    /// Editor point not covered by other child nodes
     editor_xy: [2]f32,
 };
 
@@ -1216,7 +1762,7 @@ fn buildPdfFixture(ctx: *core.Cx, placement: PdfPlacement, preserve_on: PdfPrese
     var panel: ?*Node = null;
     switch (placement) {
         .inside_editor => {
-            // 编辑器正文区在上（y 0..60），工具条在下（y 60..100）。
+            // Editor content above (y 0..60), toolbar below (y 60..100).
             const body = try pdfBox(ctx, 400, 60);
             try editor.appendChild(a, body);
             try editor.appendChild(a, toolbar);
@@ -1253,12 +1799,12 @@ fn buildPdfFixture(ctx: *core.Cx, placement: PdfPlacement, preserve_on: PdfPrese
 
 fn pdfClick(ctx: *core.Cx, xy: [2]f32) void {
     ctx.handleMouseDown(xy[0], xy[1], .{});
-    ctx.handleMouseUp(xy[0], xy[1]);
+    ctx.handleMouseUpEx(xy[0], xy[1], .left, .{});
 }
 
-/// 先点编辑器拿到焦点，再点按钮；返回点按钮后的焦点。
+/// Click editor first to gain focus, then button; check focus after button click.
 fn pdfFocusAfterButtonClick(placement: PdfPlacement, preserve_on: PdfPreserveOn) !struct { focus: ?*Node, fx: PdfFixture, ctx: *core.Cx } {
-    const ctx = try core.Cx.init(std.testing.allocator);
+    const ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     errdefer ctx.deinit();
     const fx = try buildPdfFixture(ctx, placement, preserve_on);
 
@@ -1266,13 +1812,13 @@ fn pdfFocusAfterButtonClick(placement: PdfPlacement, preserve_on: PdfPreserveOn)
     try std.testing.expect(ctx.focus_manager.current_focus == fx.editor);
 
     pdfClick(ctx, fx.button_xy);
-    // 命中确实落在按钮上（否则断言测的是别的节点）。
+    // Hit truly on button (else assertion tests different node).
     try std.testing.expect(ctx.last_mouse_down_target == fx.button);
     return .{ .focus = ctx.focus_manager.current_focus, .fx = fx, .ctx = ctx };
 }
 
 test "Cx: pointer_down_focus defaults to transfer" {
-    const ctx = try core.Cx.init(std.testing.allocator);
+    const ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     const n = try core.box(ctx, .{}, .{});
     ctx.root = n;
@@ -1280,7 +1826,8 @@ test "Cx: pointer_down_focus defaults to transfer" {
 }
 
 test "Cx: pointer_down_focus button under focused editor — default and preserve both keep editor" {
-    // 编辑器本身就是最近的 focusable 祖先：默认转移的目标恰好就是当前焦点。
+    // Editor itself is nearest focusable ancestor: default transfer target is current
+    // focus.
     {
         const r = try pdfFocusAfterButtonClick(.inside_editor, .none);
         defer r.ctx.deinit();
@@ -1296,7 +1843,7 @@ test "Cx: pointer_down_focus button under focused editor — default and preserv
 
 test "Cx: pointer_down_focus preserve keeps editor focus when toolbar is outside editor" {
     {
-        // 对照：默认行为，父链上无 focusable -> 清空焦点。
+        // Contrast: default behavior, no focusable in parent chain -> clear focus.
         const r = try pdfFocusAfterButtonClick(.sibling_of_editor, .none);
         defer r.ctx.deinit();
         try std.testing.expectEqual(@as(?*Node, null), r.focus);
@@ -1312,7 +1859,8 @@ test "Cx: pointer_down_focus preserve keeps editor focus when toolbar is outside
 
 test "Cx: pointer_down_focus preserve stops walk before a focusable panel ancestor" {
     {
-        // 对照：默认行为，焦点转给按钮最近的 focusable 祖先（面板）。
+        // Contrast: default behavior, focus goes to button's nearest focusable ancestor
+        // (panel).
         const r = try pdfFocusAfterButtonClick(.inside_focusable_panel, .none);
         defer r.ctx.deinit();
         try std.testing.expect(r.fx.panel != null);
@@ -1332,8 +1880,9 @@ test "Cx: pointer_down_focus preserve on a focusable button wins over its own fo
         try std.testing.expect(r.focus == r.fx.editor);
     }
     {
-        // 按钮自身 focusable + preserve：仍不抢焦点（可 Tab 到，但点击不抢）。
-        const ctx = try core.Cx.init(std.testing.allocator);
+        // Button focusable + preserve: still not focus-grabbing (Tab-able but click does not
+        // grab).
+        const ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
         defer ctx.deinit();
         const fx = try buildPdfFixture(ctx, .sibling_of_editor, .button);
         fx.button.behavior.interaction.focusable = true;
@@ -1346,9 +1895,9 @@ test "Cx: pointer_down_focus preserve on a focusable button wins over its own fo
 }
 
 test "Cx: pointer_down_focus preserve does not block a focusable descendant" {
-    // 工具条设 .preserve，但按钮本身 focusable（如工具条里的内嵌输入框）：
-    // 从命中节点向上先遇到 focusable -> 正常拿焦点。
-    const ctx = try core.Cx.init(std.testing.allocator);
+    // Toolbar sets .preserve, but button focusable (e.g., embedded input in toolbar):
+    // from hit node upward, first focusable -> normal focus grab.
+    const ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     const fx = try buildPdfFixture(ctx, .sibling_of_editor, .toolbar);
     fx.button.behavior.interaction.focusable = true;
@@ -1359,7 +1908,7 @@ test "Cx: pointer_down_focus preserve does not block a focusable descendant" {
 }
 
 test "Cx: pointer_down_focus preserve with nothing focused stays unfocused and still dispatches" {
-    const ctx = try core.Cx.init(std.testing.allocator);
+    const ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     const fx = try buildPdfFixture(ctx, .sibling_of_editor, .toolbar);
     const Counter = struct {
@@ -1378,7 +1927,7 @@ test "Cx: pointer_down_focus preserve with nothing focused stays unfocused and s
 }
 
 test "Cx: layout auto collects focusable nodes" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{
@@ -1413,7 +1962,7 @@ test "FocusScope: push/pop" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
@@ -1465,13 +2014,14 @@ test "FocusScope: scope 节点释放后 activeScope 返回 null 而非悬垂指�
     fm.setRegistry(&registry);
 
     fm.pushScope(modal);
-    // 解析成功会把裸指针缓存进 scope_stack
+    // Successful parse caches raw pointer into scope_stack
     try std.testing.expect(fm.activeScope() == modal);
 
-    // 模拟 scope 节点被释放（freeNode -> noteNodeFreed 摘表项）
+    // Simulate scope node freed (freeNode -> noteNodeFreed unlinks table entry)
     registry.unregisterSubtree(modal);
     try std.testing.expect(fm.activeScope() == null);
-    // Tab 路径（scopedFocusOrder）走无 scope 分支，不解引用悬垂 scope
+    // Tab path (scopedFocusOrder) takes no-scope branch, does not dereference dangling
+    // scope
     try std.testing.expectEqual(fm.focus_order.items.len, fm.scopedFocusOrder().len);
 }
 
@@ -1479,7 +2029,7 @@ test "FocusScope: tab stays within trap" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
@@ -1530,7 +2080,7 @@ test "FocusScope: tab stays within trap" {
 }
 
 test "FocusScope: isDescendantOf" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -1555,7 +2105,7 @@ test "FocusScope: isDescendantOf" {
 }
 
 test "FocusEvent: blur carries related_node_id" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -1578,7 +2128,8 @@ test "FocusEvent: blur carries related_node_id" {
     TestCtx.last_focus_related = null;
     TestCtx.last_focus_reason = .programmatic;
 
-    // 必须先 layout 以注册节点到 registry，dispatcher 才能分发事件
+    // Must layout first to register nodes in registry before dispatcher can dispatch
+    // events
     ctx.layout();
 
     // Set on_event to capture FocusEvent details
@@ -1622,7 +2173,7 @@ test "FocusEvent: blur carries related_node_id" {
 }
 
 test "FocusEvent: focus reason click/tab/programmatic" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -1666,7 +2217,7 @@ test "FocusEvent: focus reason click/tab/programmatic" {
 }
 
 test "FocusEvent: bubbles via dispatch" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -1702,7 +2253,7 @@ test "FocusEvent: bubbles via dispatch" {
 }
 
 test "Focus memory: restore after popScope" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
@@ -1740,8 +2291,119 @@ test "Focus memory: restore after popScope" {
     try std.testing.expect(ctx.focus_manager.current_focus == outer_btn);
 }
 
+test "Focus memory: removing an outer overlay keeps the inner scope active" {
+    const a = std.testing.allocator;
+    const cx = try core.Cx.init(a, std.testing.io);
+    defer cx.deinit();
+    const root = try core.box(cx, .{ .width = .fixed(640), .height = .fixed(480) }, .{});
+    cx.root = root;
+    const trigger = try core.box(cx, .{}, .{});
+    const outer = try core.box(cx, .{}, .{});
+    const nested_trigger = try core.box(cx, .{}, .{});
+    const inner = try core.box(cx, .{}, .{});
+    try root.appendChild(a, trigger);
+    try root.appendChild(a, outer);
+    try outer.appendChild(a, nested_trigger);
+    // The overlay portal is a sibling of the outer overlay.
+    try root.appendChild(a, inner);
+    cx.layout();
+
+    const fm = &cx.focus_manager;
+    fm.setFocus(trigger);
+    fm.pushScope(outer);
+    fm.setFocus(nested_trigger);
+    fm.pushScope(inner);
+    fm.setFocus(inner);
+    fm.removeScope(outer.id, true);
+    try std.testing.expectEqual(inner, fm.activeScope().?);
+    try std.testing.expectEqual(inner, fm.getFocused().?);
+    fm.removeScope(inner.id, true);
+    try std.testing.expectEqual(trigger, fm.getFocused().?);
+}
+
+test "Scope entry: default_return is where focus goes back; a named return only for the active scope" {
+    const a = std.testing.allocator;
+    const cx = try core.Cx.init(a, std.testing.io);
+    defer cx.deinit();
+    const root = try core.box(cx, .{ .width = .fixed(640), .height = .fixed(480) }, .{});
+    cx.root = root;
+    const opener = try core.box(cx, .{ .width = .fixed(40), .height = .fixed(20) }, .{});
+    const trigger = try core.box(cx, .{ .width = .fixed(40), .height = .fixed(20) }, .{});
+    const elsewhere = try core.box(cx, .{ .width = .fixed(40), .height = .fixed(20) }, .{});
+    const panel = try core.box(cx, .{ .width = .fixed(200), .height = .fixed(100) }, .{});
+    const upper = try core.box(cx, .{ .width = .fixed(200), .height = .fixed(100) }, .{});
+    for ([_]*Node{ opener, trigger, elsewhere }) |n| n.behavior.interaction.focusable = true;
+    for ([_]*Node{ opener, trigger, elsewhere, panel, upper }) |n| try root.appendChild(a, n);
+    _ = try cx.focus_targets.register(cx, .target, elsewhere, "elsewhere", false);
+    cx.layout();
+    const fm = &cx.focus_manager;
+    fm.setFocus(opener);
+    fm.pushScopeWith(panel, .{ .default_return = trigger });
+    fm.removeScopeWith(panel.id, .{ .restore = true });
+    try std.testing.expectEqual(trigger, fm.getFocused().?);
+    // Named return (resolved once the scope is gone), not ready = the default.
+    fm.pushScopeWith(panel, .{ .default_return = opener });
+    fm.removeScopeWith(panel.id, .{ .restore = true, .return_focus = "elsewhere" });
+    try std.testing.expectEqual(elsewhere, fm.getFocused().?);
+    fm.pushScopeWith(panel, .{ .default_return = opener });
+    fm.removeScopeWith(panel.id, .{ .restore = true, .return_focus = "missing" });
+    try std.testing.expectEqual(opener, fm.getFocused().?);
+    // A scope removed from under another: the active one keeps focus.
+    fm.pushScopeWith(panel, .{ .default_return = opener });
+    fm.pushScope(upper);
+    fm.setFocus(upper);
+    fm.removeScopeWith(panel.id, .{ .restore = true, .return_focus = "elsewhere" });
+    try std.testing.expectEqual(upper, fm.getFocused().?);
+    fm.removeScope(upper.id, false);
+}
+
+test "Scope entry: a pending entry ends at user input, at another scope pushed over it, and at any other transition" {
+    const a = std.testing.allocator;
+    const cx = try core.Cx.init(a, std.testing.io);
+    defer cx.deinit();
+    const root = try core.box(cx, .{ .width = .fixed(640), .height = .fixed(480) }, .{});
+    cx.root = root;
+    const outside = try core.box(cx, .{ .width = .fixed(40), .height = .fixed(20) }, .{});
+    outside.behavior.interaction.focusable = true;
+    // A focus-trapping panel that can hold focus itself (tabindex -1), with nothing focusable yet.
+    const panel = try core.box(cx, .{ .width = .fixed(200), .height = .fixed(100) }, .{});
+    panel.behavior.interaction.focusable = true;
+    panel.behavior.interaction.tab_index = -1;
+    panel.behavior.interaction.focus_scope = .{ .trap = true, .auto_focus = true };
+    const upper = try core.box(cx, .{ .width = .fixed(200), .height = .fixed(100) }, .{});
+    try root.appendChild(a, outside);
+    try root.appendChild(a, panel);
+    try root.appendChild(a, upper);
+    cx.layout();
+    _ = cx.render();
+    const fm = &cx.focus_manager;
+    const Case = enum { input, push, transition };
+    for ([_]Case{ .input, .push, .transition }) |case| {
+        fm.setFocus(outside);
+        fm.pushScope(panel);
+        try std.testing.expectEqual(panel, fm.getFocused().?);
+        try std.testing.expect(fm.scope_entry != null);
+        switch (case) {
+            .input => fm.noteUserInput(),
+            .push => fm.pushScope(upper),
+            .transition => fm.setFocus(panel),
+        }
+        if (case == .push) fm.removeScope(upper.id, false);
+        const control = try core.box(cx, .{ .width = .fixed(40), .height = .fixed(20) }, .{});
+        control.behavior.interaction.focusable = true;
+        try panel.appendChild(a, control);
+        cx.layout();
+        _ = cx.render();
+        try std.testing.expect(fm.scope_entry == null);
+        try std.testing.expectEqual(panel, fm.getFocused().?);
+        fm.removeScope(panel.id, false);
+        panel.removeChild(control);
+        cx.freeNode(control);
+    }
+}
+
 test "Focus memory: auto_focus on push" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 800 }, .height = .{ .px = 600 } }, .{});
@@ -1773,30 +2435,30 @@ test "Focus memory: auto_focus on push" {
     ctx.focus_manager.popScope();
 }
 
-// ========== Tab Index 测试 ==========
+// ========== Tab Index Tests ==========
 
 test "tab_index=0 auto focusable via collectFocusableNodes" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
 
-    // tab_index=0 的节点应当自动可聚焦
+    // tab_index=0 node should auto-focus
     const btn = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
     btn.behavior.interaction.tab_index = 0;
     try root.appendChild(std.testing.allocator, btn);
 
-    // 普通节点（不可聚焦）
+    // Plain node (not focusable)
     const plain = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
     try root.appendChild(std.testing.allocator, plain);
 
     ctx.root = root;
 
     try fm.collectFocusableNodes(root);
-    // tab_index=0 被收集, plain 不被收集
+    // tab_index=0 collected, plain not collected
     try std.testing.expectEqual(@as(usize, 1), fm.focus_order.items.len);
     try std.testing.expect(fm.focus_order.items[0] == btn);
 }
@@ -1805,17 +2467,17 @@ test "tab_index=-1 excluded from Tab cycle" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
 
-    // tab_index=-1: 可聚焦但不参与 Tab 循环
+    // tab_index=-1: focusable but not in Tab cycle
     const hidden = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
     hidden.behavior.interaction.tab_index = -1;
     try root.appendChild(std.testing.allocator, hidden);
 
-    // tab_index=0: 正常参与 Tab 循环
+    // tab_index=0: normal Tab cycle participation
     const visible = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
     visible.behavior.interaction.tab_index = 0;
     try root.appendChild(std.testing.allocator, visible);
@@ -1823,11 +2485,11 @@ test "tab_index=-1 excluded from Tab cycle" {
     ctx.root = root;
 
     try fm.collectFocusableNodes(root);
-    // 只有 visible 在 focus_order 中
+    // Only visible nodes in focus_order
     try std.testing.expectEqual(@as(usize, 1), fm.focus_order.items.len);
     try std.testing.expect(fm.focus_order.items[0] == visible);
 
-    // 但 tab_index=-1 的节点仍可通过 setFocus 聚焦
+    // But tab_index=-1 node still focusable via setFocus
     fm.setFocus(hidden);
     try std.testing.expect(fm.current_focus == hidden);
 }
@@ -1836,12 +2498,13 @@ test "tab_index positive controls Tab order" {
     var fm = FocusManager.init(std.testing.allocator);
     defer fm.deinit();
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
 
-    // 树序: c (tab_index=3), a (tab_index=1), b (tab_index=2), d (focusable, no tab_index)
+    // Tree order: c (tab_index=3), a (tab_index=1), b (tab_index=2), d (focusable, no
+    // tab_index)
     const c = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
     c.behavior.interaction.tab_index = 3;
     try root.appendChild(std.testing.allocator, c);
@@ -1855,20 +2518,20 @@ test "tab_index positive controls Tab order" {
     try root.appendChild(std.testing.allocator, b);
 
     const d = try core.box(ctx, .{ .width = .{ .px = 100 }, .height = .{ .px = 30 } }, .{});
-    d.behavior.interaction.focusable = true; // no tab_index, 排在正数之后
+    d.behavior.interaction.focusable = true; // no tab_index, sorts after positive
     try root.appendChild(std.testing.allocator, d);
 
     ctx.root = root;
 
     try fm.collectFocusableNodes(root);
-    // 排序: a(1), b(2), c(3), d(树序末)
+    // Sorted: a(1), b(2), c(3), d(tree end)
     try std.testing.expectEqual(@as(usize, 4), fm.focus_order.items.len);
     try std.testing.expect(fm.focus_order.items[0] == a);
     try std.testing.expect(fm.focus_order.items[1] == b);
     try std.testing.expect(fm.focus_order.items[2] == c);
     try std.testing.expect(fm.focus_order.items[3] == d);
 
-    // Tab 导航按排序顺序
+    // Tab navigation follows sort order
     fm.focusNext();
     try std.testing.expect(fm.current_focus == a);
     fm.focusNext();
@@ -1878,11 +2541,11 @@ test "tab_index positive controls Tab order" {
     fm.focusNext();
     try std.testing.expect(fm.current_focus == d);
     fm.focusNext();
-    try std.testing.expect(fm.current_focus == a); // 循环
+    try std.testing.expect(fm.current_focus == a); // Loop
 }
 
 test "Space/Enter triggers click on focusable node" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -1903,21 +2566,21 @@ test "Space/Enter triggers click on focusable node" {
     ctx.setViewport(400, 300);
     ctx.layout();
 
-    // 聚焦 btn
+    // Focus btn
     ctx.focus_manager.setFocus(btn);
     try std.testing.expect(ctx.focus_manager.current_focus == btn);
 
-    // Space 触发 click
+    // Space triggers click
     ctx.handleKeyDown(.space, .{});
     try std.testing.expectEqual(@as(u32, 1), click_count);
 
-    // Enter 触发 click
+    // Enter triggers click
     ctx.handleKeyDown(.@"return", .{});
     try std.testing.expectEqual(@as(u32, 2), click_count);
 }
 
 test "Space/Enter does not override node key handler" {
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -1933,7 +2596,7 @@ test "Space/Enter does not override node key handler" {
             cnt.* += 1;
         }
     }.handler, &click_count);
-    // 节点自身处理 key_down -> 返回 .handled (不是 .ignored)
+    // Node self-handles key_down -> returns .handled (not .ignored)
     input_node.behavior.events.on_event = struct {
         fn handler(event: core.Event, context: ?*anyopaque) events_mod.EventResult {
             switch (event) {
@@ -1955,10 +2618,10 @@ test "Space/Enter does not override node key handler" {
 
     ctx.focus_manager.setFocus(input_node);
 
-    // Enter -> 节点处理了 key_down，不应合成 click
+    // Enter -> node handled key_down, should not synthesize click
     ctx.handleKeyDown(.@"return", .{});
     try std.testing.expectEqual(@as(u32, 1), key_count);
-    try std.testing.expectEqual(@as(u32, 0), click_count); // click 不触发
+    try std.testing.expectEqual(@as(u32, 0), click_count); // click does not trigger
 }
 
 // ========== Accessibility bridge tests ==========
@@ -1975,7 +2638,7 @@ test "AccessibilityBridge: notifyFocusChange smoke" {
     var bridge = AccessibilityBridge{};
     bridge.notifyFocusChange(null);
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } }, .{});
@@ -2037,7 +2700,7 @@ test "AccessibilityBridge: forwards snapshots to SystemSdk" {
     var bridge = AccessibilityBridge{};
     bridge.attachSystemSdk(&sdk, 3);
 
-    var ctx = try core.Cx.init(std.testing.allocator);
+    var ctx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try core.box(ctx, .{ .width = .{ .px = 160 }, .height = .{ .px = 80 } }, .{});
@@ -2066,7 +2729,7 @@ test "AccessibilityBridge: forwards snapshots to SystemSdk" {
 }
 
 test "FocusManager: focus event delivered once" {
-    const cx = try core.Cx.init(std.testing.allocator);
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     const node = try core.box(cx, .{}, .{});
     cx.root = node;
@@ -2089,7 +2752,7 @@ test "FocusManager: focus event delivered once" {
 }
 
 test "FocusManager: blur redirect does not recursively blur old owner" {
-    const cx = try core.Cx.init(std.testing.allocator);
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     const root = try core.box(cx, .{}, .{});
     cx.root = root;
@@ -2123,7 +2786,7 @@ test "FocusManager: blur redirect does not recursively blur old owner" {
 }
 
 test "FocusManager: mouse focus redirect keeps Cx cache consistent" {
-    const cx = try core.Cx.init(std.testing.allocator);
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     cx.setViewport(400, 300);
     const root = try core.box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -2156,7 +2819,7 @@ test "FocusManager: mouse focus redirect keeps Cx cache consistent" {
 }
 
 test "FocusManager: mouse focus callback destroys its target" {
-    const cx = try core.Cx.init(std.testing.allocator);
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     cx.setViewport(400, 300);
     const root = try core.box(cx, .{ .width = .{ .px = 400 }, .height = .{ .px = 300 } }, .{});
@@ -2190,7 +2853,7 @@ test "FocusManager: mouse focus callback destroys its target" {
 test "FocusManager: reentrant blur requests settle once and newest request wins" {
     const Request = enum { clear, restore_old, redirect, redirect_then_destroy };
     for ([_]Request{ .clear, .restore_old, .redirect, .redirect_then_destroy }) |request| {
-        const cx = try core.Cx.init(std.testing.allocator);
+        const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
         defer cx.deinit();
         const root = try core.box(cx, .{}, .{});
         cx.root = root;
@@ -2255,7 +2918,7 @@ test "FocusManager: reentrant blur requests settle once and newest request wins"
 }
 
 test "FocusManager: unregistered mount target receives one focus event" {
-    const cx = try core.Cx.init(std.testing.allocator);
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     const node = try core.box(cx, .{}, .{});
     cx.root = node;
@@ -2279,7 +2942,7 @@ test "FocusManager: unregistered mount target receives one focus event" {
 test "FocusManager: keyboard default activation requires its original live focus owner" {
     const Mutation = enum { destroy, redirect };
     for ([_]Mutation{ .destroy, .redirect }) |mutation| {
-        const cx = try core.Cx.init(std.testing.allocator);
+        const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
         defer cx.deinit();
         const root = try core.box(cx, .{}, .{});
         cx.root = root;
@@ -2325,7 +2988,7 @@ test "FocusManager: keyboard default activation requires its original live focus
 test "FocusManager: action callbacks cannot forward keys to a stale focus owner" {
     const Mutation = enum { destroy, redirect };
     for ([_]Mutation{ .destroy, .redirect }) |mutation| {
-        const cx = try core.Cx.init(std.testing.allocator);
+        const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
         defer cx.deinit();
         const root = try core.box(cx, .{}, .{});
         cx.root = root;
@@ -2375,7 +3038,7 @@ test "FocusManager: action callbacks cannot forward keys to a stale focus owner"
 }
 
 test "FocusManager: unregister focus does not remove callback-shifted neighbor" {
-    const cx = try core.Cx.init(std.testing.allocator);
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     const root = try core.box(cx, .{}, .{});
     cx.root = root;
@@ -2429,7 +3092,7 @@ test "FocusManager: identity allocation failure preserves the current owner" {
 }
 
 test "FocusManager: settled hook may synchronously redirect again" {
-    const cx = try core.Cx.init(std.testing.allocator);
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
     defer cx.deinit();
     const root = try core.box(cx, .{}, .{});
     cx.root = root;
@@ -2469,4 +3132,213 @@ test "FocusManager: settled hook may synchronously redirect again" {
     try std.testing.expectEqual(b, cx.focus_manager.getFocused().?);
     try std.testing.expectEqual(b, cx.focused_node.?);
     try std.testing.expectEqual(cx.node_registry.handleFor(b), cx.focused_handle.?);
+}
+
+test "FocusManager: visibility observer removal and nested focus keep newest policy" {
+    var cx = try core.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const node = try core.box(cx, .{}, .{});
+    cx.root = node;
+    const Observer = struct {
+        fm: *FocusManager,
+        node: *Node,
+        id: u64 = 0,
+        calls: usize = 0,
+        guarded: bool = false,
+        fn run(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.guarded = self.fm.callback_depth != 0;
+            self.fm.unsubscribeVisibility(self.id);
+            self.fm.setFocusWithVisibility(self.node, .programmatic, .hide);
+        }
+    };
+    var observer: Observer = .{ .fm = &cx.focus_manager, .node = node };
+    observer.id = try cx.focus_manager.subscribeVisibility(&observer, Observer.run);
+    cx.focus_manager.setFocusWithReason(node, .tab);
+    try std.testing.expectEqual(@as(usize, 1), observer.calls);
+    try std.testing.expect(observer.guarded);
+    try std.testing.expect(!cx.focus_manager.focus_visible);
+    try std.testing.expectEqual(@as(usize, 0), cx.focus_manager.callback_depth);
+    try std.testing.expectEqual(@as(usize, 0), cx.focus_manager.transition_depth);
+}
+
+test "FocusManager: notification cursor survives removing earlier current and later observers" {
+    var fm = FocusManager.init(std.testing.allocator);
+    defer fm.deinit();
+    const Observer = struct {
+        fm: *FocusManager,
+        id: u64 = 0,
+        remove_before: u64 = 0,
+        remove_after: u64 = 0,
+        calls: usize = 0,
+        remove_self: bool = false,
+        fn run(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.remove_before != 0) self.fm.unsubscribeVisibility(self.remove_before);
+            if (self.remove_after != 0) self.fm.unsubscribeVisibility(self.remove_after);
+            if (self.remove_self) self.fm.unsubscribeVisibility(self.id);
+        }
+    };
+    var observers = [_]Observer{ .{ .fm = &fm }, .{ .fm = &fm }, .{ .fm = &fm }, .{ .fm = &fm } };
+    for (&observers) |*observer| observer.id = try fm.subscribeVisibility(observer, Observer.run);
+    observers[1].remove_before = observers[0].id;
+    observers[1].remove_self = true;
+    observers[1].remove_after = observers[2].id;
+    fm.notifyVisibility();
+    try std.testing.expectEqual(@as(usize, 1), observers[0].calls);
+    try std.testing.expectEqual(@as(usize, 1), observers[1].calls);
+    try std.testing.expectEqual(@as(usize, 0), observers[2].calls);
+    try std.testing.expectEqual(@as(usize, 1), observers[3].calls);
+    fm.notifyVisibility();
+    try std.testing.expectEqual(@as(usize, 2), observers[3].calls);
+}
+
+test "FocusManager: focus-within runs on the subtrees focus enters / leaves, innermost first, after focus / blur" {
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const root = try core.box(cx, .{}, .{});
+    cx.root = root;
+    const outer = try core.box(cx, .{}, .{});
+    const inner = try core.box(cx, .{}, .{});
+    const a = try core.box(cx, .{}, .{});
+    const b = try core.box(cx, .{}, .{});
+    const c = try core.box(cx, .{}, .{});
+    try root.appendChild(std.testing.allocator, outer);
+    try outer.appendChild(std.testing.allocator, inner);
+    try inner.appendChild(std.testing.allocator, a);
+    try inner.appendChild(std.testing.allocator, b);
+    try outer.appendChild(std.testing.allocator, c);
+    for ([_]*Node{ a, b, c }) |n| n.setFocusable(true);
+    const Log = struct {
+        buf: [16]u8 = undefined,
+        len: usize = 0,
+        fn put(self: *@This(), ch: u8) void {
+            self.buf[self.len] = ch;
+            self.len += 1;
+        }
+        fn text(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+    var log: Log = .{};
+    const Rec = struct {
+        log: *Log,
+        ch: u8,
+        fn run(self: *@This()) void {
+            self.log.put(self.ch);
+        }
+    };
+    var outer_in: Rec = .{ .log = &log, .ch = 'O' };
+    var outer_out: Rec = .{ .log = &log, .ch = 'o' };
+    var inner_in: Rec = .{ .log = &log, .ch = 'I' };
+    var inner_out: Rec = .{ .log = &log, .ch = 'i' };
+    var a_focus: Rec = .{ .log = &log, .ch = 'F' };
+    var a_blur: Rec = .{ .log = &log, .ch = 'B' };
+    outer.behavior.events.on_focus_within = core.Cx.handlerFrom(Rec, &outer_in, Rec.run);
+    outer.behavior.events.on_blur_within = core.Cx.handlerFrom(Rec, &outer_out, Rec.run);
+    inner.behavior.events.on_focus_within = core.Cx.handlerFrom(Rec, &inner_in, Rec.run);
+    inner.behavior.events.on_blur_within = core.Cx.handlerFrom(Rec, &inner_out, Rec.run);
+    a.behavior.events.on_focus = core.Cx.handlerFrom(Rec, &a_focus, Rec.run);
+    a.behavior.events.on_blur = core.Cx.handlerFrom(Rec, &a_blur, Rec.run);
+
+    cx.setFocus(a); // enters both, after a's own focus, innermost first
+    try std.testing.expectEqualStrings("FIO", log.text());
+    log.len = 0;
+    cx.setFocus(b); // inside inner: only a's own blur, nothing enters or leaves
+    try std.testing.expectEqualStrings("B", log.text());
+    cx.setFocus(a);
+    log.len = 0;
+    cx.setFocus(c); // leaves inner only (c is still inside outer)
+    try std.testing.expectEqualStrings("Bi", log.text());
+    log.len = 0;
+    cx.setFocus(a);
+    try std.testing.expectEqualStrings("FI", log.text());
+    log.len = 0;
+    cx.focus_manager.clearFocus(); // leaves both
+    try std.testing.expectEqualStrings("Bio", log.text());
+}
+
+test "FocusManager: a focus-within handler that moves focus stops the superseded notifications" {
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const root = try core.box(cx, .{}, .{});
+    cx.root = root;
+    const outer = try core.box(cx, .{}, .{});
+    const inner = try core.box(cx, .{}, .{});
+    const a = try core.box(cx, .{}, .{});
+    const elsewhere = try core.box(cx, .{}, .{});
+    try root.appendChild(std.testing.allocator, outer);
+    try outer.appendChild(std.testing.allocator, inner);
+    try inner.appendChild(std.testing.allocator, a);
+    try root.appendChild(std.testing.allocator, elsewhere);
+    a.setFocusable(true);
+    elsewhere.setFocusable(true);
+    const Redirect = struct {
+        cx: *core.Cx,
+        to: *Node,
+        runs: usize = 0,
+        fn run(self: *@This()) void {
+            self.runs += 1;
+            self.cx.setFocus(self.to);
+        }
+    };
+    const Count = struct {
+        n: usize = 0,
+        fn run(self: *@This()) void {
+            self.n += 1;
+        }
+    };
+    var redirect: Redirect = .{ .cx = cx, .to = elsewhere };
+    var outer_in: Count = .{};
+    var outer_out: Count = .{};
+    inner.behavior.events.on_focus_within = core.Cx.handlerFrom(Redirect, &redirect, Redirect.run);
+    outer.behavior.events.on_focus_within = core.Cx.handlerFrom(Count, &outer_in, Count.run);
+    outer.behavior.events.on_blur_within = core.Cx.handlerFrom(Count, &outer_out, Count.run);
+    cx.setFocus(a);
+    try std.testing.expectEqual(@as(usize, 1), redirect.runs);
+    try std.testing.expect(cx.focus_manager.getFocused() == elsewhere);
+    // The nested transition (a -> elsewhere) left outer; the superseded one never announced it.
+    try std.testing.expectEqual(@as(usize, 0), outer_in.n);
+    try std.testing.expectEqual(@as(usize, 1), outer_out.n);
+}
+
+test "FocusManager: a blur-within handler that frees an outer listener skips it" {
+    const cx = try core.Cx.init(std.testing.allocator, std.testing.io);
+    defer cx.deinit();
+    const root = try core.box(cx, .{}, .{});
+    cx.root = root;
+    const outer = try core.box(cx, .{}, .{});
+    const inner = try core.box(cx, .{}, .{});
+    const a = try core.box(cx, .{}, .{});
+    const elsewhere = try core.box(cx, .{}, .{});
+    try root.appendChild(std.testing.allocator, outer);
+    try outer.appendChild(std.testing.allocator, inner);
+    try inner.appendChild(std.testing.allocator, a);
+    try root.appendChild(std.testing.allocator, elsewhere);
+    a.setFocusable(true);
+    elsewhere.setFocusable(true);
+    const Free = struct {
+        cx: *core.Cx,
+        victim: *Node,
+        fn run(self: *@This()) void {
+            self.cx.detachChild(self.victim.parent.?, self.victim);
+            self.cx.freeNode(self.victim);
+        }
+    };
+    const Count = struct {
+        n: usize = 0,
+        fn run(self: *@This()) void {
+            self.n += 1;
+        }
+    };
+    var free: Free = .{ .cx = cx, .victim = outer };
+    var outer_out: Count = .{};
+    inner.behavior.events.on_blur_within = core.Cx.handlerFrom(Free, &free, Free.run);
+    outer.behavior.events.on_blur_within = core.Cx.handlerFrom(Count, &outer_out, Count.run);
+    cx.setFocus(a);
+    cx.setFocus(elsewhere);
+    try std.testing.expectEqual(@as(usize, 0), outer_out.n);
+    try std.testing.expect(cx.focus_manager.getFocused() == elsewhere);
 }

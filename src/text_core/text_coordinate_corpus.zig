@@ -1,7 +1,7 @@
 //! T0 serialized contract for text coordinate migration.
 
 const std = @import("std");
-const grapheme = @import("grapheme.zig");
+const grapheme = @import("text_primitives").grapheme;
 
 pub const GeometryStatus = enum {
     not_captured,

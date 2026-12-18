@@ -1,0 +1,81 @@
+//! Edge effect story: content scrolls under a glass toolbar and the `W.EdgeEffect` band renders
+//! it the way AppKit's title-bar scroll edge does on macOS 27 (NSScrollPocket ThinFilm, measured
+//! by scripts/glass_native_model/native_toolbar_pocket.swift).
+const ui = @import("ui");
+const W = ui.widgets;
+const S = @import("styles.yss");
+const TB = W.glass_toolbar;
+
+const tb_groups = [_]TB.ToolbarGroup{
+    .{ .buttons = &[_]TB.ToolbarButton{.{ .icon = ui.icons.panel_left, .label = "Sidebar" }} },
+    .flexible_space,
+    .{ .buttons = &[_]TB.ToolbarButton{
+        .{ .icon = ui.icons.square_pen, .label = "New" },
+        .{ .icon = ui.icons.share, .label = "Share" },
+    } },
+};
+
+const Line_ = struct { id: u8, text: []const u8 };
+const lines: []const Line_ = &.{
+    .{ .id = 0, .text = "The editor scrolls under the header; the band above blurs it progressively." },
+    .{ .id = 1, .text = "Blur radius grows continuously toward the top edge, no stacked layers." },
+    .{ .id = 2, .text = "A veil of the window background fades in over the same band." },
+    .{ .id = 3, .text = "The lower edge of the band has no line: both profiles leave it flat." },
+    .{ .id = 4, .text = "Sphinx of black quartz, judge my vow. 0123456789" },
+    .{ .id = 5, .text = "Pack my box with five dozen liquor jugs. ABCDEFGHIJKLM" },
+};
+
+pub fn Line(text: []const u8 = "") View {
+    return (<text style={S.line}>{text}</text>);
+}
+
+pub fn ColorRow() View {
+    return (
+        <row style={S.stripes}>
+            <box style={.{ S.block, S.red }}><text style={S.block_label}>Red block</text></box>
+            <box style={.{ S.block, S.blue }}><text style={S.block_label}>Blue block</text></box>
+            <box style={.{ S.block, S.green }}><text style={S.block_label}>Green block</text></box>
+            <box style={.{ S.block, S.amber }}><text style={S.block_label}>Amber block</text></box>
+        </row>
+    );
+}
+
+pub fn Page() View {
+    return (
+        <col style={S.page}>
+            {for (lines) |line| <Line text={line.text} />}
+            <ColorRow />
+            {for (lines) |line| <Line text={line.text} />}
+            <ColorRow />
+            {for (lines) |line| <Line text={line.text} />}
+        </col>
+    );
+}
+
+pub fn Stage(id: []const u8 = "", scroll: f32 = 96, separator: bool = true) View {
+    return (
+        <box testId={id} style={S.stage}>
+            <W.ScrollArea width={560} height={260} direction={.vertical} scrollY={scroll} padding={.{ .top = 52 }}>
+                <Page />
+            </W.ScrollArea>
+            <W.EdgeEffect height={52} separator={separator} />
+            <row style={S.topbar}>
+                <W.GlassToolbar groups={&tb_groups} />
+            </row>
+        </box>
+    );
+}
+
+pub fn EdgeEffectStory() View {
+    return (
+        <col style={S.root}>
+            <text style={S.heading}>Edge effect</text>
+            <text style={S.lede}>W.EdgeEffect under a glass toolbar: AppKit's title-bar scroll edge (macOS 27 NSScrollPocket ThinFilm): light blur toward the edge, lighten / darken fill, saturation 1.25, the background replayed over a 52 pt band, 0.5 pt separator.</text>
+            <Stage id="story.edgeeffect.text" />
+            <text style={S.caption}>Colour blocks under the band</text>
+            <Stage id="story.edgeeffect.blocks" scroll={250} />
+            <text style={S.caption}>Without the separator (separator = false)</text>
+            <Stage id="story.edgeeffect.noseparator" separator={false} />
+        </col>
+    );
+}

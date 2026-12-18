@@ -5,8 +5,16 @@
 //! UI and inspector paint.  It never participates in layout or hit testing.
 
 const std = @import("std");
+
+var hidden_env_cache: ?bool = null;
+fn hiddenByEnv() bool {
+    if (hidden_env_cache) |v| return v;
+    const v = @import("zenit_environment").flag("ZENIT_E2E_HIDE_VIRTUAL_CURSOR");
+    hidden_env_cache = v;
+    return v;
+}
 const icon_ir = @import("icon_ir");
-const icons = @import("zenit_system_icons");
+const cursor_art = @import("cursor_art.zig");
 const paint = @import("paint_table.zig");
 const types = @import("types.zig");
 
@@ -19,7 +27,26 @@ const halo: RGBA = .{ .r = 255, .g = 255, .b = 255, .a = 250 };
 const active: RGBA = .{ .r = 37, .g = 132, .b = 255, .a = 235 };
 const click_pulse_ms: f64 = 180;
 
+/// Provider geometry can be installed by a host, with a static lifetime.
+pub const CursorAssets = struct {
+    cursor_default: Asset = cursor_art.cursor_default,
+    cursor_click: Asset = cursor_art.cursor_click,
+    pointer: Asset = cursor_art.pointer,
+    move: Asset = cursor_art.move,
+    not_allowed: Asset = cursor_art.not_allowed,
+    grab: Asset = cursor_art.grab,
+    resize_horizontal: Asset = cursor_art.resize_horizontal,
+    resize_vertical: Asset = cursor_art.resize_vertical,
+    resize_diagonal: Asset = cursor_art.resize_diagonal,
+    wait: Asset = cursor_art.wait,
+    progress: Asset = cursor_art.progress,
+    help: Asset = cursor_art.help,
+};
+
+const fallback_assets: CursorAssets = .{};
+
 pub const VirtualCursor = struct {
+    assets: *const CursorAssets = &fallback_assets,
     visible: bool = false,
     x: f32 = 0,
     y: f32 = 0,
@@ -65,6 +92,8 @@ pub const VirtualCursor = struct {
     /// Returns true while the cursor needs another animation frame.
     pub fn renderOverlay(self: *VirtualCursor, cx: anytype, now_ms: f64) bool {
         if (!self.visible) return false;
+        // Don't draw when frame-by-frame comparison (cursor obscures tested control)
+        if (hiddenByEnv()) return false;
         if (self.shape == .none) return false;
 
         var wants_animation = false;
@@ -88,11 +117,13 @@ pub const VirtualCursor = struct {
 };
 
 fn renderShape(cx: anytype, cursor: VirtualCursor, now_ms: f64) bool {
+    const icons = cursor.assets;
     const x = cursor.x;
     const y = cursor.y;
     switch (cursor.shape) {
-        // .custom 的真实位图（NSCursor 等）在系统合成层，自动化虚拟指针
-        // 这里画不出位图内容，用默认箭头兜底；e2e 断言走状态探针而非视觉。
+        // .custom's real bitmap (NSCursor etc) in system composition, virtual cursor
+        // can't draw bitmap here, fall back to default arrow; e2e asserts via state probe not
+        // visual.
         .inherit, .default, .custom => {
             if (cursor.pressed) {
                 appendIconWithHalo(cx, icons.cursor_click, x - 9, y - 9, 24, 0);
@@ -211,7 +242,7 @@ test "virtual cursor is draw-only until automation makes it visible" {
     const FakeCx = struct {
         allocator: std.mem.Allocator,
         lowering: struct {
-            main_paint: std.ArrayListUnmanaged(paint.DisplayItem) = .{},
+            main_paint: std.ArrayListUnmanaged(paint.DisplayItem) = .empty,
         } = .{},
     };
     var cx = FakeCx{ .allocator = std.testing.allocator };
@@ -228,7 +259,7 @@ test "pointer and grab draw distinct art" {
     const FakeCx = struct {
         allocator: std.mem.Allocator,
         lowering: struct {
-            main_paint: std.ArrayListUnmanaged(paint.DisplayItem) = .{},
+            main_paint: std.ArrayListUnmanaged(paint.DisplayItem) = .empty,
         } = .{},
 
         fn iconIdFor(self: *@This(), shape: CursorShape) !u64 {
@@ -251,15 +282,15 @@ test "pointer and grab draw distinct art" {
 
     try std.testing.expect(pointer_icon != grab_icon);
     try std.testing.expect(pointer_icon != grabbing_icon);
-    try std.testing.expectEqual(icons.pointer.icon_id.?, pointer_icon);
-    try std.testing.expectEqual(icons.grab.icon_id.?, grab_icon);
+    try std.testing.expectEqual(fallback_assets.pointer.icon_id.?, pointer_icon);
+    try std.testing.expectEqual(fallback_assets.grab.icon_id.?, grab_icon);
 }
 
 test "virtual cursor renders text shape and animates release pulse" {
     const FakeCx = struct {
         allocator: std.mem.Allocator,
         lowering: struct {
-            main_paint: std.ArrayListUnmanaged(paint.DisplayItem) = .{},
+            main_paint: std.ArrayListUnmanaged(paint.DisplayItem) = .empty,
         } = .{},
     };
     var cx = FakeCx{ .allocator = std.testing.allocator };

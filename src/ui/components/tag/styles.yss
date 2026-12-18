@@ -1,0 +1,50 @@
+//! Tag styles: color determines background / text / border color (background and border are token
+//! blend),
+//! kind (component parameter variant) determines whether outlined, size determines height / padding
+//! / font size / gap.
+//! View in tag.yix; TagColor / TagVariant / TagSize are public APIs defined in mod.zig.
+const ui = @import("../component_ui.zig");
+const mod = @import("mod.zig");
+
+/// Dedicated tonal surfaces and outlines, with foreground-colored dismiss feedback.
+mixin tone(fg, bg, edge) {
+  root { background: bg; border-color: edge; }
+  label { color: fg; }
+  close_text { color: fg; }
+  close_icon { icon-color: fg; }
+  close { :hover { background: bg-hover; } }
+}
+
+recipe Tag slots(root, label, close, close_text, close_icon) {
+  base {
+    root { width: fit; direction: row; align-items: center; corner-radius: md; }
+    close { width: 12; height: 12; corner-radius: md; justify: center; align-items: center; cursor: pointer; transition: background 150ms ease-out; }
+    label { font-weight: 400; line-height: 1.2; }
+    close_text { font-size: sm; }
+    close_icon { width: 12; height: 12; }
+  }
+  variant color = neutral {
+    neutral {
+      root { background: bg-secondary; border-color: border; }
+      label { color: fg-primary; }
+      close_text { color: fg-primary; }
+      close_icon { icon-color: fg-primary; }
+      close { :hover { background: bg-hover; } }
+    }
+    accent { tone(accent, accent-tag-bg, accent-tag-border); }
+    success { tone(success, success-tag-bg, success-tag-border); }
+    warning { tone(warning, warning-tag-bg, warning-tag-border); }
+    danger { tone(danger, danger-tag-bg, danger-tag-border); }
+    info { tone(info, info-tag-bg, info-tag-border); }
+  }
+  variant kind = default {
+    default { root { border-overlay: true; border-width: 0; } }
+    outline { }
+  }
+  variant size = md {
+    sm { root { height: 22; padding: space50 space150; gap: space100; } label { font-size: xs; } }
+    md { root { height: 22; padding: space0 space200; gap: space150; } label { font-size: sm; } }
+  }
+  // Outline: primary surface + 1px tonal border.
+  when kind = outline { root { background: bg-primary; border-overlay: true; border-width: 1; } }
+}

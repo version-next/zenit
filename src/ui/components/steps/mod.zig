@@ -1,301 +1,37 @@
 /// Steps Component
 ///
-/// 步骤指示器，显示流程进度
+/// Step indicator. View in steps.yix, style in styles.yss.
 ///
-/// 特性:
-/// - 步骤编号/✓ 圆圈 + 连接线
-/// - 完成/进行中/待办三种状态
-/// - 标题 + 描述
+/// Features:
+/// - horizontal (each step an even column, connector passes through circle centers,
+///   completed section ends at the current circle) / vertical (each step one row)
+/// - items / current can come from signals: reconcile by row key (content + borrowed
+///   string address); current only changes state appearance
+/// - each step reports to AT: selected (current) / checked (completed) / disabled (not reached)
 const std = @import("std");
-const core = @import("../../core.zig");
+const core = @import("core").ui_core;
 const Cx = core.Cx;
 const Node = core.Node;
 const box = core.box;
-const Color = core.Color;
-const svg_assets = @import("../../svg_assets.zig");
-const Scope = @import("../../reactive.zig").Scope;
+const reactive = @import("core").internal.reactive;
+const Scope = reactive.Scope;
+const styles = @import("_styles.yss.zig");
+const svg_assets = @import("icons").assets;
 
-// 样式层已析出到 styles.zig
-const styles = @import("styles.zig");
-
-/// 步骤项
+/// step item
 pub const StepItem = struct {
     title: []const u8,
     description: ?[]const u8 = null,
 };
 
-/// Steps 属性
-pub const StepsProps = struct {
-    items: []const StepItem = &.{},
-    /// 当前步骤索引。**只在 mount 时读取一次**, Steps 是纯静态渲染
-    /// （无内部 state），改这个值不会让已挂载的实例更新。
-    /// 需要动态步进请重新 mount，或用 ui.Show/For 驱动。
-    initial_current: usize = 0,
-    direction: Direction = .horizontal,
-    check_icon_asset: ?svg_assets.Asset = null,
+/// layout direction
+pub const StepsDirection = enum { horizontal, vertical };
 
-    pub const Direction = enum { horizontal, vertical };
-};
+/// create Steps: `W.Steps(.{ .items = &items, .current = step })`
+pub const Steps = @import("_steps.yix.zig").Steps;
+pub const StepsProps = @import("_steps.yix.zig").StepsProps;
 
-/// 每一步的 a11y 声明。
-///
-/// 圆圈里画的是数字/对勾，全是纯视觉信号：AT 用户看不到颜色，也读不出
-/// "第 2 步是实心的"。所以必须把三种状态显式说出来,
-/// selected = 当前步（"你在这儿"），checked = 已完成，disabled = 还没走到。
-/// 缺了这些，Steps 在 AT 侧就只剩一串没有先后关系的标题。
-fn stepA11y(item: StepItem, is_completed: bool, is_active: bool) core.A11yProps {
-    return .{
-        .role = .listitem,
-        .label = item.title,
-        .description = item.description,
-        .selected = is_active,
-        .checked = is_completed,
-        .disabled = !is_completed and !is_active,
-    };
-}
-
-/// 圆圈里的序号/对勾字符：直接作为圆圈自身文本，text_align = .center 横向居中，
-/// 单行文本在定高盒内由渲染纵向居中（框架原生能力，不需要包子节点）。
-fn setCircleLabel(cx: *Cx, circle: *Node, label: []const u8, t: *const core.ThemeTokens) !void {
-    var circle_txt = styles.circleTextProps(t);
-    try circle_txt.setContent(cx.allocator, label); // label 可能指向调用方循环内栈缓冲，必须拷贝
-    circle.setText(circle_txt);
-}
-
-/// 创建 Steps
-pub fn Steps(props: StepsProps) StepsBuilder {
-    return StepsBuilder{ .props = props };
-}
-
-pub const StepsBuilder = struct {
-    props: StepsProps,
-
-    pub fn items(self: StepsBuilder, its: []const StepItem) StepsBuilder {
-        var new = self;
-        new.props.items = its;
-        return new;
-    }
-
-    /// 设置初始步骤索引（mount-only，见 StepsProps.initial_current）。
-    pub fn initialCurrent(self: StepsBuilder, c: usize) StepsBuilder {
-        var new = self;
-        new.props.initial_current = c;
-        return new;
-    }
-
-    pub fn direction(self: StepsBuilder, d: StepsProps.Direction) StepsBuilder {
-        var new = self;
-        new.props.direction = d;
-        return new;
-    }
-
-    pub fn checkIconAsset(self: StepsBuilder, asset: svg_assets.Asset) StepsBuilder {
-        var new = self;
-        new.props.check_icon_asset = asset;
-        return new;
-    }
-
-    /// 保留模式: mount
-    pub fn mount(self: StepsBuilder, scope: *Scope, cx: *Cx) !*Node {
-        const my_scope = try scope.childScope();
-        const allocator = cx.allocator;
-        const t = cx.tokens;
-        const p = self.props;
-
-        const is_horizontal = (p.direction == .horizontal);
-        const layout_dir: core.Direction = if (is_horizontal) .row else .column;
-        const container_width: core.Sizing = if (is_horizontal) .{ .grow = .{} } else .{ .fit = .{} };
-
-        const container = try box(cx, .{
-            .width = container_width,
-            .height = .{ .fit = .{} },
-            .direction = layout_dir,
-            .gap = 0,
-        }, .{});
-        container.meta.ownership.meta.component_name = "Steps";
-        // sweep：container 守卫一直武装到 return；所有子节点建好即 adopt
-        errdefer cx.freeNode(container);
-        try core.bindScopeToNode(my_scope, container);
-        // role=list 让 AT 播报"共 N 步"，配合每步的 selected 就能说出
-        // "第 2 步，共 4 步"。
-        container.behavior.interaction.a11y = .{ .role = .list, .label = "Steps" };
-
-        // ── 水平布局 ──
-        // 参考 Web Steps 组件: 每个 Step 是 grow 均分列，连接线用 absolute 一条贯穿
-        //
-        // container (row, grow):
-        //   ├─ Step 0 (grow, column, center): circle + gap + title + desc
-        //   ├─ Step 1 (grow, column, center): circle + gap + title + desc
-        //   └─ Step 2 (grow, column, center): circle + gap + title + desc
-        //   └─ [absolute] connector_track: 从 padding_left 到 padding_right, y=圆心
-        //
-        // connector_track 分段着色由 on_before_render 在 layout 完成后动态计算
-
-        if (is_horizontal) {
-            const circle_size = styles.circle_size;
-            const n = p.items.len;
-
-            // 连接线轨道 (absolute + inset)：
-            // 从第一个圆心到最后一个圆心的水平线
-            // 每个 step 均分宽度 = 1/N，圆心在每个 step 的正中间
-            // 第一个圆心 x = step_width/2 = container_width/(2*N)
-            // 最后一个圆心 x = container_width - step_width/2
-            // 用 inset.left / inset.right 精确裁剪（百分比）
-            const half_step_pct: f32 = if (n > 0) 50.0 / @as(f32, @floatFromInt(n)) else 0;
-
-            const track_bg = try core.adoptChild(cx, allocator, container, try box(cx, styles.hTrackStyle(t), .{}));
-            const track_ext = try track_bg.style.ensureExtFallible(cx.allocator);
-            track_ext.inset = .{
-                .top = .{ .px = circle_size / 2 - 1 },
-                .left = .{ .percent = half_step_pct },
-                .right = .{ .percent = half_step_pct },
-            };
-
-            // 已完成段（覆盖在轨道上方）
-            // 进度线从第一个圆心到第 current 个圆心
-            if (p.initial_current > 0 and n > 1) {
-                const progress_end_pct = half_step_pct + @as(f32, @floatFromInt(p.initial_current)) / @as(f32, @floatFromInt(n)) * 100.0;
-                const track_fg = try core.adoptChild(cx, allocator, container, try box(cx, styles.hTrackProgressStyle(t), .{}));
-                const track_fg_ext = try track_fg.style.ensureExtFallible(cx.allocator);
-                track_fg_ext.inset = .{
-                    .top = .{ .px = circle_size / 2 - 1 },
-                    .left = .{ .percent = half_step_pct },
-                    .right = .{ .percent = 100.0 - progress_end_pct },
-                };
-            }
-
-            // 每个 Step 是 grow 均分列
-            for (p.items, 0..) |item, i| {
-                const is_completed = i < p.initial_current;
-                const is_active = i == p.initial_current;
-                const circle_bg = styles.circleBg(is_completed, is_active, t);
-                const circle_fg = styles.circle_fg;
-
-                const step_col = try core.adoptChild(cx, allocator, container, try box(cx, .{
-                    .width = .{ .grow = .{} },
-                    .height = .{ .fit = .{} },
-                    .direction = .column,
-                    .align_items = .center,
-                    .gap = 6,
-                }, .{}));
-                step_col.behavior.interaction.a11y = stepA11y(item, is_completed, is_active);
-
-                // 圆圈（z_index 确保在线上方）
-                if (is_completed and p.check_icon_asset != null) {
-                    const circle = try core.adoptChild(cx, allocator, step_col, try box(cx, styles.circleStyle(circle_bg), .{}));
-                    _ = try core.adoptChild(cx, allocator, circle, try core.iconTint(cx, p.check_icon_asset.?, circle_fg, .{
-                        .width = .{ .px = 14 },
-                        .height = .{ .px = 14 },
-                    }));
-                } else {
-                    var num_buf: [4]u8 = undefined;
-                    const circle_text = if (is_completed) "v" else std.fmt.bufPrint(&num_buf, "{d}", .{i + 1}) catch "?";
-
-                    const circle = try core.adoptChild(cx, allocator, step_col, try box(cx, styles.circleStyle(circle_bg), .{}));
-                    try setCircleLabel(cx, circle, circle_text, t);
-                }
-
-                // 标题
-                const title_node = try core.adoptChild(cx, allocator, step_col, try box(cx, .{
-                    .width = .{ .fit = .{} },
-                    .height = .{ .fit = .{} },
-                }, .{}));
-                var title_txt = styles.titleTextProps(is_active, is_completed, t);
-                title_txt.content = item.title;
-                title_node.setText(title_txt);
-
-                // 描述
-                if (item.description) |desc| {
-                    const desc_node = try core.adoptChild(cx, allocator, step_col, try box(cx, .{
-                        .width = .{ .fit = .{} },
-                        .height = .{ .fit = .{} },
-                    }, .{}));
-                    var desc_txt = styles.descTextProps(t);
-                    desc_txt.content = desc;
-                    desc_node.setText(desc_txt);
-                }
-            }
-        } else {
-            // ── 垂直布局 ──
-            for (p.items, 0..) |item, i| {
-                const is_last = (i == p.items.len - 1);
-                const is_completed = i < p.initial_current;
-                const is_active = i == p.initial_current;
-                const circle_bg = styles.circleBg(is_completed, is_active, t);
-                const circle_fg = styles.circle_fg;
-
-                // align_items=start：圆圈钉在行顶。原先 center 会让「无连接线的最后一步」
-                // （指示器只有圆圈高）在比圆圈高的行里被居中下移，与上一段连接线断开。
-                const step = try core.adoptChild(cx, allocator, container, try box(cx, .{
-                    .width = .{ .fit = .{} },
-                    .height = .{ .fit = .{} },
-                    .direction = .row,
-                    .align_items = .start,
-                    .gap = 4,
-                }, .{}));
-                step.behavior.interaction.a11y = stepA11y(item, is_completed, is_active);
-
-                // 指示器列撑满整行高度，连接线（grow）再填满圆圈下方剩余部分，
-                // 保证线段底端正好是下一步圆圈顶端。
-                const indicator = try core.adoptChild(cx, allocator, step, try box(cx, .{
-                    .width = .{ .fit = .{} },
-                    .height = .{ .grow = .{} },
-                    .direction = .column,
-                    .align_items = .center,
-                }, .{}));
-
-                if (is_completed and p.check_icon_asset != null) {
-                    const circle = try core.adoptChild(cx, allocator, indicator, try box(cx, styles.circleStyle(circle_bg), .{}));
-                    _ = try core.adoptChild(cx, allocator, circle, try core.iconTint(cx, p.check_icon_asset.?, circle_fg, .{
-                        .width = .{ .px = 14 },
-                        .height = .{ .px = 14 },
-                    }));
-                } else {
-                    var num_buf: [4]u8 = undefined;
-                    const circle_text = if (is_completed) "v" else std.fmt.bufPrint(&num_buf, "{d}", .{i + 1}) catch "?";
-
-                    const circle = try core.adoptChild(cx, allocator, indicator, try box(cx, styles.circleStyle(circle_bg), .{}));
-                    try setCircleLabel(cx, circle, circle_text, t);
-                }
-
-                if (!is_last) {
-                    _ = try core.adoptChild(cx, allocator, indicator, try box(cx, styles.vConnectorStyle(is_completed, t), .{}));
-                }
-
-                const text_box = try core.adoptChild(cx, allocator, step, try box(cx, .{
-                    .width = .{ .fit = .{} },
-                    .height = .{ .fit = .{} },
-                    .direction = .column,
-                    .align_items = .start,
-                    .gap = 2,
-                    .padding = .{ .top = styles.vTitleTopPad(t) },
-                }, .{}));
-
-                const title_node = try core.adoptChild(cx, allocator, text_box, try box(cx, .{
-                    .width = .{ .fit = .{} },
-                    .height = .{ .fit = .{} },
-                }, .{}));
-                var title_txt = styles.titleTextProps(is_active, is_completed, t);
-                title_txt.content = item.title;
-                title_node.setText(title_txt);
-
-                if (item.description) |desc| {
-                    const desc_node = try core.adoptChild(cx, allocator, text_box, try box(cx, .{
-                        .width = .{ .fit = .{} },
-                        .height = .{ .fit = .{} },
-                    }, .{}));
-                    var desc_txt = styles.descTextProps(t);
-                    desc_txt.content = desc;
-                    desc_node.setText(desc_txt);
-                }
-            }
-        }
-
-        return container;
-    }
-};
-
-// ========== 测试 ==========
+// ========== tests ==========
 
 const test_steps = [_]StepItem{
     .{ .title = "Setup", .description = "Initialize project" },
@@ -305,7 +41,7 @@ const test_steps = [_]StepItem{
 };
 
 test "Steps: basic horizontal" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 600 }, .height = .{ .px = 200 } }, .{});
@@ -316,7 +52,7 @@ test "Steps: basic horizontal" {
 
     const steps = try Steps(.{
         .items = &test_steps,
-        .initial_current = 1,
+        .current = 1,
     }).mount(scope, ctx);
 
     try root.appendChild(std.testing.allocator, steps);
@@ -331,15 +67,15 @@ fn collectStepDigits(n: *Node, out: *std.ArrayList(u8)) !void {
 }
 
 test "Steps: 圆圈序号在 mount 返回后仍正确（不引用循环内栈缓冲）" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     const root = try box(ctx, .{ .width = .{ .px = 600 }, .height = .{ .px = 400 } }, .{});
     ctx.root = root;
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    inline for (.{ StepsProps.Direction.horizontal, StepsProps.Direction.vertical }) |dir| {
-        const steps = try Steps(.{ .items = &test_steps, .initial_current = 0, .direction = dir }).mount(scope, ctx);
+    inline for (.{ StepsDirection.horizontal, StepsDirection.vertical }) |dir| {
+        const steps = try Steps(.{ .items = &test_steps, .current = 0, .direction = dir }).mount(scope, ctx);
         try root.appendChild(std.testing.allocator, steps);
         var digits: std.ArrayList(u8) = .empty;
         defer digits.deinit(std.testing.allocator);
@@ -348,17 +84,19 @@ test "Steps: 圆圈序号在 mount 返回后仍正确（不引用循环内栈缓
     }
 }
 
-/// 布局 rect 是父局部坐标；测试里比较跨子树的几何需要累加到同一坐标系。
+/// Compare rendered geometry, including the marker offset for tall titles.
 fn absRect(n: *Node) core.ComputedRect {
-    var r = n.rectFromWorldOrFallback();
-    var p = n.parent;
-    while (p) |pp| : (p = pp.parent) {
-        const pr = pp.rectFromWorldOrFallback();
-        r.x += pr.x;
-        r.y += pr.y;
-    }
-    return r;
+    return n.globalRect();
 }
+/// circle in one step (fixed circle_size width; skip control-flow anchor etc. zero-size nodes)
+fn circleIn(step: *Node) *Node {
+    for (step.children.items) |c| switch (c.style.width) {
+        .px => |w| if (w == styles.circle_size) return c,
+        else => {},
+    };
+    @panic("no step circle");
+}
+
 fn centerX(n: *Node) f32 {
     const r = absRect(n);
     return r.x + r.w / 2;
@@ -369,14 +107,14 @@ fn centerY(n: *Node) f32 {
 }
 
 test "Steps: 水平连接线从首圆心贯穿到末圆心，进度段止于当前圆心" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     const root = try box(ctx, .{ .width = .{ .px = 600 }, .height = .{ .px = 200 } }, .{});
     ctx.root = root;
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    const steps = try Steps(.{ .items = &test_steps, .initial_current = 2 }).mount(scope, ctx);
+    const steps = try Steps(.{ .items = &test_steps, .current = 2 }).mount(scope, ctx);
     try root.appendChild(std.testing.allocator, steps);
     ctx.layout();
 
@@ -400,7 +138,7 @@ test "Steps: 水平连接线从首圆心贯穿到末圆心，进度段止于当�
 }
 
 fn expectVerticalConnectorsJoined(big_fonts: bool) !void {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     const root = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .px = 400 } }, .{});
     ctx.root = root;
@@ -409,25 +147,29 @@ fn expectVerticalConnectorsJoined(big_fonts: bool) !void {
 
     var big = ctx.tokens.*;
     if (big_fonts) {
-        // 文本列（标题+描述）高于「圆圈 + 最短连接线」，连接线必须随行拉长
-        big.font_size.sm = 19; // 标题行高 26.6 < 圆圈 28，仍可与圆圈居中
-        big.font_size.xs = 20;
+        // text column (title+description) taller than 'circle + shortest connector', connector must
+        // stretch with row
+        // The title alone must exceed the 24px marker (20 * 1.4 = 28).
+        big.tokens.font_size.sm = 20;
+        big.tokens.font_size.xs = 20;
         ctx.tokens = &big;
     }
-    // 最后一步带描述（storybook 同款）：文本列比圆圈高，是原先 align=center
-    // 把最后一个圆圈下移、与上一段连接线断开的触发条件
+    // last step with description (storybook same): text column taller than circle, was original
+    // align=center pushing last circle down, breaking connector to previous segment
     const items = [_]StepItem{
         .{ .title = "Setup", .description = "Initialize project" },
         .{ .title = "Develop", .description = "Write code" },
         .{ .title = "Test" },
         .{ .title = "Deploy", .description = "Ship it" },
     };
-    const steps = try Steps(.{ .items = &items, .initial_current = 3, .direction = .vertical }).mount(scope, ctx);
+    const steps = try Steps(.{ .items = &items, .current = 3, .direction = .vertical }).mount(scope, ctx);
     try root.appendChild(std.testing.allocator, steps);
     ctx.layout();
     const rows = steps.children.items;
     if (big_fonts) {
-        // 前提：行确实比「圆圈 + 最短连接线」高，否则测不到拉伸
+        // precondition: row truly taller than 'circle + shortest connector', else can't measure
+        // stretch
+        try std.testing.expect(rows[0].children.items[1].children.items[0].rectFromWorldOrFallback().h > styles.circle_size);
         try std.testing.expect(rows[0].rectFromWorldOrFallback().h > styles.circle_size + styles.v_connector_min + 1);
     }
 
@@ -444,7 +186,7 @@ fn expectVerticalConnectorsJoined(big_fonts: bool) !void {
             try std.testing.expectApproxEqAbs(absRect(next_circle).y, kr.y + kr.h, 0.5);
             try std.testing.expect(kr.h >= styles.v_connector_min - 0.5);
         }
-        // 标题首行中心 ≈ 圆心（行 align=start 后靠 padding 对齐）
+        // title first line center ~= circle center (row align=start then align via padding)
         const title = row.children.items[1].children.items[0];
         try std.testing.expectApproxEqAbs(centerY(circle), centerY(title), 1.0);
     }
@@ -459,29 +201,32 @@ test "Steps: 垂直连接线在文本高于最短线时随行拉长" {
 }
 
 test "Steps: 圆圈内序号文本居中于圆心（横竖两向）" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
     const root = try box(ctx, .{ .width = .{ .px = 600 }, .height = .{ .px = 400 } }, .{});
     ctx.root = root;
     const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
     defer scope.dispose();
 
-    inline for (.{ StepsProps.Direction.horizontal, StepsProps.Direction.vertical }) |dir| {
-        const steps = try Steps(.{ .items = &test_steps, .initial_current = 1, .direction = dir }).mount(scope, ctx);
+    inline for (.{ StepsDirection.horizontal, StepsDirection.vertical }) |dir| {
+        const steps = try Steps(.{ .items = &test_steps, .current = 1, .direction = dir }).mount(scope, ctx);
         try root.appendChild(std.testing.allocator, steps);
         ctx.layout();
         const kids = steps.children.items;
-        // 横向：前两个孩子是连接线轨道；纵向：圆圈在 row -> indicator 下
+        // horizontal: first two children are connector rails; vertical: circle under row ->
+        // indicator
         const first_step: usize = if (dir == .horizontal) 2 else 0;
         var checked: usize = 0;
         for (kids[first_step..]) |step| {
             const circle = if (dir == .horizontal) step.children.items[0] else step.children.items[0].children.items[0];
-            // 序号是圆圈自身文本（不包子节点），靠 text_align = .center + 渲染纵向居中；
-            // 视觉居中由 e2e「Steps 连接线连贯 + 序号居中」按墨迹像素断言守护。
+            // Index remains the circle's own text. Horizontal centering uses
+            // text_align; vertical centering is now an explicit line inset.
+            // E2E additionally checks native glyph ink.
             try std.testing.expectEqual(@as(usize, 0), circle.children.items.len);
             const txt = circle.getText() orelse return error.TestUnexpectedResult;
             try std.testing.expect(txt.content.len > 0);
             try std.testing.expectEqual(core.TextAlign.center, txt.text_align);
+            try std.testing.expectApproxEqAbs(@max(0, (styles.circle_size - txt.font_size * txt.line_height) / 2), circle.style.padding.top, 0.01);
             checked += 1;
         }
         try std.testing.expectEqual(test_steps.len, checked);
@@ -491,7 +236,7 @@ test "Steps: 圆圈内序号文本居中于圆心（横竖两向）" {
 }
 
 test "Steps: vertical" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .px = 400 } }, .{});
@@ -502,7 +247,7 @@ test "Steps: vertical" {
 
     const steps = try Steps(.{
         .items = &test_steps,
-        .initial_current = 2,
+        .current = 2,
         .direction = .vertical,
     }).mount(scope, ctx);
 
@@ -511,7 +256,7 @@ test "Steps: vertical" {
 }
 
 test "Steps: single step" {
-    var ctx = try Cx.init(std.testing.allocator);
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
     defer ctx.deinit();
 
     const root = try box(ctx, .{ .width = .{ .px = 300 }, .height = .{ .px = 200 } }, .{});
@@ -526,24 +271,208 @@ test "Steps: single step" {
 
     const steps = try Steps(.{
         .items = &single,
-        .initial_current = 0,
+        .current = 0,
     }).mount(scope, ctx);
 
     try root.appendChild(std.testing.allocator, steps);
-    try std.testing.expectEqual(@as(usize, 2), steps.children.items.len);
+    // single step no connector: only this step
+    try std.testing.expectEqual(@as(usize, 1), steps.children.items.len);
+
+    const empty = try Steps(.{ .items = &[_]StepItem{} }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.children.items.len); // 0 steps: don't draw empty rails
 }
 
-// styles.zig 的测试收集，这行是必需的，见 docs/STYLING.md
+// styles.yss test collection, this line required; see docs/STYLING.md
+fn activeIndex(steps: *Node) ?usize {
+    var idx: usize = 0;
+    for (steps.children.items) |child| {
+        const a = child.behavior.interaction.a11y orelse continue;
+        if (a.role != .listitem) continue;
+        if (a.selected) return idx;
+        idx += 1;
+    }
+    return null;
+}
+
+test "Steps: current from a signal moves the active step; static props build no effect" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+
+    const before = ctx.owner.graph.countByKind().get(.effect);
+    const fixed = try Steps(.{ .items = &test_steps, .current = 1 }).mount(scope, ctx);
+    defer ctx.freeNode(fixed);
+    try std.testing.expectEqual(before, ctx.owner.graph.countByKind().get(.effect));
+
+    const step = try scope.createSignal(usize, 0);
+    for ([_]StepsDirection{ .horizontal, .vertical }) |dir| {
+        step.set(0);
+        const steps = try Steps(.{ .items = &test_steps, .current = step, .direction = dir }).mount(scope, ctx);
+        defer ctx.freeNode(steps);
+        try std.testing.expectEqual(@as(?usize, 0), activeIndex(steps));
+        step.set(2);
+        try std.testing.expectEqual(@as(?usize, 2), activeIndex(steps));
+        var completed: usize = 0;
+        for (steps.children.items) |child| {
+            if (child.behavior.interaction.a11y) |a| {
+                if (a.role == .listitem and a.checked == true) completed += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), completed);
+    }
+}
+
+/// each step (a11y listitem node, skip connector and control-flow anchor)
+fn stepNodes(steps: *Node, out: []*Node) usize {
+    var n: usize = 0;
+    for (steps.children.items) |c| {
+        const a = c.behavior.interaction.a11y orelse continue;
+        if (a.role != .listitem) continue;
+        out[n] = c;
+        n += 1;
+    }
+    return n;
+}
+
+fn firstElement(n: *Node) *Node {
+    for (n.children.items) |c| if (c.tag != .anchor) return c;
+    unreachable;
+}
+
+/// one step's circle (horizontal: first element of step; vertical: first element of indicator
+/// column)
+fn circleOf(step: *Node, dir: StepsDirection) *Node {
+    return if (dir == .horizontal) firstElement(step) else firstElement(firstElement(step));
+}
+
+test "Steps: items from a signal rebuild the steps" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+
+    const two = [_]StepItem{ .{ .title = "A" }, .{ .title = "B" } };
+    const items = try scope.createSignal([]const StepItem, &two);
+    const steps = try Steps(.{ .items = items, .current = 1, .direction = .vertical }).mount(scope, ctx);
+    defer ctx.freeNode(steps);
+    var buf: [8]*Node = undefined;
+    try std.testing.expectEqual(@as(usize, 2), stepNodes(steps, &buf));
+    items.set(&test_steps);
+    try std.testing.expectEqual(@as(usize, 4), stepNodes(steps, &buf));
+    try std.testing.expectEqualStrings("Develop", buf[1].behavior.interaction.a11y.?.label.?);
+    try std.testing.expect(buf[1].behavior.interaction.a11y.?.selected);
+}
+
+test "steps: 动态 current 的 mount 在任意分配点失败时不泄漏（sweep）" {
+    try @import("../oom_sweep.zig").sweepMount("steps(dynamic)", struct {
+        fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
+            const step = try scope.createSignal(usize, 1);
+            return try Steps(.{ .items = &test_steps, .current = step }).mount(scope, cx);
+        }
+    }.m);
+}
+
+test "Steps: current 变化只改状态（步不重建）；给了对勾图标时已完成步的圆圈换成图标" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+
+    const step = try scope.createSignal(usize, 0);
+    for ([_]StepsDirection{ .horizontal, .vertical }) |dir| {
+        step.set(0);
+        const steps = try Steps(.{ .items = &test_steps, .current = step, .direction = dir, .check_icon_asset = svg_assets.common.check }).mount(scope, ctx);
+        defer ctx.freeNode(steps);
+        var buf: [8]*Node = undefined;
+        _ = stepNodes(steps, &buf);
+        const row0 = buf[0];
+        try std.testing.expectEqualStrings("1", circleOf(row0, dir).getText().?.content);
+
+        step.set(2);
+        _ = stepNodes(steps, &buf);
+        try std.testing.expectEqual(row0, buf[0]); // same step node, only changed state
+        const done = circleOf(row0, dir);
+        try std.testing.expect(done.getText() == null);
+        try std.testing.expectEqual(core.ElementTag.image, firstElement(done).tag);
+        try std.testing.expectEqual(ctx.tokens.tokens.color.accent, done.getBackground());
+        // mjlUR: pending marker is bg_secondary with a border_strong outline.
+        try std.testing.expectEqual(ctx.tokens.tokens.color.bg_secondary, circleOf(buf[3], dir).getBackground());
+
+        // step backward: checkmark retracts, index returns
+        step.set(0);
+        try std.testing.expectEqualStrings("1", circleOf(row0, dir).getText().?.content);
+        try std.testing.expectEqual(@as(?usize, 0), activeIndex(steps));
+    }
+}
+
+test "Steps: 水平进度段在 current=0 时隐藏，越过末步时止于最后一个圆心" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const root = try box(ctx, .{ .width = .{ .px = 600 }, .height = .{ .px = 200 } }, .{});
+    ctx.root = root;
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+
+    const step = try scope.createSignal(usize, 0);
+    const steps = try Steps(.{ .items = &test_steps, .current = step }).mount(scope, ctx);
+    try root.appendChild(std.testing.allocator, steps);
+    const progress = steps.children.items[1];
+    try std.testing.expectEqual(core.Display.none, progress.style.display);
+
+    step.set(99);
+    ctx.layout();
+    const kids = steps.children.items;
+    // current from signal: circle is reactive branch, control-flow anchor before it, recognize
+    // circle by size
+    const first_circle = circleIn(kids[2]);
+    const last_circle = circleIn(kids[kids.len - 1]);
+    const pr = absRect(progress);
+    try std.testing.expectEqual(core.Display.flex, progress.style.display);
+    try std.testing.expectApproxEqAbs(centerX(first_circle), pr.x, 0.5);
+    try std.testing.expectApproxEqAbs(centerX(last_circle), pr.x + pr.w, 0.5);
+}
+
+test "Steps: rebuilt items take the current step; items and current changed together stay consistent" {
+    var ctx = try Cx.init(std.testing.allocator, std.testing.io);
+    defer ctx.deinit();
+    const scope = try Scope.init(std.testing.allocator, null, ctx.owner);
+    defer scope.dispose();
+
+    const two = [_]StepItem{ .{ .title = "A" }, .{ .title = "B" } };
+    const items = try scope.createSignal([]const StepItem, &two);
+    const step = try scope.createSignal(usize, 1);
+    const steps = try Steps(.{ .items = items, .current = step, .direction = .vertical }).mount(scope, ctx);
+    defer ctx.freeNode(steps);
+
+    items.set(&test_steps);
+    try std.testing.expectEqual(@as(?usize, 1), activeIndex(steps));
+
+    const Both = struct {
+        items: *reactive.Signal([]const StepItem),
+        step: *reactive.Signal(usize),
+        fn run(self: @This()) void {
+            self.items.set(&two);
+            self.step.set(0);
+        }
+    };
+    try ctx.owner.batch(Both.run, Both{ .items = items, .step = step });
+    var buf: [8]*Node = undefined;
+    try std.testing.expectEqual(@as(usize, 2), stepNodes(steps, &buf));
+    try std.testing.expectEqual(@as(?usize, 0), activeIndex(steps));
+}
+
 test {
-    _ = @import("styles.zig");
+    _ = @import("_styles.yss.zig");
 }
 
-// 逐分配点 OOM sweep，见 src/ui/components/oom_sweep.zig
+// OOM sweep per allocation point; see src/ui/components/oom_sweep.zig
 test "steps: mount 在任意分配点失败时不泄漏（sweep）" {
     try @import("../oom_sweep.zig").sweepMount("steps", struct {
         fn m(scope: *Scope, cx: *Cx) anyerror!?*Node {
             const items = [_]StepItem{ .{ .title = "One", .description = "first" }, .{ .title = "Two" }, .{ .title = "Three", .description = "last" } };
-            return try Steps(.{ .items = &items, .initial_current = 1 }).mount(scope, cx);
+            return try Steps(.{ .items = &items, .current = 1 }).mount(scope, cx);
         }
     }.m);
 }

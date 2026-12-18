@@ -1,13 +1,7 @@
-/// UI Hooks - 可复用的交互状态钩子
-///
-/// 消除组件中重复的 Signal + simpleHandler + Effect 模板代码。
-/// 每个 hook 封装一种常见的交互模式。
-///
-/// 用法:
-/// ```zig
-/// const hooks = @import("hooks.zig");
-/// const is_hovered = try hooks.useHover(scope, node);
-/// ```
+/// UI Hooks - reusable interaction state hooks. Eliminate repeated Signal
+/// + simpleHandler + Effect boilerplate in components. Each hook
+/// encapsulates common interaction pattern. Usage: `const is_hovered = try
+/// hooks.useHover(scope, node);`
 const std = @import("std");
 const core = @import("core.zig");
 const Cx = core.Cx;
@@ -25,34 +19,278 @@ const focus_mod = @import("focus.zig");
 const FocusManager = focus_mod.FocusManager;
 const HandlerRef = core.HandlerRef;
 
-/// 为节点绑定 hover Signal（Scope 管理生命周期）
+/// One subscription per scope; all subscriptions share the node's hover event.
+/// A linked list permits either scope to detach first without retaining its signal.
+const HoverListener = struct {
+    const Callbacks = struct { enter: core.EventCallback, leave: core.EventCallback };
+    const module_callbacks: Callbacks = .{ .enter = onEnter, .leave = onLeave };
+
+    node: ?*Node,
+    next: ?*HoverListener,
+    signal: *Signal(bool),
+    scope: *Scope,
+    owner: *core.SignalOwner,
+    on_hover: ?HandlerRef,
+    on_leave: ?HandlerRef,
+    // A hot-loaded module has its own addresses for these functions.
+    callbacks: *const Callbacks = &module_callbacks,
+    queued: if (@import("zenit_environment").dev_preview) bool else void = if (@import("zenit_environment").dev_preview) false else {},
+
+    fn head(node: *Node) ?*HoverListener {
+        const ptr = node.meta.per_frame.hooks.slots.hover_listeners orelse return null;
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn publish(node: *Node, listener: ?*HoverListener, enter: ?HandlerRef, leave: ?HandlerRef) void {
+        node.meta.per_frame.hooks.slots.hover_listeners = listener;
+        node.behavior.events.on_hover = if (listener) |l| Cx.simpleHandler(l.callbacks.enter, l) else enter;
+        node.behavior.events.on_leave = if (listener) |l| Cx.simpleHandler(l.callbacks.leave, l) else leave;
+    }
+
+    fn pendingHead(node: *Node) ?*HoverListener {
+        if (comptime !@import("zenit_environment").dev_preview) return null;
+        const ptr = node.meta.per_frame.hooks.slots.preview_hover_pending orelse return null;
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn unqueue(self: *HoverListener) void {
+        if (comptime !@import("zenit_environment").dev_preview) return;
+        const node = self.node orelse return;
+        const first = pendingHead(node) orelse return;
+        if (first == self) {
+            node.meta.per_frame.hooks.slots.preview_hover_pending = if (self.next) |next| @ptrCast(next) else null;
+        } else {
+            var cursor = first;
+            while (cursor.next) |next| : (cursor = next) {
+                if (next == self) {
+                    cursor.next = self.next;
+                    break;
+                }
+            }
+        }
+        self.queued = false;
+        self.next = null;
+    }
+
+    fn detach(self: *HoverListener) void {
+        const node = self.node orelse return;
+        node.removeDebugSignal(@ptrCast(self.signal));
+        if (comptime @import("zenit_environment").dev_preview) if (self.queued) {
+            self.unqueue();
+            self.node = null;
+            return;
+        };
+        const first = head(node) orelse return;
+        if (first == self) {
+            // Even release builds must not overwrite a later direct writer on cleanup.
+            const enter_owned = ownsHandler(node.behavior.events.on_hover, self, true);
+            const leave_owned = ownsHandler(node.behavior.events.on_leave, self, false);
+            const enter = node.behavior.events.on_hover;
+            const leave = node.behavior.events.on_leave;
+            publish(node, self.next, self.on_hover, self.on_leave);
+            if (!enter_owned) node.behavior.events.on_hover = enter;
+            if (!leave_owned) node.behavior.events.on_leave = leave;
+        } else {
+            var current = first;
+            while (current.next) |next| {
+                if (next == self) {
+                    current.next = self.next;
+                    break;
+                }
+                current = next;
+            }
+        }
+        self.node = null;
+    }
+
+    fn dispatch(self: *HoverListener, hovered: bool) void {
+        const node = self.node orelse return;
+        if (node.freeing or node.pending_free_cx != null) return;
+        assertHoverHandlers(node);
+        const owner = self.owner;
+        // Signal effects and user callbacks may remove this node. Keep every
+        // subscription alive through dispatch, and publish all hover states together.
+        owner.beginReactiveCallback();
+        defer owner.endReactiveCallback();
+        owner.beginBatch();
+        defer owner.endBatch();
+        const callback = if (hovered) self.on_hover else self.on_leave;
+        var cursor: ?*HoverListener = self;
+        var active = false;
+        while (cursor) |listener| {
+            if (!listener.scope.willBeDisposedAfterReactiveCallback()) {
+                active = true;
+                listener.signal.set(hovered);
+            }
+            cursor = listener.next;
+        }
+        if (active) {
+            if (callback) |handler| handler.invoke();
+        }
+    }
+    fn onEnter(raw: *anyopaque) void {
+        const self: *HoverListener = @ptrCast(@alignCast(raw));
+        self.dispatch(true);
+    }
+    fn onLeave(raw: *anyopaque) void {
+        const self: *HoverListener = @ptrCast(@alignCast(raw));
+        self.dispatch(false);
+    }
+};
+
+fn ownsHandler(handler: ?HandlerRef, listener: *HoverListener, comptime enter: bool) bool {
+    const h = handler orelse return false;
+    return h.context == @as(*anyopaque, @ptrCast(listener)) and
+        h.callback == (if (enter) listener.callbacks.enter else listener.callbacks.leave) and h.payload_callback == null;
+}
+
+/// Direct writes to hover event slots after subscribing are a programming error.
+/// Called before native dispatch too: replacing the dispatcher cannot hide the violation.
+pub fn hoverHandlersIntact(node: *Node) bool {
+    const first = HoverListener.head(node) orelse return true;
+    return ownsHandler(node.behavior.events.on_hover, first, true) and
+        ownsHandler(node.behavior.events.on_leave, first, false);
+}
+
+pub fn assertHoverHandlers(node: *Node) void {
+    std.debug.assert(hoverHandlersIntact(node));
+}
+
+test "hover dispatch and republishing honor each listener's module callbacks" {
+    const t = std.testing;
+    const Foreign = struct {
+        fn enter(raw: *anyopaque) void {
+            HoverListener.onEnter(raw);
+        }
+        fn leave(raw: *anyopaque) void {
+            HoverListener.onLeave(raw);
+        }
+        const callbacks: HoverListener.Callbacks = .{ .enter = enter, .leave = leave };
+    };
+    const cx = try Cx.init(t.allocator, t.io);
+    defer cx.deinit();
+    const scope = try Scope.init(t.allocator, null, cx.owner);
+    defer scope.dispose();
+    const node = try core.box(cx, .{}, .{});
+    cx.root = node;
+    const hover = try useHover(scope, node);
+    const listener = HoverListener.head(node).?;
+    listener.callbacks = &Foreign.callbacks;
+    HoverListener.publish(node, listener, null, null);
+    const child = try scope.childScope();
+    _ = try useHover(child, node);
+    child.dispose();
+    try t.expectEqual(&Foreign.enter, node.behavior.events.on_hover.?.callback);
+    try t.expect(hoverHandlersIntact(node));
+    node.behavior.events.on_hover.?.invoke();
+    try t.expect(hover.peek());
+    node.behavior.events.on_leave.?.invoke();
+    try t.expect(!hover.peek());
+    const installed = node.behavior.events.on_hover;
+    node.behavior.events.on_hover = Cx.simpleHandler(HoverListener.onEnter, listener);
+    defer node.behavior.events.on_hover = installed;
+    try t.expect(!hoverHandlersIntact(node));
+}
+
+/// Set the public callback without replacing internal hover subscriptions.
+pub fn setHoverHandler(node: *Node, comptime enter: bool, handler: ?HandlerRef) void {
+    assertHoverHandlers(node);
+    var cursor = HoverListener.head(node);
+    if (cursor == null) {
+        if (enter) node.behavior.events.on_hover = handler else node.behavior.events.on_leave = handler;
+        return;
+    }
+    while (cursor) |listener| {
+        if (enter) listener.on_hover = handler else listener.on_leave = handler;
+        cursor = listener.next;
+    }
+}
+
+/// Append hover Signal to node (Scope manages lifetime), preserve user
+/// callback and existing hooks.
 pub fn useHover(scope: *Scope, node: *Node) !*Signal(bool) {
-    const is_hovered = try scope.createSignal(bool, false);
+    assertHoverHandlers(node);
+    const previous = HoverListener.head(node);
+    if (previous) |p| {
+        if (p.owner != scope.owner) return error.HoverOwnerMismatch;
+    }
+    const is_hovered = try scope.createSignal(bool, if (previous) |p| p.signal.peek() else false);
+    const listener = try scope.createState(HoverListener, .{
+        .node = node,
+        .next = previous,
+        .signal = is_hovered,
+        .scope = scope,
+        .owner = scope.owner,
+        .on_hover = if (previous) |p| p.on_hover else node.behavior.events.on_hover,
+        .on_leave = if (previous) |p| p.on_leave else node.behavior.events.on_leave,
+    });
+    try scope.onCleanup(HoverListener, listener, HoverListener.detach);
+    if (comptime @import("zenit_environment").dev_preview) if (@import("preview_mount.zig").current != null) {
+        // Track only invalidation on the private candidate node. This list has
+        // no event dispatcher and is not an active hover subscription.
+        listener.queued = true;
+        listener.next = HoverListener.pendingHead(node);
+        node.meta.per_frame.hooks.slots.preview_hover_pending = @ptrCast(listener);
+        _ = try @import("preview_mount.zig").deferAction(scope, .subscription, listener, struct {
+            fn attach(l: *HoverListener, _: *Scope) anyerror!void {
+                const n = l.node orelse return;
+                l.unqueue();
+                // Earlier queued subscriptions have now published. Chain in mount
+                // order rather than retaining the candidate-time list head.
+                assertHoverHandlers(n);
+                l.next = HoverListener.head(n);
+                if (l.next) |p| if (p.owner != l.owner) return error.HoverOwnerMismatch;
+                l.on_hover = if (l.next) |p| p.on_hover else n.behavior.events.on_hover;
+                l.on_leave = if (l.next) |p| p.on_leave else n.behavior.events.on_leave;
+                HoverListener.publish(n, l, null, null);
+            }
+        }.attach);
+        node.addDebugSignal(@ptrCast(is_hovered), "hover", .bool);
+        return is_hovered;
+    };
+    HoverListener.publish(node, listener, null, null);
     node.addDebugSignal(@ptrCast(is_hovered), "hover", .bool);
-
-    node.behavior.events.on_hover = Cx.simpleHandler(
-        struct {
-            fn handler(context: *anyopaque) void {
-                const sig: *Signal(bool) = @ptrCast(@alignCast(context));
-                sig.set(true);
-            }
-        }.handler,
-        @ptrCast(is_hovered),
-    );
-    node.behavior.events.on_leave = Cx.simpleHandler(
-        struct {
-            fn handler(context: *anyopaque) void {
-                const sig: *Signal(bool) = @ptrCast(@alignCast(context));
-                sig.set(false);
-            }
-        }.handler,
-        @ptrCast(is_hovered),
-    );
-
     return is_hovered;
 }
 
-/// Hover 高亮样式目标字段
+/// Node's pressed state: true while pressed on the node (or a descendant) and not released;
+/// false when released or the press target is destroyed.
+/// "Pressed and pointer in node" = native button highlight, combine with useHover (view's
+/// `_active` does). Observers are registered on Cx and unregistered at scope destroy.
+/// Contract: `scope` must not outlive `node` (use the node's render transaction scope), else
+/// release leaves the entry in the list until scope destroy.
+pub fn usePressed(scope: *Scope, cx: *Cx, node: *Node) !*Signal(bool) {
+    const inside = if (cx.pressed_node) |p| p.isDescendantOf(node) else false;
+    const pressed = try scope.createSignal(bool, inside);
+    const Watch = struct {
+        cx: *Cx,
+        signal: *Signal(bool),
+        fn detach(self: *@This()) void {
+            const list = &self.cx.press_watchers;
+            for (list.items, 0..) |w, i| if (w.signal == self.signal) {
+                _ = list.swapRemove(i);
+                return;
+            };
+        }
+    };
+    const watch = try scope.createState(Watch, .{ .cx = cx, .signal = pressed });
+    if (comptime @import("zenit_environment").dev_preview) if (@import("preview_mount.zig").current != null) {
+        try scope.onCleanup(Watch, watch, Watch.detach);
+        _ = try @import("preview_mount.zig").deferAction(scope, .subscription, .{ .watch = watch, .node = node }, struct {
+            fn attach(c: anytype, _: *Scope) anyerror!void {
+                try c.watch.cx.press_watchers.append(c.watch.cx.allocator, .{ .node = c.node, .signal = c.watch.signal });
+            }
+        }.attach);
+        return pressed;
+    };
+    try cx.press_watchers.ensureUnusedCapacity(cx.allocator, 1);
+    // Register unregister before publish: OOM leaves no orphan observer
+    try scope.onCleanup(Watch, watch, Watch.detach);
+    cx.press_watchers.appendAssumeCapacity(.{ .node = node, .signal = pressed });
+    return pressed;
+}
+
+/// Hover highlight style target field
 pub const HighlightStyleField = enum {
     border_color,
     background,
@@ -61,21 +299,23 @@ pub const HighlightStyleField = enum {
     scale,
 };
 
-/// Hover 高亮动画状态 (跨帧持久化)
+/// Hover highlight animation state (cross-frame persistent)
 pub const HoverHighlightState = struct {
     color_anim: AnimatedColor,
-    /// 标量动画（用于 opacity/translate_y/scale）
+    /// Scalar animation (for opacity/translate_y/scale)
     scalar_anim: ?animation.AnimatedValue = null,
     target_node: ?*Node = null,
     style_field: HighlightStyleField,
-    /// allocator (用于 ensureExt 等需要分配内存的操作，scale 等字段必须设置)
+    /// allocator (needed for ensureExt etc.; scale etc. fields must set)
     allocator: ?std.mem.Allocator = null,
-    /// 冻结：为 true 时 before_render 钩子不再写入样式，把该节点的样式让给外部控制者。
-    /// 用于 RadioGroup 选中项，选中态 border 必须钉死 accent，不能被 hover 插值覆盖。
+    /// Frozen: when true before_render hook stops writing style, yield node
+    /// to external control. Used RadioGroup selected: selected border pin
+    /// accent, can't be overwritten by hover interpolation.
     frozen: bool = false,
 };
 
-/// 设置某节点上 useHoverHighlight 注册的冻结状态。返回 false 表示该节点没有 hover 高亮状态。
+/// Set frozen state on node with useHoverHighlight registered. Return
+/// false = node has no hover highlight state.
 pub fn setHoverHighlightFrozen(node: *Node, frozen: bool) bool {
     if (node.meta.per_frame.hooks.slots.hover_highlight_state) |ptr| {
         const state: *HoverHighlightState = @ptrCast(@alignCast(ptr));
@@ -85,12 +325,13 @@ pub fn setHoverHighlightFrozen(node: *Node, frozen: bool) bool {
     return false;
 }
 
-/// Hover 高亮 target_node 渲染前钩子
+/// Hover highlight target_node before_render hook
 fn hoverHighlightBeforeRender(node: *Node) void {
     if (node.meta.per_frame.hooks.slots.hover_highlight_state) |ctx_ptr| {
         const state: *HoverHighlightState = @ptrCast(@alignCast(ctx_ptr));
 
-        // 冻结时让出样式控制权（外部控制者负责该帧的样式），不写入也不请求重绘。
+        // When frozen yield style control (external responsible for frame's
+        // style); don't write or request redraw.
         if (state.frozen) return;
 
         const render_engine = @import("core/render_engine/mod.zig");
@@ -102,12 +343,13 @@ fn hoverHighlightBeforeRender(node: *Node) void {
                 const result = state.color_anim.tickWithTime(now_ms);
                 switch (state.style_field) {
                     .border_color => {
-                        // setBorderColor 内部会处理 markRenderDirty
+                        // setBorderColor internally handles markRenderDirty
                         node.setBorderColor(result.color);
                         if (result.animating) node.markRenderDirty();
                     },
                     .background => {
-                        // 只有颜色实际变化时才 setStyle（避免每帧无条件 markRenderDirty）
+                        // Only setStyle if color actually changed (avoid unconditional
+                        // markRenderDirty each frame)
                         if (!Color.eql(node.getBackground(), result.color)) {
                             node.setBackgroundRaw(result.color);
                             node.markRenderDirty();
@@ -122,9 +364,10 @@ fn hoverHighlightBeforeRender(node: *Node) void {
                 if (state.scalar_anim) |*anim| {
                     anim.update(now_ms, dt);
                     const v = anim.get();
-                    // composite 类属性统一走权威失效组合，而非 markRenderDirty 慢路径
-                    // 与 transition tick / node_animator 一致（setOpacity 内部已收口）；
-                    // markCompositeDirty 内部已置 redraw.requested，动画期无需额外标脏。
+                    // composite properties use authoritative dirty marking, not
+                    // markRenderDirty slow path, consistent with transition tick/node_animator
+                    // (setOpacity internal); markCompositeDirty sets redraw.requested, no extra
+                    // mark during animation.
                     switch (state.style_field) {
                         .opacity => node.setOpacity(v),
                         .translate_y => {
@@ -146,31 +389,46 @@ fn hoverHighlightBeforeRender(node: *Node) void {
     }
 }
 
-/// Hover 高亮动画配置
+/// Hover highlight animation config
 pub const HoverHighlightConfig = struct {
-    /// 过渡持续时间 (秒)
+    /// Transition duration (seconds)
     duration: f32 = 0.12,
-    /// 缓动函数
+    /// Easing function
     easing: animation.Easing = .ease_out_quad,
 };
 
-/// 设置 onMount 回调 (首次布局后触发一次)
+/// Set onMount callback (fires once after first layout)
 pub fn onMount(node: *Node, handler: core.HandlerRef) void {
     node.meta.ownership.hooks.on_mount = handler;
 }
 
-/// 设置 onCleanup 回调 (节点从树中移除时触发)
+/// Set onCleanup callback (fires when node removed from tree)
 pub fn onCleanup(node: *Node, handler: core.HandlerRef) void {
     node.meta.ownership.hooks.on_cleanup = handler;
 }
 
-/// 在 clearNodeScopes / dispose 之前使 hook 状态与节点脱钩，
-/// 避免资源析构时再去访问已经脱离生命周期管理的 Node 指针。
+/// Before clearNodeScopes/dispose, decouple hook state from node, avoid
+/// accessing Node pointer outside lifecycle during resource destruction.
 pub fn invalidateSubtreeHookState(node: *Node) void {
-    if (node.meta.per_frame.hooks.slots.animated_bg_state) |ptr| {
-        const state: *AnimBgState = @ptrCast(@alignCast(ptr));
-        state.node = null;
-        node.meta.per_frame.hooks.slots.animated_bg_state = null;
+    if (comptime @import("zenit_environment").dev_preview) {
+        var pending = HoverListener.pendingHead(node);
+        while (pending) |listener| {
+            node.removeDebugSignal(@ptrCast(listener.signal));
+            listener.node = null;
+            listener.queued = false;
+            pending = listener.next;
+        }
+        node.meta.per_frame.hooks.slots.preview_hover_pending = null;
+    }
+    if (HoverListener.head(node)) |first| {
+        var cursor: ?*HoverListener = first;
+        while (cursor) |listener| {
+            node.removeDebugSignal(@ptrCast(listener.signal));
+            listener.node = null;
+            cursor = listener.next;
+        }
+        // The original callbacks may also borrow the disposed component scope.
+        HoverListener.publish(node, null, null, null);
     }
     if (node.meta.per_frame.hooks.slots.hover_highlight_state) |ptr| {
         const state: *HoverHighlightState = @ptrCast(@alignCast(ptr));
@@ -185,281 +443,132 @@ pub fn invalidateSubtreeHookState(node: *Node) void {
         node.meta.per_frame.hooks.slots.focus_ring_anim = null;
     }
     node.meta.per_frame.hooks.slots.focus_ring_owned = false;
-    // 组件自定义 anim_state（Spinner / Skeleton shimmer 等无限动画）。
+    // useFocusRing wires on_focus/on_blur to a scope-owned FocusRingCtx (and signal). All unmount
+    // paths are "invalidate hook, dispose scope, unlink". If focus is in the subtree, clearFocus
+    // -> on_blur. If the original handler is not restored here, blur would write the freed
+    // ctx/signal (so it MUST be restored to the original handler here).
+    // useFocusState handlers are the same; both can be stacked (view focus first, focus ring
+    // later), so loop until the handler is not theirs.
+    while (node.behavior.events.on_focus) |h| {
+        if (h.callback == &focusRingOnFocus) {
+            const rc: *FocusRingCtx = @ptrCast(@alignCast(h.context));
+            rc.fm.unsubscribeVisibility(rc.subscription_id);
+            rc.node = null;
+            node.behavior.events.on_focus = rc.prev_on_focus;
+        } else if (h.callback == &focusStateOnFocus) {
+            const fs: *FocusStateCtx = @ptrCast(@alignCast(h.context));
+            fs.fm.unsubscribeVisibility(fs.subscription_id);
+            fs.node = null;
+            node.behavior.events.on_focus = fs.prev_on_focus;
+        } else break;
+    }
+    while (node.behavior.events.on_blur) |h| {
+        if (h.callback == &focusRingOnBlur) {
+            const rc: *FocusRingCtx = @ptrCast(@alignCast(h.context));
+            node.behavior.events.on_blur = rc.prev_on_blur;
+        } else if (h.callback == &focusStateOnBlur) {
+            const fs: *FocusStateCtx = @ptrCast(@alignCast(h.context));
+            node.behavior.events.on_blur = fs.prev_on_blur;
+        } else break;
+    }
+    // Custom anim_state (Spinner/Skeleton shimmer infinite animations).
     //
-    // 此前这里**只**清 animated_bg / hover_highlight / focus_ring 三个槽，漏了
-    // anim_state，且从不摘除 before_render hook 本身。后果不是崩溃（各 hook
-    // 首行都是 `slots.anim_state orelse return`），而是**卸载后的子树仍每帧
-    // 被 tick**：`freeNode` 在 tick_depth>0 时延迟释放，排队期间 hook 照跑，
-    // Spinner 每帧 markRenderDirty() -> wantsFrame 恒真 -> **idle 永不停帧**。
+    // Must clear anim_state and remove its before_render hook, not just
+    // animated_bg/hover_highlight/focus_ring. Otherwise it doesn't crash (each hook's first line
+    // is `slots.anim_state orelse return`), but the **unmounted subtree still ticks each frame**:
+    // `freeNode` at tick_depth>0 is delayed, the queued hook runs, Spinner markRenderDirty() ->
+    // wantsFrame true -> **idle never stops**.
     //
-    // 实测：storybook 切到纯静态页（Divider）后静置 10s 仍跑满 60fps，标脏源
-    // 全是已被 Show 销毁的 story.button 子树里的 Button.loading spinner。
-    //
-    // 摘 hook 是关键，只清状态不摘 hook，hook 仍会被调用；无限动画组件
-    // 不像有限 transition 那样会自行收敛，必须显式断开。
+    // Unhook the key, don't just clear state: the hook would still be called. Infinite animations,
+    // unlike finite transitions, don't self-converge and must be explicitly disconnected.
     node.meta.per_frame.hooks.slots.anim_state = null;
+    node.meta.per_frame.hooks.slots.view_loop = null;
     node.meta.per_frame.hooks.before_render.main = null;
     node.meta.per_frame.hooks.before_render.count = 0;
+    node.meta.per_frame.hooks.before_render.self_only_mask = 0;
     node.meta.per_frame.hooks.on_theme = null;
+    node.meta.per_frame.hooks.theme_decl = null;
+    node.meta.per_frame.hooks.view_theme = null;
 
     for (node.children.items) |child| {
         invalidateSubtreeHookState(child);
     }
 }
 
-// ==================== useAnimatedBackground ====================
-
-/// 动画背景状态 (跨帧持久化)
-pub const AnimBgState = struct {
-    bg_anim: AnimatedColor,
-    cx: ?*Cx = null,
-    node: ?*Node = null,
-    hover_signal: ?*Signal(bool) = null,
-    // 运行时可修改的目标色（外部可通过 setColors 更新）
-    normal_bg: Color = Color.TRANSPARENT,
-    recipe_normal_bg: Color = Color.TRANSPARENT,
-    normal_override: ?Color = null,
-    hover_bg: Color = Color.TRANSPARENT,
-    recipe_hover_bg: Color = Color.TRANSPARENT,
-    hover_override: ?Color = null,
-    pressed_bg: ?Color = null,
-    recipe_pressed_bg: ?Color = null,
-    pressed_override: ?Color = null,
-    /// 首帧直接落到目标色：挂载前设好的选中色不该从透明渐变出来。
-    settled: bool = false,
-
-    /// 运行时更新 normal/hover 目标色，从当前颜色平滑过渡
-    pub fn setColors(self: *AnimBgState, normal: Color, hover: Color) void {
-        self.recipe_normal_bg = normal;
-        self.normal_bg = self.normal_override orelse normal;
-        self.recipe_hover_bg = hover;
-        self.hover_bg = self.hover_override orelse hover;
-    }
-
-    /// Override only the resting color without fighting the animation hook.
-    /// Passing null restores the recipe-provided resting color.
-    pub fn setNormalOverride(self: *AnimBgState, color: ?Color) void {
-        self.normal_override = color;
-        self.normal_bg = color orelse self.recipe_normal_bg;
-        if (self.node) |node| node.markRenderDirty();
-    }
-
-    /// Override the hover/pressed colors the same way. An "active"（选中态）
-    /// button that overrides its resting color to a solid accent must also
-    /// override hover，否则 hover 一瞬间弹回 recipe 的 ghost 浅底，
-    /// 浅色图标直接隐形。Pass null to restore the recipe colors.
-    pub fn setInteractionOverride(self: *AnimBgState, hover: ?Color, pressed: ?Color) void {
-        self.hover_override = hover;
-        self.hover_bg = hover orelse self.recipe_hover_bg;
-        self.pressed_override = pressed;
-        self.pressed_bg = pressed orelse self.recipe_pressed_bg;
-        if (self.node) |node| node.markRenderDirty();
-    }
-};
-
-/// 动画背景渲染前钩子
-fn animBgBeforeRender(node: *Node) void {
-    if (node.meta.per_frame.hooks.slots.animated_bg_state) |ctx_ptr| {
-        const state: *AnimBgState = @ptrCast(@alignCast(ctx_ptr));
-        const now_ms = @import("core/render_engine/mod.zig").current_frame_time_ms;
-        var hovered = if (state.hover_signal) |sig| sig.get() else false;
-
-        if (state.cx) |cx| {
-            const actually_hovered = if (cx.hovered_node) |h| h.isDescendantOf(node) else false;
-            if (hovered and !actually_hovered) {
-                if (state.hover_signal) |sig| sig.set(false);
-                hovered = false;
-            } else if (!hovered and actually_hovered) {
-                hovered = true;
-            }
-
-            const pressed = if (cx.pressed_node) |p| p.isDescendantOf(node) else false;
-            const target = if (pressed and hovered and state.pressed_bg != null)
-                state.pressed_bg.?
-            else if (hovered)
-                state.hover_bg
-            else
-                state.normal_bg;
-            if (state.settled) {
-                state.bg_anim.setTarget(target, now_ms);
-            } else {
-                state.bg_anim.setImmediate(target);
-                state.settled = true;
-            }
-        }
-
-        const result = state.bg_anim.tickWithTime(now_ms);
-        // 只有颜色实际变化时才 setStyle（避免每帧无条件 markRenderDirty）
-        if (!Color.eql(node.getBackground(), result.color)) {
-            node.setBackgroundRaw(result.color);
-            node.markRenderDirty();
-        } else if (result.animating) {
-            // 颜色没变但动画仍在进行，保持重绘请求
-            node.markRenderDirty();
-        }
-    }
-}
-
-/// useAnimatedBackground 配置
-pub const AnimatedBgConfig = struct {
-    normal: Color,
-    hover: Color,
-    pressed: ?Color = null,
-    duration: f32 = 0.15,
-    easing: animation.Easing = .ease_out_quad,
-};
-
-/// 为节点添加动画背景色过渡（Scope 管理生命周期）
-pub fn useAnimatedBackground(scope: *Scope, cx: *Cx, node: *Node, config: AnimatedBgConfig) !*Signal(bool) {
-    // 在 scope 上分配动画状态（scope dispose 时自动释放）
-    const anim_state = try scope.allocator.create(AnimBgState);
-    anim_state.* = .{
-        .bg_anim = AnimatedColor.initWithConfig(config.normal, .{
-            .duration_ms = config.duration * 1000.0,
-            .easing = config.easing,
-        }),
-        .cx = cx,
-        .node = node,
-        .normal_bg = config.normal,
-        .recipe_normal_bg = config.normal,
-        .hover_bg = config.hover,
-        .recipe_hover_bg = config.hover,
-        .pressed_bg = config.pressed,
-        .recipe_pressed_bg = config.pressed,
-    };
-    {
-        errdefer scope.allocator.destroy(anim_state);
-        try scope.registerResource(@ptrCast(anim_state), struct {
-            fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
-                const s: *AnimBgState = @ptrCast(@alignCast(ptr));
-                if (s.node) |n| {
-                    if (n.meta.per_frame.hooks.slots.animated_bg_state == ptr) n.meta.per_frame.hooks.slots.animated_bg_state = null;
-                    n.removeBeforeRender(animBgBeforeRender);
-                }
-                s.node = null;
-                allocator.destroy(s);
-            }
-        }.destroy);
-    }
-    // （date_picker OOM sweep 抓到的 UAF）：state 一登记进 scope，destroy 就会解引用 s.node；
-    // 而节点被释放时靠 invalidateSubtreeHookState 顺着 node->slot 回链把 s.node 置 null。原来回链
-    // 在函数末尾才挂，中间 addDebugState / useHover / onCleanup 任一步 OOM 返回后：state 已登记、
-    // 回链没挂 -> 节点释放时清不到 -> 之后 scope dispose 解引用已释放节点。回链必须紧跟登记。
-    node.meta.per_frame.hooks.slots.animated_bg_state = anim_state;
-    node.addDebugState(@ptrCast(anim_state));
-
-    const is_hovered = try useHover(scope, node);
-    anim_state.hover_signal = is_hovered;
-
-    // hover_signal 是**借用**：它归 scope 所有，而 Scope.dispose 的相位顺序是
-    //   2) cleanups -> 3) effects -> 4) signals -> 5) resources
-    // 也就是说信号在第 4 步就被 destroy，而本 hook 的注销挂在第 5 步的
-    // resource cleanup 上。中间这一格里 animBgBeforeRender 若被触发
-    // （hit-test 会在同一帧里跑 tickBeforeRender，线上崩溃栈正是
-    // handleMouseMove -> ensureHitTestSceneFresh -> tickBeforeRender -> 本 hook），
-    // `state.hover_signal.get()` 读的就是已释放内存。
-    //
-    // 用 onCleanup 在**第 2 相位**把借用解开：信号还活着时先置 null，
-    // 之后 hook 即使跑到也只会走 `else false` 分支。
-    // 这是 Scope 相位模型里唯一能赶在 signal 销毁之前的钩子。
-    try scope.onCleanup(AnimBgState, anim_state, struct {
-        fn dropSignal(s: *AnimBgState) void {
-            s.hover_signal = null;
-        }
-    }.dropSignal);
-
-    // 注册为扩展回调（不覆盖主 on_before_render，不再需要保护逻辑）
-    node.addBeforeRender(animBgBeforeRender);
-
-    // Effect 驱动颜色变化（从 anim_state 读取颜色，支持运行时 setColors 更新）
-    if (config.pressed != null) {
-        try scope.createEffect(.{
-            .anim_state = anim_state,
-            .is_hovered = is_hovered,
-            .cx = cx,
-            .node = node,
-        }, struct {
-            fn update(c: anytype) void {
-                const hovered = c.is_hovered.get();
-                const pressed = c.cx.pressed_node == c.node;
-                const s = c.anim_state;
-
-                const target = if (pressed and hovered and s.pressed_bg != null)
-                    s.pressed_bg.?
-                else if (hovered)
-                    s.hover_bg
-                else
-                    s.normal_bg;
-
-                s.bg_anim.setTarget(target, @import("core/render_engine/mod.zig").current_frame_time_ms);
-                c.node.markRenderDirty();
-            }
-        }.update);
-    } else {
-        try scope.createEffect(.{
-            .anim_state = anim_state,
-            .is_hovered = is_hovered,
-            .node = node,
-        }, struct {
-            fn update(c: anytype) void {
-                const hovered = c.is_hovered.get();
-                const s = c.anim_state;
-                s.bg_anim.setTarget(if (hovered) s.hover_bg else s.normal_bg, @import("core/render_engine/mod.zig").current_frame_time_ms);
-                c.node.markRenderDirty();
-            }
-        }.update);
-    }
-
-    return is_hovered;
-}
-
 // ==================== useFocusRing ====================
 
-/// Focus Ring 配置
+/// Focus Ring configuration
 pub const FocusRingConfig = struct {
-    /// focus ring 颜色（null = 使用 theme border_focus token）
+    /// focus ring color (null = use theme border_focus token)
     color: ?Color = null,
-    /// focus ring 线宽
-    width: f32 = 1.5,
-    /// 组件与 ring 之间的间距 (类似 CSS outline-offset)
+    /// focus ring line width
+    width: f32 = 2,
+    /// spacing between component and ring (like CSS outline-offset)
     offset: f32 = 2,
-    /// 渐入渐出过渡持续时间 (秒)
+    /// fade in/out transition duration (seconds)
     duration: f32 = 0.1,
-    /// 缓动函数
+    /// easing function
     easing: animation.Easing = .ease_out_quad,
 };
 
-/// Focus ring handler 上下文 (通过 StateStore 持久化)
+/// Focus ring handler context (persisted via StateStore)
 const FocusRingCtx = struct {
     signal: *Signal(bool),
     fm: *FocusManager,
-    /// Focus ring 动画状态
+    cx_lifetime: *Cx.LifetimeToken,
+    subscription_id: u64 = 0,
+    active: bool = false,
+    node: ?*Node = null,
+    /// Focus ring animation state
     anim_state: ?*FocusRingAnimState = null,
-    /// 链式 on_focus/on_blur 的旧回调
+    /// previous callback for chained on_focus/on_blur
     prev_on_focus: ?HandlerRef = null,
     prev_on_blur: ?HandlerRef = null,
 };
 
-/// Focus ring 动画状态 (跨帧持久化)
+/// Focus ring animation state (persists across frames)
 pub const FocusRingAnimState = struct {
-    /// outline opacity 动画 (0.0 = 隐藏, 1.0 = 完全显示)
+    /// outline opacity animation (0.0 = hidden, 1.0 = fully visible)
     opacity_anim: animation.AnimatedValue,
-    /// 节点引用
+    /// node reference
     node: ?*Node = null,
-    /// outline 配置
+    /// outline configuration; `focus_color` is the color in force: `fixed_color` when the caller
+    /// gave one, else the current theme's focus ring (re-read every frame, so it follows setTheme)
     focus_color: Color,
+    fixed_color: ?Color = null,
+    cx: *Cx,
     focus_width: f32,
     focus_offset: f32,
-    /// 设置 outline 需要的 allocator
+    /// set allocator needed for outline
     allocator: std.mem.Allocator,
 };
 
-/// Focus ring 渲染前钩子：tick opacity 动画并更新 outline alpha
+/// Update a mounted outline without adding another subscription or animation hook.
+pub fn updateFocusRingConfig(cx: *Cx, node: *Node, config: FocusRingConfig) void {
+    const ptr = node.meta.per_frame.hooks.slots.focus_ring_anim orelse return;
+    const state: *FocusRingAnimState = @ptrCast(@alignCast(ptr));
+    state.fixed_color = config.color;
+    state.focus_color = config.color orelse cx.tokens.tokens.color.focus_ring;
+    state.focus_width = config.width;
+    state.focus_offset = config.offset;
+    switch (state.opacity_anim.animator) {
+        .transition => |*transition| {
+            transition.config.duration_ms = config.duration * 1000;
+            transition.config.easing = config.easing;
+        },
+        else => {},
+    }
+    // Force the next pre-render update even when opacity is already settled.
+    node.unsetStyleInline(.{ .outline = .{ .color = .TRANSPARENT } });
+    node.markRenderDirty();
+}
+
+/// Focus ring pre-render hook: tick opacity animation and update outline alpha
 fn focusRingBeforeRender(node: *Node) void {
-    // 从 node 的 focus_ring_anim 指针获取状态
+    // get state from node's focus_ring_anim pointer
     if (node.meta.per_frame.hooks.slots.focus_ring_anim) |anim_ptr| {
         const anim_state: *FocusRingAnimState = @ptrCast(@alignCast(anim_ptr));
+        anim_state.focus_color = anim_state.fixed_color orelse anim_state.cx.tokens.tokens.color.focus_ring;
 
         const render_engine = @import("core/render_engine/mod.zig");
         anim_state.opacity_anim.update(render_engine.current_frame_time_ms, render_engine.current_frame_dt_ms / 1000.0);
@@ -471,7 +580,7 @@ fn focusRingBeforeRender(node: *Node) void {
             opacity;
 
         if (effective_opacity > 0.001) {
-            // outline 可见：设置 alpha 通道
+            // outline visible: set alpha channel
             var color = anim_state.focus_color;
             color.a = @intFromFloat(@as(f32, @floatFromInt(color.a)) * effective_opacity);
             const new_outline: ?@import("core/types.zig").Outline = .{
@@ -479,33 +588,209 @@ fn focusRingBeforeRender(node: *Node) void {
                 .width = anim_state.focus_width,
                 .offset = anim_state.focus_offset,
             };
-            // 只有 outline 实际变化或动画进行中时才 setStyle
+            // only write inline outline if outline actually changed or animation in progress
             if (anim_state.opacity_anim.isAnimating() or node.style.outline() == null) {
-                node.setStyle(anim_state.allocator, .outline, new_outline);
+                node.setStyleInline(anim_state.allocator, .{ .outline = new_outline });
                 node.markRenderDirty();
             }
         } else {
-            // 完全透明：仅当 outline 非 null 时才清除（避免每帧无条件 setStyle）
+            // fully transparent: clear only if outline is non-null (avoid unconditional write
+            // every frame)
             if (node.style.outline() != null) {
-                node.setStyle(anim_state.allocator, .outline, null);
+                node.unsetStyleInline(.{ .outline = .{ .color = .TRANSPARENT } });
                 node.markRenderDirty();
             }
         }
     }
 }
 
-/// 为节点添加外围 focus ring 视觉反馈（Scope 管理生命周期）
+// Remove a scope's wrappers even when another hook is stacked above them.
+fn detachFocusHandlers(node: *Node, context: *anyopaque) void {
+    inline for (.{ "on_focus", "on_blur" }) |field| {
+        var slot = &@field(node.behavior.events, field);
+        while (slot.*) |handler| {
+            const previous: *?HandlerRef = if (handler.callback == &focusRingOnFocus)
+                &@as(*FocusRingCtx, @ptrCast(@alignCast(handler.context))).prev_on_focus
+            else if (handler.callback == &focusRingOnBlur)
+                &@as(*FocusRingCtx, @ptrCast(@alignCast(handler.context))).prev_on_blur
+            else if (handler.callback == &focusStateOnFocus)
+                &@as(*FocusStateCtx, @ptrCast(@alignCast(handler.context))).prev_on_focus
+            else if (handler.callback == &focusStateOnBlur)
+                &@as(*FocusStateCtx, @ptrCast(@alignCast(handler.context))).prev_on_blur
+            else
+                break;
+            if (handler.context == context) {
+                slot.* = previous.*;
+                break;
+            }
+            slot = previous;
+        }
+    }
+}
+
+/// add focus ring visual feedback around node (Scope manages lifecycle)
+fn focusRingOnFocus(context: *anyopaque) void {
+    const rc: *FocusRingCtx = @ptrCast(@alignCast(context));
+    const fm = rc.fm;
+    const id = rc.subscription_id;
+    const epoch = fm.transition_epoch;
+    rc.active = true;
+    if (rc.prev_on_focus) |prev| prev.invoke();
+    if (!fm.hasVisibilitySubscription(id) or fm.transition_epoch != epoch) return;
+    focusRingVisibilityChanged(context);
+}
+
+fn focusRingVisibilityChanged(context: *anyopaque) void {
+    const rc: *FocusRingCtx = @ptrCast(@alignCast(context));
+    const focus_visible = rc.active and rc.fm.focus_visible;
+    if (rc.signal.peek() == focus_visible) return;
+    if (rc.anim_state) |state| {
+        const now_ms = @import("core/render_engine/mod.zig").current_frame_time_ms;
+        if (focus_visible) {
+            state.opacity_anim.setTo(1.0, now_ms);
+            if (state.node) |n| {
+                n.setStyleInline(state.allocator, .{
+                    .z_index = 1,
+                    .outline = .{
+                        .color = state.focus_color,
+                        .width = state.focus_width,
+                        .offset = state.focus_offset,
+                    },
+                });
+                n.markRenderDirty();
+            }
+        } else {
+            state.opacity_anim.setTo(0.0, now_ms);
+            if (state.node) |n| {
+                n.unsetStyleInline(.{ .z_index = 0 });
+                n.markRenderDirty();
+            }
+        }
+    }
+    rc.signal.set(focus_visible);
+}
+
+fn focusRingOnBlur(context: *anyopaque) void {
+    const rc: *FocusRingCtx = @ptrCast(@alignCast(context));
+    const fm = rc.fm;
+    const id = rc.subscription_id;
+    const epoch = fm.transition_epoch;
+    rc.active = false;
+    if (rc.prev_on_blur) |prev| prev.invoke();
+    if (!fm.hasVisibilitySubscription(id) or fm.transition_epoch != epoch) return;
+    focusRingVisibilityChanged(context);
+}
+
+/// node's focus state (used by view's `_focus` / `_focus_visible` style conditions): `focused` is
+/// true when focused;
+/// `visible` is the FocusManager resolved policy, including current input modality.
+/// on_focus / on_blur chain in front of original handler; unmounted by invalidateSubtreeHookState
+/// using function address.
+pub const FocusState = struct { focused: *Signal(bool), visible: *Signal(bool) };
+
+const FocusStateCtx = struct {
+    focused: *Signal(bool),
+    visible: *Signal(bool),
+    fm: *FocusManager,
+    subscription_id: u64 = 0,
+    active: bool = false,
+    node: ?*Node = null,
+    prev_on_focus: ?HandlerRef = null,
+    prev_on_blur: ?HandlerRef = null,
+};
+
+fn focusStateOnFocus(context: *anyopaque) void {
+    const fs: *FocusStateCtx = @ptrCast(@alignCast(context));
+    const fm = fs.fm;
+    const id = fs.subscription_id;
+    const epoch = fm.transition_epoch;
+    fs.active = true;
+    if (fs.prev_on_focus) |prev| prev.invoke();
+    if (!fm.hasVisibilitySubscription(id) or fm.transition_epoch != epoch) return;
+    focusStateVisibilityChanged(context);
+}
+
+fn focusStateOnBlur(context: *anyopaque) void {
+    const fs: *FocusStateCtx = @ptrCast(@alignCast(context));
+    const fm = fs.fm;
+    const id = fs.subscription_id;
+    const epoch = fm.transition_epoch;
+    fs.active = false;
+    if (fs.prev_on_blur) |prev| prev.invoke();
+    if (!fm.hasVisibilitySubscription(id) or fm.transition_epoch != epoch) return;
+    focusStateVisibilityChanged(context);
+}
+
+fn focusStateVisibilityChanged(context: *anyopaque) void {
+    const fs: *FocusStateCtx = @ptrCast(@alignCast(context));
+    const fm = fs.fm;
+    const id = fs.subscription_id;
+    const epoch = fm.transition_epoch;
+    fs.focused.set(fs.active);
+    if (!fm.hasVisibilitySubscription(id) or fm.transition_epoch != epoch) return;
+    fs.visible.set(fs.active and fm.focus_visible);
+}
+
+pub fn useFocusState(scope: *Scope, cx: *Cx, node: *Node) !FocusState {
+    const focused_now = cx.isFocused(node);
+    const focused = try scope.createSignal(bool, focused_now);
+    const visible = try scope.createSignal(bool, focused_now and cx.focus_manager.focus_visible);
+    node.addDebugSignal(@ptrCast(focused), "focused", .bool);
+    const ctx = try scope.createState(FocusStateCtx, .{
+        .focused = focused,
+        .visible = visible,
+        .fm = &cx.focus_manager,
+        .node = node,
+        .prev_on_focus = node.behavior.events.on_focus,
+        .prev_on_blur = node.behavior.events.on_blur,
+    });
+    ctx.active = focused_now;
+    if (comptime @import("zenit_environment").dev_preview) if (@import("preview_mount.zig").current != null) {
+        try scope.onCleanup(FocusStateCtx, ctx, struct {
+            fn detach(c: *FocusStateCtx) void {
+                const n = c.node orelse return;
+                c.fm.unsubscribeVisibility(c.subscription_id);
+                detachFocusHandlers(n, c);
+                c.node = null;
+            }
+        }.detach);
+        node.behavior.events.on_focus = Cx.simpleHandler(focusStateOnFocus, @ptrCast(ctx));
+        node.behavior.events.on_blur = Cx.simpleHandler(focusStateOnBlur, @ptrCast(ctx));
+        _ = try @import("preview_mount.zig").deferAction(scope, .subscription, ctx, struct {
+            fn attach(c: *FocusStateCtx, _: *Scope) anyerror!void {
+                if (c.node == null) return;
+                c.subscription_id = try c.fm.subscribeVisibility(c, focusStateVisibilityChanged);
+            }
+        }.attach);
+        return .{ .focused = focused, .visible = visible };
+    };
+    ctx.subscription_id = try cx.focus_manager.subscribeVisibility(ctx, focusStateVisibilityChanged);
+    errdefer cx.focus_manager.unsubscribeVisibility(ctx.subscription_id);
+    try scope.onCleanup(FocusStateCtx, ctx, struct {
+        fn detach(c: *FocusStateCtx) void {
+            // Node invalidation already unsubscribes; its Cx may now be gone.
+            const n = c.node orelse return;
+            c.fm.unsubscribeVisibility(c.subscription_id);
+            detachFocusHandlers(n, c);
+            c.node = null;
+        }
+    }.detach);
+    node.behavior.events.on_focus = Cx.simpleHandler(focusStateOnFocus, @ptrCast(ctx));
+    node.behavior.events.on_blur = Cx.simpleHandler(focusStateOnBlur, @ptrCast(ctx));
+    return .{ .focused = focused, .visible = visible };
+}
+
 pub fn useFocusRing(scope: *Scope, cx: *Cx, node: *Node, config: FocusRingConfig) !void {
     // The initial effect and later callbacks write outline/z-index without
     // returning errors. Prepare their shared storage before publishing hooks.
     _ = try node.style.ensureExtFallible(cx.allocator);
     const t = cx.tokens;
-    const focus_color = config.color orelse t.color.focus_ring;
+    const focus_color = config.color orelse t.tokens.color.focus_ring;
 
     const is_focused = try scope.createSignal(bool, false);
     node.addDebugSignal(@ptrCast(is_focused), "focused", .bool);
 
-    // 在 scope 上分配动画状态
+    // allocate animation state on scope
     const anim_state = try scope.allocator.create(FocusRingAnimState);
     anim_state.* = .{
         .opacity_anim = animation.AnimatedValue.create(0.0)
@@ -515,6 +800,8 @@ pub fn useFocusRing(scope: *Scope, cx: *Cx, node: *Node, config: FocusRingConfig
             .build(),
         .node = node,
         .focus_color = focus_color,
+        .fixed_color = config.color,
+        .cx = cx,
         .focus_width = config.width,
         .focus_offset = config.offset,
         .allocator = scope.allocator,
@@ -537,94 +824,89 @@ pub fn useFocusRing(scope: *Scope, cx: *Cx, node: *Node, config: FocusRingConfig
         }.destroy);
     }
 
-    // 注册为扩展回调（不覆盖主 on_before_render）
-    node.addBeforeRender(focusRingBeforeRender);
     node.meta.per_frame.hooks.slots.focus_ring_anim = anim_state;
     node.meta.per_frame.hooks.slots.focus_ring_owned = true;
 
-    // Handler 上下文
+    // register as extended callback (does not override main on_before_render)
+    // Only this node's outline, written through setStyle + markRenderDirty.
+    if (comptime @import("zenit_environment").dev_preview) {
+        if (!try @import("preview_mount.zig").deferAction(scope, .subscription, anim_state, struct {
+            fn attach(state: *FocusRingAnimState, _: *Scope) anyerror!void {
+                const n = state.node orelse return;
+                n.addBeforeRenderScoped(focusRingBeforeRender, .self);
+            }
+        }.attach)) node.addBeforeRenderScoped(focusRingBeforeRender, .self);
+    } else node.addBeforeRenderScoped(focusRingBeforeRender, .self);
+
+    // handler context
     const ring_ctx = try scope.allocator.create(FocusRingCtx);
     ring_ctx.* = .{
         .signal = is_focused,
         .fm = &cx.focus_manager,
+        .cx_lifetime = cx.retainLifetimeToken(),
+        .node = node,
         .anim_state = anim_state,
         .prev_on_focus = node.behavior.events.on_focus,
         .prev_on_blur = node.behavior.events.on_blur,
     };
     {
         errdefer scope.allocator.destroy(ring_ctx);
+        errdefer ring_ctx.cx_lifetime.release();
         try scope.registerResource(@ptrCast(ring_ctx), struct {
             fn destroy(ptr: *anyopaque, allocator: std.mem.Allocator) void {
                 const s: *FocusRingCtx = @ptrCast(@alignCast(ptr));
+                s.cx_lifetime.release();
                 allocator.destroy(s);
             }
         }.destroy);
     }
 
-    // Focus / Blur handlers（链式调用旧回调）
-    node.behavior.events.on_focus = Cx.simpleHandler(
-        struct {
-            fn handler(context: *anyopaque) void {
-                const rc: *FocusRingCtx = @ptrCast(@alignCast(context));
-                if (rc.prev_on_focus) |prev| prev.invoke();
-                const focus_visible = rc.fm.last_focus_reason != .click;
-                rc.signal.set(focus_visible);
-                if (rc.anim_state) |state| {
-                    const now_ms = @import("core/render_engine/mod.zig").current_frame_time_ms;
-                    if (focus_visible) {
-                        state.opacity_anim.setTo(1.0, now_ms);
-                        if (state.node) |n| {
-                            // 本回调是 void，无法传播；z_index 只是视觉层级，
-                            // 分配失败时保持原值降级即可，但绝不能 @panic 掉整个进程。
-                            if (n.style.ensureExtFallible(state.allocator)) |ext| {
-                                ext.z_index = 1;
-                            } else |_| {}
-                            n.setStyle(state.allocator, .outline, .{
-                                .color = state.focus_color,
-                                .width = state.focus_width,
-                                .offset = state.focus_offset,
-                            });
-                            n.markRenderDirty();
-                        }
-                    } else {
-                        state.opacity_anim.setTo(0.0, now_ms);
-                        if (state.node) |n| {
-                            // void 回调，失败降级不 panic（同上）。
-                            if (n.style.ensureExtFallible(state.allocator)) |ext| {
-                                ext.z_index = 0;
-                            } else |_| {}
-                            n.markRenderDirty();
-                        }
-                    }
+    const detach = struct {
+        fn detach(c: *FocusRingCtx) void {
+            // Node invalidation already unsubscribes; its Cx may now be gone.
+            const n = c.node orelse return;
+            defer c.node = null;
+            if (!c.cx_lifetime.focus_manager_alive) return;
+            c.fm.unsubscribeVisibility(c.subscription_id);
+            // An application may replace both event wrappers before freeing
+            // the node: invalidation then cannot reach this context through
+            // them, but it still clears the animation state's node.
+            if (c.anim_state) |state| if (state.node != n) return;
+            detachFocusHandlers(n, c);
+        }
+    }.detach;
+    if (comptime @import("zenit_environment").dev_preview) {
+        if (@import("preview_mount.zig").current != null) {
+            try scope.onCleanup(FocusRingCtx, ring_ctx, detach);
+            node.behavior.events.on_focus = Cx.simpleHandler(focusRingOnFocus, @ptrCast(ring_ctx));
+            node.behavior.events.on_blur = Cx.simpleHandler(focusRingOnBlur, @ptrCast(ring_ctx));
+            _ = try @import("preview_mount.zig").deferAction(scope, .subscription, ring_ctx, struct {
+                fn attach(c: *FocusRingCtx, _: *Scope) anyerror!void {
+                    if (c.node == null) return;
+                    c.subscription_id = try c.fm.subscribeVisibility(c, focusRingVisibilityChanged);
                 }
-            }
-        }.handler,
-        @ptrCast(ring_ctx),
-    );
-    node.behavior.events.on_blur = Cx.simpleHandler(
-        struct {
-            fn handler(context: *anyopaque) void {
-                const rc: *FocusRingCtx = @ptrCast(@alignCast(context));
-                if (rc.prev_on_blur) |prev| prev.invoke();
-                rc.signal.set(false);
-                if (rc.anim_state) |state| {
-                    state.opacity_anim.setTo(0.0, @import("core/render_engine/mod.zig").current_frame_time_ms);
-                    if (state.node) |n| {
-                        // 本回调是 void，无法传播；z_index 只是视觉层级，
-                        // 分配失败时保持原值降级即可，但绝不能 @panic 掉整个进程。
-                        if (n.style.ensureExtFallible(state.allocator)) |ext| {
-                            ext.z_index = 0;
-                        } else |_| {}
-                        n.markRenderDirty();
-                    }
-                }
-            }
-        }.handler,
-        @ptrCast(ring_ctx),
-    );
+            }.attach);
+        } else {
+            ring_ctx.subscription_id = try cx.focus_manager.subscribeVisibility(ring_ctx, focusRingVisibilityChanged);
+            errdefer cx.focus_manager.unsubscribeVisibility(ring_ctx.subscription_id);
+            try scope.onCleanup(FocusRingCtx, ring_ctx, detach);
+        }
+    } else {
+        ring_ctx.subscription_id = try cx.focus_manager.subscribeVisibility(ring_ctx, focusRingVisibilityChanged);
+        errdefer cx.focus_manager.unsubscribeVisibility(ring_ctx.subscription_id);
+        try scope.onCleanup(FocusRingCtx, ring_ctx, detach);
+    }
 
-    // Effect: focus-visible 时设置动画目标 opacity + z_index 提升
-    // z_index 提升确保 focus ring (outline) 不被同级兄弟节点遮挡（如 Group 组合）
+    // Focus / Blur handlers (chain to previous callback). Named function:
+    // invalidateSubtreeHookState
+    // identifies and removes them by function address (ring_ctx and signal are both owned by scope,
+    // must not be called after scope is released).
+    node.behavior.events.on_focus = Cx.simpleHandler(focusRingOnFocus, @ptrCast(ring_ctx));
+    node.behavior.events.on_blur = Cx.simpleHandler(focusRingOnBlur, @ptrCast(ring_ctx));
+
+    // Effect: when focus-visible, set animation target opacity + z_index elevation;
+    // z_index elevation ensures focus ring (outline) is not obscured by sibling nodes (e.g., Group
+    // compositions)
     try scope.createEffect(.{
         .is_focused = is_focused,
         .anim_state = anim_state,
@@ -635,29 +917,24 @@ pub fn useFocusRing(scope: *Scope, cx: *Cx, node: *Node, config: FocusRingConfig
             const now_ms = @import("core/render_engine/mod.zig").current_frame_time_ms;
             if (c.is_focused.get()) {
                 c.anim_state.opacity_anim.setTo(1.0, now_ms);
-                // 本回调是 void，无法传播；z_index 只是视觉层级，
-                // 分配失败时保持原值降级即可，但绝不能 @panic 掉整个进程。
-                if (c.node.style.ensureExtFallible(c.allocator)) |ext| {
-                    ext.z_index = 1;
-                } else |_| {}
-                c.node.setStyle(c.allocator, .outline, .{
-                    .color = c.anim_state.focus_color,
-                    .width = c.anim_state.focus_width,
-                    .offset = c.anim_state.focus_offset,
+                c.node.setStyleInline(c.allocator, .{
+                    .z_index = 1,
+                    .outline = .{
+                        .color = c.anim_state.focus_color,
+                        .width = c.anim_state.focus_width,
+                        .offset = c.anim_state.focus_offset,
+                    },
                 });
             } else {
                 c.anim_state.opacity_anim.setTo(0.0, now_ms);
-                // void 回调，失败降级不 panic（同上）。
-                if (c.node.style.ensureExtFallible(c.allocator)) |ext| {
-                    ext.z_index = 0;
-                } else |_| {}
+                c.node.unsetStyleInline(.{ .z_index = 0 });
             }
             c.node.markRenderDirty();
         }
     }.update);
 }
 
-/// hover 高亮动画（Scope 管理生命周期）
+/// hover highlight animation (Scope manages lifecycle)
 pub fn useHoverHighlight(
     scope: *Scope,
     node: *Node,
@@ -669,7 +946,7 @@ pub fn useHoverHighlight(
 ) !*Signal(bool) {
     const is_hovered = try useHover(scope, node);
 
-    // 在 scope 上分配动画状态
+    // allocate animation state on scope
     const hl_state = try scope.allocator.create(HoverHighlightState);
     hl_state.* = .{
         .color_anim = AnimatedColor.initWithConfig(normal, .{
@@ -690,11 +967,19 @@ pub fn useHoverHighlight(
         }
     }.destroy);
 
-    // 注册为扩展回调
-    target_node.addBeforeRender(hoverHighlightBeforeRender);
     target_node.meta.per_frame.hooks.slots.hover_highlight_state = hl_state;
 
-    // Effect: hover 变化时设置动画目标颜色
+    // register as extended callback
+    if (comptime @import("zenit_environment").dev_preview) {
+        if (!try @import("preview_mount.zig").deferAction(scope, .subscription, hl_state, struct {
+            fn attach(state: *HoverHighlightState, _: *Scope) anyerror!void {
+                const n = state.target_node orelse return;
+                n.addBeforeRender(hoverHighlightBeforeRender);
+            }
+        }.attach)) target_node.addBeforeRender(hoverHighlightBeforeRender);
+    } else target_node.addBeforeRender(hoverHighlightBeforeRender);
+
+    // Effect: set animation target color when hover changes
     try scope.createEffect(.{
         .hl_state = hl_state,
         .is_hovered = is_hovered,
@@ -713,13 +998,13 @@ pub fn useHoverHighlight(
 
 // ==================== ToggleState ====================
 
-/// Toggle 状态
+/// Toggle state
 pub const ToggleState = struct {
     checked: bool = false,
     disabled: bool = false,
-    /// 2026-07-31 并轨：统一 `?core.HandlerRef`（context 已含在内）。
-    /// 用 invokeWithBool 触发，注册方若用的是无参 handler，会退化为
-    /// 无参调用而不是丢事件。
+    /// 2026-07-31 merged: unified `?core.HandlerRef` (context already included).
+    /// invoke with invokeWithBool; if registration uses a no-arg handler, degrades to
+    /// no-arg invocation rather than dropping event.
     on_change: ?core.HandlerRef = null,
 
     pub fn toggle(self: *ToggleState) void {
@@ -729,7 +1014,7 @@ pub const ToggleState = struct {
     }
 };
 
-/// Toggle 事件处理逻辑 (类型安全版，可被 wrapper 调用)
+/// Toggle event handling logic (type-safe version, callable by wrapper)
 pub fn toggleEventHandlerFn(event: Event, state: *ToggleState) EventResult {
     if (state.disabled) return .ignored;
 
@@ -748,3 +1033,13 @@ pub fn toggleEventHandlerFn(event: Event, state: *ToggleState) EventResult {
         else => return .ignored,
     }
 }
+
+/// Test-only traversal; absent from production builds.
+pub const testing = if (@import("builtin").is_test) struct {
+    pub fn hoverListenerCount(node: *Node) usize {
+        var count: usize = 0;
+        var cursor = HoverListener.head(node);
+        while (cursor) |listener| : (cursor = listener.next) count += 1;
+        return count;
+    }
+} else struct {};

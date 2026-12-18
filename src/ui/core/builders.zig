@@ -14,7 +14,6 @@ const icon_ir = @import("icon_ir");
 const types = @import("types.zig");
 const node_mod = @import("node.zig");
 const svg_geometry = @import("svg_geometry.zig");
-const svg_assets_mod = @import("../svg_assets.zig");
 const theme = @import("../theme.zig");
 
 const Node = node_mod.Node;
@@ -30,34 +29,44 @@ const HandlerRef = types.HandlerRef;
 const GridTrackSize = types.GridTrackSize;
 const GridConfig = types.GridConfig;
 
-/// 统一的节点创建入口，**不依赖进程级全局**。
-///
-/// P0-3：`Node.create` 靠 `g_node_create_hook` + `g_active_world` 这对全局
-/// 把节点注册到 World；多个 Cx 并存时它会注册到"最后一个 init 的 Cx"，
-/// 而不是调用者自己的那个。builder 手上本来就有 cx，没有理由绕全局。
-///
-/// 用 `@hasField` 探测是为了兼容 cx 为 anytype 的既有签名（少数测试传的是
-/// 精简 mock，没有 world/world_id 字段），那种情况退回旧路径。
+/// Unified node creation entry, does not depend on process-level globals.
+/// Node.create used g_node_create_hook + g_active_world, which with multiple Cx picks the
+/// last-init'd
+/// Cx, not the caller's. @hasField probes cx anytype compatibility (lean test mocks lack
+/// world/world_id): falls back to the old path. Takes ownership of the style heap (StyleExt and
+/// GridConfig above it): success transfers to the node, failure releases here; caller must not
+/// reclaim.
 fn createNode(cx: anytype, tag: types.ElementTag, style: Style) !*Node {
     const CxT = @TypeOf(cx.*);
-    if (@hasField(CxT, "world") and @hasField(CxT, "world_id")) {
-        return node_mod.createIn(cx.allocator, &cx.world, cx.world_id, cx.nextId(), tag, style);
-    }
-    return Node.create(cx.allocator, cx.nextId(), tag, style);
+    const created = if (@hasField(CxT, "world") and @hasField(CxT, "world_id"))
+        node_mod.createIn(cx.allocator, &cx.world, cx.world_id, cx.nextId(), tag, style)
+    else
+        Node.create(cx.allocator, cx.nextId(), tag, style);
+    return created catch |err| {
+        discardStyleExt(cx.allocator, style);
+        return err;
+    };
 }
 
-/// box - 通用容器节点
+/// Release heap part of Style not handed to node (matches node-release reclamation).
+fn discardStyleExt(allocator: std.mem.Allocator, style: Style) void {
+    const ext = style.ext orelse return;
+    if (ext.grid) |gc| allocator.destroy(gc);
+    allocator.destroy(ext);
+}
+
+/// box - generic container node
 ///
-/// 用法:
+/// Usage:
 /// ```
 /// try ui.box(cx, .{ .direction = .row, .gap = 8 }, .{
 ///     ui.text("Hello", .{}),
 ///     ui.text("World", .{}),
 /// });
 /// ```
-/// 把 BoxStyle 的 background/opacity（已不在 Style）经
-/// SoA 写入口落到 World.paint_state。必须在 linkNodeToWorld 之后调用，
-/// 这样 element_id 已分配，setBackgroundRaw 走 World 而非 standalone。
+/// BoxStyle background/opacity (not in Style) are written via the SoA write port into
+/// World.paint_state. Must be called after linkNodeToWorld so element_id is allocated and
+/// setBackgroundRaw routes to World, not standalone.
 pub fn applyPaintOverride(node: *Node, ov: types.BoxStyle.PaintOverride) void {
     if (ov.background) |c| node.setBackgroundRaw(c);
     if (ov.opacity) |o| node.setOpacityRaw(o);
@@ -71,15 +80,11 @@ fn boxWithOrigin(
     origin_kind: @import("world.zig").StyleOriginKind,
 ) !*Node {
     const resolved = try style.toStyleFallible(cx.allocator);
-    const node = createNode(cx, .box, resolved) catch |err| {
-        if (resolved.ext) |ext| cx.allocator.destroy(ext);
-        return err;
-    };
-    // node 建好之后到 return 之前，它是一棵无人持有的游离子树：
-    // appendChildrenFromTuple 里的任何一次分配失败都会让它整棵泄漏。
-    // 消费方下游编辑器做 mount 路径的逐分配点 OOM 注入时，
-    // 交叉 review 把「box 自身是否事务化」列为待验证前提，查证结果是**不是**，
-    // 这里补上。box 是全仓库最高频的构造入口，这一处覆盖面很大。
+    const node = try createNode(cx, .box, resolved);
+    // From node creation until return, subtree is orphaned: any alloc failure in
+    // appendChildrenFromTuple leaks it. Downstream OOM injection at mount path cross-review
+    // marked box transaction safety for verification; answer is no. Box highest-frequency
+    // constructor repo-wide, fix covers large surface.
     errdefer cx.freeDetachedNodeAfterScopeDispose(node);
     cx.linkNodeToWorld(node);
     applyPaintOverride(node, style.paintOverride());
@@ -92,136 +97,210 @@ pub fn box(cx: anytype, style: BoxStyle, children_tuple: anytype) !*Node {
     return boxWithOrigin(cx, style, children_tuple, @returnAddress(), .inline_builder);
 }
 
-// ============================================================================
-// Styled builders，主题安全的具名样式函数消费端
+// Themed builders: unified theme-replayed construction across box, hstack, vstack, text,
+// icon, image, and svg.
 //
-// `styles.zig` 约定的消费入口：样式是 `fn (*const ThemeTokens) BoxStyle` 纯函数，
-// mount 时求值一次，同时挂 on_theme hook；`Cx.setTheme` 全树遍历会带新 tokens
-// 重放样式函数（applyTo + paint override + markLayoutDirty），普通 `box(cx, .{...})`
-// 的字面量样式在换主题后是死值，这里不是。
-// on_theme 不是 before_render hook：不参与每帧执行，也不影响 promoted 渲染缓存资格。
-// 覆盖范围：setTheme 只遍历 cx.root 子树，独立 overlay 树外的节点不在其中。
-// ============================================================================
+// Each `*Themed` constructor accepts either:
+//   - a theme style function `fn (*const ThemeTokens) BoxStyle` (or `TextStyle` for `textThemed`)
+//   - a runtime function pointer `*const fn (*const ThemeTokens) BoxStyle` (or `TextStyle`)
+//   - a plain `ui.css(...)` / `previewCss(...)` value without interactive conditions
+//
+// On mount it evaluates with `cx.tokens`, registers BOTH `hooks.on_theme` AND `hooks.theme_decl`
+// (so `StyleHost` overlays keep the declaration live as a re-themed element layer), and replays
+// on `Cx.setTheme` while preserving `theme_inline` writes above it.
 
-fn boxThemeHookFor(comptime style_fn: fn (*const theme.ThemeTokens) BoxStyle) node_mod.ThemeHook {
-    return struct {
-        fn hook(n: *Node, t: *const theme.ThemeTokens, allocator: std.mem.Allocator) void {
-            const s = style_fn(t);
-            s.applyTo(&n.style, allocator);
-            applyPaintOverride(n, s.paintOverride());
-            // invokeThemeHookRecursive 只标 render/composite；样式函数可能输出
-            // padding/width/font_size 等布局字段，这里统一标 layout（换主题低频，无热路径成本）
-            n.markLayoutDirty();
-        }
-    }.hook;
+fn replayBoxThemeDecl(n: *Node, t: *const theme.ThemeTokens, allocator: std.mem.Allocator) void {
+    const decl = n.meta.per_frame.hooks.theme_decl orelse return;
+    const s = decl(t);
+    s.applyTo(&n.style, allocator);
+    applyPaintOverride(n, s.paintOverride());
+    if (s.icon_color) |c| _ = n.setTint(c);
+    n.markBoxStyleInvalidation(&s, false);
 }
 
-/// boxStyled - 主题安全的 box：样式来自具名纯函数而非内联字面量
-///
-/// 用法:
-/// ```
-/// // styles.zig:  pub fn card(t: *const ThemeTokens) BoxStyle { return .{ .background = t.color.bg_secondary, ... }; }
-/// const node = try ui.boxStyled(cx, S.card, .{ ...children });
-/// ```
-pub fn boxStyled(cx: anytype, comptime style_fn: fn (*const theme.ThemeTokens) BoxStyle, children_tuple: anytype) !*Node {
-    const style = style_fn(cx.tokens);
-    const node = try boxWithOrigin(cx, style, children_tuple, @intFromPtr(&style_fn), .styled);
-    node.meta.per_frame.hooks.on_theme = boxThemeHookFor(style_fn);
+fn isCssStyle(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "zenit_style_part") and T.zenit_style_part == .css;
+}
+
+fn resolveBoxThemeInput(comptime style: anytype, comptime forced_dir: ?types.Direction) struct {
+    decl: node_mod.ThemeDecl,
+    origin_decl: node_mod.ThemeDecl,
+} {
+    const T = @TypeOf(style);
+    if (comptime isCssStyle(T)) {
+        if (comptime T.has_hover or T.has_active or T.state_condition != null) {
+            @compileError("imperative *Themed builders have no Scope for interactive conditions (_hover/_active/state); use ui.view or a plain ui.css/theme function");
+        }
+        return resolveBoxThemeInput(T.box, forced_dir);
+    }
+    if (comptime T == fn (*const theme.ThemeTokens) BoxStyle or T == *const fn (*const theme.ThemeTokens) BoxStyle) {
+        const ptr: node_mod.ThemeDecl = if (comptime T == fn (*const theme.ThemeTokens) BoxStyle) &style else style;
+        if (comptime forced_dir) |dir| {
+            const wrapped = struct {
+                fn f(t: *const theme.ThemeTokens) BoxStyle {
+                    var s = style(t);
+                    s.direction = dir;
+                    return s;
+                }
+            }.f;
+            return .{ .decl = &wrapped, .origin_decl = ptr };
+        }
+        return .{ .decl = ptr, .origin_decl = ptr };
+    }
+    @compileError("expected fn (*const ThemeTokens) BoxStyle or plain ui.css(...), got " ++ @typeName(T));
+}
+
+fn attachCssMetadata(cx: anytype, node: *Node, comptime T: type) !void {
+    if (comptime isCssStyle(T)) {
+        if (comptime T.yss_source) |src| node.recordStyleSource(src.file, src.name, src.line);
+        if (comptime T.transitions.len > 0) try node.applyTransition(cx.allocator, T.transitions);
+    }
+}
+
+fn applyThemedBoxStyle(
+    cx: anytype,
+    comptime style: anytype,
+    comptime forced_dir: ?types.Direction,
+    children_tuple: anytype,
+) !*Node {
+    const resolved = comptime resolveBoxThemeInput(style, forced_dir);
+    const initial = resolved.decl(cx.tokens);
+    const node = try boxWithOrigin(cx, initial, children_tuple, @intFromPtr(resolved.origin_decl), .styled);
+    errdefer cx.freeDetachedNodeAfterScopeDispose(node);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.theme_decl = resolved.decl;
+    node.meta.per_frame.hooks.on_theme = replayBoxThemeDecl;
     return node;
 }
 
-/// hstackStyled - 主题安全的 hstack（direction 在重放时也保持 .row）
-pub fn hstackStyled(cx: anytype, comptime style_fn: fn (*const theme.ThemeTokens) BoxStyle, children_tuple: anytype) !*Node {
-    const wrapped = struct {
-        fn f(t: *const theme.ThemeTokens) BoxStyle {
-            var s = style_fn(t);
-            s.direction = .row;
-            return s;
-        }
-    }.f;
-    var style = style_fn(cx.tokens);
-    style.direction = .row;
-    const node = try boxWithOrigin(cx, style, children_tuple, @intFromPtr(&style_fn), .styled);
-    node.meta.per_frame.hooks.on_theme = boxThemeHookFor(wrapped);
-    return node;
+/// boxThemed - theme-replayed box accepting `fn (*const ThemeTokens) BoxStyle` or plain `ui.css(...)`
+pub fn boxThemed(cx: anytype, comptime style: anytype, children_tuple: anytype) !*Node {
+    return applyThemedBoxStyle(cx, style, null, children_tuple);
 }
 
-/// vstackStyled - 主题安全的 vstack（direction 在重放时也保持 .column）
-pub fn vstackStyled(cx: anytype, comptime style_fn: fn (*const theme.ThemeTokens) BoxStyle, children_tuple: anytype) !*Node {
-    const wrapped = struct {
-        fn f(t: *const theme.ThemeTokens) BoxStyle {
-            var s = style_fn(t);
-            s.direction = .column;
-            return s;
-        }
-    }.f;
-    var style = style_fn(cx.tokens);
-    style.direction = .column;
-    const node = try boxWithOrigin(cx, style, children_tuple, @intFromPtr(&style_fn), .styled);
-    node.meta.per_frame.hooks.on_theme = boxThemeHookFor(wrapped);
-    return node;
+/// hstackThemed - theme-replayed hstack (direction stays `.row` on replay)
+pub fn hstackThemed(cx: anytype, comptime style: anytype, children_tuple: anytype) !*Node {
+    return applyThemedBoxStyle(cx, style, .row, children_tuple);
 }
 
-fn textThemeHookFor(comptime style_fn: fn (*const theme.ThemeTokens) TextStyle) node_mod.ThemeHook {
+/// vstackThemed - theme-replayed vstack (direction stays `.column` on replay)
+pub fn vstackThemed(cx: anytype, comptime style: anytype, children_tuple: anytype) !*Node {
+    return applyThemedBoxStyle(cx, style, .column, children_tuple);
+}
+
+fn resolveTextThemeFn(comptime style: anytype) *const fn (*const theme.ThemeTokens) TextStyle {
+    const T = @TypeOf(style);
+    if (comptime isCssStyle(T)) {
+        if (comptime T.has_hover or T.has_active or T.state_condition != null) {
+            @compileError("imperative textThemed has no Scope for interactive conditions (_hover/_active/state); use ui.view or a plain ui.css/theme function");
+        }
+        const wrapped = struct {
+            fn f(t: *const theme.ThemeTokens) TextStyle {
+                return T.text(.{ .color = t.tokens.color.fg_primary, .font_size = t.tokens.font_size.lg }, t);
+            }
+        }.f;
+        return &wrapped;
+    }
+    if (comptime T == fn (*const theme.ThemeTokens) TextStyle or T == *const fn (*const theme.ThemeTokens) TextStyle) {
+        return if (comptime T == fn (*const theme.ThemeTokens) TextStyle) &style else style;
+    }
+    @compileError("expected fn (*const ThemeTokens) TextStyle or plain ui.css(...), got " ++ @typeName(T));
+}
+
+fn textThemeHookFor(comptime style_fn: *const fn (*const theme.ThemeTokens) TextStyle) node_mod.ThemeHook {
     return struct {
         fn hook(n: *Node, t: *const theme.ThemeTokens, allocator: std.mem.Allocator) void {
             _ = allocator;
             const s = style_fn(t);
-            // getText -> 改样式字段 -> setText 原样写回：content 指针不变，
-            // ContentTable.setText 的指针守卫保证不误 free owned 内容。
+            // getText -> mutate style fields -> setText same: content pointer unchanged,
+            // ContentTable.setText guard guarantees no misfire on owned content free.
             var props = n.getText() orelse return;
-            props.color = s.color;
-            props.font_size = s.font_size;
-            props.font_weight = s.font_weight;
-            props.line_height = s.line_height;
-            props.wrap = s.wrap;
-            props.max_lines = s.max_lines;
+            _ = s.applyTo(&props);
             n.setText(props);
             n.markLayoutDirty();
         }
     }.hook;
 }
 
-/// textStyled - 主题安全的 text：样式来自 `fn (*const ThemeTokens) TextStyle` 纯函数
-pub fn textStyled(cx: anytype, comptime style_fn: fn (*const theme.ThemeTokens) TextStyle, content: []const u8) !*Node {
-    const node = try textWithOrigin(cx, content, style_fn(cx.tokens), @intFromPtr(&style_fn), .styled);
-    node.meta.per_frame.hooks.on_theme = textThemeHookFor(style_fn);
+/// textThemed - theme-replayed text accepting `fn (*const ThemeTokens) TextStyle` or plain `ui.css(...)`
+/// Uses the same `(cx, content, style)` argument order as `text`.
+pub fn textThemed(cx: anytype, content: []const u8, comptime style: anytype) !*Node {
+    const func = comptime resolveTextThemeFn(style);
+    const node = try textWithOrigin(cx, content, func(cx.tokens), @intFromPtr(func), .styled);
+    errdefer cx.freeNode(node);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.on_theme = textThemeHookFor(func);
     return node;
 }
 
-/// hstack - 水平布局 (direction = .row)
+/// hstack - horizontal layout (direction = .row)
 pub fn hstack(cx: anytype, style: BoxStyle, children_tuple: anytype) !*Node {
     var s = style;
     s.direction = .row;
     return boxWithOrigin(cx, s, children_tuple, @returnAddress(), .inline_builder);
 }
 
-/// vstack - 垂直布局 (direction = .column)
+/// vstack - vertical layout (direction = .column)
 pub fn vstack(cx: anytype, style: BoxStyle, children_tuple: anytype) !*Node {
     var s = style;
     s.direction = .column;
     return boxWithOrigin(cx, s, children_tuple, @returnAddress(), .inline_builder);
 }
 
-/// text 节点的样式参数（具名类型，供 textStyled 的样式函数复用）
+/// Text node style params (named type, reused by textStyled style functions)
 pub const TextStyle = struct {
-    color: Color = theme.dark.color.fg_primary,
+    /// Bookkeeping fields set by the style machinery, never written by authors: they are not
+    /// style properties (the YSS schema and its tooling skip them).
+    pub const internal_fields = [_][]const u8{ "color_set", "font_size_set", "font_weight_set" };
+
+    color: Color = theme.dark.tokens.color.fg_primary,
+    /// `color` / `font_size` / `font_weight` were declared by this style (see
+    /// TextProps.color_set): the ancestor's inherited value yields to a declared one.
+    color_set: bool = false,
+    font_size_set: bool = false,
+    font_weight_set: bool = false,
     font_size: f32 = 14,
     font_weight: u16 = 400,
-    /// 字体族 id(zenit_app.FontRegistry)。0 = 默认族。
+    /// Font family id (zenit_app.FontRegistry). 0 = default.
     font_family: u16 = 0,
     line_height: f32 = 1.4,
     wrap: types.TextWrap = .none,
+    overflow_wrap: @FieldType(types.TextProps, "overflow_wrap") = .normal,
+    word_break: @FieldType(types.TextProps, "word_break") = .normal,
     max_lines: u16 = 0,
-    /// 逐视觉行水平对齐（见 TextProps.text_align）
+    /// Per-visual-line horizontal align (see TextProps.text_align)
     text_align: types.TextAlign = .start,
+    // Below fields one-to-one match TextProps (see TextProps comment)
+    selectable: bool = true,
+    baseline_ratio: f32 = 0,
+    use_symbols_font: bool = false,
+    use_monospace_font: bool = false,
+    use_italic_font: bool = false,
+    font_smoothing: bool = true,
+    strikethrough: bool = false,
+    monospace_char_width: f32 = 0,
+    text_overflow: types.TextOverflow = .clip,
+    fade_right: f32 = 0,
+
+    /// Write style fields into TextProps (content/spans/owned unchanged). Field names one-to-one
+    /// TextProps, new fields auto-track. Return: any fields changed.
+    pub fn applyTo(self: TextStyle, props: *types.TextProps) bool {
+        var changed = false;
+        inline for (@import("zenit_reflection").fields(TextStyle)) |f| {
+            if (!std.meta.eql(@field(props.*, f.name), @field(self, f.name))) {
+                @field(props.*, f.name) = @field(self, f.name);
+                changed = true;
+            }
+        }
+        return changed;
+    }
 };
 
-/// text - 文本节点
+/// text - text node
 fn textStyleFieldMask() u64 {
-    return (@as(u64, 1) << @intFromEnum(types.StyleField.text_color)) |
-        (@as(u64, 1) << @intFromEnum(types.StyleField.text_font_size)) |
-        (@as(u64, 1) << @intFromEnum(types.StyleField.text_font_weight));
+    return (@as(u64, 1) << @backingInt(types.StyleField.text_color)) |
+        (@as(u64, 1) << @backingInt(types.StyleField.text_font_size)) |
+        (@as(u64, 1) << @backingInt(types.StyleField.text_font_weight));
 }
 
 fn textWithOrigin(
@@ -236,22 +315,18 @@ fn textWithOrigin(
         .height = .{ .fit = .{} },
     });
     errdefer cx.freeNode(node);
-    // Content lifetime contract: builder 内部 take ownership 避免 caller 误用
-    // frame_arena dupe (下一帧 reset -> content 悬垂)。
-    // - ≤16 bytes: 走 inline_buf，零额外 alloc
-    // - >16 bytes: cx.allocator.dupe，并设 owned=true 让 Node.destroy 释放
-    var t = types.TextProps{
-        .color = props.color,
-        .font_size = props.font_size,
-        .font_weight = props.font_weight,
-        .font_family = props.font_family,
-        .line_height = props.line_height,
-        .wrap = props.wrap,
-        .max_lines = props.max_lines,
-        .text_align = props.text_align,
-    };
-    try t.setContent(cx.allocator, content);
-    // linkNodeToWorld 先于 setText，确保 mirror 写入有 element_id。
+    // Content lifetime contract: builder takes ownership, non-empty duped to node's heap copy
+    // (same strategy as Node.setTextContent, freed on node destroy/text swap). Skip <=16 bytes
+    // inline_buf: inline content inside text table entry, table expand relocates, component
+    // borrowing `getText().content` to a11y label/live_text dangling (Component Wall real
+    // segfault).
+    var t = types.TextProps{};
+    _ = props.applyTo(&t);
+    if (content.len > 0) {
+        t.content = try cx.allocator.dupe(u8, content);
+        t.owned = true;
+    }
+    // linkNodeToWorld before setText, ensures mirror write has element_id.
     cx.linkNodeToWorld(node);
     node.setText(t);
     node.recordStyleBaseOrigin(textStyleFieldMask(), origin_address, origin_kind);
@@ -262,33 +337,79 @@ pub fn text(cx: anytype, content: []const u8, props: TextStyle) !*Node {
     return textWithOrigin(cx, content, props, @returnAddress(), .inline_builder);
 }
 
-/// image - 图片节点（纹理 ID）
-pub fn image(cx: anytype, texture_id: u32, style: Style) !*Node {
-    const node = try createNode(cx, .image, style);
+fn isFixedPxSizing(sizing: Sizing) bool {
+    return switch (sizing) {
+        .px => true,
+        else => false,
+    };
+}
+
+fn applyAssetBoxSizeDefaults(asset: @import("icon_ir").Asset, style: BoxStyle) BoxStyle {
+    var resolved = style;
+    if (resolved.width == null or !isFixedPxSizing(resolved.width.?)) {
+        resolved.width = .{ .px = @floatFromInt(asset.default_width) };
+    }
+    if (resolved.height == null or !isFixedPxSizing(resolved.height.?)) {
+        resolved.height = .{ .px = @floatFromInt(asset.default_height) };
+    }
+    return resolved;
+}
+
+fn imageTintWithOrigin(
+    cx: anytype,
+    texture_id: u32,
+    tint: Color,
+    style: BoxStyle,
+    origin_address: usize,
+    origin_kind: @import("world.zig").StyleOriginKind,
+) !*Node {
+    const resolved = try style.toStyleFallible(cx.allocator);
+    const node = try createNode(cx, .image, resolved);
+    errdefer cx.freeNode(node);
     cx.linkNodeToWorld(node);
-    node.setImage(.{ .texture_id = texture_id, .tint = Color.WHITE });
+    applyPaintOverride(node, style.paintOverride());
+    node.setImage(.{ .texture_id = texture_id, .tint = style.icon_color orelse tint });
+    node.recordStyleBaseOrigin(style.styleFieldMask(), origin_address, origin_kind);
     try applyRegisteredImageHitGeometry(cx, node, texture_id);
     return node;
 }
 
-pub fn imageSvgHit(cx: anytype, texture_id: u32, style: Style, svg_data: []const u8) !*Node {
+/// image - image node (texture ID)
+pub fn image(cx: anytype, texture_id: u32, style: BoxStyle) !*Node {
+    return imageTintWithOrigin(cx, texture_id, Color.WHITE, style, @returnAddress(), .inline_builder);
+}
+
+/// imageThemed - theme-replayed image node accepting `fn (*const ThemeTokens) BoxStyle` or plain `ui.css(...)`
+pub fn imageThemed(cx: anytype, texture_id: u32, comptime style: anytype) !*Node {
+    return imageTintThemed(cx, texture_id, Color.WHITE, style);
+}
+
+pub fn imageSvgHit(cx: anytype, texture_id: u32, style: BoxStyle, svg_data: []const u8) !*Node {
     const node = try image(cx, texture_id, style);
+    errdefer cx.freeNode(node);
     try node.setSvgDocumentHitGeometry(cx.allocator, svg_data, .nonzero);
     (try node.style.ensureExtFallible(cx.allocator)).hit_shape = .{ .path = .{ .fill_rule = .nonzero } };
     return node;
 }
 
-/// imageTint - 图片节点（纹理 ID + tint）
-pub fn imageTint(cx: anytype, texture_id: u32, tint: Color, style: Style) !*Node {
-    const node = try createNode(cx, .image, style);
+/// imageTint - image node (texture ID + tint)
+pub fn imageTint(cx: anytype, texture_id: u32, tint: Color, style: BoxStyle) !*Node {
+    return imageTintWithOrigin(cx, texture_id, tint, style, @returnAddress(), .inline_builder);
+}
+
+/// imageTintThemed - theme-replayed tinted image node
+pub fn imageTintThemed(cx: anytype, texture_id: u32, tint: Color, comptime style: anytype) !*Node {
+    const resolved = comptime resolveBoxThemeInput(style, null);
+    const initial = resolved.decl(cx.tokens);
+    const node = try imageTintWithOrigin(cx, texture_id, tint, initial, @intFromPtr(resolved.origin_decl), .styled);
     errdefer cx.freeNode(node);
-    cx.linkNodeToWorld(node);
-    node.setImage(.{ .texture_id = texture_id, .tint = tint });
-    try applyRegisteredImageHitGeometry(cx, node, texture_id);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.theme_decl = resolved.decl;
+    node.meta.per_frame.hooks.on_theme = replayBoxThemeDecl;
     return node;
 }
 
-pub fn imageTintSvgHit(cx: anytype, texture_id: u32, tint: Color, style: Style, svg_data: []const u8) !*Node {
+pub fn imageTintSvgHit(cx: anytype, texture_id: u32, tint: Color, style: BoxStyle, svg_data: []const u8) !*Node {
     const node = try imageTint(cx, texture_id, tint, style);
     errdefer cx.freeNode(node);
     const ext = try node.style.ensureExtFallible(cx.allocator);
@@ -297,49 +418,106 @@ pub fn imageTintSvgHit(cx: anytype, texture_id: u32, tint: Color, style: Style, 
     return node;
 }
 
-pub fn icon(cx: anytype, asset: svg_assets_mod.Asset, style: Style) !*Node {
-    return iconTint(cx, asset, Color.WHITE, style);
-}
+fn iconTintWithOrigin(
+    cx: anytype,
+    asset: @import("icon_ir").Asset,
+    tint: Color,
+    style: BoxStyle,
+    origin_address: usize,
+    origin_kind: @import("world.zig").StyleOriginKind,
+) !*Node {
+    const sized = applyAssetBoxSizeDefaults(asset, style);
+    const resolved = try sized.toStyleFallible(cx.allocator);
+    const logical_size = svg_geometry.resolveIconLogicalSize(asset, resolved);
+    const rep = asset.pickRep(logical_size) orelse {
+        discardStyleExt(cx.allocator, resolved);
+        return svgTintWithOrigin(cx, asset.svg_data, tint, sized, origin_address, origin_kind);
+    };
+    const icon_id = asset.icon_id orelse {
+        discardStyleExt(cx.allocator, resolved);
+        return svgTintWithOrigin(cx, asset.svg_data, tint, sized, origin_address, origin_kind);
+    };
 
-pub fn iconTint(cx: anytype, asset: svg_assets_mod.Asset, tint: Color, style: Style) !*Node {
-    const logical_size = svg_geometry.resolveIconLogicalSize(asset, style);
-    const rep = asset.pickRep(logical_size) orelse return svgTint(cx, asset.svg_data, tint, style);
-    const icon_id = asset.icon_id orelse return svgTint(cx, asset.svg_data, tint, style);
-
-    const node = try createNode(cx, .image, style);
+    const node = try createNode(cx, .image, resolved);
     errdefer cx.freeNode(node);
     cx.linkNodeToWorld(node);
+    applyPaintOverride(node, sized.paintOverride());
     node.setIcon(.{
         .icon_id = icon_id,
         .rep = rep,
-        .tint = tint,
+        .tint = sized.icon_color orelse tint,
     });
+    node.recordStyleBaseOrigin(sized.styleFieldMask(), origin_address, origin_kind);
     try applyIconHitGeometry(cx, node, rep);
     return node;
 }
 
-/// BoxStyle variant of iconTint. Unlike the legacy Style entry point this can
-/// apply SoA paint fields such as opacity at construction time.
-pub fn iconTintStyled(cx: anytype, asset: svg_assets_mod.Asset, tint: Color, style: BoxStyle) !*Node {
-    const node = try iconTint(cx, asset, tint, style.toStyle(cx.allocator));
-    applyPaintOverride(node, style.paintOverride());
+pub fn icon(cx: anytype, asset: @import("icon_ir").Asset, style: BoxStyle) !*Node {
+    return iconTintWithOrigin(cx, asset, Color.WHITE, style, @returnAddress(), .inline_builder);
+}
+
+/// iconThemed - theme-replayed icon accepting `fn (*const ThemeTokens) BoxStyle` or plain `ui.css(...)`
+pub fn iconThemed(cx: anytype, asset: @import("icon_ir").Asset, comptime style: anytype) !*Node {
+    return iconTintThemed(cx, asset, Color.WHITE, style);
+}
+
+pub fn iconTint(cx: anytype, asset: @import("icon_ir").Asset, tint: Color, style: BoxStyle) !*Node {
+    return iconTintWithOrigin(cx, asset, tint, style, @returnAddress(), .inline_builder);
+}
+
+/// iconTintThemed - theme-replayed tinted icon
+pub fn iconTintThemed(cx: anytype, asset: @import("icon_ir").Asset, tint: Color, comptime style: anytype) !*Node {
+    const resolved = comptime resolveBoxThemeInput(style, null);
+    const initial = resolved.decl(cx.tokens);
+    const node = try iconTintWithOrigin(cx, asset, tint, initial, @intFromPtr(resolved.origin_decl), .styled);
+    errdefer cx.freeNode(node);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.theme_decl = resolved.decl;
+    node.meta.per_frame.hooks.on_theme = replayBoxThemeDecl;
     return node;
 }
 
-pub fn iconStyled(cx: anytype, asset: svg_assets_mod.Asset, style: BoxStyle) !*Node {
-    return iconTintStyled(cx, asset, Color.WHITE, style);
+fn svgTintWithOrigin(
+    cx: anytype,
+    svg_data: []const u8,
+    tint: Color,
+    style: BoxStyle,
+    origin_address: usize,
+    origin_kind: @import("world.zig").StyleOriginKind,
+) !*Node {
+    const resolved = try style.toStyleFallible(cx.allocator);
+    const raster_size = svg_geometry.resolveSvgRasterSize(cx.window_scale, svg_data, resolved);
+    discardStyleExt(cx.allocator, resolved);
+    const texture_id = try cx.svg_textures.load(svg_data, raster_size[0], raster_size[1]);
+    const node = try imageTintWithOrigin(cx, texture_id, tint, style, origin_address, origin_kind);
+    errdefer cx.freeNode(node);
+    const ext = try node.style.ensureExtFallible(cx.allocator);
+    try node.setSvgDocumentHitGeometry(cx.allocator, svg_data, .nonzero);
+    ext.hit_shape = .{ .path = .{ .fill_rule = .nonzero } };
+    return node;
 }
 
-pub fn svg(cx: anytype, svg_data: []const u8, style: Style) !*Node {
-    const raster_size = svg_geometry.resolveSvgRasterSize(cx.window_scale, svg_data, style);
-    const texture_id = try cx.svg_textures.load(svg_data, raster_size[0], raster_size[1]);
-    return imageSvgHit(cx, texture_id, style, svg_data);
+pub fn svg(cx: anytype, svg_data: []const u8, style: BoxStyle) !*Node {
+    return svgTintWithOrigin(cx, svg_data, Color.WHITE, style, @returnAddress(), .inline_builder);
 }
 
-pub fn svgTint(cx: anytype, svg_data: []const u8, tint: Color, style: Style) !*Node {
-    const raster_size = svg_geometry.resolveSvgRasterSize(cx.window_scale, svg_data, style);
-    const texture_id = try cx.svg_textures.load(svg_data, raster_size[0], raster_size[1]);
-    return imageTintSvgHit(cx, texture_id, tint, style, svg_data);
+pub fn svgThemed(cx: anytype, svg_data: []const u8, comptime style: anytype) !*Node {
+    return svgTintThemed(cx, svg_data, Color.WHITE, style);
+}
+
+pub fn svgTint(cx: anytype, svg_data: []const u8, tint: Color, style: BoxStyle) !*Node {
+    return svgTintWithOrigin(cx, svg_data, tint, style, @returnAddress(), .inline_builder);
+}
+
+pub fn svgTintThemed(cx: anytype, svg_data: []const u8, tint: Color, comptime style: anytype) !*Node {
+    const resolved = comptime resolveBoxThemeInput(style, null);
+    const initial = resolved.decl(cx.tokens);
+    const node = try svgTintWithOrigin(cx, svg_data, tint, initial, @intFromPtr(resolved.origin_decl), .styled);
+    errdefer cx.freeNode(node);
+    try attachCssMetadata(cx, node, @TypeOf(style));
+    node.meta.per_frame.hooks.theme_decl = resolved.decl;
+    node.meta.per_frame.hooks.on_theme = replayBoxThemeDecl;
+    return node;
 }
 
 fn applyRegisteredImageHitGeometry(cx: anytype, node: *Node, texture_id: u32) !void {
@@ -362,37 +540,52 @@ fn applyIconHitGeometry(cx: anytype, node: *Node, rep: icon_ir.Rep) !void {
     } } };
 }
 
-/// spacer - 弹性空白 (填充可用空间)
+/// spacer - elastic whitespace (fill available)
 pub fn spacer(cx: anytype) !*Node {
-    return createNode(cx, .spacer, .{
+    const node = try createNode(cx, .spacer, .{
         .width = .{ .grow = .{} },
         .height = .{ .grow = .{} },
     });
+    cx.linkNodeToWorld(node);
+    node.recordStyleBaseOrigin(0, @returnAddress(), .inline_builder);
+    return node;
 }
 
-/// Grid 容器样式配置
+/// anchor - control flow region boundary mark (see `ElementTag.anchor`). display:none +
+/// zero size: layout/gap/hit/a11y all skip, takes one slot in children only.
+pub fn anchor(cx: anytype) !*Node {
+    const node = try createNode(cx, .anchor, .{
+        .width = .{ .px = 0 },
+        .height = .{ .px = 0 },
+        .display = .none,
+    });
+    cx.linkNodeToWorld(node);
+    return node;
+}
+
+/// Grid container style config
 pub const GridStyle = struct {
     columns: []const GridTrackSize = &.{},
     rows: []const GridTrackSize = &.{},
     column_gap: f32 = 0,
     row_gap: f32 = 0,
 
-    // 常用 Style 字段透传
+    // Common Style field pass-through
     background: Color = Color.TRANSPARENT,
     padding: Padding = Padding.ZERO,
     width: Sizing = .{ .grow = .{} },
     height: Sizing = .{ .grow = .{} },
     justify: JustifyContent = .start,
     align_items: AlignItems = .stretch,
-    overflow_hidden: bool = false,
+    overflow: types.Overflow = .visible,
     border: Border = .{},
     corner_radius: ?types.CornerRadius = null,
     margin: Padding = Padding.ZERO,
-    /// 完整 margin 声明（支持 auto）。若设置，则覆盖 margin。
+    /// Complete margin decl (supports auto). If set, overrides margin.
     margin_spec: ?types.Margin = null,
 };
 
-/// grid - Grid 容器（CSS Grid 布局）
+/// grid - Grid container (CSS Grid layout)
 pub fn grid(cx: anytype, config: GridStyle, children_tuple: anytype) !*Node {
     var style = Style{
         .padding = config.padding,
@@ -400,12 +593,15 @@ pub fn grid(cx: anytype, config: GridStyle, children_tuple: anytype) !*Node {
         .height = config.height,
         .justify = config.justify,
         .align_items = config.align_items,
-        .overflow_hidden = config.overflow_hidden,
+        .overflow = config.overflow,
         .border = config.border,
         .margin = config.margin,
     };
+    // Before createNode style heap: any step fail = recycle here
+    var style_owned = true;
+    errdefer if (style_owned) discardStyleExt(cx.allocator, style);
     if (config.margin_spec) |v| {
-        style.setMarginSpec(cx.allocator, v);
+        try style.setMarginSpecFallible(cx.allocator, v);
     }
     if (config.corner_radius) |cr| {
         (try style.ensureExtFallible(cx.allocator)).corner_radius = cr;
@@ -429,31 +625,35 @@ pub fn grid(cx: anytype, config: GridStyle, children_tuple: anytype) !*Node {
     }
     gc.row_count = nrows;
 
-    (try style.ensureExtFallible(cx.allocator)).grid = gc;
+    const ext = style.ensureExtFallible(cx.allocator) catch |err| {
+        cx.allocator.destroy(gc);
+        return err;
+    };
+    ext.grid = gc;
 
+    style_owned = false; // createNode takes over (fail: it recycles)
     const node = try createNode(cx, .box, style);
+    errdefer cx.freeDetachedNodeAfterScopeDispose(node);
     cx.linkNodeToWorld(node);
+    node.recordStyleBaseOrigin(0, @returnAddress(), .inline_builder);
     if (config.background.a != 0) node.setBackgroundRaw(config.background);
     try appendChildrenFromTuple(cx, node, children_tuple);
     return node;
 }
 
-/// clickable - 给任意节点添加点击事件
+/// clickable - add click event to any node
 pub fn clickable(node: *Node, on_click: HandlerRef) *Node {
     node.behavior.events.on_click = on_click;
     return node;
 }
 
-/// 将 comptime children tuple 展开为 Node 子节点。
-///
-/// tuple 中的元素可以是:
-///   - *Node: 直接添加
-///   - 实现了 render(*Cx) !*Node 的 struct: 调用 render()
-///   - ?*Node: 可选节点 (null 跳过)
+/// Expand comptime children tuple to Node children. Tuple elements can be:
+///   - *Node: direct add
+///   - struct with render(*Cx) !*Node: call render()
+///   - ?*Node: optional node (null skip)
 pub fn appendChildrenFromTuple(cx: anytype, parent: *Node, children_tuple: anytype) !void {
     const T = @TypeOf(children_tuple);
-    const info = @typeInfo(T);
-    const fields = info.@"struct".fields;
+    const fields = @import("zenit_reflection").fields(T);
 
     inline for (fields) |field| {
         const child = @field(children_tuple, field.name);
@@ -469,13 +669,13 @@ fn appendSingleChild(cx: anytype, parent: *Node, child: anytype) !void {
         return;
     }
 
-    // *Node - 直接添加
+    // *Node - direct add
     if (T == *Node) {
         try parent.appendChild(cx.allocator, child);
         return;
     }
 
-    // ?*Node - 条件渲染
+    // ?*Node - conditional render
     if (T == ?*Node) {
         if (child) |c| {
             try parent.appendChild(cx.allocator, c);

@@ -23,6 +23,14 @@ The line is enforced at **build time**: `zig build hello-button` only allows the
 | `icon_ir` | `src/icon_ir.zig` | SVG asset metadata format |
 | `zenit_icons` | build-selected provider module | Full provider catalog (`ui.icons`); Lucide is the public default |
 | `zenit_system_icons` | `src/ui/system_icons_*.zig` | Provider-neutral semantic icons used by framework components |
+| `zenit_reflection` | `src/reflection.zig` | Zig 0.17 compile-time field descriptors |
+| `zenit_time` | `src/time.zig` | Clock measurements using caller-supplied I/O |
+| `zenit_environment` | `src/environment.zig` | Native process diagnostic flags |
+| `calendar_time` | `native/c_headers/calendar_time.h` | Native calendar-time declarations |
+
+Development tools such as YIX and the vendored ZLS live outside this GUI dependency
+boundary. They have explicit build/test targets; ordinary GUI applications do not
+compile or link the language servers. See `docs/ZIG_0_17_COMPAT.md` for the public profile.
 
 ## What's OUT
 
@@ -45,6 +53,8 @@ It also means the framework can stay small enough to *understand*. New contribut
 
 ```
 ui ─────► system_sdk, icon_ir, zenit_icons, zenit_system_icons, text_core
+           (ui is itself core / ui_libs / devtools / icons / text_primitives /
+            zenit_piece_tree; src/ui/web/, the wasm host, also drives gpu and render)
 app ────► ui, system_sdk, render, gpu, platform, text
 render ─► gpu, text, icon_ir
 text ───► (freetype, harfbuzz — vendored C libs)
@@ -139,20 +149,3 @@ If you find a genuine reason a piece of "OUT" functionality should move IN (or v
 - Whether the move is reversible
 
 Boundary changes should be rare.
-
-## Appendix: test status
-
-`zig build test-ui` passes cleanly on main (713 passed / 14 skipped /
-0 failed). The render tests, Textarea segfault, and the entire DatePicker /
-DateRangePicker / Calendar UAF cluster (a real bug in
-`freeDetachedNodeAfterScopeDispose`) have all been fixed.
-
-CI runs the full `test` step which includes `test-system-sdk`,
-`test-text-core`, `test-reactive`, **and `test-ui`**.
-
-**The 14 remaining skipped tests are quarantined failures**, not platform-
-gated skips. Most are first-open-render expectations that drifted as the
-popover prewarm pipeline evolved; the rest are SnapshotLayer/Grid render
-paths. See the [issue tracker](https://github.com/version-next/zenit/issues) for the full list and recommended fix
-order. A new contributor wanting to make a real difference should pick
-the first-open-render group from there; fixing one likely fixes ten.

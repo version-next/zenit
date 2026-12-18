@@ -1,0 +1,91 @@
+{
+  "calls": {
+    "src/ui/components/file_upload/mod.zig": [
+      "pinComponentRoot ( browse_node )"
+    ],
+    "src/ui/components/grid/mod.zig": [
+      "renderInto ( grid_scope , cx , node , cell_fn , st . ctx , . { row , col } , what )"
+    ],
+    "src/ui/components/group/mod.zig": [
+      "pinComponentRoot ( child )",
+      "pinComponentRoot ( child )"
+    ],
+    "src/ui/components/table/mod.zig": [
+      "renderInto ( cell_scope , cx , cell , cell_fn , st . ctx , . { row , col } , what )",
+      "renderInto ( list_scope , cx , node , rowElement , state , . { index } , what )",
+      "renderInto ( list_scope , cx , node , separatorElement , state , . { index } , what )"
+    ],
+    "src/ui/components/virtual_list/kept_rows_tests.zig": [
+      "renderInto ( list_scope , cx , node , row , rig , . { index } , \"kept rows test row\" )"
+    ],
+    "src/ui/components/virtual_list/mod.zig": [
+      "renderInto ( list_scope , cx , node , row_fn , st . ctx , . { index } , what )",
+      "renderInto ( list_scope , cx , node , struct { fn row ( r : * VlEmbeddedRig , i : usize , row_scope : * Scope , c : * Cx ) ! * Node { const n = try box ( c , . { . width = . { . grow = . { } } , . height = . { . px = VlHitRig . rowHeight ( i , true ) + vl_rig_extra } } , . { } ) ; errdefer c . freeNode ( n ) ; try row_scope . onCleanup ( VlEmbeddedRig , r , release ) ; r . live + = 1 ; return n ; } } . row , rig , . { index } , \"embedded row\" )"
+    ],
+    "src/ui/components/virtual_list/nsh_metrics_tests.zig": [
+      "renderInto ( list_scope , cx , node , row , rig , . { index } , \"nsh metrics input row\" )"
+    ],
+    "src/ui/components/window_chrome/caption.zig": [
+      "pinComponentRoot ( buttons [ i ] )"
+    ],
+    "src/ui/core/work_counter_tests.zig": [
+      "renderInto ( cx , container , source , . { } )",
+      "renderInto ( cx , root , \"# Title\\n\\nSome **text** that wraps across the width of the box.\\n\" , . { } )"
+    ],
+    "src/ui/view.zig": [
+      "pinComponentRoot ( node )",
+      "pinComponentRoot ( r )",
+      "pinComponentRoot ( root )"
+    ]
+  },
+  "reviewed_native_hosts": {
+    "date_picker/mod.zig": {
+      "contract": "DatePicker captures ControlShell trigger parts and Input time-editor results; capture pins their component roots.",
+      "sha256": "621be387c56ec8a7f7961c8c51352bf9a0d36e98f4637f16b2d26c90ca4e70e5"
+    },
+    "date_range_picker/mod.zig": {
+      "contract": "DateRangePicker captures ControlShell trigger slots before retaining start/end/chevron aliases; capture pins the shell root.",
+      "sha256": "19dcb579249b28d6b6f64896dc17792a9676bb74c5a7632672ac92cbd4a47847"
+    },
+    "select/mod.zig": {
+      "contract": "Select stores ControlShell parts; capture pins the complete parts.",
+      "sha256": "05d004ff39f7580d99afd685451bc723013027a1f42085d0b8ef3c43d30499da"
+    },
+    "tags_input/mod.zig": {
+      "contract": "TagsInput captures Input results and the Add Button; Input pins its inner shell and Button capture pins its component root.",
+      "sha256": "b3470570f65d3e249f0a4e34f8174387e185a50803ab553a278c4ae2375dce95"
+    },
+    "input/mod.zig": {
+      "contract": "Input stores ControlShell parts; capture pins the complete parts.",
+      "sha256": "002e920b81ec2de6d7a951afda02df3f750cd22646edd25be71509fcba703e66"
+    },
+    "input/textarea.zig": {
+      "contract": "Textarea, including embedded, captures ControlShell parts before retaining surface/selection aliases.",
+      "sha256": "040b8abbb76697d2019577a06bc9de353aabe951d8e1e91347843ff5cfac7f47"
+    },
+    "file_upload/mod.zig": {
+      "contract": "FileUploadResult browse_button explicitly pins the retained Button root.",
+      "sha256": "71f1cb4fa964ae3feafa167915ad33e9df26111b85742a3910741cb0e680dd93"
+    },
+    "window_chrome/caption.zig": {
+      "contract": "WindowControls explicitly pins retained caption Button roots.",
+      "sha256": "df6311ef9a0717a6b56e81111e4c2645ab980cef83c3141684245ddde3804335"
+    },
+    "group/mod.zig": {
+      "contract": "Group pins each imperative retained child.",
+      "sha256": "0000a6dd22be498a8de4b5df94f7ef58f09232e72cd2a8787f1ce186e7340313"
+    },
+    "grid/mod.zig": {
+      "contract": "Grid delegates pooled cell scope ownership to view.renderInto.",
+      "sha256": "980e9f3afa33e3e6d23063e96e2b78490f5ed35b652ac9f310929f408492bdea"
+    },
+    "table/mod.zig": {
+      "contract": "Table delegates cell, virtual row and separator scope ownership to view.renderInto.",
+      "sha256": "4cfa86d2afb23f45c03f552a5b2f71841496e042dd0f716542f1f85bf5fbff27"
+    },
+    "virtual_list/mod.zig": {
+      "contract": "VirtualList delegates pooled row scope ownership to view.renderInto.",
+      "sha256": "c591fee0c45f03165ed3b01b7f25ce30be659c08589be924319f854f925fedda"
+    }
+  }
+}

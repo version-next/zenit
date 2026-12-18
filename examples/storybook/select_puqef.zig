@@ -1,17 +1,21 @@
 //! Interactive Storybook coverage for the real `ui.widgets.Select` component.
-//! The visual contract comes from Pencil node `puQEf`; no specimen here is a
+//! Default field dimensions follow Pencil node `RYMhT`; no specimen here is a
 //! hand-drawn replacement for the component.
 
+const std = @import("std");
 const ui = @import("ui");
 
-const icon_options = [_]ui.widgets.SelectOption{
+const v = ui.view;
+const W = ui.widgets;
+
+const icon_options = [_]W.SelectOption{
     .{ .value = "one", .label = "Option 1", .icon = ui.icons.user },
     .{ .value = "two", .label = "Option 2", .icon = ui.icons.settings },
     .{ .value = "three", .label = "Option 3", .icon = ui.icons.globe },
     .{ .value = "four", .label = "Option 4" },
 };
 
-const options = [_]ui.widgets.SelectOption{
+const options = [_]W.SelectOption{
     .{ .value = "one", .label = "Option 1" },
     .{ .value = "two", .label = "Option 2" },
     .{ .value = "three", .label = "Option 3" },
@@ -19,179 +23,185 @@ const options = [_]ui.widgets.SelectOption{
 };
 
 // Searchable specimens in `puQEf` intentionally show a three-row result set.
-const search_options = [_]ui.widgets.SelectOption{
+const search_options = [_]W.SelectOption{
     .{ .value = "one", .label = "Option 1" },
     .{ .value = "two", .label = "Option 2" },
     .{ .value = "three", .label = "Option 3" },
 };
 
-fn caption(cx: *ui.Cx, value: []const u8) !*ui.Node {
-    return ui.text(cx, value, .{
-        .font_size = 11,
-        .font_weight = 600,
-        .line_height = 1.2,
-        .color = ui.Color.hex(0x787878),
-    });
+const Styles = struct {
+    fn family(_: *const ui.theme.Values) ui.BoxStyle {
+        return .{ .width = .{ .px = 352 }, .gap = 16 };
+    }
+    fn specimen(_: *const ui.theme.Values) ui.BoxStyle {
+        return .{ .width = .{ .px = 352 }, .gap = 6 };
+    }
+    fn title(t: *const ui.theme.Values) ui.TextStyle {
+        return .{ .font_size = 12, .font_weight = 600, .line_height = 1.2, .color = t.tokens.color.fg_primary };
+    }
+    fn caption(t: *const ui.theme.Values) ui.TextStyle {
+        return .{ .font_size = 11, .font_weight = 600, .line_height = 1.2, .color = t.tokens.color.fg_secondary };
+    }
+};
+
+const caption_props = .{ .style = Styles.caption };
+const specimen_props = .{ .style = Styles.specimen };
+const CaptionEl = v.Text(@TypeOf(caption_props), []const u8);
+
+fn SpecimenKids(comptime Select: type) type {
+    return @Tuple(&.{ CaptionEl, Select });
 }
 
-fn specimen(cx: *ui.Cx, label: []const u8) !*ui.Node {
-    const node = try ui.box(cx, .{
-        .width = .{ .px = 352 },
-        .direction = .column,
-        .gap = 6,
-    }, .{});
-    try node.appendChild(cx.allocator, try caption(cx, label));
-    return node;
+/// One specimen: title + component.
+fn specimen(label: []const u8, select: anytype) v.Box(@TypeOf(specimen_props), SpecimenKids(@TypeOf(select)), .column) {
+    return v.col(specimen_props, SpecimenKids(@TypeOf(select)){ v.text(caption_props, label), select });
 }
 
-fn appendSelect(
-    root: *ui.Node,
-    label: []const u8,
-    props: ui.widgets.SelectProps,
-    test_id: []const u8,
-    scope: *ui.Scope,
-    cx: *ui.Cx,
-) !ui.widgets.select.SelectMount {
-    const block = try specimen(cx, label);
-    const result = try ui.widgets.Select(props, scope, cx);
-    result.trigger.meta.ownership.meta.test_id = test_id;
-    try block.appendChild(cx.allocator, result.wrapper);
-    try root.appendChild(cx.allocator, block);
-    return result;
+// -- Internal component test_id --
+// trigger / panel / chevron / clear button / search box etc fixed parts are SelectResult
+// fields via `.parts`; option rows use SelectOption.test_id (multi-tag derives
+// `<id>.tag` / `<id>.tag-close`).
+
+/// Number option group with specimen prefix: `<prefix>.option-1` ...
+fn withIds(comptime base: []const W.SelectOption, comptime prefix: []const u8) [base.len]W.SelectOption {
+    var out: [base.len]W.SelectOption = undefined;
+    for (base, 0..) |o, i| {
+        out[i] = o;
+        out[i].test_id = std.fmt.comptimePrint("{s}.option-{d}", .{ prefix, i + 1 });
+    }
+    return out;
 }
+
+const icon_options_ids = withIds(&icon_options, "story.select.with-icon");
+const search_options_ids = withIds(&search_options, "story.select.search");
+const multiple_lg_options = withIds(&options, "story.select.multiple-lg");
+const multiple_search_lg_options = withIds(&search_options, "story.select.multiple-search-lg");
+const multiple_search_md_options = withIds(&search_options, "story.select.multiple-search-md");
+const multiple_search_xs_options = withIds(&search_options, "story.select.multiple-search-xs");
 
 pub fn build(scope: *ui.Scope, cx: *ui.Cx) !*ui.Node {
-    const root = try ui.box(cx, .{
-        .width = .{ .px = 352 },
-        .direction = .column,
-        .gap = 16,
-    }, .{});
-    root.meta.ownership.meta.test_id = "story.select.family";
-    try root.appendChild(cx.allocator, try ui.text(cx, "Select", .{
-        .font_size = 12,
-        .font_weight = 600,
-        .line_height = 1.2,
-        .color = ui.Color.hex(0x1A1A1A),
+    return v.render(scope, cx, v.col(.{ .style = Styles.family, .test_id = "story.select.family" }, .{
+        v.text(.{ .style = Styles.title }, "Select"),
+        specimen("Selected / disabled option", W.Select(.{ .options = &[_]W.SelectOption{
+            .{ .value = "one", .label = "Option one" },                         .{ .value = "two", .label = "Option two" },
+            .{ .value = "disabled", .label = "Unavailable", .disabled = true },
+        }, .value = "two", .width = 260 })),
+        specimen("MultiSelect / overflow", W.Select(.{ .options = &options, .mode = .multiple, .values = &[_][]const u8{ "one", "two", "three", "four" }, .max_visible_tags = 2, .selection_footer = true, .width = 260 })),
+
+        specimen("With icon", v.attrs(.{ .parts = .{
+            .trigger = "story.select.with-icon",
+            .panel = "story.select.with-icon.panel",
+            .chevron_down = "story.select.with-icon.chevron",
+        } }, W.Select(.{
+            .size = .md, // RYMhT default field is 32px.
+            .options = &icon_options_ids,
+            .leading_icon = ui.icons.globe,
+        }))),
+
+        specimen("Clearable", v.attrs(.{ .parts = .{
+            .trigger = "story.select.clearable",
+            .panel = "story.select.clearable.panel",
+            .clear_button = "story.select.clear",
+            .append_slot = "story.select.clearable.append",
+            .append_comp = "story.select.clearable.append-comp",
+            .chevron_slot = "story.select.clearable.chevron",
+            .chevron_up = "story.select.clearable.chevron-up",
+            .chevron_down = "story.select.clearable.chevron-down",
+        } }, W.Select(.{
+            .size = .md, // RYMhT default field is 32px.
+            .options = &options,
+            .clearable = true,
+            .value = "one",
+        }))),
+
+        specimen("Searchable", v.attrs(.{ .parts = .{
+            .trigger = "story.select.trigger",
+            .panel = "story.select.panel",
+            .leading_icon = "story.select.search.icon",
+            .append_slot = "story.select.search.append",
+            .search_input = "story.select.search.input",
+        } }, W.Select(.{
+            .size = .md, // RYMhT default field is 32px.
+            .options = &search_options_ids,
+            .panel_width = .trigger,
+            .searchable = true,
+            .placeholder = "Search options...",
+            .value = "one",
+            .show_selected_value_in_search = false,
+        }))),
+
+        specimen("Multiple · LG", v.attrs(.{ .parts = .{
+            .trigger = "story.select.multiple-lg",
+            .panel = "story.select.multiple-lg.panel",
+        } }, W.Select(.{
+            .size = .lg, // Keep explicit 40px LG coverage alongside RYMhT defaults.
+            .options = &multiple_lg_options,
+            .panel_width = .trigger,
+            .mode = .multiple,
+            .values = &[_][]const u8{ "one", "two" },
+        }))),
+
+        specimen("Multiple searchable · LG", v.attrs(.{ .parts = .{
+            .trigger = "story.select.multiple-search-lg",
+            .panel = "story.select.multiple-search-lg.panel",
+            .content_slot = "story.select.multiple-search-lg.content",
+            .append_slot = "story.select.multiple-search-lg.append",
+            .search_input = "story.select.multiple-search-lg.input",
+        } }, W.Select(.{
+            .size = .md, // RYMhT default field is 32px.
+            .options = &multiple_search_lg_options,
+            .mode = .multiple,
+            .searchable = true,
+            .values = &[_][]const u8{"one"},
+        }))),
+
+        specimen("Multiple · MD", v.attrs(.{ .parts = .{
+            .trigger = "story.select.multiple-md",
+            .panel = "story.select.multiple-md.panel",
+        } }, W.Select(.{
+            .options = &options,
+            .mode = .multiple,
+            .size = .md,
+            .values = &[_][]const u8{ "one", "two" },
+        }))),
+
+        specimen("Multiple searchable · MD", v.attrs(.{ .parts = .{
+            .trigger = "story.select.multiple-search-md",
+            .panel = "story.select.multiple-search-md.panel",
+            .search_input = "story.select.multiple-search-md.input",
+        } }, W.Select(.{
+            .options = &multiple_search_md_options,
+            .mode = .multiple,
+            .size = .md,
+            .searchable = true,
+            .values = &[_][]const u8{"one"},
+        }))),
+
+        specimen("Multiple · XS", v.attrs(.{ .parts = .{
+            .trigger = "story.select.multiple-xs",
+            .panel = "story.select.multiple-xs.panel",
+        } }, W.Select(.{
+            .options = &options,
+            .mode = .multiple,
+            .size = .xs,
+            .values = &[_][]const u8{ "one", "two" },
+        }))),
+
+        specimen("Multiple searchable · XS", v.attrs(.{ .parts = .{
+            .trigger = "story.select.multiple-search-xs",
+            .panel = "story.select.multiple-search-xs.panel",
+            .search_input = "story.select.multiple-search-xs.input",
+        } }, W.Select(.{
+            .options = &multiple_search_xs_options,
+            .mode = .multiple,
+            .size = .xs,
+            .searchable = true,
+            .values = &[_][]const u8{"one"},
+        }))),
+        specimen("MultiSelect open", v.attrs(.{ .parts = .{ .trigger = "story.select.multi-open", .panel = "story.select.multi-open.panel" } }, W.Select(.{ .options = &[_]W.SelectOption{
+            .{ .value = "design", .label = "Design" },                          .{ .value = "engineering", .label = "Engineering" },
+            .{ .value = "marketing", .label = "Marketing" },                    .{ .value = "sales", .label = "Sales" },
+            .{ .value = "disabled", .label = "Unavailable", .disabled = true },
+        }, .mode = .multiple, .values = &[_][]const u8{ "design", "engineering" }, .selection_footer = true, .open = true, .width = 260 }))),
     }));
-
-    const with_icon = try appendSelect(root, "With icon", .{
-        .size = .lg, // puQEf 设计稿为 LG；Select 默认已统一为 md
-        .options = &icon_options,
-        .leading_icon = ui.icons.globe,
-    }, "story.select.with-icon", scope, cx);
-    with_icon.panel.meta.ownership.meta.test_id = "story.select.with-icon.panel";
-    with_icon.state.chevron_down.meta.ownership.meta.test_id = "story.select.with-icon.chevron";
-    for (with_icon.state.option_nodes, 0..) |node, i| {
-        node.meta.ownership.meta.test_id = switch (i) {
-            0 => "story.select.with-icon.option-1",
-            1 => "story.select.with-icon.option-2",
-            2 => "story.select.with-icon.option-3",
-            else => "story.select.with-icon.option-4",
-        };
-    }
-
-    const clearable = try appendSelect(root, "Clearable", .{
-        .size = .lg, // puQEf 设计稿为 LG；Select 默认已统一为 md
-        .options = &options,
-        .clearable = true,
-        .initial_selected = &.{0},
-    }, "story.select.clearable", scope, cx);
-    clearable.panel.meta.ownership.meta.test_id = "story.select.clearable.panel";
-    clearable.state.clear_button.?.meta.ownership.meta.test_id = "story.select.clear";
-    clearable.state.append_slot.meta.ownership.meta.test_id = "story.select.clearable.append";
-    clearable.state.append_comp.meta.ownership.meta.test_id = "story.select.clearable.append-comp";
-    clearable.state.chevron_slot.meta.ownership.meta.test_id = "story.select.clearable.chevron";
-    clearable.state.chevron_up.meta.ownership.meta.test_id = "story.select.clearable.chevron-up";
-    clearable.state.chevron_down.meta.ownership.meta.test_id = "story.select.clearable.chevron-down";
-
-    const searchable = try appendSelect(root, "Searchable", .{
-        .size = .lg, // puQEf 设计稿为 LG；Select 默认已统一为 md
-        .options = &search_options,
-        .searchable = true,
-        .placeholder = "Search options...",
-        .initial_selected = &.{0},
-        .show_selected_value_in_search = false,
-    }, "story.select.trigger", scope, cx);
-    searchable.panel.meta.ownership.meta.test_id = "story.select.panel";
-    searchable.state.leading_icon_node.?.meta.ownership.meta.test_id = "story.select.search.icon";
-    searchable.state.append_slot.meta.ownership.meta.test_id = "story.select.search.append";
-    searchable.state.input_state.?.input_container_node.?.meta.ownership.meta.test_id = "story.select.search.input";
-    for (searchable.state.option_nodes, 0..) |node, i| {
-        node.meta.ownership.meta.test_id = switch (i) {
-            0 => "story.select.search.option-1",
-            1 => "story.select.search.option-2",
-            2 => "story.select.search.option-3",
-            else => unreachable,
-        };
-    }
-
-    const multi_lg = try appendSelect(root, "Multiple · LG", .{
-        .size = .lg, // puQEf 设计稿为 LG；Select 默认已统一为 md
-        .options = &options,
-        .mode = .multiple,
-        .initial_selected = &.{ 0, 1 },
-    }, "story.select.multiple-lg", scope, cx);
-    multi_lg.panel.meta.ownership.meta.test_id = "story.select.multiple-lg.panel";
-    for (multi_lg.state.option_nodes, 0..) |node, i| {
-        node.meta.ownership.meta.test_id = switch (i) {
-            0 => "story.select.multiple-lg.option-1",
-            1 => "story.select.multiple-lg.option-2",
-            2 => "story.select.multiple-lg.option-3",
-            else => "story.select.multiple-lg.option-4",
-        };
-    }
-    multi_lg.state.tag_nodes[2].meta.ownership.meta.test_id = "story.select.multiple-lg.tag-3";
-    multi_lg.state.tag_nodes[2].children.items[1].meta.ownership.meta.test_id = "story.select.multiple-lg.tag-3-close";
-
-    const multi_search_lg = try appendSelect(root, "Multiple searchable · LG", .{
-        .size = .lg, // puQEf 设计稿为 LG；Select 默认已统一为 md
-        .options = &search_options,
-        .mode = .multiple,
-        .searchable = true,
-        .initial_selected = &.{0},
-    }, "story.select.multiple-search-lg", scope, cx);
-    multi_search_lg.panel.meta.ownership.meta.test_id = "story.select.multiple-search-lg.panel";
-    multi_search_lg.state.content_slot.meta.ownership.meta.test_id = "story.select.multiple-search-lg.content";
-    multi_search_lg.state.append_slot.meta.ownership.meta.test_id = "story.select.multiple-search-lg.append";
-    multi_search_lg.state.input_state.?.input_container_node.?.meta.ownership.meta.test_id = "story.select.multiple-search-lg.input";
-    multi_search_lg.state.option_nodes[2].meta.ownership.meta.test_id = "story.select.multiple-search-lg.option-3";
-
-    const multi_md = try appendSelect(root, "Multiple · MD", .{
-        .options = &options,
-        .mode = .multiple,
-        .size = .md,
-        .initial_selected = &.{ 0, 1 },
-    }, "story.select.multiple-md", scope, cx);
-    multi_md.panel.meta.ownership.meta.test_id = "story.select.multiple-md.panel";
-
-    const multi_search_md = try appendSelect(root, "Multiple searchable · MD", .{
-        .options = &search_options,
-        .mode = .multiple,
-        .size = .md,
-        .searchable = true,
-        .initial_selected = &.{0},
-    }, "story.select.multiple-search-md", scope, cx);
-    multi_search_md.panel.meta.ownership.meta.test_id = "story.select.multiple-search-md.panel";
-    multi_search_md.state.input_state.?.input_container_node.?.meta.ownership.meta.test_id = "story.select.multiple-search-md.input";
-    multi_search_md.state.option_nodes[2].meta.ownership.meta.test_id = "story.select.multiple-search-md.option-3";
-
-    const multi_xs = try appendSelect(root, "Multiple · XS", .{
-        .options = &options,
-        .mode = .multiple,
-        .size = .xs,
-        .initial_selected = &.{ 0, 1 },
-    }, "story.select.multiple-xs", scope, cx);
-    multi_xs.panel.meta.ownership.meta.test_id = "story.select.multiple-xs.panel";
-
-    const multi_search_xs = try appendSelect(root, "Multiple searchable · XS", .{
-        .options = &search_options,
-        .mode = .multiple,
-        .size = .xs,
-        .searchable = true,
-        .initial_selected = &.{0},
-    }, "story.select.multiple-search-xs", scope, cx);
-    multi_search_xs.panel.meta.ownership.meta.test_id = "story.select.multiple-search-xs.panel";
-    multi_search_xs.state.input_state.?.input_container_node.?.meta.ownership.meta.test_id = "story.select.multiple-search-xs.input";
-    multi_search_xs.state.option_nodes[2].meta.ownership.meta.test_id = "story.select.multiple-search-xs.option-3";
-    return root;
 }

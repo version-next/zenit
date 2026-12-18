@@ -190,6 +190,69 @@ A role written explicitly overrides the implicit derivation from `hit_behavior`:
 
 The substructure is unchanged: existing controls inside an island are still hit first, and `hit_shape` (rounded/circle/path) still decides precisely.
 
+### Hover Under a Stationary Pointer
+
+Hover is a function of the pointer position **and** the scene under it. When the scene changes while the pointer rests — wheel, trackpad momentum or spring scroll, `setScrollY` / `scrollRectIntoView`, nested ScrollAreas carrying their content, layout reflow, mount/unmount, `hit_behavior` changes — hover moves to the node now under the pointer without waiting for the next mouse move.
+
+This matches the platforms. Measured with an AppKit probe (row views with `NSTrackingArea`, cursor never moved): after an `NSScrollView` scroll, programmatic or wheel, the row that left gets `mouseExited:` and the row that arrived gets `mouseEntered:` within ~1.5 ms of the bounds change, before the next display; a frame change without scrolling, and a window moving away from the cursor, are re-evaluated on the next display cycle (~16 ms). Browsers re-hit the pointer after scroll/layout at the next frame and update `:hover`, `mouseover`/`mouseout` without dispatching `mousemove`.
+
+Mechanism (`core/cx_hover.zig`):
+
+- The committed hit scene carries `HitRuntime.scene_epoch`, bumped by every full or partial rebuild and every in-place move (translate or layout placement, see "Hit Index Follows Layout Output"); hit-layer motion (scroll offset) folds in through `g_hit_layer_motion_gen`. Anything that changes what a fixed point resolves to advances it.
+- Every hover resolution (pointer move, capture-release resync, re-resolution) records the epoch it used.
+- At the start of each rendered frame, if the epoch moved and the pointer is live, the pointer is hit-tested **once** against the committed scene (the geometry on screen) and hover transitions are dispatched exactly as a move to the same point would: `mouse_leave` / `on_leave` up the old path, `mouse_enter` / `on_hover` down the new one. No `mouse_move` is dispatched; the cursor shape follows. Frames with an unchanged scene do no hit test; a pending re-resolution keeps `wantsFrame()` true until it runs.
+- Event-driven and programmatic changes (wheel, `setScrollY`, a handler mutating the tree) are resolved in the frame that first shows them; changes made by before-render hooks (spring/momentum ticks) in the following frame, like a browser.
+
+Re-resolution is skipped while the position is not live (`Cx.pointerLive()`), and deferred (not dropped) while a pointer sequence owns the pointer:
+
+| Condition | Behavior |
+|---|---|
+| Pointer capture held (drag, scrollbar thumb, slider) or a left press in progress | Hover stays on the sequence; the release (or `cancelPointerInteractions`) ends it and the next frame re-resolves. Same as AppKit tracking areas without `NSTrackingEnabledDuringMouseDrag`. |
+| Pointer outside the content (a drag or release can report outside positions) | No re-resolution. |
+| Platform reported `pointer_left`: the pointer left the window **or another window now covers it** (macOS content tracking-area exit / window server top window, Windows `WM_MOUSELEAVE`, Wayland `wl_pointer.leave`) | Hover is cleared at once (`Cx.handlePointerLeave`), nothing re-resolves until the next pointer event. When the covering window goes away the platform re-delivers the resting position as a move, which hovers again. |
+| Platform drag-and-drop session over the window | No re-resolution until the session exits or drops. |
+| Window inactive (`cx.window_active == false`) | **Not** a condition: hover keeps tracking and re-resolving, as on every platform (below). Only the cursor shape is key-window-only on macOS. |
+
+#### Pointer presence per platform
+
+Liveness is the platform's report that the pointer is over the window's *visible* content, independent of activation. A position alone cannot decide it: macOS `mouseLocationOutsideOfEventStream` keeps reporting the in-content point while another application's window covers it.
+
+Measured on macOS 26.4 with `tools/macos_hover_probe.swift` (`bash scripts/macos_hover_probe.sh`; the cursor never moves, a second process covers and uncovers it, takes activation, and windows/content are moved under it; runs where the cursor moved are discarded):
+
+| Under the resting cursor | `activeAlways` area | `activeInActiveApp` / `activeInKeyWindow` | Latency |
+|---|---|---|---|
+| Another app's floating panel ordered over it (we stay active) | exit | exit | 8.3-9.2 ms |
+| That panel moved away | enter | enter | 6.0-6.5 ms |
+| Click-through panel (`ignoresMouseEvents`) over it | nothing | nothing | `windowNumberAtPoint` also still names our window |
+| Our own other window ordered over / out | exit / enter | exit / enter | 11-19 ms / ~280 ms |
+| NSScrollView scrolled programmatically | exit old row, enter new row | same | 0.3 ms |
+| Another app activated (pointer still over us) | nothing | exit | 9-23 ms |
+| While inactive: scroll, view moved under it, panel over / away, window moved away / back | exit / enter | nothing | 0.3 ms, 17-30 ms, 6.3 / 6.2 ms, 3-16 / 6-20 ms |
+| Reactivated | nothing | enter | 17-31 ms |
+
+Tracking-area options of standard AppKit views (same probe): `NSButton` with `showsBorderOnlyWhileMouseInside` (the hover-bordered button), the title-bar window buttons (`_NSThemeZoomWidgetCell`, hover glyphs) and `NSTitlebarView` use **`activeAlways`**; text views install `cursorUpdate` areas with `activeInKeyWindow` (cursor only); `NSTableView`, `NSPopUpButton`, `NSSegmentedControl`, `NSSlider` install none (no hover); `WKWebView` tracks moves with `activeInKeyWindow` (web content hovers only in the key window). Zenit's hover affordances are controls, so it follows AppKit's controls: hover in inactive windows, cursor shape in the key window only.
+
+- **macOS** (`native/macos/window_bridge.m`, "Pointer presence"): the content view has an `activeAlways | mouseEnteredAndExited | mouseMoved | inVisibleRect` tracking area (no `enabledDuringMouseDrag`). Presence is the window server's answer (top window at the pointer is ours, the point is in the content's visible rect; the fullscreen header counts), applied on tracking enter/exit, real moves, the release of the last button and a pump-boundary sample that may only *end* presence (right after a window moves away `windowNumberAtPoint` can still name it). While a button is held presence is frozen. Moves are delivered as hover positions only while present, in any window (key or not); a presence loss queues a leave marker in the ordered motion stream (SDK `pointer_left`), a regain without motion queues the resting position as a move. Live check: `bash scripts/test_native_pointer_presence.sh --live` (a window of the test ordered over the resting cursor: `pointer_left` 7-18 ms, removal: position again ~195-260 ms).
+- **Windows**: Win32 sends `WM_MOUSEMOVE` to the window under the cursor whatever its activation, and by default (`SPI_GETMOUSEWHEELROUTING`, "Scroll inactive windows") the wheel too; `TrackMouseEvent(TME_LEAVE)` reports `WM_MOUSELEAVE` (SDK `pointer_left`). The acceptance batch measures this natively (`tools/windows_hover_probe.c`: inactive motion and wheel, a standard Explorer ListView scrolled inactive, leave when another process's window covers the resting cursor, motion when it moves away, leave after a captured drag released over another window, leave off the window) and checks Zenit against it with real input (`e2e/windows-hover-native.test.ts`).
+- **Wayland**: pointer focus (`wl_pointer.enter/leave`) is separate from keyboard focus; motion and axis events reach an unfocused surface under the pointer. `ZENIT_WAYLAND_POINTER_TRACE=1` logs enter/leave/axis with the keyboard focus state; the Linux batch stage `hover-native` (`scripts/run_linux_hover_acceptance.py`) drives it with compositor-native input.
+
+Components that hit-test `mouse_x` / `mouse_y` themselves (outside the hover dispatch) gate on `Cx.pointerLive()`; `Notifier` and `DateRangePicker` do.
+
+Each window's `Cx` has its own scene epoch and pointer state, so windows re-resolve independently. Harness `/stats` reports `hover.test_id` (nearest test id on the hovered path) and the `reconcile_hit_tests` / `reconcile_changes` counters.
+
+### Hit Index Follows Layout Output
+
+The hit index (`HitRuntime`) stores geometry derived from rects: world matrices, node-sized proxies, clip entries. It must equal a full rebuild over the current tree after every commit, including for nodes the frame never marked. A layout pass moves such nodes all the time: an in-flow size change resizes its fit ancestors, and their parents re-center them, align them to the end or push their siblings (a dialog centered in a window whose body grows moves its header and footer, which nobody marked).
+
+Invalidation therefore comes from **layout output**, not from a prediction of how far a change propagates:
+
+- `node_lifecycle.setLayoutRect` is the one write entry for rects (layout engine and component placements alike). A write that changes a node's rect marks it (`node_dirty.markLayoutPlacementDirty`), with the same pending bits as a translate (`hit.translation` / `subtree_translation`).
+- The commit after the layout pass (`cx_runtime_index.commitPendingTranslations`, at all three commit points: frame end, before-render tick, event-time refresh) reconciles each marked node against what the index holds: an unchanged placement (a rect written and written back within the pass) costs one comparison and walks nothing below; a pure move is moved in place (`HitRuntime.translateSubtree`); a hit layer that moved only advances the scene epoch (its space follows its live transform); a resize or callback-produced geometry falls back to that node's own partial rebuild.
+- A partial rebuild root is the changed node itself. Nothing is raised to a parent or a layer to "cover reflowed siblings": they carry their own mark. Roots are rebuilt deepest first, so a layer rebuilt in the same commit reuses its freshly rebuilt blocks.
+- A structurally changed subtree (runtime-dirty) and any full rebuild index from current geometry, and drop the marks inside them.
+
+The contract for anything that places nodes: write rects through `setLayoutRect` (or the `setLayoutX/Y/W/H` helpers), never into the layout table directly. Translates go through `markTranslationDirty` (style setters do this), scroll offsets through `markHitLayerMotion`. `hit_translation_tests.zig` checks the incremental index against a full rebuild for random translates and for random flow-layout reflows.
+
 ---
 
 ## 3. Relative Coordinate System
@@ -752,3 +815,24 @@ ext.overflow_fade = .{
 
 - **Input**: fades out left and right while the text scrolls horizontally
 - **Textarea**: fades out the top while scrolling vertically
+
+---
+
+## 11. Key Capture and Declarative Focus
+
+Design and edge cases: [`FOCUS_AND_KEY_CAPTURE_DESIGN.md`](FOCUS_AND_KEY_CAPTURE_DESIGN.md).
+
+- **Capture-phase keys** (`ui.view` `.on_key_down_capture` / `.on_key_up_capture`, Yix `onKeyDownCapture`):
+  installed in the node's `on_event_capture` slot, so they run root → focused node before the
+  target and bubble phases. The container does not need to be focusable; with nothing focused,
+  keys target the window's content root, so window shortcuts belong on the template root.
+  `KeyPress.stop()` ends propagation, `consume()` only prevents the default. Keys routed while the
+  focused text input composes (`KeyEvent.composing`) skip them.
+- **Declarative focus** (`Cx.focus_targets`, `src/ui/focus_targets.zig`): `.focus_id` names a
+  target, `.auto_focus` focuses it once ready, `.focus_request` (a `ui.view.FocusRequest` source)
+  lets a view-model focus a target by id inside the element, `.focus_restore` puts focus back on the
+  same id after a remount. Pending items are retried by `Cx.settlePendingFocus` at the start of
+  `Cx.render`; any focus transition after an item was recorded cancels it (last writer wins, by
+  `FocusManager.transition_epoch`). `FocusManager.observer` reports committed transitions and silent
+  losses (`abandonFocus`, `unregisterFocusableSilent`); the subtree invalidation path reports through
+  `FocusTargets.noteRemoved` / `sealLoss`. Imperative `cx.setFocus` is unchanged.

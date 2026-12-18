@@ -13,14 +13,20 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
+/** True when the suite drives an app on the Windows worker: through the host
+ * HTTP queue, or run on the worker itself (windows_vm_http.py --suite-on-worker). */
+export function runsOnWindowsWorker(): boolean {
+  return Boolean(process.env.ZENIT_E2E_HTTP_JOB_ID) || process.platform === "win32";
+}
+
 export function getRpcDir(): string {
   return process.env.ZENIT_E2E_FILE_RPC_DIR ?? "/tmp/zenit_e2e_rpc_19816";
 }
 
 /**
- * 诊断超时：读 server 写入的 owner.json（单主锁标记），把"沉默超时"分为
- * 三种可定责的状态。旧版 app 不写 owner.json，此时降级为 "unclaimed" 提示，
- * 不影响协议兼容。
+ * Timeout diagnostics: read owner.json written by server (single-owner lock marker),
+ * distinguish "silent timeout" into three attributable states. Old app skips owner.json,
+ * degrade to "unclaimed" hint, protocol compatible.
  */
 async function ownerDiagnostic(rpcDir: string): Promise<string> {
   let text: string;
@@ -75,6 +81,8 @@ export interface QueryNode {
   rotate?: number;
   translate_x?: number;
   translate_y?: number;
+  scale_x?: number;
+  scale_y?: number;
   children?: QueryNode[];
 }
 
@@ -117,13 +125,45 @@ export interface WindowRecordingState {
   error?: string;
 }
 
-// ── 核心 RPC ──
+// ── Core RPC ──
+
+// The Windows worker answers a refused native-input action with ok:false; both
+// transports surface it as an error.
+function checkNativeInput(method: string, path: string, result: any): any {
+  // Native input and desktop capture refusals arrive as {ok:false,error} over file RPC
+  // (the HTTP queue answers 403 instead); surface both the same way.
+  if ((path === "/windows/native-input" || path === "/windows/native-desktop") && result?.ok === false) {
+    throw new Error(`Windows native input ${method} ${path}: ${result.error ?? "request refused"}`);
+  }
+  return result;
+}
 
 export async function request(
   method: string,
   path: string,
   body?: object,
 ): Promise<any> {
+  const httpJob = process.env.ZENIT_E2E_HTTP_JOB_ID;
+  if (httpJob) {
+    const base = process.env.ZENIT_E2E_HTTP_BASE ?? "http://127.0.0.1:19817";
+    const token = process.env.ZENIT_E2E_HTTP_TOKEN;
+    if (!token) throw new Error("ZENIT_E2E_HTTP_TOKEN is required for Windows HTTP RPC");
+    const response = await fetch(`${base}/rpc/${httpJob}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ method, path, body }),
+      signal: AbortSignal.timeout(getE2eTimeoutMs(35000)),
+    });
+    const raw = await response.text();
+    let result: any;
+    try {
+      result = JSON.parse(raw);
+    } catch {
+      throw new Error(`Windows HTTP RPC ${method} ${path}: HTTP ${response.status}, ${raw.slice(0, 160)}`);
+    }
+    if (!response.ok) throw new Error(`Windows HTTP RPC ${method} ${path}: ${JSON.stringify(result)}`);
+    return checkNativeInput(method, path, result);
+  }
   // Validate before publishing a request so a malformed environment value
   // cannot leave an orphaned req-*.json behind.
   const timeoutMs = getE2eTimeoutMs();
@@ -161,7 +201,7 @@ export async function request(
       if (value === null || typeof value !== "object") {
         throw new Error(`response must be a JSON object or array, got ${typeof value}`);
       }
-      return value;
+      return checkNativeInput(method, path, value);
     } catch (err: any) {
       // A present response is a completed protocol message. Never turn a
       // malformed/truncated message into a successful-looking `{raw: ...}`
@@ -188,8 +228,201 @@ export async function health(): Promise<{ status: "ok" }> {
   return result;
 }
 
-export async function tree(): Promise<QueryNode> {
-  return request("GET", "/tree");
+export interface TreeOptions {
+  /** Start at the first node with this test id (a visible one when `visibleOnly`). */
+  root?: string;
+  /** Leave out subtrees that cannot show: display none, opacity 0, suspended overlay layers,
+   *  collapsed clips, empty leaves and boxes wholly outside their clip (scrolled-away rows). */
+  visibleOnly?: boolean;
+}
+
+/** The window's node tree. With options, a subtree and / or only what can show (POST /tree), for
+ *  windows whose whole tree outgrows the 256 KB result buffer ("tree too large"). */
+export async function tree(options?: TreeOptions): Promise<QueryNode> {
+  if (!options || (options.root === undefined && !options.visibleOnly)) return request("GET", "/tree");
+  const body: Record<string, unknown> = { visible_only: options.visibleOnly === true };
+  if (options.root !== undefined) body.root = options.root;
+  return request("POST", "/tree", body);
+}
+
+// ── UI Tree JSON (`ui-tree/v1`) ──
+
+export interface UIValue<T = string | number> {
+  value: T;
+  token?: string;
+  confidence?: "matched" | "cluster";
+}
+
+export interface UIBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface UINode {
+  id: string;
+  kind: "frame" | "text" | "image" | "vector" | "input";
+  name: string;
+  source?: { tag?: string; testid?: string; component?: string; role?: string; srcId?: number; htmlId?: string };
+  box: UIBox;
+  layout?: {
+    mode: "row" | "column" | "none";
+    gap?: number;
+    crossGap?: number;
+    padding?: number[];
+    justify?: "start" | "center" | "end" | "space-between" | "space-around" | "space-evenly";
+    align?: "start" | "center" | "end" | "stretch" | "baseline";
+    wrap?: boolean;
+    reverse?: boolean;
+    clip?: { x: boolean; y: boolean };
+    scroll?: { x: number; y: number; contentW: number; contentH: number };
+    hugOk?: { w: boolean; h: boolean };
+    tokens?: {
+      gap?: { token: string; confidence: string };
+      padding?: ({ token: string; confidence: string } | null)[];
+    };
+  };
+  sizing?: {
+    w: "fixed" | "fill" | "hug";
+    h: "fixed" | "fill" | "hug";
+    min?: { w?: number; h?: number };
+    max?: { w?: number; h?: number };
+  };
+  position?: "flow" | "absolute" | "fixed" | "sticky";
+  grow?: number;
+  margin?: number[];
+  tail?: number;
+  z?: number;
+  transform?: { a: number; b: number; c: number; d: number; e: number; f: number; ox: number; oy: number; w: number; h: number };
+  style?: {
+    fills?: Array<
+      | { type: "solid"; color: UIValue<string> }
+      | {
+          type: "gradient";
+          gradient: {
+            type?: "linear" | "radial" | "conic";
+            angle: number;
+            center?: [number, number];
+            radius?: [number, number];
+            stops: { position: number; color: UIValue<string> }[];
+          };
+        }
+      | { type: "image"; assetId: string; fit: string }
+    >;
+    stroke?: {
+      color?: UIValue<string>;
+      widths: number[];
+      dash: number[] | null;
+      sideColors?: UIValue<string>[];
+    };
+    radius?: UIValue<number>[];
+    shadows?: { x: number; y: number; blur: number; spread: number; color: UIValue<string>; inset: boolean }[];
+    opacity?: number;
+    blur?: number;
+    backdropBlur?: number;
+    blend?: string;
+  };
+  text?: {
+    content: string;
+    style: {
+      font: { family: string; weight: number; italic: boolean; token?: string; confidence?: string };
+      size: UIValue<number>;
+      lineHeight: number;
+      letterSpacing: number;
+      color: UIValue<string>;
+      decoration: string;
+      transform: string;
+    };
+    runs: { start: number; end: number; style: Record<string, unknown> }[];
+    align: string;
+    truncate: { lines: number; text?: string } | null;
+    lines: number;
+    ink?: { x: number; w: number };
+  };
+  image?: { assetId: string; fit: string };
+  vector?: { svg: string };
+  input?: { type: string; value?: string; placeholder?: boolean };
+  children?: UINode[];
+}
+
+export interface UIJsonStats {
+  nodes: number;
+  frames: number;
+  texts: number;
+  images: number;
+  vectors: number;
+  inputs: number;
+  autoLayout: number;
+  pruned: number;
+  flattened: number;
+  fallback: Record<string, number>;
+}
+
+export interface UITree {
+  schema: "ui-tree/v1";
+  version: number;
+  source: {
+    url?: string;
+    title?: string;
+    viewport?: { w: number; h: number };
+    scroll?: { x: number; y: number };
+    mode?: "light" | "dark";
+    theme?: string;
+    scale?: number;
+  };
+  root: UINode;
+  assets: Record<string, { url: string }>;
+  fonts?: Array<{ family: string; weights: number[]; source: string }>;
+  stats?: UIJsonStats;
+}
+
+export interface GetUIJsonOptions {
+  /** Start at the first node with this test id (preferring visible when `visibleOnly` is true). */
+  root?: string;
+  /** Exclude invisible, transparent, suspended-overlay, collapsed-clip and off-clip subtrees. Default true. */
+  visibleOnly?: boolean;
+  /** Prune empty non-painting frames and flatten single-child pass-through wrappers. Default true. */
+  flatten?: boolean;
+  /** Write the serialized `ui-tree/v1` JSON directly to this file path and return write metadata. */
+  path?: string;
+}
+
+export interface GetUIJsonFileResult {
+  ok: true;
+  path: string;
+  bytes: number;
+  stats: UIJsonStats;
+}
+
+/**
+ * Capture the live window (or a scoped subtree) as a normalized, flex-solver-verified
+ * `ui-tree/v1` JSON document suitable for `.pen` reconstruction or `libs/ui-tree` pipelines.
+ */
+export async function getUIJson(options?: Omit<GetUIJsonOptions, "path">): Promise<UITree>;
+export async function getUIJson(options: GetUIJsonOptions & { path: string }): Promise<GetUIJsonFileResult>;
+export async function getUIJson(options?: GetUIJsonOptions): Promise<UITree | GetUIJsonFileResult> {
+  let result: any;
+  if (
+    !options ||
+    (options.root === undefined &&
+      options.visibleOnly === undefined &&
+      options.flatten === undefined &&
+      options.path === undefined)
+  ) {
+    result = await request("GET", "/ui_json");
+  } else {
+    const body: Record<string, unknown> = {};
+    if (options.root !== undefined) body.root = options.root;
+    if (options.visibleOnly !== undefined) body.visible_only = options.visibleOnly;
+    if (options.flatten !== undefined) body.flatten = options.flatten;
+    if (options.path !== undefined) body.path = options.path;
+    result = await request("POST", "/ui_json", body);
+  }
+  if (result && typeof result === "object" && "error" in result && !("schema" in result) && result.ok !== true) {
+    throw new Error(`getUIJson failed: ${result.error}`);
+  }
+  return result;
 }
 
 export async function focused(): Promise<FocusedResult> {
@@ -200,30 +433,97 @@ export async function query(testId: string): Promise<QueryNode[]> {
   return request("POST", "/query", { test_id: testId });
 }
 
+/** One value per work counter (src/trace/work_counters.zig). */
+export interface WorkCounts {
+  text_layouts: number;
+  text_layout_bytes: number;
+  text_shape_bytes: number;
+  nodes_created: number;
+  nodes_destroyed: number;
+  layout_passes: number;
+  after_layout_rounds: number;
+  md_scanned_bytes: number;
+  /** Reserved for the scroll settle phase; always 0 until it exists. */
+  scroll_settle_rounds: number;
+}
+
+/** `/stats` `work`: per-frame work counters of the bound window since the last /stats/reset. */
+export interface WorkStats {
+  frames: number;
+  /** Frames in the percentile window (most recent <= 120). */
+  window: number;
+  totals: WorkCounts;
+  last: WorkCounts;
+  p50: WorkCounts;
+  p95: WorkCounts;
+  max: WorkCounts;
+}
+
 export interface FrameStats {
+  /** null when the host does not publish work counters. */
+  work?: WorkStats | null;
+  renderer_backend?: "d3d12" | "d3d11" | "metal" | "null_backend" | "opengl" | "vulkan" | "legacy" | null;
+  window_scale?: number | null;
+  /** macOS 27 system glass tint amount the glass resolves with (pinned by the e2e runner); null =
+   *  no such setting on this OS (the fixed macOS 26.4 coating). */
+  glass_tint_amount?: number | null;
+  /** Accessibility display preferences in effect (scripts/run_storybook_e2e.sh pins them off). */
+  a11y_preferences?: {
+    reduce_motion: boolean;
+    reduce_transparency: boolean;
+    increase_contrast: boolean;
+    differentiate_without_color: boolean;
+    invert_colors: boolean;
+  };
   retained_hits: number;
   retained_misses: number;
   retained_partial_repaints: number;
   path_draw_calls: number;
   frame_count: number;
   backdrop_luminance_milli: number;
+  /** Paint invariant: cumulative duplicate solid-rect count (same node, frame, identical fill emitted twice). Must be 0 */
+  /** Hovered path's nearest test_id and stationary-pointer hover re-resolution counters. */
+  hover: {
+    test_id: string | null;
+    reconcile_hit_tests: number;
+    reconcile_changes: number;
+    /** Platform presence: false after `pointer_left` until the next pointer event. */
+    pointer_over_content: boolean;
+    /** Stationary re-resolution may run: presence, inside the content, no OS drag session. */
+    pointer_live: boolean;
+  } | null;
+  paint_duplicate_fills: number;
+  /** Most recent double-emit node id (debug; 0 = never) */
+  paint_duplicate_node: number;
 
-  // ── 单帧计时（微秒）──
-  // 噪声大（drawable 获取/调度抖动/PSO 编译），**只用于 log，不要断言**。
-  /** 上一帧真 GPU 执行时间（MTLCommandBuffer GPUEndTime-GPUStartTime） */
+  // ── Per-frame timing (microseconds) ──
+  // High noise (drawable acquire / dispatch jitter / PSO compile), **log only, don't assert**.
+  /** Last frame real GPU time (MTLCommandBuffer GPUEndTime-GPUStartTime) */
   gpu_execute_us: number;
   cpu_frame_us: number;
   layout_us: number;
   render_gen_us: number;
   gpu_encode_us: number;
+  wait_for_frame_us?: number | null;
+  acquire_texture_us?: number | null;
+  encode_us?: number | null;
+  flush_us?: number | null;
   total_frame_us: number;
+  render_passes: number;
+  blit_passes: number;
+  compute_passes: number;
 
-  // ── 跨帧 P95（微秒），性能门禁断言用的抗噪统计量 ──
+  // ── Cross-frame P95 (microseconds), perf gate assertion anti-noise statistic ──
   gpu_p95_us: number;
   cpu_p95_us: number;
   total_p95_us: number;
-  /** P95 的有效样本数；断言前必须确认它足够大，否则是在对空环下判断（恒 0 = 假绿） */
+  /** P95 valid sample count; must confirm before assert, else judging empty loop (0 ever = false positive) */
   timing_samples: number;
+  cpu_timing_samples?: number;
+  gpu_timing_disjoint_samples?: number;
+  gpu_timing_failed_samples?: number;
+  gpu_timing_pending_queries?: number;
+  gpu_timing_query_supported?: boolean | null;
 }
 
 export async function stats(): Promise<FrameStats> {
@@ -231,8 +531,8 @@ export async function stats(): Promise<FrameStats> {
 }
 
 /**
- * 清空跨帧计时采样环。性能门禁切到重场景并等其 settle 后调用，
- * 使随后的 P95 只统计该场景自己的帧（不混入上一个 story 的样本）。
+ * Clear cross-frame timing sample ring. Perf gate switches heavy scene, waits settle, calls this;
+ * subsequent P95 counts only that scene (unmixes prior story samples).
  */
 export async function resetTiming(): Promise<{ ok: boolean }> {
   return request("POST", "/stats/reset", {});
@@ -292,11 +592,19 @@ export async function waitForConsole(
   throw new Error(`console event timeout: ${JSON.stringify(predicate)}; recent=${JSON.stringify(recent.slice(-10))}`);
 }
 
-export async function clickAt(x: number, y: number): Promise<ClickResult> {
-  return request("POST", "/click", { x, y });
+/** Matches ui.events.MouseButton. Omit = left. */
+export type MouseButton = "left" | "middle" | "right";
+
+/** count > 1 injects consecutive clicks inside the app in one request, so a
+ *  double-click never depends on the driver's round-trip time. */
+export async function clickAt(x: number, y: number, count = 1, button?: MouseButton): Promise<ClickResult> {
+  const body: Record<string, unknown> = { x, y };
+  if (count !== 1) body.count = count;
+  if (button) body.button = button;
+  return request("POST", "/click", body);
 }
 
-/** 与 ui.events.ScrollPhase 一致。省略 = 鼠标滚轮。 */
+/** Matches ui.events.ScrollPhase. Omit = mouse wheel. */
 export type ScrollPhase = "none" | "may_begin" | "began" | "changed" | "ended" | "cancelled";
 
 export interface ScrollMods {
@@ -304,13 +612,13 @@ export interface ScrollMods {
   ctrl?: boolean;
   alt?: boolean;
   cmd?: boolean;
-  /** 触控板手势阶段；省略时按鼠标滚轮派发（每个事件按命中目标）。 */
+  /** Trackpad gesture phase; omit -> dispatch as mouse wheel (each event to hit target). */
   phase?: ScrollPhase;
-  /** 松手后的惯性阶段 */
+  /** Inertia phase after release */
   momentum?: "began" | "changed" | "ended";
 }
 
-/** 单个滚动事件。默认是鼠标滚轮；触控板手势请用 trackpadScroll 发完整序列。 */
+/** Single scroll event. Default mouse wheel; trackpad gesture use trackpadScroll send full sequence. */
 export async function scrollAt(x: number, y: number, dx: number, dy: number, mods: ScrollMods = {}): Promise<{ ok: boolean }> {
   const body: Record<string, unknown> = { x, y, dx, dy };
   if (mods.shift) body.shift = true;
@@ -323,8 +631,8 @@ export async function scrollAt(x: number, y: number, dx: number, dy: number, mod
 }
 
 /**
- * 一次完整的触控板手势：began、每个增量一个 changed、最后 ended（与真实设备
- * 的事件序列一致）。stepDelayMs 控制事件间隔。
+ * One complete trackpad gesture: began, changed per delta, ended (matches real device
+ * event sequence). stepDelayMs controls event spacing.
  */
 export async function trackpadScroll(
   x: number,
@@ -352,7 +660,10 @@ export async function dragAt(x: number, y: number, kind: number, paths = ""): Pr
   return request("POST", "/drag", { x, y, kind, paths });
 }
 
-/** 调整窗口逻辑尺寸（点）。resize 会触发 surface 重配，readback 能力回归锚点。 */
+/**
+ * Resize the window's logical size (points). Resizing triggers a surface reconfigure, so this is the
+ * regression anchor for the readback capability.
+ */
 export async function resizeWindow(width: number, height: number): Promise<{ ok: boolean }> {
   return request("POST", "/resize", { width, height });
 }
@@ -361,16 +672,26 @@ export async function clickTestId(testId: string): Promise<ClickResult> {
   return request("POST", "/click", { test_id: testId });
 }
 
-export async function mouseDown(x: number, y: number): Promise<{ ok: boolean }> {
-  return request("POST", "/mouse_down", { x, y });
+export async function mouseDown(x: number, y: number, button?: MouseButton): Promise<{ ok: boolean }> {
+  return request("POST", "/mouse_down", button ? { x, y, button } : { x, y });
 }
 
 export async function mouseMove(x: number, y: number): Promise<{ ok: boolean }> {
   return request("POST", "/mouse_move", { x, y });
 }
 
-export async function mouseUp(x: number, y: number): Promise<{ ok: boolean }> {
-  return request("POST", "/mouse_up", { x, y });
+export async function mouseUp(x: number, y: number, button?: MouseButton): Promise<{ ok: boolean }> {
+  return request("POST", "/mouse_up", button ? { x, y, button } : { x, y });
+}
+
+/** The platform's `pointer_left` (the pointer left the window or another window covers it). */
+export async function pointerLeave(): Promise<{ ok: boolean }> {
+  return request("POST", "/pointer_leave", {});
+}
+
+/** The platform's window activation appearance (test-mode apps otherwise stay active). */
+export async function setWindowActive(active: boolean): Promise<{ ok: boolean }> {
+  return request("POST", "/window_active", { active });
 }
 
 export async function key(name: string, mods?: { shift?: boolean; ctrl?: boolean; alt?: boolean; cmd?: boolean }): Promise<{ ok: boolean }> {
@@ -394,6 +715,20 @@ export async function imeCommit(text: string): Promise<{ ok: boolean }> {
   return request("POST", "/ime_commit", { text });
 }
 
+export interface TrackSample { t: number; x: number; y: number; w: number; h: number; found: boolean }
+
+/** Begin per-frame tracking: app records screen rect of this node each frame (animation assert, unrelated to RPC latency) */
+export async function trackStart(testId: string): Promise<void> {
+  await request("POST", "/track_start", { test_id: testId });
+}
+
+/** end per-frame tracking, get all samples (first sample is position when tracking started). error if samples hit app-side limit, later frames not recorded */
+export async function trackStop(): Promise<TrackSample[]> {
+  const r = (await request("POST", "/track_stop", {})) as { truncated: boolean; samples: TrackSample[] };
+  if (r.truncated) throw new Error(`track_stop: sample limit reached after ${r.samples.length} frames; later frames were not recorded`);
+  return r.samples;
+}
+
 export async function screenPos(testId: string): Promise<ScreenPos> {
   return request("POST", "/screen_pos", { test_id: testId });
 }
@@ -407,20 +742,28 @@ export interface InputState {
   cursor_affinity?: "upstream" | "downstream";
   /** Textarea-only visual geometry, populated after a render pass. */
   display_line_count?: number;
+  line_height?: number;
+  padding_h?: number;
+  padding_v?: number;
   cursor_rect?: { x: number; y: number; w: number; h: number } | null;
   selection_rects?: Array<{ x: number; y: number; w: number; h: number }>;
   ime_preedit_len: number;
   ime_phase: string;
   input_type: string;
   scroll_x: number;
+  scroll_y?: number;
 }
 
 export async function inputState(testId: string): Promise<InputState> {
   return request("POST", "/input_state", { test_id: testId });
 }
 
-export async function screenshot(path: string): Promise<{ ok: boolean; path?: string }> {
-  return request("POST", "/screenshot", { path });
+export async function windows(): Promise<{ windows: Array<{ window_id: string; native_id: string; bound: boolean; closing: boolean }> }> {
+  return request("GET", "/windows");
+}
+
+export async function screenshot(path: string, window_id?: string): Promise<{ ok: boolean; path?: string }> {
+  return request("POST", "/screenshot", { path, ...(window_id === undefined ? {} : { window_id }) });
 }
 
 /**
@@ -443,7 +786,7 @@ export async function stopWindowRecording(): Promise<WindowRecordingState> {
   return request("POST", "/recording/stop");
 }
 
-// ── 宿主自定义路由（test-mode 下由 app 注册 handler）──
+// ── Host-custom routes (test-mode: app registers handler) ──
 
 export interface ScenarioSetupRequest {
   contract: number;
@@ -462,10 +805,10 @@ export interface ScenarioSetupResponse {
 }
 
 /**
- * 请求 app 进入某个测试 view / 初始 state。`/scenario/setup` 是宿主自定义路由：
- * http_server.zig 会把未命中内置路由的路径原样转交宿主注册的 handler。
- * 约定：幂等、每 case 调用、错误用 `{ok:false,error}` 显式返回；大 data 用
- * `state_key` 引用，不塞 body（app route body 上限 512B）。
+ * Request app enter test view / initial state. /scenario/setup is host custom route:
+ * http_server.zig passes unmatched paths to host-registered handler. Contract:
+ * idempotent, called per case, errors return {ok:false,error} explicitly; large data
+ * uses state_key reference, not body (app route body limit 512B).
  */
 export async function scenarioSetup(payload: ScenarioSetupRequest): Promise<ScenarioSetupResponse> {
   return request("POST", "/scenario/setup", payload);
@@ -479,10 +822,10 @@ export function sleep(ms: number): Promise<void> {
 
 export async function waitFor<T>(
   fn: () => Promise<T | null | undefined>,
-  // ⚠ 默认值必须走 getE2eTimeoutMs：否则 CI 把 ZENIT_E2E_TIMEOUT_MS 放宽到
-  // 45s 只对单次 RPC 生效，不传预算的调用点仍死等 5s。负载下「条件在第
-  // 6~40s 满足」正好落进这个缺口，报错还会写成 "waitFor timeout"，
-  // 把排查引向被测功能而不是超时预算。这是 e2e 在负载下 flaky 的结构性原因。
+  // Warning: default must call getE2eTimeoutMs: else CI sets ZENIT_E2E_TIMEOUT_MS to 45s
+  // only applies per-RPC, call sites that pass no explicit budget still wait a fixed 5s. Under load 'condition true at 6-40s'
+  // lands in gap, error written 'waitFor timeout' blames feature not budget. Structural reason
+  // e2e flaky under load.
   timeoutMs = getE2eTimeoutMs(5000),
   pollMs = 50,
 ): Promise<T> {
@@ -513,4 +856,21 @@ export async function waitForServerReady(timeoutMs = getE2eTimeoutMs(10000)): Pr
     await sleep(100);
   }
   throw new Error(`server not ready after ${timeoutMs}ms`);
+}
+
+/** Native UI-thread click and real-time submitted-frame capture; the HTTP hop
+ * returns an already selected frame, never determines its sampling instant. */
+export async function captureFrameAt(testId: string, clickTestId: string, afterMs: number, path: string): Promise<{ok:boolean; path:string; sample_ms:number; requested_ms:number; frame_index:number; x:number; effective_opacity:number}> {
+  return request("POST", "/frames/capture", {test_id:testId, click_test_id:clickTestId, after_ms:afterMs, path});
+}
+
+/** Windows UI geometry sampled after each successful frame submission, without RPC polling.
+ * Optional clickTestId dispatches a hit-tested background click on the same UI turn
+ * after arming observation. Unsupported backends perform neither action nor observation.
+ */
+export async function startFrameObservation(testId: string, action?: "escape_on_enter", clickTestId?: string): Promise<{ supported: boolean }> {
+  return request("POST", "/frames/start", { test_id: testId, action, click_test_id: clickTestId });
+}
+export async function readFrameObservation(): Promise<{ action_frame_index: number | null; overflow: boolean; missing: number; frames: Array<ScreenPos & { ms: number; opacity?: number; effective_opacity?: number }> }> {
+  return request("POST", "/frames/read");
 }

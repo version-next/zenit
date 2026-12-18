@@ -1,16 +1,17 @@
-/// OverlayStack，全局浮层管理器
+/// OverlayStack: global floating layer manager
 ///
-/// 三个框架级原语合一:
-/// 1. OverlayStack, z-index 自动分配 + 层栈管理
-/// 2. DismissLayer，统一 Escape / outside-click / focus-out 关闭
-/// 3. ExitTransition，退出动画的延迟销毁（Phase 2 实现）
+/// Three framework-level primitives in one:
+/// 1. OverlayStack, auto z-index allocation + layer stack management
+/// 2. DismissLayer, unified Escape / outside-click / focus-out close
+/// 3. ExitTransition, deferred destroy after exit animation
 ///
-/// 设计参考:
-/// - CSS Top Layer 的 FIFO 语义（后打开的在上面）
-/// - Radix DismissableLayer 的栈式关闭
-/// - GPUI 的 deferred() + anchored() + occlude() 三原语
-/// - React Stack 的 z-index 自动分配（Math.max(value, parent) + 1）
+/// Design references:
+/// - CSS Top Layer FIFO semantics (later opened, higher z)
+/// - Radix DismissableLayer stack-based closing
+/// - GPUI deferred() + anchored() + occlude() three primitives
+/// - React Stack auto z-index allocation (Math.max(value, parent) + 1)
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const core = @import("core.zig");
 const Node = core.Node;
@@ -22,33 +23,44 @@ const A11yProps = core.A11yProps;
 const NodeHandle = core.NodeHandle;
 const Scope = @import("reactive.zig").Scope;
 const overlay_transition = @import("overlay_transition.zig");
+const zenit_time = @import("zenit_time");
 const overlay_layer_refs = @import("overlay_layer_refs.zig");
-// Cx 拆分：Transition / TransitionController 析出到 overlay_transition.zig
-//（进度时钟 + 曲线表，可脱离层栈单测）。此处 re-export 维持
-// `overlay_stack_mod.Transition` 等既有引用路径（popover/sheet/modal 都用）。
+const overlay_within = @import("overlay_within.zig");
+
+/// Window areas for overlays (overlay_within.zig): an anchor rect from a node or a callback, a
+/// tracked node reference, and the placement of a barrier layer's content inside an area.
+pub const AnchorRect = overlay_within.AnchorRect;
+pub const VirtualAnchor = overlay_within.VirtualAnchor;
+pub const Anchor = overlay_within.Anchor;
+pub const TrackedNode = overlay_within.TrackedNode;
+pub const WithinPlacement = overlay_within.WithinPlacement;
+// Cx split: Transition / TransitionController extracted to overlay_transition.zig
+// (progress clock + curve table, testable independently). Re-export here maintains
+// existing paths like `overlay_stack_mod.Transition` (popover/sheet/modal all use).
 pub const Transition = overlay_transition.Transition;
 pub const TransitionController = overlay_transition.TransitionController;
-// 这三个原来是本文件私有 fn（无外部调用者），保持私有，不扩大 API 面。
+// These three were private fns in this file (no external callers), keep private,
+// don't expand API surface.
 const transitionAffectsOpacity = overlay_transition.transitionAffectsOpacity;
 const transitionAffectsTransform = overlay_transition.transitionAffectsTransform;
 const layerNeedsCompositedGroup = overlay_transition.layerNeedsCompositedGroup;
-// Cx 拆分：trigger/anchor 的代次化弱引用 + 存活校验析出到
-// overlay_layer_refs.zig（悬垂指针不变量在那里用测试钉住）。
-// 注意：不能 `const trackNode = overlay_layer_refs.trackNode`，同名方法挂在
-// OverlayStack 上（注入 node_registry 后写回 layer 字段），顶层再起同名别名
-// 会在 self.trackNode(...) 解析里产生遮蔽歧义。统一走命名空间访问。
+// Trigger/anchor generational weak refs + liveness checks live in overlay_layer_refs.zig
+// (dangling-pointer invariants pinned with tests there).
+// Note: don't alias `const trackNode = overlay_layer_refs.trackNode`: OverlayStack has a
+// same-name method (node_registry injected, writes back layer field), and a same-name top-level
+// alias makes `self.trackNode(...)` resolution ambiguous. Use namespaced access.
 const render_engine = @import("core/render_engine/mod.zig");
 
 fn overlayDebugEnabled() bool {
-    return std.posix.getenv("ZENIT_POPOVER_DEBUG") != null;
+    return @import("zenit_environment").flag("ZENIT_POPOVER_DEBUG");
 }
 
 fn outsideClickDebugEnabled() bool {
-    return std.posix.getenv("ZENIT_DEBUG_OUTSIDE_CLICK") != null;
+    return @import("zenit_environment").flag("ZENIT_DEBUG_OUTSIDE_CLICK");
 }
 
 fn nodeTestId(node: ?*Node) []const u8 {
-    return if (node) |n| n.meta.ownership.meta.test_id orelse "(nil)" else "(nil)";
+    return if (node) |n| n.testId() orelse "(nil)" else "(nil)";
 }
 
 fn logOutsideClickLayer(prefix: []const u8, layer: *const OverlayLayer, target: ?*Node) void {
@@ -71,44 +83,43 @@ fn logOutsideClickLayer(prefix: []const u8, layer: *const OverlayLayer, target: 
 }
 const floating = @import("compute_position.zig");
 
-// ========== 公共类型 ==========
+// ========== Public types ==========
 
-/// 层句柄（push 返回，用于后续操作）
+/// Layer handle (returned from push, used for subsequent operations)
 pub const LayerHandle = struct {
     id: u32,
     z_index: i16,
 };
 
-/// 层类型
+/// Layer kind
 pub const LayerKind = enum {
-    /// 全屏遮罩，焦点陷阱，Escape 关闭
+    /// Fullscreen modal, focus trap, Escape close
     modal,
-    /// 无遮罩，外部可交互，outside-click 关闭
+    /// No modal, external interactive, outside-click close
     non_modal,
-    /// 无交互阻断，定时消失
+    /// No interaction blocking, auto-dismiss after timeout
     toast,
 };
 
-/// 语义层级 tier，系统级 z-index manager 的基线表。
+/// Semantic tier, baseline z-index table for the system-level manager.
 ///
-/// 参考 zui Stack 的 STACKING_DEFAULT_ORDER（OVERLAY < POPOVER < DIALOG）与
-/// React Stack 的嵌套继承语义：每层实际 z = max(tier 基线 + 同 tier 内
-/// activation 序号, 嵌套父层 z + 2)。tier 决定"类别间"的恒定关系
-/// （tooltip 永远压过 toast/dialog/popover，无论打开顺序）；activation 序号
-/// 决定"同类别内"后开在上；嵌套继承保证"从弹层里再开的弹层"永远压过宿主层
-/// （modal 里开 popover：popover tier 基线 100 < dialog 1000，但继承后
-/// ≥ dialog z + 2）。
+/// Follows zui Stack STACKING_DEFAULT_ORDER (OVERLAY < POPOVER < DIALOG) and React Stack nested
+/// inheritance: actual z = max(tier baseline + same-tier activation sequence, nested parent z + 2).
+/// Tier fixes the cross-category order (tooltip always caps toast/dialog/popover regardless of open
+/// order); activation sequence orders within a category (later opens higher); nested inheritance
+/// ensures an overlay opened from within another overlay always caps its host layer (popover opened
+/// inside a modal: popover tier baseline 100 < dialog 1000, but after inheritance >= dialog z + 2).
 ///
-/// 基线间隔 ≥ 1000：同 tier 内每层占 2 个 z（barrier+content），32 层封顶
-/// 也到不了下一 tier。devtools overlay 固定 32000，恒在所有 tier 之上。
+/// Tier spacing >= 1000: each tier uses 2 z per layer (barrier+content), 32 layers max within a
+/// tier never reaches the next tier. devtools overlay is fixed at 32000, above all tiers.
 pub const StackTier = enum {
-    /// popover / menu / dropdown / select 等锚定浮层
+    /// popover / menu / dropdown / select etc anchored floaters
     overlay,
-    /// modal / sheet 等带 barrier 的对话层
+    /// modal / sheet etc barrier-based dialog layers
     dialog,
-    /// toast 通知
+    /// toast notification
     toast,
-    /// tooltip，纯提示，永远最上
+    /// tooltip, pure hint, always topmost
     tooltip,
 
     pub fn base(self: StackTier) i16 {
@@ -120,7 +131,7 @@ pub const StackTier = enum {
         };
     }
 
-    /// kind -> 默认 tier（组件不显式传 tier 时的推导）
+    /// kind -> default tier (inferred when component doesn't explicitly pass tier)
     pub fn fromKind(kind: LayerKind) StackTier {
         return switch (kind) {
             .modal => .dialog,
@@ -130,51 +141,59 @@ pub const StackTier = enum {
     }
 };
 
-/// 层状态
+/// Layer state
 pub const LayerState = enum {
     entering,
     visible,
     exiting,
 };
 
-/// 外部点击行为
+/// Outside-click behavior
 pub const OutsideClickBehavior = enum {
-    /// 不关闭
+    /// Don't close
     none,
-    /// 只通知 on_dismiss，让组件自行决定如何退场
+    /// Notify on_dismiss only, let component decide exit
     notify,
-    /// 关闭，事件继续传播
+    /// Close, event continues propagating
     close,
-    /// 关闭并消费事件
+    /// Close and consume event
     close_and_consume,
 };
 
-/// 关闭行为配置
+/// Close behavior config
 pub const DismissConfig = struct {
     outside_click: OutsideClickBehavior = .close,
     escape: bool = true,
     focus_out: bool = false,
 };
 
-/// 遮罩配置
+/// Backdrop config
 pub const BarrierConfig = union(enum) {
     none,
+    /// Fixed color: kept across `Cx.setTheme`.
     color: Color,
+    /// The theme's `color.overlay` token, re-read on every `Cx.setTheme` (theme replay).
+    theme_overlay,
+
+    /// `override` when set (fixed), else the theme overlay token (follows the theme).
+    pub fn colorOr(override: ?Color) BarrierConfig {
+        return if (override) |c| .{ .color = c } else .theme_overlay;
+    }
 };
 
-/// 焦点配置
+/// Focus config
 pub const FocusConfig = struct {
     trap: bool = false,
     auto_focus: bool = true,
     restore: bool = true,
 };
 
-/// Hover 触发配置
+/// Hover trigger config
 pub const HoverConfig = struct {
     leave_delay_ms: f32 = 100,
 };
 
-/// 层配置（传给 push）
+/// Layer config (pass to push)
 pub const LayerConfig = struct {
     kind: LayerKind,
     dismiss: DismissConfig = .{},
@@ -183,27 +202,34 @@ pub const LayerConfig = struct {
     focus: FocusConfig = .{},
     barrier: BarrierConfig = .none,
     on_dismiss: ?*Signal(bool) = null,
+    /// Once set, Esc / outside-click / mutex group / consuming outside-press only call it
+    /// (request close), layer doesn't exit itself: component proposes open=false via write
+    /// pipeline,
+    /// after data source persists, component's open effect calls beginExit. Parent can thus reject
+    /// close (docs/SIGNAL_API_DESIGN.md §4.4.1).
+    on_dismiss_request: ?core.HandlerRef = null,
     trigger_node: ?*Node = null,
     group: ?[]const u8 = null,
     hover: ?HoverConfig = null,
-    /// 入场延迟（ms）：层 push/reactivate 后先按 progress=0（不可见）持有这么久，
-    /// 再开始 enter_transition。用于 hover tooltip 的 display delay，期间移开
-    /// 指针会直接退场（beginExit 从当前 enter progress 起播，0 -> 立即消失）。
-    /// 仅对 enter_transition != .none 的层生效。
+    /// Entrance delay (ms): layer held at progress=0 (invisible) for this long after
+    /// push/reactivate
+    /// before enter_transition starts. Tooltip hover display delay; pointer leave during delay
+    /// goes straight to exit (beginExit from current enter progress, 0 -> immediate vanish).
+    /// Only affects layers where enter_transition != .none.
     enter_delay_ms: f32 = 0,
     a11y: A11yProps = .{},
     barrier_blocks_hover: bool = true,
     content_hit_test_visible: bool = true,
     z_index: ?i16 = null,
-    /// 语义 tier；null = 按 kind 推导（modal->dialog / toast->toast / non_modal->overlay）。
-    /// z_index 显式覆盖时 tier 不参与计算。
+    /// Semantic tier; null = infer from kind (modal->dialog / toast->toast / non_modal->overlay).
+    /// When z_index is set explicitly, tier does not participate in the computation.
     tier: ?StackTier = null,
 };
 
 // ========== TransitionController ==========
-// 已析出到 overlay_transition.zig（头部 re-export 维持旧路径）。
+// Extracted to overlay_transition.zig (header re-export maintains old paths).
 
-/// 层实例
+/// Layer instance
 pub const OverlayLayer = struct {
     handle: LayerHandle,
     config: LayerConfig,
@@ -223,36 +249,90 @@ pub const OverlayLayer = struct {
     anchor: ?AnchorConfig = null,
     anchor_target_handle: ?NodeHandle = null,
     enter_last_content_rect: ?ComputedRect = null,
-    enter_stable_frame_count: u8 = 0,
-    /// 层已关闭但未销毁（scope 仍存活），可通过 resume() 恢复
+    /// Open delay (config.enter_delay_ms) as a deadline on the owning Cx's `.awake` clock
+    /// (zenit_time.monotonicTimestamp). While the layer waits it is not an animation: it asks
+    /// for no frame, and an idle Cx sleeps until the deadline (Cx.nextWakeDelayNs) instead of
+    /// running a frame per refresh to count the delay down. Frames that run anyway (another
+    /// animation, a test or a locked clock stepping time) still count
+    /// enter_ctrl.delay_remaining_ms down on the frame clock; whichever ends first starts the
+    /// enter. null: no deadline (no delay, or a stack without a clock, which counts down on
+    /// frames only and keeps them running as before).
+    enter_delay_deadline_ns: ?i128 = null,
+    /// The hidden enter state was applied for the current wait (once: applying marks the
+    /// content dirty, and a wait that re-dirtied every tick would run a frame per refresh).
+    enter_delay_hidden_applied: bool = false,
+    /// End of the exit transition as a deadline on the owning Cx's `.awake` clock: when it
+    /// passes, the close commits (commitExit: hide, focus restore, on_dismiss) whether or not
+    /// a frame runs. The Cx reports it as a timer (Cx.nextTimerDelayNs) and commits it in
+    /// Cx.fireDueTimers, which an occluded host still runs. Frames keep driving the exit as
+    /// before and normally finish it first: the first exit sample credits one frame of dt the
+    /// close instant did not spend, so the frame path lands about a frame ahead of this nominal
+    /// end, and its commitExit clears the deadline. Armed by beginExit at start + remaining
+    /// nominal duration; cleared by commitExit, cancelExit and reactivation. null: no exit
+    /// running, or a stack without a clock / on a locked test clock (frames only, as before).
+    exit_deadline_ns: ?i128 = null,
+    /// Layer closed but not destroyed (scope still alive), resumable via resume()
     suspended: bool = false,
+    /// Which node currently holds layer accessibility semantics; invariant: null or equals
+    /// content_node.
+    /// See applyLayerSemantics.
+    a11y_owner: ?*Node = null,
+    /// Last recovered semantics from holding node (including component-applied rewrites); null
+    /// means still config.a11y initial value.
+    a11y_semantics: ?A11yProps = null,
+
+    /// Whether `node` is in this layer's content or barrier subtree (parent chain).
+    /// Whether the open delay still holds the enter back (either clock).
+    pub fn enterDelayPending(self: *const OverlayLayer) bool {
+        return self.enter_delay_deadline_ns != null or self.enter_ctrl.delay_remaining_ms > 0;
+    }
+
+    pub fn contains(self: *const OverlayLayer, node: *const Node) bool {
+        return OverlayStack.layerContains(self, node);
+    }
 };
 
-/// overlay() 工厂函数的返回值
+/// Return value of overlay() factory function. Barrier layers are always host-managed in the
+/// window overlay portal (`cx.ensurePopoverPortalRoot()`); callers never mount the barrier manually.
 pub const OverlayResult = struct {
     handle: LayerHandle,
     barrier: ?*Node,
     content: *Node,
-    /// true = barrier 已被自动挂到 portal（cx.ensurePopoverPortalRoot()），caller 不应再
-    /// appendChild。false = 没有 barrier，或 cx.root == null 的纯单元测试场景：caller 仍需
-    /// 把返回的 overlay 节点 append 到自己的树里，这种 inline 挂载受祖先裁剪。
-    portaled: bool = false,
 };
 
 // ========== OverlayStack ==========
 
 pub const OverlayStack = struct {
-    /// 32 -> 256（2026-08-22）：suspended 的 Tooltip/Popover 从 mount 起就
-    /// 占槽（下游编辑器实测：app chrome ~15 层 + 一个 md 编辑器 ~16 层 ≈ 32，
-    /// 第二个编辑器一挂 push 即 TooManyLayers，文件隔一个打不开）。层数随
-    /// 挂载的 UI 组件数增长而非交互深度，32 太小；彻底去限（ArrayList 化）
-    /// 与 focus scope 的同类改造一起留给后续。逐槽遍历是 null check，
-    /// 256 槽的每帧代价可忽略。
-    const MAX_LAYERS = 256;
+    /// Layer capacity 256. Popover/Tooltip with detached hidden content (the default) register a
+    /// layer only while open or exiting, so closed instances cost no slot; content kept mounted
+    /// while hidden (`detach_hidden_content = false`) still holds one suspended layer from mount,
+    /// which masks its hit testing and accessibility actions. Lifting the limit entirely
+    /// (ArrayList) is deferred with the focus_scope refactor. Per-slot traversal is a null check;
+    /// 256-slot per-frame cost is negligible.
+    pub const MAX_LAYERS = 256;
 
-    layers: [MAX_LAYERS]?OverlayLayer = [_]?OverlayLayer{null} ** MAX_LAYERS,
-    /// hasActiveAnimations 的代际 memo：任何可能改变层状态的入口 bump
-    /// anim_gen（bumpAnimGen），查询命中同代直接返回。单线程 UI 假设。
+    /// Layer slots (stable indices, freed slots set to null), grown on demand
+    /// up to MAX_LAYERS: a full inline table kept ~310 KiB resident per Cx.
+    layers: std.ArrayList(?OverlayLayer) = .empty,
+    /// Cx.init installs its allocator; owners must call deinit.
+    allocator: std.mem.Allocator = std.heap.page_allocator,
+    /// The owning Cx's Io (Cx.init installs it): open-delay deadlines read its `.awake` clock,
+    /// the one the Cx schedules wakes by.
+    io: ?std.Io = null,
+    /// The owning Cx runs a locked test clock (Cx.test_frame_step_ms): time is the frame clock
+    /// alone, so open delays count down on frames and keep them running (no wall deadline).
+    /// Synced by the Cx before each frame decision.
+    logical_clock_only: bool = false,
+    /// How many slots hold an exit deadline (OverlayLayer.exit_deadline_ns != null). The wake
+    /// checks (Cx.hasDueTimer / nextTimerDelayNs / fireDueTimers) run on every host pump: at 0
+    /// they skip the slot scan and the clock read. Every write of the field goes through
+    /// setExitDeadline, and a slot that is nulled releases its deadline first.
+    exit_deadlines_armed: u32 = 0,
+    /// Tests only: how many times the exit-deadline slot scan ran.
+    exit_scans: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
+    /// hasActiveAnimations generational memo: any entry that might change layer state bumps
+    /// anim_gen
+    /// (bumpAnimGen), same-generation query returns directly. Single-threaded UI assumption.
     anim_gen: u64 = 1,
     anim_memo_gen: u64 = 0,
     anim_memo_result: bool = false,
@@ -261,13 +341,16 @@ pub const OverlayStack = struct {
     next_z: i16 = 100,
     next_id: u32 = 1,
     next_activation_order: u64 = 1,
-    /// commitExit 时若 layer 配了 focus.restore，把 previous_focus 排到这里，
-    /// 由 Cx（持有 focus_manager）在帧内 drain。
+    /// Layer a swallowed outside press dismisses on release (see consumeOutsidePress).
+    consumed_press_layer: ?LayerHandle = null,
+    /// commitExit queues previous_focus here if the layer configured focus.restore; Cx (holding
+    /// focus_manager) drains it during the frame.
     ///
-    /// 为什么要绕这一道：OverlayStack 拿不到 cx，而恢复焦点必须走
-    /// focus_manager。此前 previous_focus **写了但全仓无人读**,
-    /// 于是关闭 Modal/Sheet 后焦点直接丢失而不是回到触发它的控件。
+    /// Why: OverlayStack can't access cx, and focus restoration needs focus_manager. Without the
+    /// drain, closing Modal/Sheet loses focus instead of returning to the trigger.
     pending_focus_restore: ?NodeHandle = null,
+    /// The closed layer's content: the restore only applies while focus is still in it (or nowhere).
+    pending_focus_restore_from: ?*Node = null,
     node_registry: ?*core.NodeRegistry = null,
 
     inline fn bumpAnimGen(self: *OverlayStack) void {
@@ -278,15 +361,15 @@ pub const OverlayStack = struct {
         self.node_registry = registry;
     }
 
-    /// 注册新层，分配 z-index
+    /// Register new layer, allocate z-index
     pub fn push(self: *OverlayStack, config: LayerConfig) !LayerHandle {
         self.bumpAnimGen();
         if (self.layer_count >= MAX_LAYERS) {
-            if (std.posix.getenv("ZENIT_DEBUG_OVERLAY") != null) {
+            if (@import("zenit_environment").flag("ZENIT_DEBUG_OVERLAY")) {
                 std.debug.print("[overlay-dbg] push FAIL count={d}\n", .{self.layer_count});
-                for (&self.layers, 0..) |*slot, i| {
+                for (self.layers.items, 0..) |*slot, i| {
                     if (slot.*) |*layer| {
-                        const cname = if (layer.content_node) |cn| (cn.meta.ownership.meta.component_name orelse "?") else "null";
+                        const cname = if (layer.content_node) |cn| (cn.component_name orelse "?") else "null";
                         std.debug.print("  [{d}] kind={s} state={s} suspended={} content={s}\n", .{
                             i, @tagName(layer.config.kind), @tagName(layer.state), layer.suspended, cname,
                         });
@@ -296,14 +379,14 @@ pub const OverlayStack = struct {
             return error.TooManyLayers;
         }
 
-        // 互斥组：同 group 的 non_modal 层自动关闭
+        // Mutex group: non_modal layers in same group auto-close
         if (config.group) |group| {
-            for (&self.layers) |*slot| {
+            for (self.layers.items) |*slot| {
                 if (slot.*) |*layer| {
                     if (!layer.suspended and layer.state != .exiting and layer.config.kind != .modal) {
                         if (layer.config.group) |eg| {
                             if (std.mem.eql(u8, eg, group)) {
-                                self.beginExit(layer.handle);
+                                self.requestDismiss(layer);
                             }
                         }
                     }
@@ -315,7 +398,7 @@ pub const OverlayStack = struct {
         if (config.z_index) |_| {
             self.next_z = @max(self.next_z, z +| 2);
         } else {
-            self.next_z +|= 2; // barrier + content 各占一个
+            self.next_z +|= 2; // barrier + content each take one
         }
         const handle = LayerHandle{
             .id = self.next_id,
@@ -323,13 +406,17 @@ pub const OverlayStack = struct {
         };
         self.next_id += 1;
 
-        // 找空位
-        const slot = self.findEmptySlot() orelse return error.TooManyLayers;
+        // Find empty slot
+        const slot = self.findEmptySlot() orelse blk: {
+            if (self.layers.items.len >= MAX_LAYERS) return error.TooManyLayers;
+            try self.layers.append(self.allocator, null);
+            break :blk self.layers.items.len - 1;
+        };
         const enter_transition = config.enter_transition;
         const initial_state: LayerState = if (enter_transition == .none) .visible else .entering;
         var stored_config = config;
         stored_config.trigger_node = null;
-        self.layers[slot] = OverlayLayer{
+        self.layers.items[slot] = OverlayLayer{
             .handle = handle,
             .config = stored_config,
             .state = initial_state,
@@ -340,171 +427,314 @@ pub const OverlayStack = struct {
             .trigger_node = config.trigger_node,
             .trigger_handle = self.trackNode(config.trigger_node),
         };
-        self.layers[slot].?.enter_ctrl.delay_remaining_ms = config.enter_delay_ms;
+        self.armEnterDelay(&self.layers.items[slot].?, config.enter_delay_ms);
         self.layer_count += 1;
 
         return handle;
     }
 
-    /// 绑定 overlay 层的真实内容节点。
-    /// 适用于两类场景：
-    /// - Popover/Tooltip/Toast 这类直接 push() 的 floating content
-    /// - Modal/Sheet 这类通过 barrier 挂载、但动画实际应作用在 dialog/panel 上的内容节点
+    /// Bind the overlay layer's real content node.
+    /// Applies to two scenarios:
+    /// - Popover/Tooltip/Toast directly pushed() floating content
+    /// - Modal/Sheet via barrier mount, where animation targets the actual dialog/panel content
+    ///   node
+    /// Layer accessibility semantics (initial config.a11y: dialog role, title, modal) belong to the
+    /// layer, recorded by a11y_owner. When swapping the content node, transfer semantics as a
+    /// whole,
+    /// including component-applied modifications (e.g. expanded): the old owner clears, only one
+    /// owner
+    /// at any time. A new node declaring its own semantics takes precedence (layer defers, no
+    /// longer
+    /// owns). Must be called before layer.content_node becomes node.
+    ///
+    /// Ownership is by target object, not value equality: a value-equality check treats
+    /// component-modified copies as 'not the layer's', leaving a phantom modal=true overlay that
+    /// may
+    /// make the real dialog inert. Modal/Sheet replace the overlay's auto-created content with
+    /// their
+    /// own dialog/panel node, acquiring dialog semantics here.
+    ///
+    /// Invariant a11y_owner in {null, content_node}: content_node only changes via overlay()
+    /// and bindContentNode, both call this first. The content node isn't freed before replacement
+    /// (cleanup runs with the layer's scope), so dereferencing the owner here is safe.
+    fn applyLayerSemantics(layer: *OverlayLayer, node: *Node) void {
+        if (layer.config.a11y.role == .none) return;
+        if (layer.a11y_owner) |owner| {
+            if (owner == node) return;
+            std.debug.assert(owner == layer.content_node);
+            if (owner.behavior.interaction.a11y) |current| layer.a11y_semantics = current;
+            owner.behavior.interaction.a11y = null;
+            layer.a11y_owner = null;
+        }
+        // Node declares own semantics: defer, layer retains recovered copy, reuse on later swap to
+        // null.
+        if (node.behavior.interaction.a11y != null) return;
+        node.behavior.interaction.a11y = layer.a11y_semantics orelse layer.config.a11y;
+        layer.a11y_owner = node;
+    }
+
     pub fn bindContentNode(self: *OverlayStack, allocator: Allocator, handle: LayerHandle, content_node: *Node) void {
         if (self.findLayer(handle)) |layer| {
+            applyLayerSemantics(layer, content_node);
+            if (layer.content_node != content_node) layer.enter_delay_hidden_applied = false;
             layer.content_node = content_node;
             const ext = content_node.style.ensureExtPanic(allocator);
-            // CA-pure revamp P6.1（settle 帧 children-drop 根因已修，paint-order 不变式
-            // + 缓存自包含化后，non_modal 也统一走 composited_group surface：整组
-            // scale+opacity fade 语义正确（不再逐 primitive 内联调制互透）、文本不逐帧
-            // 重栅格。单一 CA 矩阵合成（surface_draw_transform = owner_world·T(src)）。
+            // CA-pure revamp P6.1 (settle-frame children-drop root cause fixed, paint-order
+            // invariants +
+            // cache self-contained after: non_modal also unified to composited_group surface;
+            // scale+opacity
+            // fade semantics correct (no per-primitive inline modulation), text never re-rasters
+            // per-frame.
+            // Single CA matrix composite (surface_draw_transform = owner_world·T(src)).
             ext.composited_group = true;
-            // content（dialog/panel）必须显式拿 pointer hit role，否则点 dialog 的空白
-            // 区域/纯文本（无 on_click）时 hit-test 穿透到 barrier 甚至背后 ScrollArea，
-            // outside-click 误判"点在 content 外" -> 关闭。给 pointer role 后，点 content
-            // 内任意处都命中 content 子树（isDescendantOf(content)=true）-> 不关闭；内部
-            // 按钮（× / 菜单项）更深，仍优先命中并触发自身 handler。
-            // 逐 role 覆盖：只加 pointer，scroll/inspect 沿用推导默认值
-            // （content 若本身是 scroll owner 仍保留 scroll；devtools 仍能选中它）。
-            ext.hit_roles = .{ .pointer = true };
+            // Content (dialog/panel) must explicitly get the pointer hit role, else clicking a
+            // blank area or
+            // plain text (no on_click) pierce-tests to the barrier or background ScrollArea, and
+            // outside-click misdetects 'clicked outside' -> close. With the pointer role, any
+            // content click
+            // hits the content subtree (isDescendantOf(content)=true) -> no close; inner buttons (x
+            // / menu
+            // items) are deeper and still take priority with their own handlers. Per-role override:
+            // pointer
+            // only; scroll/inspect keep derived defaults (content still owns scroll; devtools can
+            // still
+            // select it).
+            // Merged, not assigned: roles the content declared itself survive every (re)bind.
+            // The wheel over the content's blank area is contained by the layer in
+            // `cx_input.dispatchScroll`, not through a role here.
+            const declared = ext.hit_roles;
+            ext.hit_roles = .{ .pointer = declared.pointer orelse true, .scroll = declared.scroll, .inspect = declared.inspect };
             syncLayerHitTestVisibility(layer);
             self.syncAllLayerVisualOrder();
         }
     }
 
-    /// 兼容 helper：保留给无 barrier 的 floating overlay 调用。
+    /// Compat helper: reserved for barrier-less floating overlay calls.
     pub fn bindFloatingContent(self: *OverlayStack, allocator: Allocator, handle: LayerHandle, content_node: *Node) void {
         self.bindContentNode(allocator, handle, content_node);
     }
 
-    /// 开始退出：启动退场动画（如果有），动画完成后 tick() 中自动 commitExit。
-    /// 注意：on_dismiss Signal 在 commitExit 中触发（退场动画完成后），
-    /// 避免 Effect 在动画播放前就把节点缩成 0×0。
+    /// Whether any layer is exiting (test/diagnostic use).
+    pub fn anyExiting(self: *const OverlayStack) bool {
+        for (self.layers.items) |maybe| {
+            if (maybe) |layer| {
+                if (layer.state == .exiting) return true;
+            }
+        }
+        return false;
+    }
+
+    /// User-triggered close (Esc / outside-click / mutex group): with on_dismiss_request only
+    /// requests,
+    /// else begins exit directly.
+    fn requestDismiss(self: *OverlayStack, layer: *OverlayLayer) void {
+        if (layer.config.on_dismiss_request) |h| {
+            h.invoke();
+            return;
+        }
+        self.beginExit(layer.handle);
+    }
+
+    /// Start exit: launch exit animation (if any), tick() auto-commits after. Note: on_dismiss
+    /// Signal
+    /// fires in commitExit (after exit animation), prevent Effect from shrinking node to 0x0 before
+    /// animation.
     pub fn beginExit(self: *OverlayStack, handle: LayerHandle) void {
         self.bumpAnimGen();
         if (self.findLayer(handle)) |layer| {
             logOutsideClickLayer("begin-exit-request", layer, null);
             if (layer.state == .exiting) return;
             if (layer.suspended) return;
+            // Still waiting out its open delay: nothing was shown, so there is nothing to animate
+            // out, and a quick re-hover must wait again rather than reverse a pending exit.
+            const never_shown = layer.state == .entering and layer.enterDelayPending();
+            clearEnterDelay(layer);
 
-            // 无退场动画 -> 立即提交（commitExit 中触发 sig.set(false)）
-            if (layer.config.exit_transition == .none) {
+            // No exit animation -> commit immediately (trigger sig.set(false) in commitExit)
+            if (never_shown or layer.config.exit_transition == .none) {
                 self.commitExit(handle);
                 return;
             }
 
-            // 有退场动画 -> 进入 exiting 状态，等 tick() 驱动完成
+            // With exit animation -> enter exiting state, wait for tick() to drive completion
             const was_entering = layer.state == .entering;
             layer.state = .exiting;
             layer.exit_ctrl = TransitionController.initWithTime(layer.config.exit_transition, .exiting, render_engine.current_frame_time_ms);
-            // enter 中途（含 enter_delay 持有期，progress 仍为 0）就离开：
-            // exit 从当前 enter progress 起播，不从 1.0 全量闪现。
-            if (was_entering) layer.exit_ctrl.seedFromProgress(layer.enter_ctrl.progress);
+            // Leave mid-enter (including enter_delay hold, progress still 0): exit plays from
+            // current enter
+            // progress, not full flash from 1.0.
+            if (was_entering) layer.exit_ctrl.seedFromProgress(layer.enter_ctrl.visualProgress());
+            self.armExitDeadline(layer);
             syncLayerHitTestVisibility(layer);
             logOutsideClickLayer("begin-exit-applied", layer, null);
         }
     }
 
-    /// 退场完成后：隐藏节点 + 挂起层（不从栈移除，可通过 resume 恢复）
+    /// After exit completes: hide node + suspend layer (don't remove from stack, resumable)
     pub fn commitExit(self: *OverlayStack, handle: LayerHandle) void {
         self.bumpAnimGen();
         const idx = self.findLayerIndex(handle) orelse return;
-        if (self.layers[idx]) |*layer| {
-            if (layer.suspended) return; // 已经挂起
+        if (self.layers.items[idx]) |*layer| {
+            if (layer.suspended) return; // Already suspended
+            clearEnterDelay(layer);
+            self.setExitDeadline(layer, null);
+            self.landExit(layer);
 
-            // Signal 回调可同步 dispose scope、removePermanently 并释放节点。
-            // 先快照指针，所有 layer/node 写操作完成后再把它作为最后一步触发。
+            // Signal callback may sync-dispose scope, removePermanently, free node. Snapshot ptr
+            // first,
+            // trigger as final step after all layer/node writes complete.
             const dismiss_signal = layer.config.on_dismiss;
 
-            // 隐藏节点
+            // Hide node
             if (layer.barrier_node) |barrier| {
-                // 有 barrier 的层（Modal/Sheet）：隐藏 barrier 即可，content 在 barrier 内部
+                // Layers with barrier (Modal/Sheet): hide barrier only, content inside barrier
                 barrier.style.width = .{ .px = 0 };
                 barrier.style.height = .{ .px = 0 };
-                barrier.style.overflow_hidden = true;
+                barrier.style.overflow = .hidden;
                 setManualTransitionFlags(barrier, layer.config.enter_transition, false);
                 setManualTransitionFlags(barrier, layer.config.exit_transition, false);
                 barrier.markLayoutDirty();
             } else if (layer.content_node) |content| {
-                // 无 barrier 的 floating overlay（Popover/Tooltip/Menu/Picker）需要保留
-                // 可测量几何，避免 reopen 的第一个可见帧还在经历 0x0 -> full-size 的补布局。
-                // 对这类 absolute overlay，关闭时只隐藏视觉和命中，不再压成 0x0。
+                // Barrier-less floating overlay (Popover/Tooltip/Menu/Picker) must preserve
+                // measurable geometry
+                // to avoid reopen first visible frame needing 0x0->full-size relayout. For absolute
+                // overlays,
+                // hide visual/hit only, don't shrink to 0x0.
                 content.setOpacityRaw(0);
-                content.style.overflow_hidden = false;
+                content.style.overflow = .visible;
                 setManualTransitionFlags(content, layer.config.enter_transition, false);
                 setManualTransitionFlags(content, layer.config.exit_transition, false);
-                // suspend 必须**保住** prewarm 的 descendant render caches（reopen 首帧
-                // 直接复用），故不可用 markCompositePropDirty（含 invalidateRenderCache）；
-                // opacity 走 anim-frame 组合 + overflow_hidden 变更标 render。
+                // suspend must preserve prewarm descendant render caches (reopen first frame
+                // reuses), so can't
+                // use markCompositePropDirty (invalidateRenderCache); opacity uses anim-frame +
+                // overflow_hidden
+                // change marks render.
                 content.markCompositeAnimFrameDirty();
                 content.markRenderDirty();
             }
 
-            // 焦点恢复：把 previous_focus 排给 Cx 处理（见 pending_focus_restore）。
+            // Focus restore: queue previous_focus for Cx (see pending_focus_restore).
             if (layer.config.focus.restore) {
                 if (layer.previous_focus) |prev| {
                     self.pending_focus_restore = prev;
+                    self.pending_focus_restore_from = layer.content_node;
                     layer.previous_focus = null;
                 }
             }
 
             layer.scope_pushed = false;
             layer.suspended = true;
-            layer.state = .visible; // 重置状态，方便 resume 时从正确状态开始
+            layer.state = .visible; // Reset state for correct resume starting point
             syncLayerHitTestVisibility(layer);
             if (dismiss_signal) |sig| sig.set(false);
         }
     }
 
-    /// scope dispose 时真正永久移除层（仅在 cleanup 回调中调用）
+    /// An exit committed before a frame finished it (its deadline passed first, or a caller
+    /// commits it mid-way) ends where the frame that finishes it would: the completed controller
+    /// is applied to the content and barrier. The frame path does this before it commits; without
+    /// it a barrier layer (Modal/Sheet) keeps the last frame's opacity and scale on its content.
+    fn landExit(self: *OverlayStack, layer: *OverlayLayer) void {
+        if (layer.state != .exiting) return;
+        layer.exit_ctrl = layer.exit_ctrl.finished();
+        if (layer.content_node) |content| layer.exit_ctrl.apply(content, self.allocator);
+        if (layer.barrier_node) |barrier| {
+            barrier.setOpacityRaw(layer.exit_ctrl.currentOpacity());
+            barrier.markCompositeAnimFrameDirty();
+        }
+    }
+
+    /// Truly remove layer permanently during scope dispose (only in cleanup callback)
     pub fn removePermanently(self: *OverlayStack, handle: LayerHandle) void {
         self.bumpAnimGen();
         const idx = self.findLayerIndex(handle) orelse return;
-        self.layers[idx] = null;
+        if (self.layers.items[idx]) |*layer| self.setExitDeadline(layer, null);
+        self.layers.items[idx] = null;
         if (self.layer_count > 0) self.layer_count -= 1;
         if (self.layer_count == 0) self.next_z = 100;
         self.syncAllLayerVisualOrder();
     }
 
-    /// 恢复挂起的层（重新打开时由组件 Effect 调用）
+    /// Resume suspended layer (called by component Effect on reopen)
     pub fn reactivate(self: *OverlayStack, handle: LayerHandle) void {
+        self.reactivateWith(handle, .{});
+    }
+
+    pub const ReactivateOptions = struct {
+        /// false: show the open state at once, as with an `.none` enter transition (an overlay
+        /// whose component mounted already open is the open result, not an opening).
+        animate: bool = true,
+    };
+
+    pub fn reactivateWith(self: *OverlayStack, handle: LayerHandle, options: ReactivateOptions) void {
         self.bumpAnimGen();
         if (self.findLayer(handle)) |layer| {
             if (!layer.suspended) return;
             layer.suspended = false;
+            self.setExitDeadline(layer, null);
             layer.activation_order = self.allocateActivationOrder();
             layer.skip_outside_click_frame = true;
             layer.enter_paused = false;
             layer.enter_last_content_rect = null;
-            layer.enter_stable_frame_count = 0;
 
-            // 重新激活时不要递归清空整棵浮层子树缓存。
-            // 预热隐藏态的目的就是保住完整内容和字形 atlas，让首个可见帧直接复用。
-            // 如果这里把 descendants cache 全清掉，Popover/Select/DatePicker 会重新走
-            // 冷启动渲染路径，首帧又退化成壳体先出、内容下一帧补齐。
-            //
-            // reopen 真正需要的是重新进入 composite / interaction 流程；若组件自身在
-            // 打开前改了尺寸或内容，它们已经会通过 sizing/render dirty 精确失效。
+            // Don't recursively clear the whole floater subtree cache on reactivate. Prewarming in
+            // hidden
+            // state preserves full content + glyph atlas and the first visible frame reuses them.
+            // Clearing
+            // descendants' cache here would make Popover/Select/DatePicker cold-start render a
+            // shell on the
+            // first frame and content on the next. Reopen really only needs re-entering the
+            // composite/interaction flow; size/content changes before open are already invalidated
+            // via
+            // sizing/render dirty.
+            const animated = options.animate and layer.config.enter_transition != .none;
             if (layer.content_node) |content| {
-                setManualTransitionFlags(content, layer.config.enter_transition, layer.config.enter_transition != .none);
+                setManualTransitionFlags(content, layer.config.enter_transition, animated);
                 content.markCompositeAnimFrameDirty();
             }
             if (layer.barrier_node) |barrier| {
-                setManualTransitionFlags(barrier, layer.config.enter_transition, layer.config.enter_transition != .none);
+                setManualTransitionFlags(barrier, layer.config.enter_transition, animated);
                 barrier.markCompositeAnimFrameDirty();
             }
 
-            if (layer.config.enter_transition != .none) {
+            if (animated) {
                 layer.state = .entering;
                 layer.enter_ctrl = TransitionController.initWithTime(layer.config.enter_transition, .entering, render_engine.current_frame_time_ms);
-                layer.enter_ctrl.delay_remaining_ms = layer.config.enter_delay_ms;
+                self.armEnterDelay(layer, layer.config.enter_delay_ms);
             } else {
                 layer.state = .visible;
+                // No enter animation will undo what the last exit left (opacity 0, a shrunk
+                // scale, a slid-out translate): land on the settled open state now, or a layer
+                // reopened with `.none` stays invisible or off-screen.
+                settleShown(layer, self.allocator);
             }
             syncLayerHitTestVisibility(layer);
             self.syncAllLayerVisualOrder();
             logOutsideClickLayer("reactivate", layer, null);
         }
+    }
+
+    /// A layer that has not started entering shows its open state at once: its component mounted
+    /// already open (the open result, not an opening), as `reactivateWith(.{ .animate = false })`
+    /// does for a suspended layer. No-op for a suspended layer or one already past `.entering`.
+    pub fn skipInitialEnter(self: *OverlayStack, handle: LayerHandle) void {
+        self.bumpAnimGen();
+        const layer = self.findLayer(handle) orelse return;
+        if (layer.suspended or layer.state != .entering) return;
+        layer.state = .visible;
+        layer.enter_paused = false;
+        clearEnterDelay(layer);
+        if (layer.content_node) |content| {
+            setManualTransitionFlags(content, layer.config.enter_transition, false);
+            content.markCompositeAnimFrameDirty();
+        }
+        if (layer.barrier_node) |barrier| {
+            setManualTransitionFlags(barrier, layer.config.enter_transition, false);
+            barrier.markCompositeAnimFrameDirty();
+        }
+        // A geometry hold may already have drawn the enter's hidden first frame.
+        settleShown(layer, self.allocator);
+        syncLayerHitTestVisibility(layer);
     }
 
     pub fn setEnterPaused(self: *OverlayStack, handle: LayerHandle, paused: bool, allocator: Allocator) void {
@@ -534,23 +764,26 @@ pub const OverlayStack = struct {
         if (self.findLayer(handle)) |layer| {
             if (layer.state != .exiting) return;
             if (layer.suspended) return;
+            self.setExitDeadline(layer, null);
             layer.state = next_state;
             if (next_state == .entering) {
                 layer.skip_outside_click_frame = true;
                 layer.enter_ctrl = TransitionController.initWithTime(layer.config.enter_transition, .entering, render_engine.current_frame_time_ms);
-                // 退场中途拉回：enter 从当前 exit progress 接着播（不重走 enter_delay，
-                // 快速二次 hover 应立即出现）。
-                layer.enter_ctrl.seedFromProgress(layer.exit_ctrl.progress);
+                // Pull back mid-exit: enter continues from current exit progress (skip enter_delay,
+                // quick
+                // re-hover appears immediately).
+                layer.enter_ctrl.seedFromProgress(layer.exit_ctrl.visualProgress());
+                clearEnterDelay(layer);
             }
             syncLayerHitTestVisibility(layer);
             self.syncAllLayerVisualOrder();
         }
     }
 
-    /// 当前最顶层（跳过 .exiting 和 .suspended 状态的）
+    /// Current topmost (skip .exiting and .suspended)
     pub fn topmost(self: *const OverlayStack) ?*const OverlayLayer {
         var best: ?*const OverlayLayer = null;
-        for (&self.layers) |*slot| {
+        for (self.layers.items) |*slot| {
             const layer = if (slot.*) |*l| l else continue;
             if (layer.suspended) continue;
             if (layer.state == .exiting) continue;
@@ -561,7 +794,7 @@ pub const OverlayStack = struct {
         return best;
     }
 
-    /// 某 handle 是否是最顶层
+    /// Whether handle is topmost
     pub fn isTopmost(self: *const OverlayStack, handle: LayerHandle) bool {
         if (self.topmost()) |top| {
             return top.handle.id == handle.id;
@@ -569,10 +802,10 @@ pub const OverlayStack = struct {
         return false;
     }
 
-    /// 统一 Escape 处理
-    /// 从栈顶向下找第一个 escape=true 且非 exiting 的层，关闭它。
-    /// 遇到 modal 层停止搜索（modal 阻断 Escape 向下传播）。
-    /// 返回 true 表示已消费该事件。
+    /// Unified Escape handling: find topmost layer with escape=true and not exiting, close it.
+    /// Stop at modal (modal blocks Escape downward). Return true if consumed.
+    /// A tooltip-tier layer whose trigger is covered by another Escape layer is skipped
+    /// (`tooltipCovered`): the overlay the user works in closes first.
     pub fn handleEscape(self: *OverlayStack) bool {
         self.bumpAnimGen();
         if (self.layer_count == 0) return false;
@@ -583,32 +816,167 @@ pub const OverlayStack = struct {
         var i = count;
         while (i > 0) {
             i -= 1;
-            if (self.layers[ordered[i]]) |*layer| {
+            if (self.layers.items[ordered[i]]) |*layer| {
+                if (layerTier(layer) == .tooltip and self.tooltipCovered(layer)) continue;
                 if (layer.config.dismiss.escape) {
-                    self.beginExit(layer.handle);
+                    self.requestDismiss(layer);
                     return true;
                 }
-                // modal 阻断 Escape 向下传播
+                // modal blocks Escape downward propagation
                 if (layer.config.kind == .modal) return true;
             }
         }
         return false;
     }
 
-    /// 统一 outside-click 处理
-    /// 从栈顶向下遍历，对每个 non_modal 层检查点击是否在外部。
-    /// 按下那一刻命中的是哪一层（content 或 trigger 包含目标的最上层）。
-    /// 渲染期的 `handleOutsideClick` 用它兜底：按下的节点可能在 click 回调里随
-    /// 所在层退场被失效（引用被清空），不能因此把父层误判成「点在外面」。
+    /// Whether an open layer other than a hint (tooltip tier) hangs off `subtree`: its trigger or
+    /// anchor target is inside it (a Select / menu / popover opened from a row). Read-only. Part of
+    /// `Cx.isUserRelevant`: while such a layer is open, its focus and pointer live in the portal,
+    /// not in the subtree, yet hiding or recycling the subtree would orphan it.
+    pub fn hasOpenLayerFrom(self: *const OverlayStack, subtree: *const Node) bool {
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            if (layer.suspended or layer.state == .exiting or layerTier(layer) == .tooltip) continue;
+            const trigger = self.resolveTrigger(layer);
+            const anchor: ?*Node = if (layer.anchor) |a| self.resolveTrackedNode(layer.anchor_target_handle, a.target) else null;
+            for ([_]?*Node{ trigger, anchor }) |candidate| {
+                var cur: ?*const Node = candidate orelse continue;
+                while (cur) |n| : (cur = n.parent) if (n == subtree) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Ask every open layer that hangs off `subtree` to close: a layer whose trigger or anchor
+    /// target is inside it, and (transitively) a layer opened from inside the content of one of
+    /// those (a submenu of a menu opened from the subtree). For an owner about to hide or move
+    /// the subtree: its popovers, menus and hints must not stay behind pointing at a place the
+    /// subtree has left. Each layer closes the way Escape would close it (`on_dismiss_request`
+    /// when set, else its exit), whatever its `dismiss.escape`; suspended and exiting layers are
+    /// already closed. Returns how many layers were asked.
+    pub fn dismissLayersFrom(self: *OverlayStack, subtree: *Node) usize {
+        var asked: [MAX_LAYERS]bool = @splat(false);
+        var count: usize = 0;
+        var grew = true;
+        while (grew) {
+            grew = false;
+            // `requestDismiss` may run application code that pushes / removes layers: index the
+            // slots afresh on every step, never hold a layer pointer across the call.
+            var index: usize = 0;
+            while (index < self.layers.items.len and index < MAX_LAYERS) : (index += 1) {
+                if (asked[index]) continue;
+                const layer = if (self.layers.items[index]) |*l| l else continue;
+                if (layer.suspended or layer.state == .exiting) continue;
+                const trigger = self.resolveTrigger(layer);
+                const anchor: ?*Node = if (layer.anchor) |a| self.resolveTrackedNode(layer.anchor_target_handle, a.target) else null;
+                var hangs = false;
+                for ([_]?*Node{ trigger, anchor }) |candidate| {
+                    const node = candidate orelse continue;
+                    if (node.isDescendantOf(subtree)) hangs = true;
+                    if (hangs) break;
+                    for (self.layers.items, 0..) |*slot, other| {
+                        if (other >= MAX_LAYERS or !asked[other]) continue;
+                        const parent = if (slot.*) |*l| l else continue;
+                        const content = parent.content_node orelse continue;
+                        if (node.isDescendantOf(content)) hangs = true;
+                    }
+                }
+                if (!hangs) continue;
+                asked[index] = true;
+                count += 1;
+                grew = true;
+                self.requestDismiss(layer);
+            }
+        }
+        if (count != 0) self.bumpAnimGen();
+        return count;
+    }
+
+    /// Whether a tooltip-tier layer is covered for Escape: some other active, non-tooltip layer
+    /// that takes Escape (dismiss.escape, or a modal, which blocks it) sits above the tooltip's
+    /// trigger, i.e. the trigger is in base content or in a layer activated before that one.
+    /// The tooltip tier paints above every dialog, but a hint never outranks the overlay the
+    /// user works in: a confirmation opened while the pointer still rests on a hovered tab
+    /// takes the first Escape. A tooltip whose trigger is inside the topmost such layer (a
+    /// hint on a dialog button) is not covered and takes Escape itself.
+    pub fn tooltipCovered(self: *const OverlayStack, hint: *const OverlayLayer) bool {
+        const owner: ?*const OverlayLayer = if (self.resolveTrigger(hint)) |trigger| self.findLayerForNode(trigger) else null;
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            if (layer == hint or layer.suspended or layer.state == .exiting) continue;
+            if (layerTier(layer) == .tooltip) continue;
+            if (!layer.config.dismiss.escape and layer.config.kind != .modal) continue;
+            if (owner) |o| if (layer == o or layer.activation_order <= o.activation_order) continue;
+            return true;
+        }
+        return false;
+    }
+
+    /// Whether a tooltip-tier layer is beneath an overlay the user works in: some other active
+    /// overlay- or dialog-tier layer was activated over the tooltip's trigger (the trigger is in
+    /// base content, or in a layer activated before that one). Such a tooltip steps aside: it
+    /// paints just below the lowest such layer (`syncAllLayerVisualOrder`) and is dismissed on the
+    /// next frame (`tickAnimations`), so a hint never covers a menu, popover or dialog opened over
+    /// its trigger (a host row's hint while that row's context menu is open). A tooltip whose
+    /// trigger is inside such a layer (a hint on a menu row) belongs to it and stays on top.
+    pub fn tooltipBeneathOverlay(self: *const OverlayStack, hint: *const OverlayLayer) bool {
+        return self.lowestCoverOf(hint) != null;
+    }
+
+    fn lowestCoverOf(self: *const OverlayStack, hint: *const OverlayLayer) ?*const OverlayLayer {
+        if (layerTier(hint) != .tooltip or hint.suspended or hint.state == .exiting) return null;
+        // Without a live trigger the tooltip's place is unknown: it keeps the tier rule.
+        const trigger = self.resolveTrigger(hint) orelse return null;
+        const owner: ?*const OverlayLayer = self.findLayerForNode(trigger);
+        var lowest: ?*const OverlayLayer = null;
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            if (layer == hint or layer.suspended or layer.state == .exiting) continue;
+            const tier = layerTier(layer);
+            if (tier != .overlay and tier != .dialog) continue;
+            if (layer.z_index_override != null or layer.config.z_index != null) continue;
+            if (owner) |o| if (layer == o or layer.activation_order <= o.activation_order) continue;
+            // Lowest paint order: tier first, then activation (the order z is computed in).
+            if (lowest) |current| {
+                const a = layerTier(layer).base();
+                const b = layerTier(current).base();
+                if (a > b or (a == b and layer.activation_order > current.activation_order)) continue;
+            }
+            lowest = layer;
+        }
+        return lowest;
+    }
+
+    /// `tooltipCovered` for the topmost active tooltip-tier layer. With none active (a tooltip
+    /// still inside its open delay has no layer up yet) its trigger is unknown: covered by any
+    /// active layer that takes Escape.
+    pub fn topTooltipCovered(self: *const OverlayStack) bool {
+        var top: ?*const OverlayLayer = null;
+        var any_escape_layer = false;
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            if (layer.suspended or layer.state == .exiting) continue;
+            if (layerTier(layer) == .tooltip) {
+                if (top == null or layer.activation_order > top.?.activation_order) top = layer;
+            } else if (layer.config.dismiss.escape or layer.config.kind == .modal) any_escape_layer = true;
+        }
+        return if (top) |hint| self.tooltipCovered(hint) else any_escape_layer;
+    }
+
+    /// Unified outside-click handling: traverse top-to-bottom, check each non_modal layer if click
+    /// outside. Layer pressed was determined by hit at press time (topmost layer with
+    /// content/trigger
+    /// containing target). renderPhase handleOutsideClick fallback: pressed node may become invalid
+    /// when layer exits in click callback; can't misdetect parent as "outside".
     pub fn findPressOwner(self: *OverlayStack, target: ?*Node) ?LayerHandle {
         const t = target orelse return null;
         if (self.layer_count == 0) return null;
         var ordered: [MAX_LAYERS]usize = undefined;
-        const count = self.collectOrderedLayerIndices(&ordered, true);
+        const count = self.collectPointerLayerIndices(&ordered);
         var i = count;
         while (i > 0) {
             i -= 1;
-            const layer = if (self.layers[ordered[i]]) |*l| l else continue;
+            const layer = if (self.layers.items[ordered[i]]) |*l| l else continue;
             if (layer.suspended) continue;
             if (layer.content_node) |content| {
                 if (t.isDescendantOf(content)) return layer.handle;
@@ -624,23 +992,67 @@ pub const OverlayStack = struct {
         self.handleOutsideClickOwned(has_new_mouse_down, last_mouse_down_target, null);
     }
 
-    /// `press_owner`：按下时记录的所属层（见 `findPressOwner`）。遍历到它就停,
-    /// 它和它下面的层都不是「外面」。
+    /// `press_owner`: layer recorded at press (see `findPressOwner`). Stop at it; it and below
+    /// are not "outside".
     pub fn handleOutsideClickOwned(self: *OverlayStack, has_new_mouse_down: bool, last_mouse_down_target: ?*Node, press_owner: ?LayerHandle) void {
+        self.handleOutsideRelease(has_new_mouse_down, last_mouse_down_target, press_owner, std.math.maxInt(u64));
+    }
+
+    /// Whether a layer shown since `mark` (`activationMark()` taken earlier) now blocks input aimed
+    /// at `node`: a layer with a barrier (what physically stops pointer and wheel below it) that
+    /// does not contain `node` — for a modal one, `allowsSemanticAction` decides, so layers opened
+    /// from inside the modal (a submenu) stay reachable. A barrier-less layer blocks nothing, as in
+    /// wheel routing. Used to end a trackpad gesture latched before such a layer was shown
+    /// (`cx_input`); runs only for latched events with such a layer present.
+    pub fn blocksSince(self: *const OverlayStack, mark: u64, node: *const Node) bool {
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            if (layer.suspended or layer.state == .exiting or layer.activation_order < mark) continue;
+            if (layer.config.barrier == .none) continue;
+            const reachable = if (layer.config.kind == .modal) self.allowsSemanticAction(node) else layerContains(layer, node);
+            if (!reachable) return true;
+        }
+        return false;
+    }
+
+    /// Whether `node` is in the content or barrier of a layer that is closed (suspended) or closing
+    /// (exiting): input latched to it before has lost its target (`cx_input.dispatchScroll`).
+    pub fn isNodeInClosedLayer(self: *const OverlayStack, node: *const Node) bool {
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            if (!(layer.suspended or layer.state == .exiting)) continue;
+            if (layerContains(layer, node)) return true;
+        }
+        return false;
+    }
+
+    /// Activation order the next activated layer gets. A press records it so that its release
+    /// dismisses only layers that were already open when the press began.
+    pub fn activationMark(self: *const OverlayStack) u64 {
+        return self.next_activation_order;
+    }
+
+    /// Outside dismissal happens when a press is released (a click), like native controls: a
+    /// click whose own handler unmounts the overlay (navigating away) removes it with its page
+    /// instead of first fading it out. `press_target` / `press_owner` describe where the press
+    /// began; layers activated at or after `opened_before` (opened by this very press) are not
+    /// dismissed by its release.
+    pub fn handleOutsideRelease(self: *OverlayStack, released: bool, press_target: ?*Node, press_owner: ?LayerHandle, opened_before: u64) void {
         self.bumpAnimGen();
-        if (!has_new_mouse_down) return;
+        if (!released) return;
+        const last_mouse_down_target = press_target;
         if (self.layer_count == 0) return;
         const target = last_mouse_down_target;
 
         var ordered: [MAX_LAYERS]usize = undefined;
-        const count = self.collectOrderedLayerIndices(&ordered, true);
+        const count = self.collectPointerLayerIndices(&ordered);
 
-        // 按下所属的层已不在活动列表里（它在 click 回调里自己关了）：这一下
-        // 是在它里面处理掉的，不是点在任何层外面。
+        // Press-owning layer no longer in active list (closed itself in click callback): pressed
+        // handled inside, not outside any layer.
         if (press_owner) |owner| {
             var present = false;
             for (ordered[0..count]) |idx| {
-                if (self.layers[idx]) |*l| {
+                if (self.layers.items[idx]) |*l| {
                     if (l.handle.id == owner.id) present = true;
                 }
             }
@@ -650,7 +1062,7 @@ pub const OverlayStack = struct {
         var i = count;
         while (i > 0) {
             i -= 1;
-            if (self.layers[ordered[i]]) |*layer| {
+            if (self.layers.items[ordered[i]]) |*layer| {
                 logOutsideClickLayer("inspect", layer, target);
                 if (press_owner) |owner| {
                     if (layer.handle.id == owner.id) {
@@ -661,8 +1073,9 @@ pub const OverlayStack = struct {
                 if (layer.suspended) continue;
                 if (layer.state == .exiting) continue;
                 if (layer.skip_outside_click_frame) continue;
+                if (layer.activation_order >= opened_before) continue;
 
-                // 点在 content 内部 -> 不关闭
+                // Click inside content -> don't close
                 if (layer.config.content_hit_test_visible) {
                     if (target) |target_node| {
                         if (layer.content_node) |content| {
@@ -674,7 +1087,7 @@ pub const OverlayStack = struct {
                     }
                 }
 
-                // 点在 trigger 内部 -> 让 trigger 自己处理
+                // Click inside trigger -> let trigger handle
                 if (target) |target_node| {
                     if (self.resolveTrigger(layer)) |trig| {
                         if (target_node.isDescendantOf(trig)) {
@@ -684,7 +1097,7 @@ pub const OverlayStack = struct {
                     }
                 }
 
-                // 点在 barrier 上 -> dismiss 当前层，barrier 阻断
+                // Click on barrier -> dismiss layer, barrier blocks
                 if (target) |target_node| {
                     if (layer.barrier_node) |barrier| {
                         if (target_node.isDescendantOf(barrier)) {
@@ -694,15 +1107,15 @@ pub const OverlayStack = struct {
                                     logOutsideClickLayer("barrier-notify-dismiss", layer, target);
                                     if (layer.config.on_dismiss) |sig| sig.set(false);
                                 },
-                                else => self.beginExit(layer.handle),
+                                else => self.requestDismiss(layer),
                             }
                             logOutsideClickLayer("barrier-return", layer, target);
-                            return; // barrier 阻断
+                            return; // barrier blocks
                         }
                     }
                 }
 
-                // 点在所有已知区域之外 -> dismiss
+                // Click outside all known areas -> dismiss
                 switch (layer.config.dismiss.outside_click) {
                     .none => {},
                     .notify => {
@@ -711,29 +1124,27 @@ pub const OverlayStack = struct {
                     },
                     else => {
                         logOutsideClickLayer("outside-begin-exit", layer, target);
-                        self.beginExit(layer.handle);
-                        // non_modal: 继续向下检查（可能关闭多个嵌套 popover）
-                        // modal 不会到这里（barrier 已拦截）
+                        self.requestDismiss(layer);
+                        // non_modal: continue downward (may close multiple nested popover)
+                        // modal won't reach here (barrier already intercepted)
                     },
                 }
             }
         }
     }
 
-    /// mouse-down 分发**之前**调用：若最上层活动 overlay 配置了
-    /// `.close_and_consume` 且这次按下落在它的 content / trigger 之外，就关闭它并
-    /// 返回 true，调用方吞掉这次按下（连同之后的抬起），点中的东西不会同时被触发。
-    /// 按下落在某层 content / trigger 内部、或最上层不是 consume 型时返回 false，
-    /// 照常走分发与渲染期的 `handleOutsideClick`。
+    /// Swallow a press outside the top interactive layer when it requests `.close_and_consume`.
+    /// The matching release dismisses that layer. A passive toast or tooltip owns hits inside its
+    /// content or trigger and leaves presses elsewhere for the layers below it.
     pub fn consumeOutsidePress(self: *OverlayStack, target: ?*Node) bool {
         self.bumpAnimGen();
         if (self.layer_count == 0) return false;
         var ordered: [MAX_LAYERS]usize = undefined;
-        const count = self.collectOrderedLayerIndices(&ordered, true);
+        const count = self.collectPointerLayerIndices(&ordered);
         var i = count;
         while (i > 0) {
             i -= 1;
-            const layer = if (self.layers[ordered[i]]) |*l| l else continue;
+            const layer = if (self.layers.items[ordered[i]]) |*l| l else continue;
             if (layer.suspended or layer.state == .exiting or layer.skip_outside_click_frame) continue;
             if (target) |t| {
                 if (layer.config.content_hit_test_visible) {
@@ -745,21 +1156,38 @@ pub const OverlayStack = struct {
                     if (t.isDescendantOf(trig)) return false;
                 }
             }
+            if (layer.config.dismiss.outside_click == .none and layer.config.barrier == .none) {
+                const tier = layerTier(layer);
+                if (tier == .toast or tier == .tooltip) continue;
+            }
             if (layer.config.dismiss.outside_click != .close_and_consume) return false;
-            logOutsideClickLayer("consume-begin-exit", layer, target);
-            self.beginExit(layer.handle);
+            logOutsideClickLayer("consume-press", layer, target);
+            self.consumed_press_layer = layer.handle;
             return true;
         }
         return false;
     }
 
-    /// 每帧布局前更新 anchor 定位。仅更新几何，不推进动画时间。
+    /// The release of a press `consumeOutsidePress` swallowed: dismiss the layer it was outside of
+    /// (still open and not already leaving). Also called when that release was lost and the next
+    /// press arrives.
+    pub fn commitConsumedPress(self: *OverlayStack) void {
+        self.bumpAnimGen();
+        const handle = self.consumed_press_layer orelse return;
+        self.consumed_press_layer = null;
+        const layer = self.findLayer(handle) orelse return;
+        if (layer.suspended or layer.state == .exiting) return;
+        logOutsideClickLayer("consume-begin-exit", layer, null);
+        self.requestDismiss(layer);
+    }
+
+    /// Update anchor positioning before layout each frame. Geometry only, don't advance animation.
     pub fn updateAnchors(self: *OverlayStack, vp_w: f32, vp_h: f32) void {
-        for (&self.layers) |*slot| {
+        for (self.layers.items) |*slot| {
             if (slot.*) |*layer| {
                 if (layer.suspended) continue;
 
-                // Anchor 定位（每帧更新，因为 trigger 可能移动）
+                // Anchor positioning (updated each frame, trigger may move)
                 if (layer.state != .exiting) {
                     updateAnchorPosition(self, layer, vp_w, vp_h);
                 }
@@ -767,18 +1195,61 @@ pub const OverlayStack = struct {
         }
     }
 
-    /// 每帧布局后推进过渡动画。返回 true = 有活跃动画需要继续重绘。
+    /// Advance transition animations after layout each frame. Return true = active animations need
+    /// redraw.
     pub fn tickAnimations(self: *OverlayStack, now_ms: f64, dt: f32, allocator: Allocator) bool {
         self.bumpAnimGen();
         var any_animating = false;
+        self.dismissTooltipsBeneathOverlays();
 
-        for (&self.layers) |*slot| {
+        for (self.layers.items) |*slot| {
             if (slot.*) |*layer| {
                 if (layer.suspended) continue;
                 defer layer.skip_outside_click_frame = false;
 
                 switch (layer.state) {
                     .entering => {
+                        if (self.waitsOnDeadline(layer)) {
+                            const deadline = layer.enter_delay_deadline_ns.?;
+                            // Frame-clock count-down for frames that run anyway. The wait starts at
+                            // the open, so its first sample counts nothing (a janky frame's dt
+                            // would include time before the hint was asked for).
+                            const ctrl = &layer.enter_ctrl;
+                            const raw_delta: f32 = if (ctrl.pending_first_tick)
+                                0
+                            else
+                                @floatCast(now_ms - ctrl.last_tick_time_ms);
+                            ctrl.pending_first_tick = false;
+                            ctrl.last_tick_time_ms = now_ms;
+                            ctrl.delay_remaining_ms -= @max(raw_delta, 0.0);
+                            const due = render_engine.current_reduced_motion or
+                                ctrl.delay_remaining_ms <= 0 or
+                                if (self.nowNs()) |now| now >= deadline else true;
+                            if (!due) {
+                                // Waiting: hidden once, then nothing until the deadline wakes the Cx.
+                                if (!layer.enter_delay_hidden_applied) {
+                                    layer.enter_delay_hidden_applied = true;
+                                    layer.enter_ctrl.progress = 0.0;
+                                    if (layer.content_node) |content| {
+                                        setManualTransitionFlags(content, layer.config.enter_transition, true);
+                                        layer.enter_ctrl.apply(content, allocator);
+                                    }
+                                    if (layer.barrier_node) |barrier| {
+                                        setManualTransitionFlags(barrier, layer.config.enter_transition, true);
+                                        barrier.setOpacityRaw(0.0);
+                                        barrier.markCompositeAnimFrameDirty();
+                                    }
+                                }
+                                continue;
+                            }
+                            // Ended: the enter starts at this frame (its first sample anchors here).
+                            clearEnterDelay(layer);
+                            layer.enter_ctrl.pending_first_tick = true;
+                        } else if (layer.enter_delay_deadline_ns != null) {
+                            // Locked test clock: the frame clock alone ends the wait (enter_ctrl
+                            // counts delay_remaining_ms down in update below).
+                            layer.enter_delay_deadline_ns = null;
+                        }
                         if (layer.enter_paused) {
                             layer.enter_ctrl.progress = 0.0;
                             if (layer.content_node) |content| {
@@ -799,7 +1270,8 @@ pub const OverlayStack = struct {
                             continue;
                         }
 
-                        // 如果有 anchor 且 content 尺寸还没算好，暂停入场动画（防闪烁）
+                        // If anchored and content size not calculated, pause enter animation
+                        // (prevent flicker)
                         if (layer.anchor != null) {
                             if (layer.content_node) |content| {
                                 const cr = content.rectFromWorldOrFallback();
@@ -816,11 +1288,11 @@ pub const OverlayStack = struct {
                         if (layer.content_node) |content| {
                             setManualTransitionFlags(content, layer.config.enter_transition, !done);
                             layer.enter_ctrl.apply(content, allocator);
-                            if (overlayDebugEnabled() and content.meta.ownership.meta.component_name != null and std.mem.eql(u8, content.meta.ownership.meta.component_name.?, "PopoverContent")) {
+                            if (overlayDebugEnabled() and content.component_name != null and std.mem.eql(u8, content.component_name.?, "PopoverContent")) {
                                 const dr = content.rectFromWorldOrFallback();
                                 std.debug.print("[overlay.enter.tick] node={d} test_id={s} dt={d:.4} progress={d:.3} done={} size=({d:.1},{d:.1}) opacity={d:.3} scale=({d:.3},{d:.3})\n", .{
                                     content.id,
-                                    content.meta.ownership.meta.test_id orelse "(nil)",
+                                    content.testId() orelse "(nil)",
                                     dt,
                                     layer.enter_ctrl.progress,
                                     done,
@@ -839,10 +1311,11 @@ pub const OverlayStack = struct {
                         }
                         if (done) {
                             layer.state = .visible;
-                            // 恢复 content 的完全可见状态。
-                            // 不要在这里重置 translate_x / translate_y：
-                            // Popover / anchored overlay 会复用 translate_* 作为最终定位，
-                            // 如果在入场动画完成帧把它们归零，会导致 panel 瞬间跳回 trigger 位置一帧。
+                            // Restore content full visibility. Don't reset translate_x/translate_y
+                            // here: Popover/anchored overlay
+                            // reuse translate_* for final positioning; zeroing at enter-completion
+                            // frame causes panel jump back
+                            // to trigger position one frame.
                             if (layer.content_node) |content| {
                                 content.setOpacityRaw(1.0);
                                 content.markCompositeAnimFrameDirty();
@@ -863,10 +1336,10 @@ pub const OverlayStack = struct {
                             barrier.markCompositeAnimFrameDirty();
                         }
                         if (done) {
-                            // 动画完成 -> 真正隐藏并移除
+                            // Animation complete -> truly hide and remove
                             self.commitExit(layer.handle);
-                            // 提交隐藏后还需要再跑一帧布局/树快照，
-                            // 否则像 Sheet 这类 barrier 仍可能保留旧 rect。
+                            // After commitExit still need one layout/tree-snapshot frame, else
+                            // barriers like Sheet may keep old rect.
                             any_animating = true;
                         } else {
                             any_animating = true;
@@ -894,20 +1367,189 @@ pub const OverlayStack = struct {
         return self.tickAnimations(now_ms, dt, allocator);
     }
 
+    /// Start `layer`'s open delay. With a clock the delay is a deadline the Cx wakes for; the
+    /// layer waits without ticking. Reduced motion opens without a delay, as the per-frame
+    /// path did (TransitionController.update completes before consuming one).
+    fn armEnterDelay(self: *OverlayStack, layer: *OverlayLayer, delay_ms: f32) void {
+        layer.enter_delay_deadline_ns = null;
+        layer.enter_delay_hidden_applied = false;
+        layer.enter_ctrl.delay_remaining_ms = 0;
+        if (!(delay_ms > 0) or !std.math.isFinite(delay_ms)) return;
+        // A `.none` enter completes before it would consume a delay (TransitionController.update).
+        if (layer.config.enter_transition == .none) return;
+        const bounded_ms = @min(delay_ms, max_enter_delay_ms);
+        layer.enter_ctrl.delay_remaining_ms = bounded_ms;
+        // Wake-on-deadline is for hints (tooltip tier) for now; other delayed layers keep the
+        // frame count-down.
+        if (layerTier(layer) != .tooltip) return;
+        const io = self.io orelse return;
+        const delay_ns: i128 = @intFromFloat(@as(f64, bounded_ms) * std.time.ns_per_ms);
+        layer.enter_delay_deadline_ns = zenit_time.monotonicTimestamp(io) + delay_ns;
+    }
+
+    /// Longest open delay honoured (an hour); larger finite values are clamped, so the
+    /// nanosecond deadline stays representable.
+    const max_enter_delay_ms: f32 = 3_600_000;
+
+    /// Whether this layer waits for a wall deadline (asks for no frames while it waits).
+    fn waitsOnDeadline(self: *const OverlayStack, layer: *const OverlayLayer) bool {
+        return layer.enter_delay_deadline_ns != null and !self.logical_clock_only and self.io != null;
+    }
+
+    fn clearEnterDelay(layer: *OverlayLayer) void {
+        layer.enter_delay_deadline_ns = null;
+        layer.enter_delay_hidden_applied = false;
+        layer.enter_ctrl.delay_remaining_ms = 0;
+    }
+
+    /// Skip what remains of `layer`'s open delay (Popover.setEnterDelay(0): keyboard focus
+    /// after hover). The enter plays from the next frame.
+    pub fn skipEnterDelay(self: *OverlayStack, layer: *OverlayLayer) void {
+        if (!layer.enterDelayPending()) return;
+        self.bumpAnimGen();
+        clearEnterDelay(layer);
+        // Anchor the enter at the frame that plays it, not at the push.
+        layer.enter_ctrl.pending_first_tick = true;
+        if (layer.content_node) |content| content.markCompositeAnimFrameDirty();
+    }
+
+    fn nowNs(self: *const OverlayStack) ?i128 {
+        const io = self.io orelse return null;
+        return zenit_time.monotonicTimestamp(io);
+    }
+
+    /// Nanoseconds until the earliest open delay of a live layer ends (0: one has ended and a
+    /// frame should start its enter). null: no layer is waiting.
+    pub fn nextEnterDelayNs(self: *const OverlayStack) ?u64 {
+        const now = self.nowNs() orelse return null;
+        var best: ?u64 = null;
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            if (layer.suspended or layer.state != .entering) continue;
+            if (!self.waitsOnDeadline(layer)) continue;
+            const deadline = layer.enter_delay_deadline_ns orelse continue;
+            const left: u64 = if (deadline <= now) 0 else @intCast(deadline - now);
+            best = if (best) |b| @min(b, left) else left;
+        }
+        return best;
+    }
+
+    /// Whether a waiting layer's open delay has ended: the frame that sees it starts the enter.
+    /// Time-driven, so kept out of the anim_gen memo of hasActiveAnimations.
+    pub fn hasDueEnterDelay(self: *const OverlayStack) bool {
+        return if (self.nextEnterDelayNs()) |left| left == 0 else false;
+    }
+
+    /// Arm `layer`'s exit deadline (see OverlayLayer.exit_deadline_ns) at now + what the exit
+    /// still has to play. No clock or a locked test clock: none (frames alone finish it).
+    fn armExitDeadline(self: *OverlayStack, layer: *OverlayLayer) void {
+        self.setExitDeadline(layer, null);
+        if (self.logical_clock_only) return;
+        const io = self.io orelse return;
+        const remaining_ms = @min(layer.exit_ctrl.remainingMs(), max_enter_delay_ms);
+        const remaining_ns: i128 = @intFromFloat(@as(f64, remaining_ms) * std.time.ns_per_ms);
+        self.setExitDeadline(layer, zenit_time.monotonicTimestamp(io) + remaining_ns);
+    }
+
+    /// The only writer of OverlayLayer.exit_deadline_ns: keeps exit_deadlines_armed in step.
+    fn setExitDeadline(self: *OverlayStack, layer: *OverlayLayer, deadline: ?i128) void {
+        const had = layer.exit_deadline_ns != null;
+        layer.exit_deadline_ns = deadline;
+        if (had and deadline == null) {
+            std.debug.assert(self.exit_deadlines_armed > 0);
+            self.exit_deadlines_armed -|= 1;
+        } else if (!had and deadline != null) {
+            self.exit_deadlines_armed += 1;
+        }
+    }
+
+    /// Tests: the slots holding an exit deadline, counted (exit_deadlines_armed must equal it).
+    pub fn recountExitDeadlinesForTest(self: *const OverlayStack) u32 {
+        var n: u32 = 0;
+        for (self.layers.items) |*slot| {
+            if (slot.*) |*layer| if (layer.exit_deadline_ns != null) {
+                n += 1;
+            };
+        }
+        return n;
+    }
+
+    /// Tests: count a slot scan. Const callers (the Cx's const wake checks) still count: the
+    /// stack itself is never in read-only memory.
+    fn noteExitScan(self: *const OverlayStack) void {
+        if (builtin.is_test) @constCast(self).exit_scans += 1;
+    }
+
+    fn exitDeadline(self: *const OverlayStack, layer: *const OverlayLayer) ?i128 {
+        if (layer.suspended or layer.state != .exiting) return null;
+        if (self.logical_clock_only) return null;
+        return layer.exit_deadline_ns;
+    }
+
+    /// Nanoseconds until the earliest exit deadline of an exiting layer (0: one is due).
+    /// null: no exit is waiting on a deadline.
+    pub fn nextExitDeadlineNs(self: *const OverlayStack) ?u64 {
+        if (self.exit_deadlines_armed == 0) return null;
+        self.noteExitScan();
+        const now = self.nowNs() orelse return null;
+        var best: ?u64 = null;
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            const deadline = self.exitDeadline(layer) orelse continue;
+            const left: u64 = if (deadline <= now) 0 else @intCast(@min(deadline - now, std.math.maxInt(u64)));
+            best = if (best) |b| @min(b, left) else left;
+        }
+        return best;
+    }
+
+    /// Commit every exit whose deadline has passed, as the frame that finished it would
+    /// (commitExit). Returns how many committed. The due layers are snapshotted by handle
+    /// first and each is looked up again before it commits: commitExit fires on_dismiss, whose
+    /// effects may open (push: the slot table can move), reverse, close or remove other layers.
+    /// A layer reversed, reopened, removed or already committed by then is skipped.
+    pub fn commitDueExits(self: *OverlayStack) usize {
+        if (self.exit_deadlines_armed == 0) return 0;
+        self.noteExitScan();
+        const now = self.nowNs() orelse return 0;
+        var due: [MAX_LAYERS]LayerHandle = undefined;
+        var n: usize = 0;
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            const deadline = self.exitDeadline(layer) orelse continue;
+            if (deadline > now or n == due.len) continue;
+            due[n] = layer.handle;
+            n += 1;
+        }
+        var committed: usize = 0;
+        for (due[0..n]) |handle| {
+            const idx = self.findLayerIndex(handle) orelse continue;
+            const layer = if (self.layers.items[idx]) |*l| l else continue;
+            const deadline = self.exitDeadline(layer) orelse continue;
+            if (deadline > now) continue;
+            self.commitExit(handle);
+            committed += 1;
+        }
+        return committed;
+    }
+
     pub fn hasActiveAnimations(self: *const OverlayStack) bool {
-        // 本函数挂在每次唤醒判定链上（每个泵循环 × 每窗口多次），闲时是
-        // 纯轮询：用代际 memo 把重复扫描降为 O(1)。所有可能改变层状态的
-        // 入口（push/exit/reactivate/tick/clear/findLayer…）都 bump
-        // anim_gen，memo 只可能多扫、不会陈旧。
+        // Function on each wakeup check chain (per pump loop x per-window multiple times), idle
+        // pure
+        // polling: generational memo reduces repeat scan to O(1). All entries changing layer state
+        // (push/exit/reactivate/tick/clear/findLayer...) bump anim_gen, memo may over-scan never
+        // stale.
         if (self.anim_memo_gen == self.anim_gen) return self.anim_memo_result;
-        // 按引用遍历：[MAX_LAYERS]?OverlayLayer 的按值 for 会整槽拷贝
-        // （每槽数百字节 × 256）。
+        // Traverse by reference: value-for over [MAX_LAYERS]?OverlayLayer copies entire slot
+        // (hundreds
+        // bytes x 256).
         var result = false;
-        for (&self.layers) |*slot| {
+        for (self.layers.items) |*slot| {
             const layer = if (slot.*) |*l| l else continue;
             if (layer.suspended) continue;
             switch (layer.state) {
                 .entering, .exiting => {
+                    // Waiting out an open delay: a deadline (nextEnterDelayNs), not an animation.
+                    if (layer.state == .entering and self.waitsOnDeadline(layer)) continue;
                     result = true;
                     break;
                 },
@@ -920,28 +1562,39 @@ pub const OverlayStack = struct {
         return result;
     }
 
-    /// 清空所有层
+    pub fn deinit(self: *OverlayStack) void {
+        self.clear();
+        self.layers.deinit(self.allocator);
+        self.layers = .empty;
+    }
+
+    /// Clear all layers
     pub fn clear(self: *OverlayStack) void {
         self.bumpAnimGen();
-        for (&self.layers) |*slot| {
+        for (self.layers.items) |*slot| {
+            if (slot.*) |*layer| self.setExitDeadline(layer, null);
             slot.* = null;
         }
+        std.debug.assert(self.exit_deadlines_armed == 0);
         self.layer_count = 0;
         self.next_z = 100;
         self.next_activation_order = 1;
     }
 
-    /// 查找 handle 对应的层
+    /// Find layer for handle
     pub fn findLayer(self: *OverlayStack, handle: LayerHandle) ?*OverlayLayer {
         self.bumpAnimGen();
         const idx = self.findLayerIndex(handle) orelse return null;
-        if (self.layers[idx]) |*layer| return layer;
+        if (self.layers.items[idx]) |*layer| return layer;
         return null;
     }
 
-    /// 根据内容节点或其任意后代，查找所属 overlay 层。
+    /// Find overlay layer for content node or descendants. Returns the first slot that contains it;
+    /// layers are portaled side by side, so a node belongs to one layer (were two layers ever
+    /// nested in the tree, the outer one would be returned). Hidden / exiting content is not
+    /// hit-testable, so callers starting from a hit never see a suspended layer here.
     pub fn findLayerForNode(self: *const OverlayStack, node: *Node) ?*const OverlayLayer {
-        for (&self.layers) |*slot| {
+        for (self.layers.items) |*slot| {
             const layer = if (slot.*) |*l| l else continue;
             if (layer.content_node) |content| {
                 if (node.isDescendantOf(content)) return layer;
@@ -953,12 +1606,62 @@ pub const OverlayStack = struct {
         return null;
     }
 
-    /// 节点是否落在某个**挂起**（已关闭未销毁）层的 content / barrier 子树里。
-    /// 与 findLayerForNode 不同：逐层检查而非取第一个命中，嵌套时节点可能同时
-    /// 属于外层（仍打开）与内层（已挂起），任一挂起祖先层都意味着它不呈现。
-    /// 只比较指针（isDescendantOf 沿节点自身父链走），不解引用层里的节点。
+    /// Semantic actions must respect the same modal boundary as pointer input.
+    /// Portaled children belong through their live trigger chain, not DOM ancestry.
+    pub fn allowsSemanticAction(self: *const OverlayStack, node: *const Node) bool {
+        var modal: ?*const OverlayLayer = null;
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            const inside = layerContains(layer, node);
+            if (inside and (layer.suspended or layer.state == .exiting)) return false;
+            if (layer.suspended or layer.state == .exiting or layer.config.kind != .modal) continue;
+            if (modal == null or layer.activation_order > modal.?.activation_order) modal = layer;
+        }
+        const boundary = modal orelse return true;
+        if (layerContains(boundary, node)) return true;
+        var ordered: [MAX_LAYERS]usize = undefined;
+        const count = self.collectOrderedLayerIndices(&ordered, true);
+        var allowed: [MAX_LAYERS]bool = @splat(false);
+        for (ordered[0..count], 0..) |index, position| {
+            const layer = &(self.layers.items[index].?);
+            if (layer.handle.id == boundary.handle.id) {
+                allowed[position] = true;
+                continue;
+            }
+            if (layer.activation_order <= boundary.activation_order) continue;
+            const trigger = self.resolveTrigger(layer) orelse continue;
+            for (ordered[0..position], 0..) |parent_index, parent_position| {
+                if (allowed[parent_position] and layerContains(&(self.layers.items[parent_index].?), trigger)) {
+                    allowed[position] = true;
+                    break;
+                }
+            }
+            if (allowed[position] and layerContains(layer, node)) return true;
+        }
+        return false;
+    }
+
+    fn isSemanticDescendant(node: *const Node, ancestor: *const Node) bool {
+        var current: ?*const Node = node;
+        while (current) |n| : (current = n.parent) {
+            if (n == ancestor) return true;
+        }
+        return false;
+    }
+
+    fn layerContains(layer: *const OverlayLayer, node: *const Node) bool {
+        if (layer.content_node) |content| if (isSemanticDescendant(node, content)) return true;
+        if (layer.barrier_node) |barrier| if (isSemanticDescendant(node, barrier)) return true;
+        return false;
+    }
+
+    /// Whether node in **suspended** (closed not destroyed) layer content/barrier subtree. Differs
+    /// from
+    /// findLayerForNode: check all layers not first hit; nested, node may belong to outer (open)
+    /// and inner (suspended), any suspended ancestor means not visible. Ptr comparison only
+    /// (isDescendantOf walks node parent chain), no layer node dereference.
     pub fn isNodeInSuspendedLayer(self: *const OverlayStack, node: *Node) bool {
-        for (&self.layers) |*slot| {
+        for (self.layers.items) |*slot| {
             const layer = if (slot.*) |*l| l else continue;
             if (!layer.suspended) continue;
             if (layer.content_node) |content| {
@@ -972,7 +1675,7 @@ pub const OverlayStack = struct {
     }
 
     fn findLayerIndex(self: *const OverlayStack, handle: LayerHandle) ?usize {
-        for (&self.layers, 0..) |*slot, i| {
+        for (self.layers.items, 0..) |*slot, i| {
             if (slot.*) |*layer| {
                 if (layer.handle.id == handle.id) return i;
             }
@@ -981,7 +1684,7 @@ pub const OverlayStack = struct {
     }
 
     fn findEmptySlot(self: *const OverlayStack) ?usize {
-        for (&self.layers, 0..) |*slot, i| {
+        for (self.layers.items, 0..) |*slot, i| {
             if (slot.* == null) return i;
         }
         return null;
@@ -996,14 +1699,14 @@ pub const OverlayStack = struct {
 
     fn collectOrderedLayerIndices(self: *const OverlayStack, indices: *[MAX_LAYERS]usize, only_active: bool) usize {
         var count: usize = 0;
-        for (&self.layers, 0..) |*slot, idx| {
+        for (self.layers.items, 0..) |*slot, idx| {
             const layer = if (slot.*) |*l| l else continue;
             if (only_active and (layer.suspended or layer.state == .exiting)) continue;
 
             var insert_at = count;
             while (insert_at > 0) : (insert_at -= 1) {
                 const prev_idx = indices[insert_at - 1];
-                const prev_layer = if (self.layers[prev_idx]) |*p| p else break;
+                const prev_layer = if (self.layers.items[prev_idx]) |*p| p else break;
                 if (prev_layer.activation_order <= layer.activation_order) break;
                 indices[insert_at] = indices[insert_at - 1];
             }
@@ -1013,13 +1716,32 @@ pub const OverlayStack = struct {
         return count;
     }
 
+    /// Keep activation order for equal z values. Portaled overlay roots carry the paint order,
+    /// including tier, inherited parent elevation, and explicit overrides.
+    fn collectPointerLayerIndices(self: *const OverlayStack, indices: *[MAX_LAYERS]usize) usize {
+        const count = self.collectOrderedLayerIndices(indices, true);
+        std.mem.sort(usize, indices[0..count], self, struct {
+            fn lessThan(stack: *const OverlayStack, left: usize, right: usize) bool {
+                return pointerLayerZ(&stack.layers.items[left].?) < pointerLayerZ(&stack.layers.items[right].?);
+            }
+        }.lessThan);
+        return count;
+    }
+
+    fn pointerLayerZ(layer: *const OverlayLayer) i16 {
+        if (layer.content_node orelse layer.barrier_node) |node| {
+            if (node.style.ext) |ext| return ext.z_index;
+        }
+        return layer.z_index_override orelse layerTier(layer).base();
+    }
+
     fn layerTier(layer: *const OverlayLayer) StackTier {
         return layer.config.tier orelse StackTier.fromKind(layer.config.kind);
     }
 
-    /// trigger/anchor 的代次化弱引用 + 存活校验：实现析出到
-    /// overlay_layer_refs.zig（不变量与单测在那里）。OverlayStack 侧只留
-    /// 把 node_registry 注入的这一层。
+    /// trigger/anchor generational weak refs + liveness check: impl extracted to
+    /// overlay_layer_refs.zig
+    /// (invariants and tests there). OverlayStack side only injects node_registry then records.
     fn trackNode(self: *OverlayStack, node: ?*Node) ?NodeHandle {
         return overlay_layer_refs.trackNode(self.node_registry, node);
     }
@@ -1028,8 +1750,21 @@ pub const OverlayStack = struct {
         return overlay_layer_refs.resolveTrackedNode(self.node_registry, handle, cached);
     }
 
-    fn resolveTrigger(self: *const OverlayStack, layer: *const OverlayLayer) ?*Node {
+    /// The layer's trigger if it is still alive (generation-checked, see overlay_layer_refs), else
+    /// null. The trigger lives in the caller's subtree and may be freed while the layer is still
+    /// in the stack: read it only through here, never through `layer.trigger_node`.
+    pub fn resolveTrigger(self: *const OverlayStack, layer: *const OverlayLayer) ?*Node {
         return self.resolveTrackedNode(layer.trigger_handle, layer.trigger_node);
+    }
+
+    /// Re-establish the identity of a layer's trigger that its owner knows to be alive. A
+    /// retained detach (`Cx.detachChildRetained`) unregisters the subtree, which retires the
+    /// handle taken at push although the node survives to be attached again; only an owner that
+    /// tracks the trigger's lifetime itself (e.g. through its scope binding) may call this.
+    pub fn retrackTrigger(self: *OverlayStack, handle: LayerHandle, trigger: *Node) void {
+        const layer = self.findLayer(handle) orelse return;
+        if (layer.trigger_node != trigger) return;
+        layer.trigger_handle = self.trackNode(trigger);
     }
 
     pub fn setAnchor(self: *OverlayStack, handle: LayerHandle, anchor: ?AnchorConfig) void {
@@ -1039,13 +1774,15 @@ pub const OverlayStack = struct {
         layer.anchor_target_handle = target_handle;
     }
 
-    /// 嵌套继承：本层 trigger 落在哪个已排层的 content 子树里 -> 取其中最高的
-    /// 已算出 z。ordered[0..upto] 是 activation 序在前的层（父层必先于子层打开，
-    /// 故单趟即可收敛）。
+    /// Nested inheritance: which active layer's content subtree contains this layer's trigger ->
+    /// take
+    /// highest z. ordered[0..upto] layers with earlier activation sequence (parent opens before
+    /// child,
+    /// single pass converges).
     fn nestedParentZ(self: *const OverlayStack, trigger: *Node, ordered: []const usize, computed: *const [MAX_LAYERS]i16, upto: usize) ?i16 {
         var best: ?i16 = null;
         for (ordered[0..upto]) |idx| {
-            const parent = &(self.layers[idx].?);
+            const parent = &(self.layers.items[idx].?);
             const content = parent.content_node orelse continue;
             const inside = trigger.isDescendantOf(content) or
                 if (parent.barrier_node) |b| trigger.isDescendantOf(b) else false;
@@ -1058,21 +1795,23 @@ pub const OverlayStack = struct {
     fn syncAllLayerVisualOrder(self: *OverlayStack) void {
         var ordered: [MAX_LAYERS]usize = undefined;
         const count = self.collectOrderedLayerIndices(&ordered, false);
-        // 每层实际 z = max(tier 基线 + 同 tier 序号*2, 嵌套父层 z + 2)。
-        // 显式 z_index_override 完全绕过 tier/继承（caller 自己负责）。
-        var computed: [MAX_LAYERS]i16 = [_]i16{0} ** MAX_LAYERS;
-        var tier_seq = [_]i16{0} ** @typeInfo(StackTier).@"enum".fields.len;
-        // CSS Top Layer FIFO：dialog 至少压过此前所有活动的 overlay/dialog 层。
-        // 光靠 trigger 嵌套继承不够，Modal 没有 trigger_node（从 popover 里
-        // 打开的 modal 拿不到嵌套父），tier 序号又可能与被继承抬高的 popover
-        // 打平，层序退化成 DOM 挂载序。tooltip/toast tier 不参与（tooltip 恒顶
-        // 语义不能被后开的 modal 压掉）。
+        // Each layer actual z = max(tier baseline + same-tier sequence*2, nested parent z + 2).
+        // Explicit z_index_override bypasses tier/inheritance (caller responsible).
+        var computed: [MAX_LAYERS]i16 = @as([MAX_LAYERS]i16, @splat(0));
+        var tier_seq = @as([@import("zenit_reflection").fields(StackTier).len]i16, @splat(0));
+        // CSS Top Layer FIFO: dialog caps all previously active overlay/dialog layers. Trigger
+        // inheritance
+        // insufficient; Modal has no trigger_node (modal from popover gets no parent), tier
+        // sequence may
+        // match inherited-elevated popover, order degrades to DOM mount. tooltip/toast tiers
+        // excluded
+        // (tooltip always topmost semantically).
         var active_max_below_toast: i16 = 0;
         for (ordered[0..count], 0..) |idx, pos| {
-            if (self.layers[idx]) |*layer| {
+            if (self.layers.items[idx]) |*layer| {
                 const base_z = layer.z_index_override orelse blk: {
                     const tier = layerTier(layer);
-                    const seq = &tier_seq[@intFromEnum(tier)];
+                    const seq = &tier_seq[@backingInt(tier)];
                     var z = tier.base() +| seq.* * 2;
                     seq.* += 1;
                     if (self.resolveTrigger(layer)) |trigger| {
@@ -1101,6 +1840,33 @@ pub const OverlayStack = struct {
                 }
             }
         }
+        // A tooltip beneath an overlay opened over its trigger paints just below that overlay
+        // until it closes (`tooltipBeneathOverlay`).
+        for (ordered[0..count]) |idx| {
+            const layer = if (self.layers.items[idx]) |*l| l else continue;
+            if (layer.z_index_override != null) continue;
+            const cover = self.lowestCoverOf(layer) orelse continue;
+            const cover_idx = self.findLayerIndex(cover.handle) orelse continue;
+            if (layer.content_node) |content| writeNodeZIndex(content, computed[cover_idx] -| 1);
+        }
+    }
+
+    /// A tooltip beneath an overlay opened over its trigger closes (through its component when
+    /// it has a dismiss request, like Esc / outside click). Runs once per frame.
+    fn dismissTooltipsBeneathOverlays(self: *OverlayStack) void {
+        var pending: [MAX_LAYERS]LayerHandle = undefined;
+        var count: usize = 0;
+        for (self.layers.items) |*slot| {
+            const layer = if (slot.*) |*l| l else continue;
+            if (self.tooltipBeneathOverlay(layer) and count < pending.len) {
+                pending[count] = layer.handle;
+                count += 1;
+            }
+        }
+        // A dismiss request may close other layers: look each one up again.
+        for (pending[0..count]) |handle| if (self.findLayer(handle)) |layer| {
+            if (self.tooltipBeneathOverlay(layer)) self.requestDismiss(layer);
+        };
     }
 
     fn syncLayerHitTestVisibility(layer: *OverlayLayer) void {
@@ -1129,7 +1895,6 @@ fn holdEnterUntilGeometryStable(layer: *OverlayLayer, allocator: Allocator) bool
     const rect = content.rectFromWorldOrFallback();
     if (rect.w <= 0.1 or rect.h <= 0.1) {
         layer.enter_last_content_rect = rect;
-        layer.enter_stable_frame_count = 0;
         setManualTransitionFlags(content, layer.config.enter_transition, true);
         layer.enter_ctrl.apply(content, allocator);
         return true;
@@ -1140,7 +1905,6 @@ fn holdEnterUntilGeometryStable(layer: *OverlayLayer, allocator: Allocator) bool
     layer.enter_last_content_rect = rect;
 
     if (layout_unstable or rect_changed) {
-        layer.enter_stable_frame_count = 0;
         // Re-anchor the transition clock so frozen frames don't get paid back
         // as a large jump on the next visible frame.
         layer.enter_ctrl.last_tick_time_ms = render_engine.current_frame_time_ms;
@@ -1154,24 +1918,37 @@ fn holdEnterUntilGeometryStable(layer: *OverlayLayer, allocator: Allocator) bool
         return true;
     }
 
-    if (layer.enter_stable_frame_count < 2) {
-        layer.enter_stable_frame_count += 1;
-        layer.enter_ctrl.last_tick_time_ms = render_engine.current_frame_time_ms;
-        setManualTransitionFlags(content, layer.config.enter_transition, true);
-        layer.enter_ctrl.apply(content, allocator);
-        if (layer.barrier_node) |barrier| {
-            setManualTransitionFlags(barrier, layer.config.enter_transition, true);
-            barrier.setOpacityRaw(layer.enter_ctrl.currentOpacity());
-            barrier.markCompositeAnimFrameDirty();
-        }
-        return true;
-    }
-
+    // This runs after layout. A clean second observation matching the recorded
+    // rect is enough: extra frame-count warmup adds adapter-dependent latency
+    // without stronger geometry evidence. Dirty/changing geometry above still
+    // holds and re-anchors the first visible step.
     return false;
 }
 
-// transitionAffectsOpacity / transitionAffectsTransform / layerNeedsCompositedGroup
-// 已析出到 overlay_transition.zig（头部 re-export）。
+// transitionAffectsOpacity / transitionAffectsTransform / layerNeedsCompositedGroup extracted to
+// overlay_transition.zig (header re-export).
+
+/// Land a layer on its settled open state without an enter animation. Both controllers are
+/// driven to their fully shown end through `apply`, so this undoes exactly what the last exit
+/// wrote (and what an enter cut short by an instant `.none` exit left) with the transitions' own
+/// definition of shown, then lifts commitExit's direct hide as the end of an animated enter does.
+fn settleShown(layer: *OverlayLayer, allocator: Allocator) void {
+    const enter = layer.enter_ctrl.shown();
+    const exit = layer.exit_ctrl.shown();
+    if (layer.content_node) |content| {
+        // `.dropdown` moves its translate by the change from the node's current opacity, so it
+        // must see the hidden opacity: let it go first, before the other controller lifts it.
+        const enter_first = layer.config.enter_transition.anchorSlidePx() != 0;
+        (if (enter_first) enter else exit).apply(content, allocator);
+        (if (enter_first) exit else enter).apply(content, allocator);
+        content.setOpacityRaw(1.0);
+        content.markCompositeAnimFrameDirty();
+    }
+    if (layer.barrier_node) |barrier| {
+        barrier.setOpacityRaw(enter.currentOpacity());
+        barrier.markCompositeAnimFrameDirty();
+    }
+}
 
 fn setManualTransitionFlags(node: *Node, transition: Transition, active: bool) void {
     const next_opacity = active and transitionAffectsOpacity(transition);
@@ -1187,21 +1964,22 @@ fn setManualTransitionFlags(node: *Node, transition: Transition, active: bool) v
     node.markCompositeDirty();
 }
 
-// ========== 工厂函数 ==========
+// ========== Factory functions ==========
 
-/// 创建一个 overlay 层
+/// Create an overlay layer
 pub fn overlay(scope: *Scope, cx: *core.Cx, config: LayerConfig) !OverlayResult {
     const handle = try cx.overlay_stack.push(config);
     errdefer cx.overlay_stack.removePermanently(handle);
     const allocator = cx.allocator;
     const t = cx.tokens;
 
-    // barrier 节点（modal 类型才有）
+    // barrier node (modal type only)
     var barrier_node: ?*Node = null;
     errdefer if (barrier_node) |barrier| cx.freeNode(barrier);
     if (config.barrier != .none) {
         const color = switch (config.barrier) {
             .color => |c| c,
+            .theme_overlay => t.tokens.color.overlay,
             .none => unreachable,
         };
         barrier_node = try box(cx, .{
@@ -1214,26 +1992,38 @@ pub fn overlay(scope: *Scope, cx: *core.Cx, config: LayerConfig) !OverlayResult 
         }, .{});
         const b_ext = try barrier_node.?.style.ensureExtFallible(allocator);
         b_ext.z_index = handle.z_index;
-        // barrier 必须显式拿 pointer hit role：空 box 默认 pointer=false（无 handler），
-        // 那样 modal backdrop 点击会**穿透**到下面的 ScrollArea/内容，hit-test 命中错误
-        // 节点 -> outside-click 逻辑判"点在所有已知区域外" -> 误关闭。给 pointer role 后
-        // backdrop 拦截所有点击（modal 语义：阻断与背后内容交互），点空白处 dismiss。
+        // barrier must explicitly get pointer hit role: empty box defaults pointer=false (no
+        // handler),
+        // modal backdrop click pierces to ScrollArea/content, hit-test misses node -> outside-click
+        // logic
+        // says "clicked outside" -> wrong close. With pointer role backdrop blocks all clicks
+        // (modal
+        // semantics: block background interaction), blank click dismisses.
+        // The wheel over the barrier is contained by the layer (cx_input.dispatchScroll); no
+        // scroll role, so the barrier never becomes a scroll owner that swallows it unreported.
         b_ext.hit_roles = .{ .pointer = true };
-        // P6.2：barrier 不再 avoid_opacity_layer, settle children-drop 与缓存自包含
-        // 修复后，嵌套 surface（barrier surface 内含 dialog surface）由引擎通用规则
-        // 正确处理；fade 期间引擎按 opacity<0.999 自动开 surface，rest 时无 surface 开销。
+        // Theme replay rewrites only the color: components hide a closed barrier by writing its
+        // size directly, which a whole-style declaration replay would undo.
+        if (config.barrier == .theme_overlay) barrier_node.?.meta.per_frame.hooks.on_theme = struct {
+            fn hook(n: *Node, tokens: *const core.ThemeTokens, _: Allocator) void {
+                n.setBackgroundRaw(tokens.tokens.color.overlay);
+            }
+        }.hook;
+        // P6.2: barrier no avoid_opacity_layer; settle children-drop + cache self-contain
+        // fixed, nested surface (barrier surface inside dialog surface) engine general rules
+        // handle correctly; opacity<0.999 engine auto surface, rest no overhead.
     }
 
-    // content 节点
+    // content node.
     const content_node = try box(cx, .{
         .position = .absolute,
         .direction = .column,
-        .background = t.color.bg_secondary,
+        .background = t.tokens.color.bg_secondary,
     }, .{});
     errdefer cx.freeNode(content_node);
     (try content_node.style.ensureExtFallible(allocator)).z_index = handle.z_index +| 1;
 
-    // 焦点管理
+    // focus mgmt.
     if (config.focus.trap) {
         content_node.setFocusScope(.{
             .trap = true,
@@ -1241,27 +2031,20 @@ pub fn overlay(scope: *Scope, cx: *core.Cx, config: LayerConfig) !OverlayResult 
         });
     }
 
-    // a11y
-    if (config.a11y.role != .none) {
-        content_node.behavior.interaction.a11y = config.a11y;
-    }
+    // a11y: semantics owned by layer, register content_node unified apply (applyLayerSemantics).
 
-    // Portal 契约（方案 §6 步骤 1）：有 barrier 的层（Modal/Sheet）与 Popover 一致，
-    // 总是经 cx.ensurePopoverPortalRoot() 取 portal（standalone Cx 下在 root 下补建），
-    // 不再有"portal 为空就交给 caller inline append"的分支。唯一保留的回退是
-    // cx.root == null 的纯单元测试场景：此时 caller 自己 append，**inline 回退受祖先
-    // 裁剪**（z_index 不会让它逃出 overflow_hidden 祖先）。
-    // 在登记 cleanup 之前取 portal 并预留容量，后面的 appendChild 才不可失败。
+    // Host-managed portal contract: barrier layers (Modal/Sheet) always mount into the window
+    // overlay portal (`cx.ensurePopoverPortalRoot()`), even before `cx.root` is published (pending
+    // portal attaches when root is published, and scope cleanup cancels it if disposed earlier).
+    // Pre-reserve portal child capacity before registering cleanup so appending cannot fail.
     var barrier_portal: ?*Node = null;
     if (barrier_node != null) {
-        barrier_portal = cx.ensurePopoverPortalRoot() catch |err| switch (err) {
-            error.RootUnavailable => null,
-            else => return err,
-        };
-        if (barrier_portal) |portal| try portal.children.ensureUnusedCapacity(allocator, 1);
+        const portal = try cx.ensurePopoverPortalRoot();
+        try portal.children.ensureUnusedCapacity(allocator, 1);
+        barrier_portal = portal;
     }
 
-    // Scope cleanup: scope dispose 时自动从 stack 移除，并释放孤立节点
+    // scope cleanup: auto remove stack on dispose, detach barrier from portal and free nodes.
     const cleanup_ctx = try scope.allocator.create(CleanupContext);
     errdefer scope.allocator.destroy(cleanup_ctx);
     cleanup_ctx.* = .{ .handle = handle, .cx = cx, .content_node = content_node, .barrier_node = barrier_node };
@@ -1269,27 +2052,24 @@ pub fn overlay(scope: *Scope, cx: *core.Cx, config: LayerConfig) !OverlayResult 
         fn cleanup(ptr: *anyopaque, alloc: Allocator) void {
             const ctx: *CleanupContext = @ptrCast(@alignCast(ptr));
             ctx.cx.overlay_stack.removePermanently(ctx.handle);
-            // portal 化的 barrier 挂在 portal root（非 caller 子树），不会被 Show 卸载
-            // story 子树时连带释放，这里主动从 portal 摘下并释放，避免残留。
-            if (ctx.barrier_portaled) {
-                if (ctx.barrier_node) |n| {
-                    if (n.parent) |p| p.removeChild(n);
-                    ctx.cx.freeDetachedNodeAfterScopeDispose(n);
-                }
+            // Detach host-portaled barrier from portal (whether portal is attached to root or still
+            // pending) and free it so no stray mask remains.
+            if (ctx.barrier_node) |n| {
+                if (n.parent) |p| p.removeChild(n);
+                ctx.cx.freeDetachedNodeAfterScopeDispose(n);
             }
-            // 释放没有被加入 UI 树的孤立节点（无 parent 说明不在树中，freeNode 不会覆盖到）
+            // Free orphan content node if never attached to a parent (e.g. barrier-only components
+            // such as Modal/Sheet that build their own panel under barrier and leave ol.content detached).
             if (ctx.content_node) |n| {
                 if (n.parent == null) ctx.cx.freeDetachedNodeAfterScopeDispose(n);
-            }
-            if (ctx.barrier_node) |n| {
-                if (!ctx.barrier_portaled and n.parent == null) ctx.cx.freeDetachedNodeAfterScopeDispose(n);
             }
             alloc.destroy(ctx);
         }
     }.cleanup);
 
-    // 更新 layer 的节点引用
+    // update layer node reference.
     if (cx.overlay_stack.findLayer(handle)) |layer| {
+        OverlayStack.applyLayerSemantics(layer, content_node);
         layer.content_node = content_node;
         layer.barrier_node = barrier_node;
         if (config.focus.restore) {
@@ -1299,23 +2079,14 @@ pub fn overlay(scope: *Scope, cx: *core.Cx, config: LayerConfig) !OverlayResult 
     }
     cx.overlay_stack.syncAllLayerVisualOrder();
 
-    // Portal 化：有 barrier 的层（Modal/Sheet）把 barrier 挂到 portal（覆盖整窗口的
-    // containing block），而非留给 caller 内联 append。这样 barrier 的 absolute
-    // grow/grow 解析到整个窗口，dialog 才能真正全屏遮罩+居中。
-    var portaled = false;
     if (barrier_node) |barrier| {
-        if (barrier_portal) |portal| {
-            portal.appendChild(allocator, barrier) catch unreachable;
-            portaled = true;
-            cleanup_ctx.barrier_portaled = true;
-        }
+        barrier_portal.?.appendChild(allocator, barrier) catch unreachable;
     }
 
     return .{
         .handle = handle,
         .barrier = barrier_node,
         .content = content_node,
-        .portaled = portaled,
     };
 }
 
@@ -1324,16 +2095,13 @@ const CleanupContext = struct {
     cx: *core.Cx,
     content_node: ?*Node = null,
     barrier_node: ?*Node = null,
-    /// barrier 被挂到了 portal root（非 caller 子树）。scope dispose 时必须主动从
-    /// portal 摘下并释放，否则 portal 里会残留已卸载 story 的 modal 节点。
-    barrier_portaled: bool = false,
 };
 
-// ========== Anchor 定位 ==========
+// ========== anchor positioning ==========
 
 pub const PopoverPosition = floating.Placement;
 
-/// Anchor 配置（浮动层锚定到触发节点）
+/// anchor config (float pinned to trigger).
 pub const AnchorConfig = struct {
     target: *Node,
     placement: PopoverPosition = .bottom_start,
@@ -1342,7 +2110,7 @@ pub const AnchorConfig = struct {
     shift: bool = true,
 };
 
-/// 对有 anchor 的层执行定位计算（在 tick 中调用）
+/// position calc for anchor layers (call in tick).
 fn updateAnchorPosition(self: *const OverlayStack, layer: *OverlayLayer, vp_w: f32, vp_h: f32) void {
     const anchor = layer.anchor orelse return;
     const content = layer.content_node orelse return;
@@ -1355,7 +2123,7 @@ fn updateAnchorPosition(self: *const OverlayStack, layer: *OverlayLayer, vp_w: f
     const pw = content_rect.w;
     const ph = content_rect.h;
 
-    // 尺寸还没 layout 好，跳过
+    // size not layout yet, skip.
     if (pw == 0 or ph == 0) return;
 
     const trigger_global = target.globalRect();
@@ -1390,13 +2158,14 @@ fn updateAnchorPosition(self: *const OverlayStack, layer: *OverlayLayer, vp_w: f
     if (@abs(content.style.translate_x - new_tx) < 0.01 and @abs(content.style.translate_y - new_ty) < 0.01) return;
     content.style.translate_x = new_tx;
     content.style.translate_y = new_ty;
-    // 权威失效组合：只 markInteractionDirty 会让 prebuilt payload 按旧位置 replay
-    //（与 popover setPopoverTranslate 修过的是同类 bug）。注：当前无组件走
-    // layer.anchor 通用锚定（全走 popover before_render 路径），此处是防未来启用时复雷。
+    // Authoritative invalidation combo: calling only markInteractionDirty would make the prebuilt
+    // payload replay at the old position (same class of bug fixed in popover setPopoverTranslate).
+    // Note: no component currently uses the generic layer.anchor path (all use popover
+    // before_render); this guards against regression if enabled later.
     content.markCompositePropDirty();
 }
 
-// ========== 辅助函数 ==========
+// ========== helpers ==========
 
 fn writeNodeZIndex(node: *Node, z_index: i16) void {
     if (node.style.ext) |ext| {
@@ -1407,10 +2176,11 @@ fn writeNodeZIndex(node: *Node, z_index: i16) void {
     }
 }
 
-// ========== 测试 ==========
+// ========== tests ==========
 
 test "OverlayStack: push and z-index monotonic" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const h1 = try stack.push(.{ .kind = .modal });
     const h2 = try stack.push(.{ .kind = .non_modal });
@@ -1425,7 +2195,8 @@ test "OverlayStack: stale trigger and anchor pointers require live handles" {
     const allocator = std.testing.allocator;
     var registry = core.NodeRegistry.init(allocator);
     defer registry.deinit();
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
     stack.setRegistry(&registry);
 
     const node = try Node.create(allocator, 92_001, .button, .{});
@@ -1451,7 +2222,8 @@ test "OverlayStack: commitExit tolerates synchronous dismiss disposal" {
     var content_alive = true;
     defer if (content_alive) content.destroy(allocator);
 
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
     const handle = try stack.push(.{
         .kind = .non_modal,
         .exit_transition = .none,
@@ -1481,7 +2253,8 @@ test "OverlayStack: commitExit tolerates synchronous dismiss disposal" {
 }
 
 test "OverlayStack: exhausted z-index saturates and resets without trapping" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
     stack.next_z = std.math.maxInt(i16) - 1;
 
     const high = try stack.push(.{ .kind = .non_modal });
@@ -1497,7 +2270,8 @@ test "OverlayStack: exhausted z-index saturates and resets without trapping" {
 
 test "OverlayStack: bindFloatingContent updates layer and visual z-index" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const handle = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = .none });
     const content = try Node.create(allocator, 1, .box, .{ .width = .{ .px = 40 }, .height = .{ .px = 24 } });
@@ -1512,7 +2286,8 @@ test "OverlayStack: bindFloatingContent updates layer and visual z-index" {
 }
 
 test "OverlayStack: beginExit with no exit transition suspends layer" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const h1 = try stack.push(.{ .kind = .non_modal, .exit_transition = .none });
     try std.testing.expectEqual(@as(u8, 1), stack.layer_count);
@@ -1527,18 +2302,19 @@ test "OverlayStack: beginExit with no exit transition suspends layer" {
 }
 
 test "OverlayStack: handleEscape closes topmost" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     _ = try stack.push(.{ .kind = .modal, .dismiss = .{ .escape = true } });
     const h2 = try stack.push(.{ .kind = .non_modal, .dismiss = .{ .escape = true } });
     try std.testing.expectEqual(@as(u8, 2), stack.layer_count);
 
-    // Escape 只关闭栈顶
+    // escape close top only.
     const consumed = stack.handleEscape();
     try std.testing.expect(consumed);
     try std.testing.expectEqual(@as(u8, 2), stack.layer_count);
 
-    // h2 进入退场动画状态（默认 exit_transition = .scale_fade）
+    // h2 enter exit-anim (default exit_transition = .scale_fade).
     if (stack.findLayer(h2)) |layer| {
         try std.testing.expectEqual(LayerState.exiting, layer.state);
     } else {
@@ -1546,21 +2322,91 @@ test "OverlayStack: handleEscape closes topmost" {
     }
 }
 
+test "OverlayStack: dismissLayersFrom closes the layers hanging off a subtree, and their own children, and nothing else" {
+    const allocator = std.testing.allocator;
+    var registry = core.NodeRegistry.init(allocator);
+    defer registry.deinit();
+    var stack = OverlayStack{ .allocator = allocator };
+    defer stack.deinit();
+    stack.setRegistry(&registry);
+
+    const root = try Node.create(allocator, 93_000, .box, .{});
+    defer root.destroy(allocator);
+    const surface = try Node.create(allocator, 93_001, .box, .{});
+    const button = try Node.create(allocator, 93_002, .button, .{});
+    const elsewhere = try Node.create(allocator, 93_003, .button, .{});
+    const menu_content = try Node.create(allocator, 93_004, .box, .{});
+    const menu_row = try Node.create(allocator, 93_005, .button, .{});
+    try root.appendChild(allocator, surface);
+    try surface.appendChild(allocator, button);
+    try root.appendChild(allocator, elsewhere);
+    try root.appendChild(allocator, menu_content);
+    try menu_content.appendChild(allocator, menu_row);
+    try registry.rebuild(root);
+
+    // From the surface: a menu (Escape off: still closed) and a layer only anchored there.
+    const menu = try stack.push(.{ .kind = .non_modal, .trigger_node = button, .exit_transition = .none, .dismiss = .{ .escape = false } });
+    stack.findLayer(menu).?.content_node = menu_content;
+    const anchored = try stack.push(.{ .kind = .non_modal, .exit_transition = .none });
+    stack.setAnchor(anchored, .{ .target = button });
+    // A submenu opened from a row of that menu (its trigger is in the menu's content, not in the surface).
+    const submenu = try stack.push(.{ .kind = .non_modal, .trigger_node = menu_row, .exit_transition = .none });
+    // Unrelated: opened from elsewhere, and one without a trigger.
+    const other = try stack.push(.{ .kind = .non_modal, .trigger_node = elsewhere, .exit_transition = .none });
+    const loose = try stack.push(.{ .kind = .modal, .exit_transition = .none });
+
+    try std.testing.expectEqual(@as(usize, 3), stack.dismissLayersFrom(surface));
+    for ([_]LayerHandle{ menu, anchored, submenu }) |h| try std.testing.expect(stack.findLayer(h) == null or stack.findLayer(h).?.suspended);
+    for ([_]LayerHandle{ other, loose }) |h| {
+        const layer = stack.findLayer(h).?;
+        try std.testing.expect(!layer.suspended and layer.state != .exiting);
+    }
+    // Nothing left hanging: a second call asks nobody.
+    try std.testing.expectEqual(@as(usize, 0), stack.dismissLayersFrom(surface));
+}
+
+test "OverlayStack: dismissLayersFrom asks through on_dismiss_request when the layer has one" {
+    const allocator = std.testing.allocator;
+    var registry = core.NodeRegistry.init(allocator);
+    defer registry.deinit();
+    var stack = OverlayStack{ .allocator = allocator };
+    defer stack.deinit();
+    stack.setRegistry(&registry);
+    const surface = try Node.create(allocator, 93_101, .box, .{});
+    defer surface.destroy(allocator);
+    try registry.rebuild(surface);
+    const Ask = struct {
+        var count: usize = 0;
+        fn run(_: *anyopaque) void {
+            count += 1;
+        }
+    };
+    Ask.count = 0;
+    var marker: u8 = 0;
+    const handle = try stack.push(.{ .kind = .non_modal, .trigger_node = surface, .on_dismiss_request = .{ .callback = Ask.run, .context = @ptrCast(&marker) } });
+    try std.testing.expectEqual(@as(usize, 1), stack.dismissLayersFrom(surface));
+    try std.testing.expectEqual(@as(usize, 1), Ask.count);
+    // The owner decides: the layer does not exit by itself.
+    try std.testing.expect(stack.findLayer(handle).?.state != .exiting);
+}
+
 test "OverlayStack: handleEscape blocked by modal" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     _ = try stack.push(.{ .kind = .non_modal, .dismiss = .{ .escape = true } });
     _ = try stack.push(.{ .kind = .modal, .dismiss = .{ .escape = false } });
     try std.testing.expectEqual(@as(u8, 2), stack.layer_count);
 
-    // modal 的 escape=false 但 modal 本身阻断传播
+    // modal escape=false but modal self-block propagate.
     const consumed = stack.handleEscape();
-    try std.testing.expect(consumed); // modal 阻断
-    try std.testing.expectEqual(@as(u8, 2), stack.layer_count); // 没有层被关闭
+    try std.testing.expect(consumed); // modal block.
+    try std.testing.expectEqual(@as(u8, 2), stack.layer_count); // no layer closed.
 }
 
 test "OverlayStack: isTopmost" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const h1 = try stack.push(.{ .kind = .modal });
     try std.testing.expect(stack.isTopmost(h1));
@@ -1571,16 +2417,17 @@ test "OverlayStack: isTopmost" {
 }
 
 test "OverlayStack: mutual exclusion group" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const h1 = try stack.push(.{ .kind = .non_modal, .group = "menu" });
     try std.testing.expectEqual(@as(u8, 1), stack.layer_count);
     try std.testing.expect(stack.findLayer(h1) != null);
 
-    // 同组的 non_modal 互斥
+    // same-group non_modal mutex.
     const h2 = try stack.push(.{ .kind = .non_modal, .group = "menu" });
     _ = h2;
-    // h1 进入退场动画状态（默认 exit_transition = .scale_fade）
+    // h1 enter exit-anim (default exit_transition = .scale_fade).
     if (stack.findLayer(h1)) |layer| {
         try std.testing.expectEqual(LayerState.exiting, layer.state);
     } else {
@@ -1589,37 +2436,38 @@ test "OverlayStack: mutual exclusion group" {
     try std.testing.expectEqual(@as(u8, 2), stack.layer_count);
 }
 
-// TransitionController 的 5 个单测已随实现移到 overlay_transition.zig
-//（fade enter / fade exit / none is instant / enter delay / seedFromProgress）。
+// TransitionController 5 unit-tests moved to overlay_transition.zig with impl (fade
+// enter/exit / none instant / enter delay / seedFromProgress).
 
 test "OverlayStack: beginExit with exit transition stays in exiting state" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
     var test_time: f64 = 0;
 
     const h1 = try stack.push(.{
         .kind = .non_modal,
         .exit_transition = .fade,
-        .enter_transition = .none, // 立即可见
+        .enter_transition = .none, // immediately visible.
     });
     try std.testing.expectEqual(@as(u8, 1), stack.layer_count);
 
-    // beginExit 不会立即移除（有退场动画）
+    // beginExit doesn't immediate-remove (exit-anim).
     stack.beginExit(h1);
-    try std.testing.expectEqual(@as(u8, 1), stack.layer_count); // 仍在栈中
+    try std.testing.expectEqual(@as(u8, 1), stack.layer_count); // still on stack.
     if (stack.findLayer(h1)) |layer| {
         try std.testing.expectEqual(LayerState.exiting, layer.state);
     } else {
         return error.TestUnexpectedResult;
     }
 
-    // tick 推进动画直到完成
+    // tick advance anim until done.
     var ticks: u32 = 0;
     while (stack.findLayer(h1) != null and ticks < 100) : (ticks += 1) {
         test_time += 16.0;
         render_engine.current_frame_time_ms = test_time;
         _ = stack.tick(test_time, 0.016, 1920, 1080, std.testing.allocator); // ~60fps
     }
-    // 动画完成后应被挂起
+    // post-anim suspended.
     if (stack.findLayer(h1)) |layer| {
         try std.testing.expect(layer.suspended);
     } else {
@@ -1630,7 +2478,8 @@ test "OverlayStack: beginExit with exit transition stays in exiting state" {
 
 test "OverlayStack: reactivate promotes reopened layer to topmost and updates z-order" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const h1 = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = .none });
     const h2 = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = .none });
@@ -1655,9 +2504,10 @@ test "OverlayStack: reactivate promotes reopened layer to topmost and updates z-
 
 test "OverlayStack: tooltip tier 恒在 dialog 之上（无关打开顺序）" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
-    // tooltip 先开、dialog 后开：纯 activation 序会把 dialog 排上面，tier 基线必须赢。
+    // tooltip first, dialog later: pure sequence would rank dialog top, tier baseline must win.
     const tip = try stack.push(.{ .kind = .non_modal, .tier = .tooltip, .enter_transition = .none, .exit_transition = .none });
     const dlg = try stack.push(.{ .kind = .modal, .enter_transition = .none, .exit_transition = .none });
     const tip_n = try Node.create(allocator, 701, .box, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } });
@@ -1674,7 +2524,8 @@ test "OverlayStack: tooltip tier 恒在 dialog 之上（无关打开顺序）" {
 
 test "OverlayStack: 嵌套继承 —— dialog content 里的 trigger 开 popover 压过 dialog" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const dlg = try stack.push(.{ .kind = .modal, .enter_transition = .none, .exit_transition = .none });
     const dlg_content = try Node.create(allocator, 711, .box, .{ .width = .{ .px = 300 }, .height = .{ .px = 200 } });
@@ -1683,7 +2534,7 @@ test "OverlayStack: 嵌套继承 —— dialog content 里的 trigger 开 popove
     try dlg_content.appendChild(allocator, trigger);
     stack.bindFloatingContent(allocator, dlg, dlg_content);
 
-    // popover tier 基线（100）远低于 dialog（1000），继承必须把它抬到 dialog 之上
+    // popover tier (100) << dialog (1000), inherit must lift it above dialog.
     const pop = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = .none, .trigger_node = trigger });
     const pop_n = try Node.create(allocator, 713, .box, .{ .width = .{ .px = 120 }, .height = .{ .px = 60 } });
     defer pop_n.destroy(allocator);
@@ -1691,7 +2542,7 @@ test "OverlayStack: 嵌套继承 —— dialog content 里的 trigger 开 popove
 
     try std.testing.expect(pop_n.style.z_index() > dlg_content.style.z_index());
 
-    // 树外 trigger 的普通 popover 不受影响，仍在 overlay tier 基线附近
+    // popover no trigger node usual overlay tier baseline nearby.
     const free_pop = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = .none });
     const free_n = try Node.create(allocator, 714, .box, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 } });
     defer free_n.destroy(allocator);
@@ -1701,10 +2552,11 @@ test "OverlayStack: 嵌套继承 —— dialog content 里的 trigger 开 popove
 
 test "OverlayStack: 后开的 dialog 压过此前活动的 popover（Top Layer FIFO），但压不过 tooltip" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
-    // 先开 tooltip 和 popover，再开一个无 trigger_node 的 modal（如从 popover
-    // 内容里打开的 Modal, Modal 组件不传 trigger）。
+    // Open tooltip and popover first, then modal without trigger_node (e.g. Modal from popover
+    // content, Modal component doesn't pass trigger).
     const tip = try stack.push(.{ .kind = .non_modal, .tier = .tooltip, .enter_transition = .none, .exit_transition = .none });
     const pop = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = .none });
     const dlg = try stack.push(.{ .kind = .modal, .enter_transition = .none, .exit_transition = .none });
@@ -1718,15 +2570,69 @@ test "OverlayStack: 后开的 dialog 压过此前活动的 popover（Top Layer F
     stack.bindFloatingContent(allocator, pop, pop_n);
     stack.bindFloatingContent(allocator, dlg, dlg_n);
 
-    // FIFO：后开的 dialog 必须压过先开的 popover（即便无 trigger 嵌套继承）
+    // FIFO: later-open dialog >= prior popover (even no-trigger nesting).
     try std.testing.expect(dlg_n.style.z_index() > pop_n.style.z_index());
-    // tooltip 恒顶：不被后开的 dialog 压掉
+    // tooltip forever-top: not buried later dialog.
     try std.testing.expect(tip_n.style.z_index() > dlg_n.style.z_index());
+}
+
+test "OverlayStack: Escape skips a tooltip whose trigger is under a later dialog, not one whose trigger is inside it" {
+    const allocator = std.testing.allocator;
+    const closing = struct {
+        fn f(layer: *const OverlayLayer) bool {
+            return layer.suspended or layer.state == .exiting;
+        }
+    }.f;
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
+
+    // Base-content trigger (a hovered tab) with its hint up, then a modal opens.
+    const tab = try Node.create(allocator, 731, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 24 } });
+    defer tab.destroy(allocator);
+    const tip = try stack.push(.{ .kind = .non_modal, .tier = .tooltip, .trigger_node = tab, .enter_transition = .none, .exit_transition = .none });
+    const tip_n = try Node.create(allocator, 732, .box, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } });
+    defer tip_n.destroy(allocator);
+    stack.bindFloatingContent(allocator, tip, tip_n);
+    try std.testing.expect(!stack.topTooltipCovered());
+    const dlg = try stack.push(.{ .kind = .modal, .enter_transition = .none, .exit_transition = .none });
+    const dlg_n = try Node.create(allocator, 733, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 120 } });
+    defer dlg_n.destroy(allocator);
+    const button = try Node.create(allocator, 734, .button, .{ .width = .{ .px = 80 }, .height = .{ .px = 24 } });
+    try dlg_n.appendChild(allocator, button);
+    stack.bindFloatingContent(allocator, dlg, dlg_n);
+
+    // The hint steps aside for the dialog opened over its trigger (`tooltipBeneathOverlay`): it
+    // paints below the dialog until a frame dismisses it (this test never ticks).
+    try std.testing.expect(tip_n.style.z_index() < dlg_n.style.z_index());
+    try std.testing.expect(stack.topTooltipCovered());
+    // The hint re-activates under the dialog (its hover delay ran out after the dialog opened):
+    // later in activation order, its trigger is still below the dialog.
+    stack.commitExit(tip);
+    stack.reactivate(tip);
+    try std.testing.expect(stack.findLayer(tip).?.activation_order > stack.findLayer(dlg).?.activation_order);
+    try std.testing.expect(stack.topTooltipCovered());
+    try std.testing.expect(stack.handleEscape());
+    try std.testing.expect(closing(stack.findLayer(dlg).?));
+    try std.testing.expect(!closing(stack.findLayer(tip).?));
+    if (!stack.findLayer(dlg).?.suspended) stack.commitExit(dlg);
+    try std.testing.expect(!stack.topTooltipCovered());
+
+    // A hint on the dialog's own button, opened after the dialog: not covered.
+    stack.reactivate(dlg);
+    const inner = try stack.push(.{ .kind = .non_modal, .tier = .tooltip, .trigger_node = button, .enter_transition = .none, .exit_transition = .none });
+    const inner_n = try Node.create(allocator, 735, .box, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } });
+    defer inner_n.destroy(allocator);
+    stack.bindFloatingContent(allocator, inner, inner_n);
+    try std.testing.expect(!stack.topTooltipCovered());
+    try std.testing.expect(stack.handleEscape());
+    try std.testing.expect(closing(stack.findLayer(inner).?));
+    try std.testing.expect(!closing(stack.findLayer(dlg).?));
 }
 
 test "OverlayStack: reactivate preserves prewarmed descendant render caches" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const handle = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = .none });
     const content = try Node.create(allocator, 310, .box, .{ .width = .{ .px = 120 }, .height = .{ .px = 60 } });
@@ -1760,7 +2666,8 @@ test "OverlayStack: reactivate preserves prewarmed descendant render caches" {
 
 test "OverlayStack: findLayerForNode matches overlay descendants" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const handle = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = .none });
     const content = try Node.create(allocator, 401, .box, .{ .width = .{ .px = 120 }, .height = .{ .px = 60 } });
@@ -1775,16 +2682,17 @@ test "OverlayStack: findLayerForNode matches overlay descendants" {
 
 test "OverlayStack: bound content gains pointer role without losing inspect" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const handle = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = .none });
     const content = try Node.create(allocator, 411, .box, .{ .width = .{ .px = 120 }, .height = .{ .px = 60 } });
     defer content.destroy(allocator);
     stack.bindFloatingContent(allocator, handle, content);
 
-    // bindContentNode 只想给 content 加 pointer。历史上它写的是 bool 结构体
-    // `.{ .pointer = true }`，把 inspect 从默认 true 静默改成 false, dialog/panel
-    // 因此在 devtools 里选不中。逐 role 覆盖后 inspect 必须保持 true。
+    // bindContentNode only add pointer. history: struct `.{ .pointer = true }`, silently
+    // inspect true->false, dialog/panel select-miss devtools. per-role override, inspect must
+    // keep true.
     const roles = core.interaction_semantics.nodeHitRoles(content);
     try std.testing.expect(roles.pointer);
     try std.testing.expect(roles.inspect);
@@ -1792,7 +2700,8 @@ test "OverlayStack: bound content gains pointer role without losing inspect" {
 
 test "OverlayStack: exiting overlay stops intercepting hits before commitExit" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
     var registry = core.NodeRegistry.init(allocator);
     defer registry.deinit();
     var runtime = core.InteractionIndex.init(allocator);
@@ -1834,7 +2743,8 @@ test "OverlayStack: exiting overlay stops intercepting hits before commitExit" {
 }
 
 test "OverlayStack: entering state transitions to visible" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
     var test_time: f64 = 0;
     render_engine.current_frame_time_ms = 0;
 
@@ -1848,7 +2758,7 @@ test "OverlayStack: entering state transitions to visible" {
         try std.testing.expectEqual(LayerState.entering, layer.state);
     }
 
-    // tick 到完成
+    // tick until done.
     var ticks: u32 = 0;
     while (ticks < 100) : (ticks += 1) {
         test_time += 16.0;
@@ -1866,7 +2776,8 @@ test "OverlayStack: entering state transitions to visible" {
 
 test "OverlayStack: enter transition pending first tick preserves initial frame" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
     var test_time: f64 = 0;
     render_engine.current_frame_time_ms = 0;
 
@@ -1898,14 +2809,10 @@ test "OverlayStack: enter transition pending first tick preserves initial frame"
     content.frame_state.state_bits.dirty.core.layout = false;
     content.frame_state.state_bits.dirty.core.subtree_layout = false;
 
-    // Warm-up ticks: rect is now stable but the hold needs three observations
-    // (one to record the rect baseline, two to bump enter_stable_frame_count
-    // to 2) before it releases. progress stays at 0 across all three.
-    for (0..3) |_| {
-        test_time += 16.0;
-        render_engine.current_frame_time_ms = test_time;
-        _ = stack.tick(test_time, 0.016, 1920, 1080, allocator);
-    }
+    // Record the first laid-out rect without exposing changing geometry.
+    test_time += 16.0;
+    render_engine.current_frame_time_ms = test_time;
+    _ = stack.tick(test_time, 0.016, 1920, 1080, allocator);
     if (stack.findLayer(handle)) |layer| {
         try std.testing.expectEqual(LayerState.entering, layer.state);
         try std.testing.expectApproxEqAbs(@as(f32, 0), layer.enter_ctrl.progress, 0.001);
@@ -1925,11 +2832,117 @@ test "OverlayStack: enter transition pending first tick preserves initial frame"
     try std.testing.expect(content.getOpacity() > 0.0);
 }
 
+/// Runs `layer`'s exit to its end (suspended), the way a close does.
+fn finishExitForTest(stack: *OverlayStack, handle: LayerHandle, time: *f64, allocator: Allocator) !void {
+    stack.beginExit(handle);
+    var frames: usize = 0;
+    while (frames < 200 and !stack.findLayer(handle).?.suspended) : (frames += 1) {
+        time.* += 16.0;
+        render_engine.current_frame_time_ms = time.*;
+        _ = stack.tick(time.*, 0.016, 1920, 1080, allocator);
+    }
+    try std.testing.expect(stack.findLayer(handle).?.suspended);
+}
+
+test "OverlayStack: a layer reopened without an enter transition is shown, not left as the exit ended it" {
+    // A sheet remounted while open (language switch) carries enter `.none`; after an animated
+    // close it must reopen exactly at rest: opaque, unscaled, not slid out, no dropdown offset.
+    const allocator = std.testing.allocator;
+    const rest = [2]f32{ 12, 34 };
+    for (std.enums.values(Transition)) |exit| {
+        if (exit != .none) {
+            var stack = OverlayStack{ .allocator = std.testing.allocator };
+            defer stack.deinit();
+            var time: f64 = 0;
+            render_engine.current_frame_time_ms = 0;
+            const handle = try stack.push(.{ .kind = .non_modal, .enter_transition = .none, .exit_transition = exit });
+            const content = try Node.create(allocator, 303, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 } });
+            defer content.destroy(allocator);
+            content.setLayoutRect(.{ .x = 0, .y = 0, .w = 80, .h = 40 });
+            stack.bindFloatingContent(allocator, handle, content);
+            content.setOpacityRaw(1.0);
+            // A host-positioned dropdown (Popover): rest translate plus the slide tracking opacity.
+            const slides = exit == .slide_bottom or exit == .slide_right or exit == .slide_left or exit == .slide_top;
+            if (!slides) {
+                content.style.translate_x = rest[0];
+                content.style.translate_y = rest[1];
+            }
+            stack.findLayer(handle).?.exit_ctrl.slide = .{ 0, -6 };
+
+            try finishExitForTest(&stack, handle, &time, allocator);
+            try std.testing.expect(content.getOpacity() < 0.01);
+
+            stack.reactivateWith(handle, .{ .animate = false });
+            try std.testing.expectEqual(LayerState.visible, stack.findLayer(handle).?.state);
+            try std.testing.expectEqual(@as(f32, 1.0), content.getOpacity());
+            try std.testing.expectEqual(@as(f32, 1.0), content.style.scale_x());
+            try std.testing.expectEqual(@as(f32, 1.0), content.style.scale_y());
+            const want = if (slides) [2]f32{ 0, 0 } else rest;
+            try std.testing.expectApproxEqAbs(want[0], content.style.translate_x, 0.001);
+            try std.testing.expectApproxEqAbs(want[1], content.style.translate_y, 0.001);
+            if (content.style.ext) |ext| {
+                try std.testing.expectEqual([2]f32{ 0, 0 }, ext.motion_offset);
+            }
+        }
+    }
+}
+
+test "OverlayStack: an enter cut short by an instant close reopens shown" {
+    // Enter `.scale_fade` interrupted by a `.none` exit (commits at once): no exit ran, so the
+    // half-entered opacity and scale are what an instant reopen must undo.
+    const allocator = std.testing.allocator;
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
+    render_engine.current_frame_time_ms = 0;
+    const handle = try stack.push(.{ .kind = .non_modal, .enter_transition = .scale_fade, .exit_transition = .none });
+    const content = try Node.create(allocator, 304, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 } });
+    defer content.destroy(allocator);
+    content.setLayoutRect(.{ .x = 0, .y = 0, .w = 80, .h = 40 });
+    stack.bindFloatingContent(allocator, handle, content);
+    var time: f64 = 0;
+    for (0..4) |_| {
+        time += 16.0;
+        render_engine.current_frame_time_ms = time;
+        _ = stack.tick(time, 0.016, 1920, 1080, allocator);
+    }
+    try std.testing.expect(content.style.scale_x() < 1.0);
+    stack.beginExit(handle);
+    try std.testing.expect(stack.findLayer(handle).?.suspended);
+
+    stack.reactivateWith(handle, .{ .animate = false });
+    try std.testing.expectEqual(@as(f32, 1.0), content.getOpacity());
+    try std.testing.expectEqual(@as(f32, 1.0), content.style.scale_x());
+
+    // A normal reopen still animates from the hidden state.
+    stack.beginExit(handle);
+    stack.reactivate(handle);
+    try std.testing.expectEqual(LayerState.entering, stack.findLayer(handle).?.state);
+    time += 16.0;
+    render_engine.current_frame_time_ms = time;
+    _ = stack.tick(time, 0.016, 1920, 1080, allocator);
+    try std.testing.expect(content.getOpacity() < 1.0);
+    try std.testing.expect(content.style.scale_x() < 1.0);
+}
+
 test "OverlayStack: exit transition holds visible frame before fading" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
     var test_time: f64 = 0;
-    render_engine.current_frame_time_ms = 0;
+    const saved_clock = render_engine.saveFrameClock();
+    const saved_reduced_motion = render_engine.current_reduced_motion;
+    defer {
+        render_engine.restoreFrameClock(saved_clock);
+        render_engine.current_reduced_motion = saved_reduced_motion;
+    }
+    // The first transition tick consumes the frame clock's dt, not tick()'s
+    // dt argument. Isolate this 16 ms frame from preceding tests' clocks.
+    render_engine.setFrameClock(.{
+        .io = std.testing.io,
+        .time_ms = 0,
+        .dt_ms = 16,
+        .dt_seconds = 0.016,
+    });
 
     const handle = try stack.push(.{
         .kind = .non_modal,
@@ -1966,7 +2979,8 @@ test "OverlayStack: exit transition holds visible frame before fading" {
 
 test "OverlayStack: reactivated layer ignores opener outside-click for one frame" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
     var test_time: f64 = 0;
 
     const handle = try stack.push(.{
@@ -1999,9 +3013,40 @@ test "OverlayStack: reactivated layer ignores opener outside-click for one frame
     try std.testing.expectEqual(LayerState.exiting, stack.findLayer(handle).?.state);
 }
 
+test "OverlayStack: a press on an older toast stays above a newer popup" {
+    const allocator = std.testing.allocator;
+    for ([_]OutsideClickBehavior{ .close, .close_and_consume }) |outside_click| {
+        var stack = OverlayStack{ .allocator = allocator };
+        defer stack.deinit();
+        const toast = try stack.push(.{ .kind = .toast, .dismiss = .{ .outside_click = .none, .escape = false }, .enter_transition = .none, .exit_transition = .none });
+        const toast_content = try Node.create(allocator, 601, .box, .{});
+        defer toast_content.destroy(allocator);
+        stack.bindFloatingContent(allocator, toast, toast_content);
+        const popup = try stack.push(.{ .kind = .non_modal, .dismiss = .{ .outside_click = outside_click }, .enter_transition = .none, .exit_transition = .fade });
+        const popup_content = try Node.create(allocator, 602, .box, .{});
+        defer popup_content.destroy(allocator);
+        stack.bindFloatingContent(allocator, popup, popup_content);
+        const outside = try Node.create(allocator, 603, .button, .{});
+        defer outside.destroy(allocator);
+
+        try std.testing.expect(toast_content.style.ext.?.z_index > popup_content.style.ext.?.z_index);
+        try std.testing.expect(!stack.consumeOutsidePress(toast_content));
+        const owner = stack.findPressOwner(toast_content) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(toast.id, owner.id);
+        stack.handleOutsideRelease(true, toast_content, owner, stack.activationMark());
+        try std.testing.expectEqual(LayerState.visible, stack.findLayer(popup).?.state);
+
+        const consumed = stack.consumeOutsidePress(outside);
+        try std.testing.expectEqual(outside_click == .close_and_consume, consumed);
+        if (consumed) stack.commitConsumedPress() else stack.handleOutsideRelease(true, outside, null, stack.activationMark());
+        try std.testing.expectEqual(LayerState.exiting, stack.findLayer(popup).?.state);
+    }
+}
+
 test "OverlayStack: non-hit-test overlay content does not block outside-click dismissal below" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const modal_like = try stack.push(.{
         .kind = .non_modal,
@@ -2033,7 +3078,8 @@ test "OverlayStack: non-hit-test overlay content does not block outside-click di
 
 test "OverlayStack: null hit target still counts as outside click" {
     const allocator = std.testing.allocator;
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     const handle = try stack.push(.{
         .kind = .non_modal,
@@ -2050,7 +3096,8 @@ test "OverlayStack: null hit target still counts as outside click" {
 }
 
 test "OverlayStack: clear" {
-    var stack = OverlayStack{};
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
 
     _ = try stack.push(.{ .kind = .modal });
     _ = try stack.push(.{ .kind = .non_modal });
@@ -2061,15 +3108,215 @@ test "OverlayStack: clear" {
     try std.testing.expectEqual(@as(u8, 0), stack.layer_count);
 }
 
-// ── 析出模块的测试收集 ─────────────────────────────────────────────────
-// ⚠ `pub const x = @import(...)` 再导出**不会**让该文件的 test 块被收集
-//（见 build.zig:556-570 对 text 模块同类问题的注释）。必须用裸
-// `_ = @import("...")` 语句把这些文件登记为 test 来源，单测才真的会跑。
+// --- extracted-module test collection ---
+// Warning: `pub const x = @import(...)` re-export **won't** collect that file's test
+// blocks (see build.zig:556-570 text module note). Must register with a bare
+// `_ = @import("...")` as a test source for the tests to run.
 //
-// overlay_transition.zig：TransitionController 时钟/曲线表单测（12 个，
-// 其中 5 个随实现从本文件迁出、7 个为本次新增钉住坑 1~4）。
-// overlay_layer_refs.zig：trigger/anchor 悬垂指针存活校验单测（5 个，全新）。
+// overlay_transition.zig: TransitionController clock/curve table tests.
+// overlay_layer_refs.zig: trigger/anchor dangling-ptr liveness tests.
 test {
     _ = @import("overlay_transition.zig");
     _ = @import("overlay_layer_refs.zig");
+    _ = @import("overlay_within.zig");
+}
+
+test "OverlayStack: 对话框语义归 layer 所有，多次重绑不丢失、不错挂、不清节点固有语义" {
+    const allocator = std.testing.allocator;
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
+    const dialog_semantics: A11yProps = .{ .role = .dialog, .label = "Settings", .modal = true };
+    const handle = try stack.push(.{ .kind = .modal, .enter_transition = .none, .exit_transition = .none, .a11y = dialog_semantics });
+
+    const a = try Node.create(allocator, 11, .box, .{});
+    defer a.destroy(allocator);
+    const b = try Node.create(allocator, 12, .box, .{});
+    defer b.destroy(allocator);
+    const own = try Node.create(allocator, 13, .box, .{});
+    defer own.destroy(allocator);
+    own.behavior.interaction.a11y = .{ .role = .group, .label = "Own" };
+    const d = try Node.create(allocator, 14, .box, .{});
+    defer d.destroy(allocator);
+
+    stack.bindContentNode(allocator, handle, a);
+    try std.testing.expectEqual(core.A11yRole.dialog, a.behavior.interaction.a11y.?.role);
+
+    // swap to b: a's layer-applied withdrawn, b gets dialog semantics.
+    stack.bindContentNode(allocator, handle, b);
+    try std.testing.expect(a.behavior.interaction.a11y == null);
+    try std.testing.expectEqual(core.A11yRole.dialog, b.behavior.interaction.a11y.?.role);
+
+    // swap to self-declared: theirs, b's withdrawn, own native semantics kept.
+    stack.bindContentNode(allocator, handle, own);
+    try std.testing.expect(b.behavior.interaction.a11y == null);
+    try std.testing.expectEqualStrings("Own", own.behavior.interaction.a11y.?.label.?);
+
+    // swap to blank: dialog semantics remain (old impl here lost entire), own native
+    // untouched.
+    stack.bindContentNode(allocator, handle, d);
+    try std.testing.expectEqual(core.A11yRole.dialog, d.behavior.interaction.a11y.?.role);
+    try std.testing.expectEqualStrings("Own", own.behavior.interaction.a11y.?.label.?);
+
+    // component rewrote layer-applied then swap: rewrite trails semantics, old no phantom
+    // modal (value-judge would leave rewritten copy = 'not layer's' wrongly).
+    d.behavior.interaction.a11y.?.label = "Settings (edited)";
+    stack.bindContentNode(allocator, handle, a);
+    try std.testing.expect(d.behavior.interaction.a11y == null);
+    try std.testing.expectEqualStrings("Settings (edited)", a.behavior.interaction.a11y.?.label.?);
+    try std.testing.expect(a.behavior.interaction.a11y.?.modal);
+
+    // through one yield (own self-declared) then swap blank: rewrite value continues, no
+    // reset to initial.
+    stack.bindContentNode(allocator, handle, own);
+    try std.testing.expect(a.behavior.interaction.a11y == null);
+    stack.bindContentNode(allocator, handle, b);
+    try std.testing.expectEqualStrings("Settings (edited)", b.behavior.interaction.a11y.?.label.?);
+}
+
+test "OverlayStack: semantic actions respect modal and portaled trigger chains" {
+    const a = std.testing.allocator;
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
+    const background = try Node.create(a, 500, .button, .{});
+    defer background.destroy(a);
+    const modal = try Node.create(a, 501, .box, .{});
+    defer modal.destroy(a);
+    const trigger = try Node.create(a, 502, .button, .{});
+    try modal.appendChild(a, trigger);
+    const popover = try Node.create(a, 503, .box, .{});
+    defer popover.destroy(a);
+    const nested = try Node.create(a, 504, .button, .{});
+    defer nested.destroy(a);
+    try std.testing.expect(stack.allowsSemanticAction(background));
+    const m = try stack.push(.{ .kind = .modal, .enter_transition = .none, .exit_transition = .fade });
+    stack.bindFloatingContent(a, m, modal);
+    try std.testing.expect(!stack.allowsSemanticAction(background));
+    try std.testing.expect(stack.allowsSemanticAction(trigger));
+    const p = try stack.push(.{ .kind = .non_modal, .trigger_node = trigger });
+    stack.bindFloatingContent(a, p, popover);
+    const n = try stack.push(.{ .kind = .non_modal, .trigger_node = popover });
+    stack.bindFloatingContent(a, n, nested);
+    try std.testing.expect(stack.allowsSemanticAction(popover));
+    try std.testing.expect(stack.allowsSemanticAction(nested));
+    // An unrelated newer popup cannot punch through the modal boundary.
+    stack.findLayer(p).?.trigger_node = background;
+    try std.testing.expect(!stack.allowsSemanticAction(popover));
+    try std.testing.expect(!stack.allowsSemanticAction(nested));
+    stack.findLayer(p).?.trigger_node = trigger;
+    const inner = try stack.push(.{ .kind = .modal, .enter_transition = .none });
+    const inner_node = try Node.create(a, 505, .button, .{});
+    defer inner_node.destroy(a);
+    stack.bindFloatingContent(a, inner, inner_node);
+    try std.testing.expect(!stack.allowsSemanticAction(trigger));
+    try std.testing.expect(!stack.allowsSemanticAction(nested));
+    try std.testing.expect(stack.allowsSemanticAction(inner_node));
+    stack.commitExit(inner);
+    try std.testing.expect(!stack.allowsSemanticAction(inner_node));
+    try std.testing.expect(stack.allowsSemanticAction(nested));
+    stack.beginExit(m);
+    try std.testing.expect(!stack.allowsSemanticAction(trigger));
+    try std.testing.expect(stack.allowsSemanticAction(background));
+}
+
+test "OverlayStack: slow clean geometry releases without extra GPU frame holds" {
+    const previous_time = render_engine.current_frame_time_ms;
+    defer render_engine.current_frame_time_ms = previous_time;
+    const allocator = std.testing.allocator;
+    var stack = OverlayStack{ .allocator = std.testing.allocator };
+    defer stack.deinit();
+    render_engine.current_frame_time_ms = 0;
+    const handle = try stack.push(.{ .kind = .non_modal, .enter_transition = .fade, .exit_transition = .none });
+    const content = try Node.create(allocator, 390, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 } });
+    defer content.destroy(allocator);
+    stack.bindFloatingContent(allocator, handle, content);
+    const layer = stack.findLayer(handle).?;
+    try std.testing.expect(holdEnterUntilGeometryStable(layer, allocator)); // no geometry
+    content.setLayoutRect(.{ .x = 0, .y = 0, .w = 80, .h = 40 });
+    content.frame_state.state_bits.dirty.core.layout = false;
+    content.frame_state.state_bits.dirty.core.subtree_layout = false;
+    try std.testing.expect(holdEnterUntilGeometryStable(layer, allocator)); // baseline
+    render_engine.current_frame_time_ms = 250;
+    try std.testing.expect(!holdEnterUntilGeometryStable(layer, allocator)); // equal, clean
+    content.frame_state.state_bits.dirty.core.layout = true;
+    try std.testing.expect(holdEnterUntilGeometryStable(layer, allocator)); // dirty must reset
+    render_engine.current_frame_time_ms = 500;
+    try std.testing.expect(holdEnterUntilGeometryStable(layer, allocator)); // still dirty
+    content.frame_state.state_bits.dirty.core.layout = false;
+    render_engine.current_frame_time_ms = 516;
+    try std.testing.expect(!holdEnterUntilGeometryStable(layer, allocator)); // clean equal geometry, even at 16 ms
+    content.setLayoutRect(.{ .x = 0, .y = 0, .w = 90, .h = 40 });
+    try std.testing.expect(holdEnterUntilGeometryStable(layer, allocator)); // size changed
+    render_engine.current_frame_time_ms = 550;
+    try std.testing.expect(!holdEnterUntilGeometryStable(layer, allocator));
+}
+
+test "OverlayStack: a tooltip steps aside for an overlay opened over its trigger (below it, then dismissed)" {
+    const allocator = std.testing.allocator;
+    var stack = OverlayStack{ .allocator = allocator };
+    defer stack.deinit();
+    const row = try Node.create(allocator, 10, .box, .{ .width = .{ .px = 200 }, .height = .{ .px = 30 } });
+    defer row.destroy(allocator);
+    const tip_content = try Node.create(allocator, 11, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 20 } });
+    defer tip_content.destroy(allocator);
+    const menu_content = try Node.create(allocator, 12, .box, .{ .width = .{ .px = 160 }, .height = .{ .px = 90 } });
+    defer menu_content.destroy(allocator);
+    const menu_row = try Node.create(allocator, 13, .box, .{ .width = .{ .px = 150 }, .height = .{ .px = 28 } });
+    try menu_content.appendChild(allocator, menu_row);
+    const inner_tip_content = try Node.create(allocator, 14, .box, .{ .width = .{ .px = 80 }, .height = .{ .px = 20 } });
+    defer inner_tip_content.destroy(allocator);
+
+    const tip = try stack.push(.{ .kind = .non_modal, .tier = .tooltip, .trigger_node = row, .enter_transition = .none, .exit_transition = .none });
+    stack.bindFloatingContent(allocator, tip, tip_content);
+    // Alone the tooltip is the topmost tier.
+    try std.testing.expect(!stack.tooltipBeneathOverlay(stack.findLayer(tip).?));
+    _ = stack.tickAnimations(0, 0.016, allocator);
+    try std.testing.expect(!stack.findLayer(tip).?.suspended);
+
+    // A context menu opens over the row while its hint is up.
+    const menu = try stack.push(.{ .kind = .non_modal, .trigger_node = row, .enter_transition = .none, .exit_transition = .none });
+    stack.bindFloatingContent(allocator, menu, menu_content);
+    try std.testing.expect(stack.tooltipBeneathOverlay(stack.findLayer(tip).?));
+    // Same frame: the hint already paints below the menu.
+    try std.testing.expect(tip_content.style.z_index() < menu_content.style.z_index());
+    // A hint whose trigger is a menu row belongs to the menu and stays above it.
+    const inner = try stack.push(.{ .kind = .non_modal, .tier = .tooltip, .trigger_node = menu_row, .enter_transition = .none, .exit_transition = .none });
+    stack.bindFloatingContent(allocator, inner, inner_tip_content);
+    try std.testing.expect(!stack.tooltipBeneathOverlay(stack.findLayer(inner).?));
+    try std.testing.expect(inner_tip_content.style.z_index() > menu_content.style.z_index());
+    // Next frame: the covered hint closes; the menu and the menu row's hint stay.
+    _ = stack.tickAnimations(16, 0.016, allocator);
+    try std.testing.expect(stack.findLayer(tip).?.suspended);
+    try std.testing.expect(!stack.findLayer(menu).?.suspended);
+    try std.testing.expect(!stack.findLayer(inner).?.suspended);
+
+    // With the menu closed the row's hint may show again on top (the default rule).
+    stack.commitExit(inner);
+    stack.commitExit(menu);
+    stack.reactivate(tip);
+    try std.testing.expect(!stack.tooltipBeneathOverlay(stack.findLayer(tip).?));
+    _ = stack.tickAnimations(32, 0.016, allocator);
+    try std.testing.expect(!stack.findLayer(tip).?.suspended);
+    try std.testing.expect(tip_content.style.z_index() > menu_content.style.z_index());
+
+    // A hint that shows while the menu is already open is beneath it at once and closes.
+    stack.reactivate(menu);
+    stack.commitExit(tip);
+    stack.reactivate(tip);
+    try std.testing.expect(tip_content.style.z_index() < menu_content.style.z_index());
+    _ = stack.tickAnimations(48, 0.016, allocator);
+    try std.testing.expect(stack.findLayer(tip).?.suspended);
+}
+
+test "OverlayStack: toasts and explicit z layers never push a tooltip aside" {
+    const allocator = std.testing.allocator;
+    var stack = OverlayStack{ .allocator = allocator };
+    defer stack.deinit();
+    const button = try Node.create(allocator, 20, .box, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 } });
+    defer button.destroy(allocator);
+    const tip = try stack.push(.{ .kind = .non_modal, .tier = .tooltip, .trigger_node = button, .enter_transition = .none, .exit_transition = .none });
+    _ = try stack.push(.{ .kind = .toast, .enter_transition = .none, .exit_transition = .none });
+    _ = try stack.push(.{ .kind = .non_modal, .z_index = 500, .enter_transition = .none, .exit_transition = .none });
+    try std.testing.expect(!stack.tooltipBeneathOverlay(stack.findLayer(tip).?));
+    _ = stack.tickAnimations(0, 0.016, allocator);
+    try std.testing.expect(!stack.findLayer(tip).?.suspended);
 }

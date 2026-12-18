@@ -28,6 +28,8 @@ pub const download = icons.download;
 pub const upload = icons.upload;
 pub const edit = icons.pencil;
 pub const copy = icons.copy;
+pub const wrap_lines = icons.text_wrap;
+pub const unwrap_lines = icons.wrap_text;
 pub const lock = icons.lock;
 pub const chevron_down = icons.chevron_down;
 pub const chevron_up = icons.chevron_up;
@@ -56,6 +58,17 @@ pub const info = icons.info;
 pub const chevrons_up = icons.chevrons_up;
 pub const pause = icons.pause;
 
-// Color-scheme toggle (DevTools header).
+// Status, file and media glyphs used by Alert, Disclosure, attachment chips and FileUpload.
+pub const success = icons.circle_check;
+pub const failure = icons.circle_x;
+pub const file = icons.file;
+pub const document = icons.file_text;
+pub const image = icons.image;
+
+// Color-scheme toggle & navigation (DevTools header).
 pub const sun = icons.sun;
 pub const moon = icons.moon;
+pub const layers = icons.layers;
+pub const component_box = icons.box;
+pub const terminal = icons.terminal;
+pub const refresh_ccw = icons.rotate_ccw;

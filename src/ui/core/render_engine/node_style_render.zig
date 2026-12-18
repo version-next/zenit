@@ -1,5 +1,6 @@
-/// 节点样式渲染：阴影、背景、边框、大纲、媒体（图像/图标）
-/// 负责将节点的可视样式属性转换为 lowered DisplayItem（lowering_buffer）和显示列表（display_list）项
+/// node style render: shadow, background, border, outline, media (image/icon). responsible for
+/// converting node's visual style properties to lowered DisplayItem (lowering_buffer) and
+/// display_list items
 const std = @import("std");
 const types = @import("../types.zig");
 const node_mod = @import("../node.zig");
@@ -12,6 +13,12 @@ const Node = node_mod.Node;
 const NodeExecutionState = node_state.NodeExecutionState;
 
 pub fn makeDisplayItemHeader(exec_state: NodeExecutionState) display_list_mod.ItemHeader {
+    return makeDisplayItemHeaderBorrowed(&exec_state);
+}
+
+// Keep the value entry points for callers; the render pipeline borrows its
+// stack-owned state synchronously instead of copying its large clip buffers.
+pub fn makeDisplayItemHeaderBorrowed(exec_state: *const NodeExecutionState) display_list_mod.ItemHeader {
     return .{
         .transform_id = exec_state.retained_ids.transform_id,
         .clip_id = exec_state.retained_ids.clip_id,
@@ -19,6 +26,24 @@ pub fn makeDisplayItemHeader(exec_state: NodeExecutionState) display_list_mod.It
         .node_id = exec_state.retained_runtime.node_id,
         .paint_order = exec_state.retained_runtime.paint_order,
     };
+}
+
+test "borrowed display headers preserve value API and own their snapshot" {
+    // Header construction consumes only the identity fields of the render state.
+    var state: NodeExecutionState = undefined;
+    state.retained_ids = .{ .transform_id = 3, .clip_id = 7, .effect_id = 11 };
+    state.retained_runtime.node_id = 13;
+    state.retained_runtime.paint_order = 17;
+    const header = makeDisplayItemHeaderBorrowed(&state);
+    try std.testing.expectEqualDeep(makeDisplayItemHeader(state), header);
+    state.retained_ids = .{ .transform_id = 19, .clip_id = 23, .effect_id = 29 };
+    state.retained_runtime.node_id = 31;
+    state.retained_runtime.paint_order = 37;
+    try std.testing.expectEqual(@as(u32, 3), header.transform_id);
+    try std.testing.expectEqual(@as(u32, 7), header.clip_id);
+    try std.testing.expectEqual(@as(u32, 11), header.effect_id);
+    try std.testing.expectEqual(@as(u32, 13), header.node_id);
+    try std.testing.expectEqual(@as(u64, 17), header.paint_order);
 }
 
 pub fn scaleLocalRadii(radii: [4]f32, scale: f32) [4]f32 {
@@ -71,9 +96,17 @@ pub fn appendNodeShadowAndBackground(
     node: *Node,
     exec_state: NodeExecutionState,
 ) !void {
-    const header = makeDisplayItemHeader(exec_state);
+    try appendNodeShadowAndBackgroundBorrowed(cx, node, &exec_state);
+}
+
+pub fn appendNodeShadowAndBackgroundBorrowed(
+    cx: *render_context_mod.RenderContext,
+    node: *Node,
+    exec_state: *const NodeExecutionState,
+) !void {
+    const header = makeDisplayItemHeaderBorrowed(exec_state);
     const local_radii = node.style.effectiveRadii();
-    // 从 World.LayoutTable 读 rect（shadow-sync 保证与 node.rect 一致）。
+    // read rect from World.LayoutTable (shadow-sync guarantees match node.rect).
     const local_rect = cx.rectFromWorld(node);
     const render_x = exec_state.render_x;
     const render_y = exec_state.render_y;
@@ -93,16 +126,17 @@ pub fn appendNodeShadowAndBackground(
     _ = radii;
     const draw_opacity = if (exec_state.use_opacity_layer) 1.0 else exec_state.node_opacity;
     const effective_bg = computeEffectiveBackdropFill(node, draw_opacity);
+    if (node.layoutOutputPtr()) |lo| if (lo.vector.shape) |shape| return appendShapePathBackground(cx, node, lo, shape, header, draw_opacity);
 
-    // 外阴影：1 层用 shadow，2 层用 shadow_dual
+    // outer shadow: 1 layer uses shadow, 2 layers uses shadow_dual
     const shadow_slice = node.style.shadowSlice();
     var any_spread = false;
     for (shadow_slice) |sh| {
         if (sh.spread != 0) any_spread = true;
     }
     if (shadow_slice.len >= 3 or any_spread) {
-        // CSS 多重 box-shadow：逐层发射，列表第一项在最上层 -> 从最后一项画起。
-        // 每层都是纯阴影（本体下方挖空），背景填充由下面的常规路径绘制。
+        // CSS multiple box-shadow: emit per layer, list first item topmost -> draw from last item.
+        // each layer pure shadow (hollow under), background fill by display path below.
         var i = shadow_slice.len;
         while (i > 0) {
             i -= 1;
@@ -148,9 +182,9 @@ pub fn appendNodeShadowAndBackground(
         });
     } else if (shadow_slice.len == 1) {
         const s1 = shadow_slice[0];
-        if (std.posix.getenv("ZENIT_DEBUG_SHADOW") != null) {
+        if (@import("zenit_environment").flag("ZENIT_DEBUG_SHADOW")) {
             std.debug.print("[shadow] node={d} comp={s} rect=({d:.0},{d:.0},{d:.0},{d:.0}) r={d:.0} blur={d:.0} a={d}\n", .{
-                node.id, node.meta.ownership.meta.component_name orelse "?", local_rect.x, local_rect.y, local_rect.w, local_rect.h, local_radii[0], s1.blur, s1.color.a,
+                node.id, node.component_name orelse "?", local_rect.x, local_rect.y, local_rect.w, local_rect.h, local_radii[0], s1.blur, s1.color.a,
             });
         }
         try cx.display_list.append(.{
@@ -169,22 +203,22 @@ pub fn appendNodeShadowAndBackground(
         });
     }
 
-    // 有矢量填充路径的节点：背景/渐变由 `fill_path` 画（逐顶点着色），
-    // 这里的矩形分支必须整段跳过，否则会在多边形背后垫一个铺满包围盒的
-    // 渐变方块（用户实测截图：三角外面一圈渐变底）。
-    // 下面 fill_rect 分支早就有同名守卫（`vector.fill.path == null`），
-    // 但 gradient 两支漏了，所以只有渐变态露馅。
+    // nodes with vector fill path: background/gradient drawn by `fill_path` (per-vertex shading),
+    // this rect branch must skip entirely, else draws gradient quad filling bounding box behind
+    // polygon (user screenshot: gradient ring around triangle). below fill_rect branch already
+    // guarded with same name (`vector.fill.path == null`), but gradient branches missed, gradient
+    // mode exposed.
     const has_vector_fill = if (node.layoutOutputPtr()) |lo_vf|
         lo_vf.vector.fill.path != null
     else
         false;
 
     if (has_vector_fill) {
-        // 交给下面的矢量填充分支
+        // hand to vector fill branch below
     } else if (node.style.multi_gradient()) |mg| {
-        // 多色渐变（优先级高于旧两色 gradient）
-        var stop_colors: [16]types.Color = [_]types.Color{types.Color.rgba(0, 0, 0, 0)} ** 16;
-        var stop_positions: [16]f32 = [_]f32{0} ** 16;
+        // multi-color gradient (priority over old two-color gradient)
+        var stop_colors: [16]types.Color = @as([16]types.Color, @splat(types.Color.rgba(0, 0, 0, 0)));
+        var stop_positions: [16]f32 = @as([16]f32, @splat(0));
         const cnt = mg.stop_count;
         for (0..cnt) |i| {
             stop_colors[i] = geometry.modulateColorOpacity(mg.stops[i].color, draw_opacity);
@@ -202,12 +236,12 @@ pub fn appendNodeShadowAndBackground(
                 .stop_colors = stop_colors,
                 .stop_positions = stop_positions,
                 .stop_count = cnt,
-                // 圆心在着色器里是相对 (0.5,0.5) 的 UV 偏移。
+                // center is UV offset relative (0.5, 0.5) in shader.
                 .radial_center_x = mg.radial_center[0] - 0.5,
                 .radial_center_y = mg.radial_center[1] - 0.5,
                 .radial_radius_x = mg.radial_radius[0],
                 .radial_radius_y = mg.radial_radius[1],
-                .shape = @intFromEnum(node.style.shape()),
+                .shape = @backingInt(node.style.shape()),
             },
         });
     } else if (node.style.gradient()) |grad| {
@@ -222,12 +256,12 @@ pub fn appendNodeShadowAndBackground(
                 .to = geometry.modulateColorOpacity(grad.to, draw_opacity),
                 .direction = grad.direction,
                 .radius = local_radii,
-                .shape = @intFromEnum(node.style.shape()),
+                .shape = @backingInt(node.style.shape()),
             },
         });
     } else if (effective_bg) |bg| {
-        // path_geometry 节点用 fill_path 命令渲染，跳过背景矩形
-        if (node.getLayoutOutput().vector.fill.path == null) {
+        // path_geometry node rendered with fill_path command, skip background rect
+        if (if (node.layoutOutput()) |lo| lo.vector.fill.path == null else true) {
             try cx.display_list.append(.{
                 .fill_rect = .{
                     .header = header,
@@ -237,13 +271,13 @@ pub fn appendNodeShadowAndBackground(
                     .h = local_rect.h,
                     .color = bg,
                     .radius = local_radii,
-                    .shape = @intFromEnum(node.style.shape()),
+                    .shape = @backingInt(node.style.shape()),
                 },
             });
         }
     }
 
-    // ── 噪声纹理（叠加在背景上）──
+    // ── noise texture (layered on background) ──
     if (node.style.noise()) |np| {
         const fill = geometry.modulateColorOpacity(node.getBackground(), draw_opacity);
         try cx.display_list.append(.{
@@ -254,7 +288,7 @@ pub fn appendNodeShadowAndBackground(
                 .w = local_rect.w,
                 .h = local_rect.h,
                 .fill = fill,
-                .mode = @intFromEnum(np.mode),
+                .mode = @backingInt(np.mode),
                 .scale = np.scale,
                 .intensity = np.intensity,
                 .seed = np.seed,
@@ -263,10 +297,11 @@ pub fn appendNodeShadowAndBackground(
         });
     }
 
-    // ── Inset Shadow 内阴影（叠加在背景上）──
-    // 填充一律透明：底色已由上面的 fill_rect / 渐变画过，着色器画内阴影只看几何
-    // 覆盖率。旧实现在这里再填一次背景，半透明底（玻璃）会被叠深（BulkQuad 路径
-    // 早已按此修正，见 tests.zig 的 inset fill 断言）。多层按 CSS 顺序从最后一层画起。
+    // ── Inset Shadow inner shadow (layered on background) ──
+    // fill always transparent: background color drawn by above fill_rect / gradient, shader draws
+    // inner-shadow only looking at geometric coverage. old impl re-filled background here,
+    // semi-transparent bottom (glass) would darken (BulkQuad path already corrected per this, see
+    // tests.zig inset fill assert). multiple layers drawn from last per CSS order.
     if (node.style.inset_shadow()) |first| {
         const extras = node.style.extraInsetShadows();
         var i: usize = extras.len + 1;
@@ -291,79 +326,81 @@ pub fn appendNodeShadowAndBackground(
         }
     }
 
-    // layoutOutputPtr 给 World slot 稳定地址；display_list
-    // 存 geometry 指针，帧内消费前必须保持有效（slot dense by element_id，
-    // 帧内稳定）。
+    // layoutOutputPtr gives World slot stable address; display_list stores geometry pointer, must
+    // remain valid before frame consumption (slot dense by element_id, stable in-frame).
     if (node.layoutOutputPtr()) |lo| {
-        // 矢量路径填充
-        if (lo.vector.fill.path) |*geom| {
-            // 渐变优先于纯色背景：矢量填充的渐变由 path_renderer 逐顶点着色。
-            // 注意判据是 `渐变有效 or 背景不透明`，设了渐变的节点背景常是
-            // 透明的（容器不该垫色），只看 background.a 会把渐变整条跳过。
-            const mg = node.style.multi_gradient();
-            const has_grad = mg != null and mg.?.stop_count >= 2;
-            if (has_grad or node.getBackground().a > 0) {
-                const fill_color = geometry.modulateColorOpacity(node.getBackground(), draw_opacity);
-                var g_colors: [16]types.Color = [_]types.Color{types.Color.rgba(0, 0, 0, 0)} ** 16;
-                var g_positions: [16]f32 = [_]f32{0} ** 16;
-                var g_dir: u8 = 0;
-                var g_cnt: u8 = 0;
-                var g_cx: f32 = 0.5;
-                var g_cy: f32 = 0.5;
-                var g_ang: f32 = 0;
-                if (has_grad) {
-                    const g = mg.?;
-                    g_cnt = g.stop_count;
-                    for (0..g_cnt) |i| {
-                        g_colors[i] = geometry.modulateColorOpacity(g.stops[i].color, draw_opacity);
-                        g_positions[i] = g.stops[i].position;
-                    }
-                    g_dir = @intFromEnum(g.direction);
-                    // MultiGradient 只带 stops + direction；radial/conic 的
-                    // 中心与起始角不在这个结构里，用几何中心的默认值。
-                    g_cx = 0.5;
-                    g_cy = 0.5;
-                    g_ang = 0;
-                }
-                try cx.display_list.append(.{
-                    .fill_path = .{
-                        .header = header,
-                        .geometry = geom,
-                        .color = fill_color,
-                        .offset_x = 0,
-                        .offset_y = 0,
-                        .opacity = 1.0,
-                        .gradient_direction = g_dir,
-                        .gradient_stop_colors = g_colors,
-                        .gradient_stop_positions = g_positions,
-                        .gradient_stop_count = g_cnt,
-                        .gradient_center_x = g_cx,
-                        .gradient_center_y = g_cy,
-                        .gradient_start_angle = g_ang,
-                    },
-                });
-            }
-        }
-
-        // 矢量路径描边
-        if (lo.vector.stroke.geometry) |*geom| {
-            if (lo.vector.stroke.color.a > 0 and lo.vector.stroke.width > 0) {
-                const stroke_color = geometry.modulateColorOpacity(lo.vector.stroke.color, draw_opacity);
-                try cx.display_list.append(.{
-                    .stroke_path = .{
-                        .header = header,
-                        .geometry = geom,
-                        .color = stroke_color,
-                        .width = lo.vector.stroke.width,
-                        .line_join = lo.vector.stroke.line_join,
-                        .offset_x = 0,
-                        .offset_y = 0,
-                        .opacity = 1.0,
-                    },
-                });
-            }
-        }
+        if (lo.vector.fill.path) |*geom| try appendVectorFill(cx, node, header, geom, draw_opacity);
+        try appendVectorStroke(cx, lo, header, draw_opacity);
     }
+}
+
+/// Background (solid or multi-stop gradient) filling `geom`: per-vertex shaded by path_renderer.
+fn appendVectorFill(cx: *render_context_mod.RenderContext, node: *Node, header: display_list_mod.ItemHeader, geom: *const types.PathGeometry, draw_opacity: f32) !void {
+    // gradient priority over solid background: vector-fill gradient per-vertex shaded by
+    // path_renderer. note criterion is 'gradient valid or background opaque', nodes with
+    // gradient set often have transparent background (container shouldn't pad color),
+    // checking only background.a skips gradient entirely.
+    const mg = node.style.multi_gradient();
+    const has_grad = mg != null and mg.?.stop_count >= 2;
+    if (!has_grad and node.getBackground().a == 0) return;
+    const fill_color = geometry.modulateColorOpacity(node.getBackground(), draw_opacity);
+    var g_colors: [16]types.Color = @as([16]types.Color, @splat(types.Color.rgba(0, 0, 0, 0)));
+    var g_positions: [16]f32 = @as([16]f32, @splat(0));
+    var g_dir: u8 = 0;
+    var g_cnt: u8 = 0;
+    if (has_grad) {
+        const g = mg.?;
+        g_cnt = g.stop_count;
+        for (0..g_cnt) |i| {
+            g_colors[i] = geometry.modulateColorOpacity(g.stops[i].color, draw_opacity);
+            g_positions[i] = g.stops[i].position;
+        }
+        g_dir = @backingInt(g.direction);
+    }
+    // MultiGradient carries only stops + direction; radial/conic center and start angle not in
+    // struct, use geometry center defaults.
+    try cx.display_list.append(.{
+        .fill_path = .{
+            .header = header,
+            .geometry = geom,
+            .color = fill_color,
+            .offset_x = 0,
+            .offset_y = 0,
+            .opacity = 1.0,
+            .gradient_direction = g_dir,
+            .gradient_stop_colors = g_colors,
+            .gradient_stop_positions = g_positions,
+            .gradient_stop_count = g_cnt,
+            .gradient_center_x = 0.5,
+            .gradient_center_y = 0.5,
+            .gradient_start_angle = 0,
+        },
+    });
+}
+
+fn appendVectorStroke(cx: *render_context_mod.RenderContext, lo: *const @import("../node_layout_output.zig").NodeLayoutOutput, header: display_list_mod.ItemHeader, draw_opacity: f32) !void {
+    const geom = if (lo.vector.stroke.geometry) |*g| g else return;
+    if (lo.vector.stroke.color.a == 0 or lo.vector.stroke.width <= 0) return;
+    try cx.display_list.append(.{
+        .stroke_path = .{
+            .header = header,
+            .geometry = geom,
+            .color = geometry.modulateColorOpacity(lo.vector.stroke.color, draw_opacity),
+            .width = lo.vector.stroke.width,
+            .line_join = lo.vector.stroke.line_join,
+            .offset_x = 0,
+            .offset_y = 0,
+            .opacity = 1.0,
+        },
+    });
+}
+
+/// A box with a path paint shape (`Node.setShapePath`): its background fills the shape; shadows,
+/// noise and inset shadows only have a rectangle model and are not drawn (a rectangular shadow
+/// under a path is an artifact).
+fn appendShapePathBackground(cx: *render_context_mod.RenderContext, node: *Node, lo: *const @import("../node_layout_output.zig").NodeLayoutOutput, shape: *const @import("../node_layout_output.zig").NodeShape, header: display_list_mod.ItemHeader, draw_opacity: f32) !void {
+    try appendVectorFill(cx, node, header, &shape.fill, draw_opacity);
+    try appendVectorStroke(cx, lo, header, draw_opacity);
 }
 
 pub fn appendNodeBorder(
@@ -371,9 +408,17 @@ pub fn appendNodeBorder(
     node: *Node,
     exec_state: NodeExecutionState,
 ) !void {
-    const header = makeDisplayItemHeader(exec_state);
+    try appendNodeBorderBorrowed(cx, node, &exec_state);
+}
+
+pub fn appendNodeBorderBorrowed(
+    cx: *render_context_mod.RenderContext,
+    node: *Node,
+    exec_state: *const NodeExecutionState,
+) !void {
+    const header = makeDisplayItemHeaderBorrowed(exec_state);
     const local_radii = node.style.effectiveRadii();
-    // World.LayoutTable 读 rect。
+    // read rect from World.LayoutTable.
     const local_rect = cx.rectFromWorld(node);
     const render_x = exec_state.render_x;
     const render_y = exec_state.render_y;
@@ -404,6 +449,19 @@ pub fn appendNodeBorder(
         (border_widths[types.Border.SIDE_BOTTOM] > 0 and border_colors[types.Border.SIDE_BOTTOM].a > 0) or
         (border_widths[types.Border.SIDE_LEFT] > 0 and border_colors[types.Border.SIDE_LEFT].a > 0);
     if (!border_has_visible) return;
+    // A path-shaped box strokes its border along the shape (one closed contour: the border never
+    // breaks), uniform width and colour (the top side's when they differ).
+    if (node.layoutOutputPtr()) |lo| if (lo.vector.shape) |shape| {
+        const centre = if (shape.border) |*b| b else &shape.fill;
+        try cx.display_list.append(.{ .stroke_path = .{
+            .header = header,
+            .geometry = centre,
+            .color = computeEffectiveBackdropBorderColor(node, border_colors[types.Border.SIDE_TOP], draw_opacity),
+            .width = border_widths_raw[types.Border.SIDE_TOP],
+            .line_join = .round,
+        } });
+        return;
+    };
 
     const colors_uniform =
         types.Color.eql(border_colors[types.Border.SIDE_TOP], border_colors[types.Border.SIDE_RIGHT]) and
@@ -421,16 +479,16 @@ pub fn appendNodeBorder(
                 .color = effective_uniform_border,
                 .width = border_widths_raw[types.Border.SIDE_TOP],
                 .radius = local_radii,
-                .shape = @intFromEnum(node.style.shape()),
+                .shape = @backingInt(node.style.shape()),
             },
         });
         return;
     }
 
-    // Per-side border: 使用 border_per_side 命令，shader 内计算内轮廓，无需 clip
+    // per-side border: use border_per_side command, compute inner outline in shader, no clip needed
     if (colors_uniform) {
         const effective_uniform_border = computeEffectiveBackdropBorderColor(node, border_colors[types.Border.SIDE_TOP], draw_opacity);
-        // 颜色一致，宽度不同 -> 单个 draw call
+        // color same, width different -> single draw call
         try cx.display_list.append(.{
             .border_per_side = .{
                 .header = header,
@@ -451,7 +509,7 @@ pub fn appendNodeBorder(
         return;
     }
 
-    // 颜色不同 -> 每边一个 draw call，只设该边宽度非零
+    // color different -> one per side, only set that side width nonzero
     const tw = border_widths[types.Border.SIDE_TOP];
     const rw = border_widths[types.Border.SIDE_RIGHT];
     const bw = border_widths[types.Border.SIDE_BOTTOM];
@@ -527,10 +585,18 @@ pub fn appendNodeOutline(
     node: *Node,
     exec_state: NodeExecutionState,
 ) !void {
+    try appendNodeOutlineBorrowed(cx, node, &exec_state);
+}
+
+pub fn appendNodeOutlineBorrowed(
+    cx: *render_context_mod.RenderContext,
+    node: *Node,
+    exec_state: *const NodeExecutionState,
+) !void {
     const out = node.style.outline() orelse return;
-    const header = makeDisplayItemHeader(exec_state);
+    const header = makeDisplayItemHeaderBorrowed(exec_state);
     const local_radii = node.style.effectiveRadii();
-    // World.LayoutTable 读 rect。
+    // read rect from World.LayoutTable.
     const local_rect = cx.rectFromWorld(node);
     const render_x = exec_state.render_x;
     const render_y = exec_state.render_y;
@@ -573,8 +639,19 @@ pub fn appendNodeMedia(
     node: *Node,
     exec_state: NodeExecutionState,
 ) !void {
-    const header = makeDisplayItemHeader(exec_state);
-    // World.LayoutTable 读 rect。
+    try appendNodeMediaBorrowed(cx, node, &exec_state);
+}
+
+pub fn appendNodeMediaBorrowed(
+    cx: *render_context_mod.RenderContext,
+    node: *Node,
+    exec_state: *const NodeExecutionState,
+) !void {
+    const image = node.getImage();
+    const icon = node.getIcon();
+    if (image == null and icon == null) return;
+    const header = makeDisplayItemHeaderBorrowed(exec_state);
+    // read rect from World.LayoutTable.
     const local_rect = cx.rectFromWorld(node);
     const render_x = exec_state.render_x;
     const render_y = exec_state.render_y;
@@ -588,7 +665,7 @@ pub fn appendNodeMedia(
     _ = radius;
     const draw_opacity = if (exec_state.use_opacity_layer) 1.0 else exec_state.node_opacity;
 
-    if (node.getImage()) |im| {
+    if (image) |im| {
         const image_x = render_x + pad_left;
         const image_y = render_y + pad_top;
         const image_w = @max(0, render_w - pad_left - pad_right);
@@ -599,12 +676,12 @@ pub fn appendNodeMedia(
             try cx.display_list.append(.{
                 .image_quad = .{
                     .header = header,
-                    .x = node.style.padding.left,
-                    .y = node.style.padding.top,
-                    .w = @max(0, local_rect.w - node.style.padding.left - node.style.padding.right),
-                    .h = @max(0, local_rect.h - node.style.padding.top - node.style.padding.bottom),
+                    .x = node.style.contentInsets().left,
+                    .y = node.style.contentInsets().top,
+                    .w = @max(0, local_rect.w - node.style.contentInsets().left - node.style.contentInsets().right),
+                    .h = @max(0, local_rect.h - node.style.contentInsets().top - node.style.contentInsets().bottom),
                     .texture_id = im.texture_id,
-                    .tint = im.tint,
+                    .tint = im.paintTint(if (im.tint_current_color) node.resolveTextColor() else null),
                     .corner_radius = node.style.effectiveRadius(),
                     .opacity = draw_opacity,
                 },
@@ -612,7 +689,7 @@ pub fn appendNodeMedia(
         }
     }
 
-    if (node.getIcon()) |ic| {
+    if (icon) |ic| {
         const icon_x = render_x + pad_left;
         const icon_y = render_y + pad_top;
         _ = icon_x;
@@ -626,13 +703,16 @@ pub fn appendNodeMedia(
                     .icon_id = ic.icon_id,
                     .rep_size = ic.rep.size,
                     .rep = ic.rep,
-                    .x = node.style.padding.left,
-                    .y = node.style.padding.top,
-                    .w = @max(0, local_rect.w - node.style.padding.left - node.style.padding.right),
-                    .h = @max(0, local_rect.h - node.style.padding.top - node.style.padding.bottom),
-                    .tint = ic.tint,
+                    .x = node.style.contentInsets().left,
+                    .y = node.style.contentInsets().top,
+                    .w = @max(0, local_rect.w - node.style.contentInsets().left - node.style.contentInsets().right),
+                    .h = @max(0, local_rect.h - node.style.contentInsets().top - node.style.contentInsets().bottom),
+                    .tint = ic.paintTint(if (ic.tint_current_color) node.resolveTextColor() else null),
                     .corner_clip_radius = node.style.effectiveRadius(),
                     .opacity = draw_opacity,
+                    // Same rule as text: continuous positions under transform
+                    // animation, pixel-snapped otherwise.
+                    .snap = !exec_state.subtree_force_linear_text,
                 },
             });
         }
