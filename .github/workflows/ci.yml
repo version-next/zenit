@@ -341,11 +341,14 @@ jobs:
       # clipboard/text/drag/global/menu queue and input pump in-process test,
       # before only scripts/test_native_*.sh manual entry, never run in CI.
       # Same class test-metal: need macOS session (NSApplication/MetalView), so list separate step.
+      # test-native-hosted leaves out input_pump, whose titlebar double-click section asserts a
+      # window-server zoom that this VM does not perform reliably. The full `zig build
+      # test-native` is a required gate on a real machine (part of `zig build test-all`), not here.
       - name: Run native macOS bridge tests
         run: |
           bash scripts/run_gate_with_evidence.sh \
-            .ci-evidence/test-native test-native \
-            zig build test-native
+            .ci-evidence/test-native test-native-hosted \
+            zig build test-native-hosted
 
       - name: Upload deterministic/Metal test evidence
         if: always()

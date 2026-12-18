@@ -3296,6 +3296,12 @@ pub fn build(b: *std.Build) void {
         // start NSApplication), semantically test-metal; test-headless additionally runs in a Null
         // backend subprocess.
         const test_native_step = b.step("test-native", "Run native macOS ObjC bridge tests (native/macos/tests)");
+        // The subset a hosted CI runner gates. input_pump is left to test-native (and test-all) on
+        // a real machine: its titlebar double-click section asserts the window server's own zoom of
+        // a real window, which a GitHub macOS VM did not perform within the wait in three runs out
+        // of three, with the application active and the tests serialized, and which no developer
+        // machine reproduces. Its other sections need the same process, so the script stays whole.
+        const test_native_hosted_step = b.step("test-native-hosted", "Native macOS bridge tests that do not assert window-server gestures (hosted CI)");
         const native_test_scripts = [_][]const u8{
             "scripts/test_native_clipboard.sh",
             "scripts/test_native_drag_events.sh",
@@ -3325,6 +3331,7 @@ pub fn build(b: *std.Build) void {
             run_native.setEnvironmentVariable("ZIG_BIN", b.graph.zig_exe);
             run_native.has_side_effects = true;
             test_native_step.dependOn(&run_native.step);
+            if (!std.mem.eql(u8, script, "scripts/test_native_input_pump.sh")) test_native_hosted_step.dependOn(&run_native.step);
             if (std.mem.eql(u8, script, "scripts/test_native_fullscreen_header.sh")) {
                 b.step("test-fullscreen-header-native", "Verify hidden AppKit fullscreen header lifecycle and toolbar ownership")
                     .dependOn(&run_native.step);

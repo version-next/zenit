@@ -84,7 +84,10 @@ require 'bash scripts/check_template_builds\.sh' 'minimal-app template + README 
 # CI step above and nothing will catch it (guardrail not present isn't a guardrail).
 require 'bash scripts/check_ci_contract\.sh' 'the CI contract itself must run in CI'
 require 'bash scripts/test_oss_boundary_contract\.sh' 'boundary gate failure handling tests'
-require 'zig build test-native' 'native macOS ObjC bridge tests (native/macos/tests)'
+# Hosted runners gate the subset without window-server gestures; the full test-native is a
+# real-machine gate, so the local aggregate (test-all) must keep running it.
+require 'zig build test-native-hosted' 'native macOS ObjC bridge tests (native/macos/tests), hosted subset'
+grep -q 'test_all_step.dependOn(test_native_step);' build.zig || { echo "CI contract missing: test-all must run the full test-native (the real-machine gate for what hosted CI leaves out)" >&2; exit 1; }
 require 'ZENIT_E2E_TEST_FILE: "e2e/interaction-lifecycle\.test\.ts"' 'interaction lifecycle native E2E'
 
 require 'python3 tools/window_lifetime_gate\.py --self-test' 'lifetime gate must reject incomplete, leaking and hung exits'
