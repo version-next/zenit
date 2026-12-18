@@ -89,6 +89,56 @@ expect_exit 0 "same host" "$TEST_DIR/host-dev.json" "$TEST_DIR/host-dev.json"
 expect_exit 2 "different hosts" "$TEST_DIR/host-dev.json" "$TEST_DIR/host-runner.json"
 expect_exit 0 "an unrecorded host is not a mismatch" "$TEST_DIR/host-unknown.json" "$TEST_DIR/host-runner.json"
 
+# -- same-machine A/B (bench_against_base.sh): per-case minimum over alternating rounds --
+# A fixture repository whose "benchmark" pops the next value of its side's sequence; the base
+# tree is told from the current one by a file only the second commit has.
+AB="$TEST_DIR/ab"
+mkdir -p "$AB/repo/scripts"
+cp scripts/bench_against_base.sh scripts/bench_host.sh scripts/check_bench_regression.sh "$AB/repo/scripts/"
+cat >"$AB/emit.sh" <<'EMIT'
+#!/usr/bin/env bash
+set -euo pipefail
+side=base; [[ -f current_marker ]] && side=current
+seq="$AB_DIR/$side.seq"
+value=$(head -1 "$seq"); sed -i.bak 1d "$seq"
+[[ "$value" == fail ]] && exit 1
+printf '{"results":[{"name":"probe","median_ns":%s,"p95_ns":%s,"min_ns":%s,"mean_ns":%s,"samples":1,"iters_per_sample":1}]}\n' \
+    "$value" "$value" "$value" "$value" >"$1"
+EMIT
+git -C "$AB/repo" init -q
+git -C "$AB/repo" -c user.name=t -c user.email=t@example.invalid add -A
+git -C "$AB/repo" -c user.name=t -c user.email=t@example.invalid commit -q -m base
+touch "$AB/repo/current_marker"
+git -C "$AB/repo" -c user.name=t -c user.email=t@example.invalid add -A
+git -C "$AB/repo" -c user.name=t -c user.email=t@example.invalid commit -q -m current
+
+# expect_ab <code> <label> <first current value> <base values...> -- <later current values...>
+expect_ab() {
+    local want="$1" label="$2" first="$3"; shift 3
+    : >"$AB/base.seq"; : >"$AB/current.seq"
+    local target="$AB/base.seq" v
+    for v in "$@"; do
+        if [[ "$v" == -- ]]; then target="$AB/current.seq"; else echo "$v" >>"$target"; fi
+    done
+    write_set "$AB/current.json" probe="$first"
+    local got=0
+    (cd "$AB/repo" && AB_DIR="$AB" BENCH_CMD="bash $AB/emit.sh %OUT%" NOISE_FLOOR_NS=200 ZENIT_BENCH_HOST=fixture \
+        bash scripts/bench_against_base.sh HEAD^ "$AB/current.json" 15) >"$AB/out.log" 2>&1 || got=$?
+    if [[ "$got" -ne "$want" ]]; then
+        echo "benchmark A/B contract '$label': expected exit $want, got $got" >&2
+        cat "$AB/out.log" >&2
+        exit 1
+    fi
+}
+expect_ab 0 "within the threshold on the first round" 1100 1000 --
+expect_ab 0 "a slow first current run clears on the next round" 1500 1000 1300 -- 1050
+expect_ab 0 "a fast later base run does not hide that current also got faster" 1500 1400 1000 -- 1100
+expect_ab 1 "a regression stays over the threshold in every round" 1500 1000 1100 1050 1000 -- 1400 1450 1500
+expect_ab 1 "one lucky base run cannot be offset by noise on current" 1500 1000 1200 1200 1200 -- 1300 1250 1200
+expect_ab 2 "a failed benchmark run fails the gate" 1500 1000 fail --
+[[ $(wc -l <"$AB/base.seq") -eq 0 ]] || { echo "benchmark A/B contract: unexpected base runs left" >&2; exit 1; }
+
 echo "benchmark noise-floor regression contract: PASS"
 echo "benchmark case-set contract: PASS"
 echo "benchmark host contract: PASS"
+echo "benchmark same-machine A/B contract: PASS"

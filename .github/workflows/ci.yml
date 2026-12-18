@@ -203,7 +203,8 @@ jobs:
       # Absolute timings only compare on one machine (a runner reads 30-150% slower than the
       # developer baseline in src/bench/baselines/main.json on unchanged code), so the gate builds
       # the base commit's benchmarks here: the PR base, else the commit this push started from.
-      # A regression over 15% is re-run before it fails (18/62 cases jitter >15% on one sample).
+      # While a case is over 15%, both trees are measured again and each keeps its per-case
+      # minimum (a runner drifts 20-40% within a job); a regression must hold in every round.
       - name: Run perf benchmarks
         env:
           ZENIT_BENCH_COMMIT: ${{ github.sha }}
@@ -215,8 +216,6 @@ jobs:
 
       - name: Compare bench against the base commit on this runner
         env:
-          BENCH_RERUN_CMD: 'zig build bench -- json=%OUT%'
-          ZENIT_BENCH_COMMIT: ${{ github.sha }}
           BENCH_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           ZENIT_BENCH_HOST="$(bash scripts/bench_host.sh)"
